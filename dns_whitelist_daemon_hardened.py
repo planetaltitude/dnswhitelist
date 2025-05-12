@@ -43,6 +43,20 @@ def init_firewall():
     subprocess.run(["sudo", "iptables", "-A", MAIN_CHAIN, "-j", WHITELIST_CHAIN])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-s", LAN_SUBNET_V4, "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-d", LAN_SUBNET_V4, "-p", "udp", "--sport", "53", "-j", "ACCEPT"])
+
+    # hardcoded UDPs for client viewing.
+    subprocess.run([
+        "sudo", "iptables", "-A", WHITELIST_CHAIN,
+        "-s", LAN_SUBNET_V4, "-d", "74.125.247.0/24",
+        "-p", "udp", "-j", "ACCEPT"
+    ], check=True)
+    # Inbound UDP replies from 74.125.247.0/24
+    subprocess.run([
+        "sudo", "iptables", "-A", WHITELIST_CHAIN,
+        "-s", "74.125.247.0/24", "-d", LAN_SUBNET_V4,
+        "-p", "udp", "-j", "ACCEPT"
+    ], check=True)
+
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-j", "LOG", "--log-prefix", LOG_PREFIX, "--log-level", "4"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-j", "DROP"])
@@ -55,18 +69,63 @@ def allow_pair(client_ip, resolved_ip):
     dns_seen_v4.add((client_ip, resolved_ip))
 
     try:
+		# Allow TCP traffic both directions
         subprocess.run([
-            "sudo", "iptables", "-I", WHITELIST_CHAIN, "1",
+            "sudo", "iptables", "-I", WHITELIST_CHAIN,
             "-s", client_ip, "-d", resolved_ip,
-            "-p", "tcp", "-m", "multiport", "--dports", "80,443",
-            "-j", "ACCEPT"
+            "-p", "tcp", "-j", "ACCEPT"
         ], check=True)
         subprocess.run([
-            "sudo", "iptables", "-I", WHITELIST_CHAIN, "2",
+            "sudo", "iptables", "-I", WHITELIST_CHAIN,
             "-s", resolved_ip, "-d", client_ip,
-            "-p", "tcp", "-m", "multiport", "--sports", "80,443",
-            "-j", "ACCEPT"
+            "-p", "tcp", "-j", "ACCEPT"
         ], check=True)
+        
+        # Allow UDP traffic both directions
+        subprocess.run([
+            "sudo", "iptables", "-I", WHITELIST_CHAIN,
+            "-s", client_ip, "-d", resolved_ip,
+            "-p", "udp", "-j", "ACCEPT"
+        ], check=True)
+        subprocess.run([
+            "sudo", "iptables", "-I", WHITELIST_CHAIN,
+            "-s", resolved_ip, "-d", client_ip,
+            "-p", "udp", "-j", "ACCEPT"
+        ], check=True)
+
+       # subprocess.run([
+       #     "sudo", "iptables", "-I", WHITELIST_CHAIN,
+       #     "-s", client_ip, "-d", resolved_ip,
+       #     "-p", "tcp", "-m", "multiport", "--dports", "80,443,123,2000:65535",
+       #     "-m", "state", "--state", "NEW,ESTABLISHED",
+       #     "-j", "ACCEPT"
+       # ], check=True)
+       # 
+       # # Allow inbound return TCP traffic (ESTABLISHED only)
+       # subprocess.run([
+       #     "sudo", "iptables", "-I", WHITELIST_CHAIN,
+       #     "-s", resolved_ip, "-d", client_ip,
+       #     "-p", "tcp",
+       #     "-m", "state", "--state", "ESTABLISHED",
+       #     "-j", "ACCEPT"
+       # ], check=True)
+       # 
+       # # Allow NEW outbound UDP traffic in high port range
+       # subprocess.run([
+       #     "sudo", "iptables", "-I", WHITELIST_CHAIN,
+       #     "-s", client_ip, "-d", resolved_ip,
+       #     "-p", "udp", "-m", "multiport", "--dports", "443,2000:65535",
+       #     "state", "--state", "NEW,ESTABLISHED",
+       #     "-j", "ACCEPT"
+       # ], check=True)
+       # 
+       # # Allow inbound UDP replies
+       # subprocess.run([
+       #     "sudo", "iptables", "-I", WHITELIST_CHAIN,
+       #     "-s", resolved_ip, "-d", client_ip,
+       #     "-p", "udp",
+       #     "-m", "state", "--state", "ESTABLISHED",
+       #     "-j", "ACCEPT"])
         print(f"[+] Rules inserted: {client_ip} ↔ {resolved_ip}")
     except subprocess.CalledProcessError as e:
         print(f"[!] iptables failed: {e}")

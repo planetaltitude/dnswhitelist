@@ -5,6 +5,7 @@ set -e
 SSID="${1:-SecureHotspot}"
 PASSPHRASE="${2:-strongpassword123}"
 INTERNET_IF="enx2eae438e30ef"
+INTERNET_IF="enx421705315841" # pen phone
 WIFI_IF="wlo1"
 WIFI_IP="192.168.45.1"
 WIFI_SUBNET="192.168.45.0/24"
