@@ -9,6 +9,10 @@ INTERNET_IF="enx421705315841" # pen phone
 WIFI_IF="wlo1"
 WIFI_IP="192.168.45.1"
 WIFI_SUBNET="192.168.45.0/24"
+DNS_V4="45.156.136.211"
+DNS_V6="2a10:50c0:c000::9b75:3b91"
+TETHER_DNS_V4="45.156.136.227"
+TETHER_DNS_V6="2a10:50c0:c000::1cbd:46ce"
 # ==================================
 
 echo "[*] Stopping systemd-resolved stub listener..."
@@ -16,8 +20,8 @@ systemctl stop systemd-resolved
 rm -f /run/systemd/resolve/stub-resolv.conf
 
 # Optional: Override /etc/resolv.conf if needed
-echo "nameserver 8.8.8.8" > /etc/resolv.conf
-echo "nameserver 2a10:50c0:c000::9b75:3b91" >> /etc/resolv.conf
+echo "nameserver $DNS_V4" > /etc/resolv.conf
+echo "nameserver $DNS_V6" >> /etc/resolv.conf
 
 echo "[*] Configuring Wi-Fi interface $WIFI_IF with static IP..."
 ip link set "$WIFI_IF" down
@@ -47,8 +51,8 @@ bind-interfaces
 domain-needed
 bogus-priv
 dhcp-range=192.168.45.10,192.168.45.50,12h
-server=8.8.8.8
-server=2a10:50c0:c000::9b75:3b91
+server=$TETHER_DNS_V4
+server=$TETHER_DNS_V6
 EOF
 
 echo "[*] Restarting dnsmasq..."
