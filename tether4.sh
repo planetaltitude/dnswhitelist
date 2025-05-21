@@ -1,0 +1,85 @@
+#!/bin/bash
+set -e
+
+# ========== CONFIGURABLE ==========
+SSID="${1:-SecureHotspot}"
+PASSPHRASE="${2:-strongpassword123}"
+INTERNET_IF="enx421705315841" # pen phone
+INTERNET_IF="enxb21107b94c83" # tether phone
+WIFI_IF="wlo1"
+WIFI_IP="192.168.45.1"
+WIFI_SUBNET="192.168.45.0/24"
+DNS_V4="8.8.8.8"
+DNS_V6="2a10:50c0:c000::9b75:3b91"
+#TETHER_DNS_V4="45.156.136.227"
+#TETHER_DNS_V6="2a10:50c0:c000::1cbd:46ce"
+DOT_SERVER="44f5ecad.d.adguard-dns.com"
+# ==================================
+
+echo "[*] Stopping systemd-resolved stub listener..."
+systemctl stop systemd-resolved
+rm -f /run/systemd/resolve/stub-resolv.conf
+
+# Optional: Override /etc/resolv.conf if needed
+echo "nameserver $DNS_V4" > /etc/resolv.conf
+echo "nameserver $DNS_V6" >> /etc/resolv.conf
+
+# bring up the encrypted resolver.
+systemctl restart stubby
+
+echo "[*] Configuring Wi-Fi interface $WIFI_IF with static IP..."
+ip link set "$WIFI_IF" down
+ip addr flush dev "$WIFI_IF"
+ip addr add "$WIFI_IP/24" dev "$WIFI_IF"
+ip link set "$WIFI_IF" up
+
+echo "[*] Writing hostapd.conf..."
+cat > /etc/hostapd/hostapd.conf <<EOF
+interface=$WIFI_IF
+driver=nl80211
+ssid=$SSID
+hw_mode=g
+channel=6
+wpa=2
+wpa_key_mgmt=SAE
+rsn_pairwise=CCMP
+ieee80211w=2
+auth_algs=1
+wpa_passphrase=$PASSPHRASE
+EOF
+
+echo "[*] Configuring dnsmasq for tethering on $WIFI_IF..."
+cat > /etc/dnsmasq.d/tethering.conf <<EOF
+interface=$WIFI_IF
+bind-interfaces
+domain-needed
+bogus-priv
+dhcp-range=192.168.45.10,192.168.45.50,12h
+server=127.0.0.1#5353
+EOF
+
+echo "[*] Restarting dnsmasq..."
+systemctl restart dnsmasq
+
+echo "[*] Enabling IPv4 forwarding..."
+sysctl -w net.ipv4.ip_forward=1
+
+echo "[*] Configuring iptables rules..."
+iptables -t nat -F
+iptables -F
+
+# NAT for internet sharing
+iptables -t nat -A POSTROUTING -o "$INTERNET_IF" -j MASQUERADE
+
+# Allow DNS traffic to tethering gateway
+iptables -A INPUT -i "$WIFI_IF" -p udp --dport 53 -d "$WIFI_IP" -j ACCEPT
+iptables -A INPUT -i "$WIFI_IF" -p tcp --dport 53 -d "$WIFI_IP" -j ACCEPT
+
+# Allow traffic forwarding
+iptables -A FORWARD -i "$INTERNET_IF" -o "$WIFI_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT
+iptables -A FORWARD -i "$WIFI_IF" -o "$INTERNET_IF" -j ACCEPT
+
+echo "[*] Starting hostapd..."
+hostapd /etc/hostapd/hostapd.conf -B
+
+echo "[+] WPA3 tethering is now active on SSID: $SSID with DoT upstream DNS"
