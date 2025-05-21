@@ -24,6 +24,22 @@ rm -f /run/systemd/resolve/stub-resolv.conf
 echo "nameserver $DNS_V4" > /etc/resolv.conf
 echo "nameserver $DNS_V6" >> /etc/resolv.conf
 
+sudo tee /etc/stubby/stubby.yml > /dev/null <<EOF
+resolution_type: GETDNS_RESOLUTION_STUB
+dns_transport_list:
+  - GETDNS_TRANSPORT_TLS
+tls_authentication: GETDNS_AUTHENTICATION_REQUIRED
+tls_query_padding_blocksize: 128
+edns_client_subnet_private: 1
+
+upstream_recursive_servers:
+  - address_data: 94.140.14.49
+    tls_auth_name: "44f5ecad.d.adguard-dns.com"
+
+listen_addresses:
+  - 127.0.0.1@5353
+EOF
+
 # bring up the encrypted resolver.
 systemctl restart stubby
 
