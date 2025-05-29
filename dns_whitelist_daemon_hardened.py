@@ -7,8 +7,8 @@ import resource
 from scapy.all import sniff, DNSRR, DNSQR, IP, UDP
 
 # === Config ===
-LAN_IFACE = "wlo1"
-LAN_SUBNET_V4 = "192.168.45.0/24"
+LAN_IFACE = "enX0"
+LAN_SUBNET_V4 = "10.0.0.0/24"
 WHITELIST_FILE = "whitelist.txt"
 MAIN_CHAIN = "FORWARD"
 WHITELIST_CHAIN = "WHITELIST"
