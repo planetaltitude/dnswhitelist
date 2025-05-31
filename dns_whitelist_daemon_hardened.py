@@ -177,18 +177,18 @@ def handle_dns(packet):
         
         # Check if domain is in whitelist
         in_whitelist = any(domain == base or domain.endswith("." + base) for base in whitelist_domains)
+
+        ips = extract_valid_ips(dns)
         
-        if not (in_whitelist or extract_valid_ips(dns)):
+        if not (in_whitelist or ips):
             print(f"[-] Ignored domain: {domain}")
             return
 
         client_ip = ip_layer.dst
-        for i in range(dns.ancount):
-            rr = dns.an[i]
-            if rr.type == 1:
-                resolved_ip = rr.rdata
-                print(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
-                allow_pair(str(client_ip), str(resolved_ip))
+        for resolved_ip in ips:
+            print(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
+            allow_pair(str(client_ip), str(resolved_ip))
+
     except Exception as e:
         print(f"[!] Packet processing error: {e}")
 
@@ -196,14 +196,18 @@ def extract_valid_ips(dns):
     if not hasattr(dns, "an"):
         return []
 
-    cname_chain = set()
+    cname_targets = set()
     valid_ips = []
 
+    # First pass: collect CNAME targets
     for rr in dns.an:
         if rr.type == 5:  # CNAME
-            cname_chain.add(rr.rdata)
-        elif rr.type == 1:  # A
-            if rr.rdata != "0.0.0.0":
+            cname_targets.add(rr.rdata)
+
+    # Second pass: collect A records for CNAME targets
+    for rr in dns.an:
+        if rr.type == 1 and rr.rdata != "0.0.0.0":
+            if rr.name in cname_targets or not cname_targets:
                 valid_ips.append(rr.rdata)
 
     return valid_ips
