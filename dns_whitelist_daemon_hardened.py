@@ -45,20 +45,21 @@ def init_firewall():
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-s", LAN_SUBNET_V4, "-d", LAN_SUBNET_V4, "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-d", LAN_SUBNET_V4, "-p", "udp", "--sport", "53", "-j", "ACCEPT"])
 
-    whitelist_ips = []
+    with open("whitelist_cidrs", "r") as f:
+        whitelist_ips = [line.strip() for line in f if line.strip()]
 
     for ip in whitelist_ips:
         # hardcoded UDPs for client viewing.
         subprocess.run([
             "sudo", "iptables", "-A", WHITELIST_CHAIN,
             "-s", LAN_SUBNET_V4, "-d", ip,
-            "-p", "tcp", "-j", "ACCEPT"
+            "-p", "udp", "-j", "ACCEPT"
         ], check=True)
         # Inbound UDP replies from 74.125.247.0/24
         subprocess.run([
             "sudo", "iptables", "-A", WHITELIST_CHAIN,
             "-s", ip, "-d", LAN_SUBNET_V4,
-            "-p", "tcp", "-j", "ACCEPT"
+            "-p", "udp", "-j", "ACCEPT"
         ], check=True)
 
  #   # hardcoded UDPs for client viewing.
