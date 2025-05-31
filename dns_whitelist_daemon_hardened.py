@@ -193,22 +193,26 @@ def handle_dns(packet):
         print(f"[!] Packet processing error: {e}")
 
 def extract_valid_ips(dns):
-    if not hasattr(dns, "an"):
+    if not hasattr(dns, "an") or dns.ancount == 0:
         return []
 
     cname_targets = set()
     valid_ips = []
 
-    # First pass: collect CNAME targets
-    for rr in dns.an:
+    rr = dns.an
+    for _ in range(dns.ancount):
         if rr.type == 5:  # CNAME
-            cname_targets.add(rr.rdata)
+            # Normalize to string without trailing dot
+            cname_targets.add(rr.rdata.decode().rstrip('.'))
+        rr = rr.payload
 
-    # Second pass: collect A records for CNAME targets
-    for rr in dns.an:
+    rr = dns.an
+    for _ in range(dns.ancount):
         if rr.type == 1 and rr.rdata != "0.0.0.0":
-            if rr.name in cname_targets or not cname_targets:
+            name = rr.rrname.decode().rstrip('.')
+            if not cname_targets or name in cname_targets:
                 valid_ips.append(rr.rdata)
+        rr = rr.payload
 
     return valid_ips
 
