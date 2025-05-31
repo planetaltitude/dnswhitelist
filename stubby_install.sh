@@ -1,22 +1,8 @@
 #!/bin/bash
 set -e
 
-# === Configuration File ===
-CONFIG_FILE="./adguard_server"
-
-if [[ ! -f "$CONFIG_FILE" ]]; then
-    echo "[!] Config file '$CONFIG_FILE' not found."
-    exit 1
-fi
-
-ADGUARD_HOST=$(<"$CONFIG_FILE" | tr -d '[:space:]')
-
-if [[ -z "$ADGUARD_HOST" ]]; then
-    echo "[!] No hostname found in '$CONFIG_FILE'"
-    exit 1
-fi
-
 # === Config ===
+ADGUARD_HOST="dd6879f8.d.adguard-dns.com"
 STUBBY_CONF_DIR="/etc/stubby"
 STUBBY_CONF_FILE="$STUBBY_CONF_DIR/stubby.yml"
 STUBBY_PORT="5353"
