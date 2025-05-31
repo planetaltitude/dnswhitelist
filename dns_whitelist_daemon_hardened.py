@@ -7,9 +7,9 @@ import resource
 from scapy.all import sniff, DNSRR, DNSQR, IP, UDP
 
 # === Config ===
-LAN_IFACE = "enX0"
+LAN_IFACE = "wg0"
 LAN_SUBNET_V4 = "10.0.0.0/24"
-WHITELIST_FILE = "whitelist.txt"
+WHITELIST_FILE = "/home/ubuntu/dnswhitelist/whitelist.txt"
 MAIN_CHAIN = "FORWARD"
 WHITELIST_CHAIN = "WHITELIST"
 LOG_PREFIX = "DNS-WHITELIST"
@@ -45,18 +45,34 @@ def init_firewall():
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-s", LAN_SUBNET_V4, "-d", LAN_SUBNET_V4, "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-d", LAN_SUBNET_V4, "-p", "udp", "--sport", "53", "-j", "ACCEPT"])
 
-    # hardcoded UDPs for client viewing.
-    subprocess.run([
-        "sudo", "iptables", "-A", WHITELIST_CHAIN,
-        "-s", LAN_SUBNET_V4, "-d", "74.125.247.0/24",
-        "-p", "udp", "-j", "ACCEPT"
-    ], check=True)
-    # Inbound UDP replies from 74.125.247.0/24
-    subprocess.run([
-        "sudo", "iptables", "-A", WHITELIST_CHAIN,
-        "-s", "74.125.247.0/24", "-d", LAN_SUBNET_V4,
-        "-p", "udp", "-j", "ACCEPT"
-    ], check=True)
+    whitelist_ips = []
+
+    for ip in whitelist_ips:
+        # hardcoded UDPs for client viewing.
+        subprocess.run([
+            "sudo", "iptables", "-A", WHITELIST_CHAIN,
+            "-s", LAN_SUBNET_V4, "-d", ip,
+            "-p", "tcp", "-j", "ACCEPT"
+        ], check=True)
+        # Inbound UDP replies from 74.125.247.0/24
+        subprocess.run([
+            "sudo", "iptables", "-A", WHITELIST_CHAIN,
+            "-s", ip, "-d", LAN_SUBNET_V4,
+            "-p", "tcp", "-j", "ACCEPT"
+        ], check=True)
+
+ #   # hardcoded UDPs for client viewing.
+ #   subprocess.run([
+ #       "sudo", "iptables", "-A", WHITELIST_CHAIN,
+ #       "-s", LAN_SUBNET_V4, "-d", "172.64.153.56/32",
+ #       "-p", "udp", "-j", "ACCEPT"
+ #   ], check=True)
+ #   # Inbound UDP replies from 74.125.247.0/24
+ #   subprocess.run([
+ #       "sudo", "iptables", "-A", WHITELIST_CHAIN,
+ #       "-s", "74.125.247.0/24", "-d", LAN_SUBNET_V4,
+ #       "-p", "udp", "-j", "ACCEPT"
+ #   ], check=True)
 
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-j", "LOG", "--log-prefix", LOG_PREFIX, "--log-level", "4"])
@@ -158,7 +174,11 @@ def handle_dns(packet):
             print(f"[!] Domain decode error: {e}")
             return
 
-        if not any(domain == base or domain.endswith("." + base) for base in whitelist_domains):
+        
+        # Check if domain is in whitelist
+        in_whitelist = any(domain == base or domain.endswith("." + base) for base in whitelist_domains)
+        
+        if not (in_whitelist or extract_valid_ips(dns)):
             print(f"[-] Ignored domain: {domain}")
             return
 
@@ -171,6 +191,22 @@ def handle_dns(packet):
                 allow_pair(str(client_ip), str(resolved_ip))
     except Exception as e:
         print(f"[!] Packet processing error: {e}")
+
+def extract_valid_ips(dns):
+    if not hasattr(dns, "an"):
+        return []
+
+    cname_chain = set()
+    valid_ips = []
+
+    for rr in dns.an:
+        if rr.type == 5:  # CNAME
+            cname_chain.add(rr.rdata)
+        elif rr.type == 1:  # A
+            if rr.rdata != "0.0.0.0":
+                valid_ips.append(rr.rdata)
+
+    return valid_ips
 
 # === Main ===
 def main():
