@@ -4,6 +4,7 @@ from scapy.all import sniff, DNSRR, DNSQR, IP, UDP
 import subprocess
 import ipaddress
 import os
+import datetime
 
 # === Configuration ===
 LAN_IFACE = "wlo1"                     # Where DNS responses arrive to clients
@@ -12,6 +13,14 @@ WHITELIST_FILE = "whitelist.txt"
 MAIN_CHAIN = "FORWARD"
 WHITELIST_CHAIN = "WHITELIST"
 LOG_PREFIX = "DNS-WHITELIST"
+LOG_FILE = "dns_whitelist_daemon.log"
+
+def log(msg):
+    ts = datetime.datetime.now().isoformat()
+    line = f"{ts} {msg}"
+    print(line)
+    with open(LOG_FILE, "a") as f:
+        f.write(line + "\n")
 
 # === Runtime state ===
 whitelist_domains = set()
@@ -21,15 +30,15 @@ dns_seen_v4 = set()
 def load_whitelist():
     global whitelist_domains
     if not os.path.isfile(WHITELIST_FILE):
-        print(f"[!] Whitelist file not found: {WHITELIST_FILE}")
+        log(f"[!] Whitelist file not found: {WHITELIST_FILE}")
         return
     with open(WHITELIST_FILE, "r") as f:
         whitelist_domains = {line.strip().lower() for line in f if line.strip()}
-    print(f"[*] Loaded {len(whitelist_domains)} whitelist domains")
+    log(f"[*] Loaded {len(whitelist_domains)} whitelist domains")
 
 # === Initialize iptables chains ===
 def init_firewall():
-    print("[*] Setting up iptables chains...")
+    log("[*] Setting up iptables chains...")
 
     # Create WHITELIST chain if not exists
     subprocess.run(["sudo", "iptables", "-N", WHITELIST_CHAIN], stderr=subprocess.DEVNULL)
@@ -75,16 +84,16 @@ def allow_pair(client_ip, resolved_ip):
             "-p", "tcp", "-m", "multiport", "--sports", "80,443",
             "-j", "ACCEPT"
         ])
-        print(f"[+] Rules inserted: {client_ip} ↔ {resolved_ip}")
+        log(f"[+] Rules inserted: {client_ip} ↔ {resolved_ip}")
     except Exception as e:
-        print(f"[!] Error inserting iptables rules: {e}")
+        log(f"[!] Error inserting iptables rules: {e}")
 
 # === Handle DNS packets ===
 def handle_dns(packet):
     if not (packet.haslayer(DNSRR) and packet.haslayer(DNSQR)):
         return
     if not (packet.haslayer(IP) and packet.haslayer(UDP)):
-        print("[!] Skipped malformed packet (missing IP/UDP)")
+        log("[!] Skipped malformed packet (missing IP/UDP)")
         return
 
     ip_layer = packet.getlayer(IP)
@@ -96,11 +105,11 @@ def handle_dns(packet):
     try:
         domain = dns.qd.qname.decode().rstrip('.').lower()
     except Exception as e:
-        print(f"[!] Failed to decode domain: {e}")
+        log(f"[!] Failed to decode domain: {e}")
         return
 
     if not any(domain == base or domain.endswith("." + base) for base in whitelist_domains):
-        print(f"[-] Ignored domain: {domain}")
+        log(f"[-] Ignored domain: {domain}")
         return
 
     client_ip = ip_layer.dst  # DNS reply target = client
@@ -108,14 +117,14 @@ def handle_dns(packet):
         rr = dns.an[i]
         if rr.type == 1:  # A record (IPv4)
             resolved_ip = rr.rdata
-            print(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
+            log(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
             allow_pair(str(client_ip), str(resolved_ip))
 
 # === Main entry point ===
 def main():
     load_whitelist()
     init_firewall()
-    print(f"[*] Sniffing DNS responses on {LAN_IFACE}...")
+    log(f"[*] Sniffing DNS responses on {LAN_IFACE}...")
     sniff(filter="udp port 53", iface=LAN_IFACE, store=0, prn=handle_dns)
 
 if __name__ == "__main__":
