@@ -2,14 +2,33 @@ import subprocess
 import socket
 import ipaddress
 import re
+import argparse
+import os
+import time
+import datetime
 from collections import defaultdict
 
 WHITELIST_DOMAINS_FILE = "whitelist.txt"
 WHITELIST_IPS_FILE = "whitelist_ips"
 WHITELIST_RDNS_FILE = "whitelist_rdns"
 WHITELIST_CIDRS_FILE = "whitelist_cidrs"
+UNVERIFIED_IPS_FILE = "unverified_ips"
 
 ip_regex = re.compile(r'\bSRC=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)|DST=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)')
+timestamp_regex = re.compile(r'^(\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2})')
+
+MAX_LOG_SIZE = 10 * 1024 * 1024  # 10MB
+
+def rotate_if_needed(path):
+    if os.path.isfile(path) and os.path.getsize(path) >= MAX_LOG_SIZE:
+        timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+        os.rename(path, f"{path}.{timestamp}")
+
+def write_line(path, text):
+    mode = "a"
+    rotate_if_needed(path)
+    with open(path, mode) as f:
+        f.write(text + "\n")
 
 def load_whitelist_domains():
     with open(WHITELIST_DOMAINS_FILE, "r") as f:
@@ -29,29 +48,34 @@ def matches_whitelist(hostname, whitelist_domains):
         for domain in whitelist_domains
     )
 
-def extract_ips_from_kernel_journal():
+def extract_ips_from_kernel_journal(since="-1h"):
     try:
         result = subprocess.run(
-            ['journalctl', '-k', '--since=-1h'],
+            ['journalctl', '-k', f'--since={since}'],
             capture_output=True, text=True, check=True
         )
         lines = result.stdout.splitlines()
-        extracted = set()
+        extracted = []
 
         for line in lines:
-            if "DNS-WHITELIST" in line:
-                matches = ip_regex.findall(line)
-                for src, dst in matches:
-                    ip = src or dst
-                    if ip:
-                        try:
-                            ipaddress.IPv4Address(ip)
-                            extracted.add(ip)
-                        except ValueError:
-                            continue
+            if "DNS-WHITELIST" not in line:
+                continue
+            ts_match = timestamp_regex.match(line)
+            timestamp = ts_match.group(1) if ts_match else datetime.datetime.now().isoformat()
 
-        print(f"[+] Extracted {len(extracted)} unique IPv4 addresses from kernel logs")
-        return list(extracted)
+            matches = ip_regex.findall(line)
+            for src, dst in matches:
+                ip = src or dst
+                if not ip:
+                    continue
+                try:
+                    ipaddress.IPv4Address(ip)
+                    extracted.append((timestamp, ip))
+                except ValueError:
+                    continue
+
+        print(f"[+] Extracted {len(extracted)} IPv4 addresses from kernel logs")
+        return extracted
 
     except subprocess.CalledProcessError as e:
         print(f"[!] journalctl failed: {e}")
@@ -83,15 +107,37 @@ def combine_generalized_and_individual_blocks(ip_list, threshold=4):
     print(f"[+] Output {len(sorted_final)} CIDRs (both /24s with ≥ {threshold} IPs and individual /32s)")
     return sorted_final
 
-def main():
+def _load_all_logged_ips():
+    if not os.path.isfile(WHITELIST_IPS_FILE):
+        return []
+    ips = []
+    with open(WHITELIST_IPS_FILE, "r") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if "\t" in line:
+                _, ip = line.split("\t", 1)
+            else:
+                ip = line
+            ips.append(ip)
+    return ips
+
+def process_journal(since, overwrite=False):
     whitelist_domains = load_whitelist_domains()
-    candidate_ips = extract_ips_from_kernel_journal()
+    candidate = extract_ips_from_kernel_journal(since)
 
     matched_ips = []
     matched_rdns = []
     resolved = 0
 
-    for ip in candidate_ips:
+    if overwrite:
+        for path in [WHITELIST_IPS_FILE, WHITELIST_RDNS_FILE,
+                     UNVERIFIED_IPS_FILE, WHITELIST_CIDRS_FILE]:
+            rotate_if_needed(path)
+            open(path, "w").close()
+
+    for ts, ip in candidate:
         hostname = reverse_dns(ip)
         if hostname:
             resolved += 1
@@ -99,24 +145,43 @@ def main():
                 matched_ips.append(ip)
                 matched_rdns.append(hostname)
                 print(f"[✓] Matched: {ip} -> {hostname}")
-            else: 
+                line_ip = ip if overwrite else f"{ts}\t{ip}"
+                line_rdns = hostname if overwrite else f"{ts}\t{hostname}"
+                write_line(WHITELIST_IPS_FILE, line_ip)
+                write_line(WHITELIST_RDNS_FILE, line_rdns)
+            else:
                 print(f"[x] Does not match: {ip} -> {hostname}")
-
-    print(f"[+] Resolved {resolved} of {len(candidate_ips)} IPs to hostnames")
+                line_un = ip if overwrite else f"{ts}\t{ip}"
+                write_line(UNVERIFIED_IPS_FILE, line_un)
+        
+    print(f"[+] Resolved {resolved} of {len(candidate)} IPs to hostnames")
     print(f"[+] {len(matched_ips)} IPs matched the whitelist")
 
-    with open(WHITELIST_IPS_FILE, "w") as f_ip, \
-         open(WHITELIST_RDNS_FILE, "w") as f_rdns:
-        for ip, rdns in zip(matched_ips, matched_rdns):
-            f_ip.write(ip + "\n")
-            f_rdns.write(rdns + "\n")
+    if overwrite:
+        ips_for_cidrs = matched_ips
+    else:
+        ips_for_cidrs = _load_all_logged_ips()
 
-    cidrs = combine_generalized_and_individual_blocks(matched_ips, threshold=4)
-    with open(WHITELIST_CIDRS_FILE, "w") as f_cidr:
-        for cidr in cidrs:
-            f_cidr.write(str(cidr) + "\n")
+    cidrs = combine_generalized_and_individual_blocks(ips_for_cidrs, threshold=4)
+    ts_cidr = datetime.datetime.now().isoformat()
+    for cidr in cidrs:
+        line_cidr = str(cidr) if overwrite else f"{ts_cidr}\t{cidr}"
+        write_line(WHITELIST_CIDRS_FILE, line_cidr)
 
     print("[✓] Done.")
+
+def main():
+    parser = argparse.ArgumentParser(description="Extract IP whitelist from journal logs")
+    parser.add_argument("-d", "--daemon", action="store_true", help="Run continuously")
+    parser.add_argument("-o", "--overwrite", action="store_true", help="Overwrite output files")
+    args = parser.parse_args()
+
+    if args.daemon:
+        while True:
+            process_journal("-1min", overwrite=args.overwrite)
+            time.sleep(60)
+    else:
+        process_journal("-1h", overwrite=args.overwrite)
 
 if __name__ == "__main__":
     main()
