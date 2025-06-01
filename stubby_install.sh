@@ -2,7 +2,7 @@
 set -e
 
 # === Config ===
-ADGUARD_HOST="dd6879f8.d.adguard-dns.com"
+ADGUARD_HOST=$(jq -r '.adguard_address' /home/ubuntu/config.json)
 STUBBY_CONF_DIR="/etc/stubby"
 STUBBY_CONF_FILE="$STUBBY_CONF_DIR/stubby.yml"
 STUBBY_PORT="5353"

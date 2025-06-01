@@ -99,6 +99,8 @@ def main():
                 matched_ips.append(ip)
                 matched_rdns.append(hostname)
                 print(f"[✓] Matched: {ip} -> {hostname}")
+            else: 
+                print(f"[x] Does not match: {ip} -> {hostname}")
 
     print(f"[+] Resolved {resolved} of {len(candidate_ips)} IPs to hostnames")
     print(f"[+] {len(matched_ips)} IPs matched the whitelist")
