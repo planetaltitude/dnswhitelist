@@ -146,12 +146,12 @@ def process_journal(since, overwrite=False):
                 matched_rdns.append(hostname)
                 print(f"[✓] Matched: {ip} -> {hostname}")
                 line_ip = ip if overwrite else f"{ts}\t{ip}"
-                line_rdns = hostname if overwrite else f"{ts}\t{hostname}"
+                line_rdns = f"{ts}\t{hostname}"
                 write_line(WHITELIST_IPS_FILE, line_ip)
                 write_line(WHITELIST_RDNS_FILE, line_rdns)
             else:
                 print(f"[x] Does not match: {ip} -> {hostname}")
-                line_un = ip if overwrite else f"{ts}\t{ip}"
+                line_un = f"{ts}\t{ip}\t{hostname}"
                 write_line(UNVERIFIED_IPS_FILE, line_un)
         
     print(f"[+] Resolved {resolved} of {len(candidate)} IPs to hostnames")
@@ -163,9 +163,8 @@ def process_journal(since, overwrite=False):
         ips_for_cidrs = _load_all_logged_ips()
 
     cidrs = combine_generalized_and_individual_blocks(ips_for_cidrs, threshold=4)
-    ts_cidr = datetime.datetime.now().isoformat()
     for cidr in cidrs:
-        line_cidr = str(cidr) if overwrite else f"{ts_cidr}\t{cidr}"
+        line_cidr = str(cidr)
         write_line(WHITELIST_CIDRS_FILE, line_cidr)
 
     print("[✓] Done.")
