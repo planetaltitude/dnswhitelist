@@ -9,25 +9,36 @@ import datetime
 from collections import defaultdict
 
 WHITELIST_DOMAINS_FILE = "whitelist.txt"
+OUTPUT_DIR_UDP = os.path.join("udp")
+OUTPUT_DIR_TCP = os.path.join("tcp")
+
 WHITELIST_IPS_FILE = "whitelist_ips"
 WHITELIST_RDNS_FILE = "whitelist_rdns"
 WHITELIST_CIDRS_FILE = "whitelist_cidrs"
 UNVERIFIED_IPS_FILE = "unverified_ips"
 
 ip_regex = re.compile(r'\bSRC=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)|DST=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)')
+proto_regex = re.compile(r"PROTO=(\w+)")
 timestamp_regex = re.compile(r'^(\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2})')
 
 MAX_LOG_SIZE = 10 * 1024 * 1024  # 10MB
+
+
+def ensure_dir(path):
+    os.makedirs(path, exist_ok=True)
+
 
 def rotate_if_needed(path):
     if os.path.isfile(path) and os.path.getsize(path) >= MAX_LOG_SIZE:
         timestamp = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
         os.rename(path, f"{path}.{timestamp}")
 
-def write_line(path, text):
-    mode = "a"
+
+def write_line(dir_path, filename, text):
+    ensure_dir(dir_path)
+    path = os.path.join(dir_path, filename)
     rotate_if_needed(path)
-    with open(path, mode) as f:
+    with open(path, "a") as f:
         f.write(text + "\n")
 
 def load_whitelist_domains():
@@ -48,7 +59,7 @@ def matches_whitelist(hostname, whitelist_domains):
         for domain in whitelist_domains
     )
 
-def extract_ips_from_kernel_journal(since="-1h"):
+def extract_entries_from_kernel_journal(since="-1h"):
     try:
         result = subprocess.run(
             ['journalctl', '-k', f'--since={since}'],
@@ -63,6 +74,11 @@ def extract_ips_from_kernel_journal(since="-1h"):
             ts_match = timestamp_regex.match(line)
             timestamp = ts_match.group(1) if ts_match else datetime.datetime.now().isoformat()
 
+            proto_match = proto_regex.search(line)
+            proto = proto_match.group(1).lower() if proto_match else None
+            if proto not in {"udp", "tcp"}:
+                continue
+
             matches = ip_regex.findall(line)
             for src, dst in matches:
                 ip = src or dst
@@ -70,7 +86,7 @@ def extract_ips_from_kernel_journal(since="-1h"):
                     continue
                 try:
                     ipaddress.IPv4Address(ip)
-                    extracted.append((timestamp, ip))
+                    extracted.append((timestamp, ip, proto))
                 except ValueError:
                     continue
 
@@ -107,11 +123,12 @@ def combine_generalized_and_individual_blocks(ip_list, threshold=4):
     print(f"[+] Output {len(sorted_final)} CIDRs (both /24s with ≥ {threshold} IPs and individual /32s)")
     return sorted_final
 
-def _load_all_logged_ips():
-    if not os.path.isfile(WHITELIST_IPS_FILE):
+def _load_all_logged_ips(dir_path):
+    path = os.path.join(dir_path, WHITELIST_IPS_FILE)
+    if not os.path.isfile(path):
         return []
     ips = []
-    with open(WHITELIST_IPS_FILE, "r") as f:
+    with open(path, "r") as f:
         for line in f:
             line = line.strip()
             if not line:
@@ -125,47 +142,50 @@ def _load_all_logged_ips():
 
 def process_journal(since, overwrite=False):
     whitelist_domains = load_whitelist_domains()
-    candidate = extract_ips_from_kernel_journal(since)
+    candidate = extract_entries_from_kernel_journal(since)
 
-    matched_ips = []
-    matched_rdns = []
+    matched_ips = {"udp": [], "tcp": []}
     resolved = 0
 
-    if overwrite:
-        for path in [WHITELIST_IPS_FILE, WHITELIST_RDNS_FILE,
-                     UNVERIFIED_IPS_FILE, WHITELIST_CIDRS_FILE]:
-            rotate_if_needed(path)
-            open(path, "w").close()
+    dirs = {"udp": OUTPUT_DIR_UDP, "tcp": OUTPUT_DIR_TCP}
 
-    for ts, ip in candidate:
+    if overwrite:
+        for proto in dirs:
+            for fname in [WHITELIST_IPS_FILE, WHITELIST_RDNS_FILE,
+                           UNVERIFIED_IPS_FILE, WHITELIST_CIDRS_FILE]:
+                path = os.path.join(dirs[proto], fname)
+                rotate_if_needed(path)
+                ensure_dir(dirs[proto])
+                open(path, "w").close()
+
+    for ts, ip, proto in candidate:
         hostname = reverse_dns(ip)
-        if hostname:
+        if hostname and matches_whitelist(hostname, whitelist_domains):
             resolved += 1
-            if matches_whitelist(hostname, whitelist_domains):
-                matched_ips.append(ip)
-                matched_rdns.append(hostname)
-                print(f"[✓] Matched: {ip} -> {hostname}")
-                line_ip = ip if overwrite else f"{ts}\t{ip}"
-                line_rdns = f"{ts}\t{hostname}"
-                write_line(WHITELIST_IPS_FILE, line_ip)
-                write_line(WHITELIST_RDNS_FILE, line_rdns)
-            else:
-                print(f"[x] Does not match: {ip} -> {hostname}")
-                line_un = f"{ts}\t{ip}\t{hostname}"
-                write_line(UNVERIFIED_IPS_FILE, line_un)
+            matched_ips[proto].append(ip)
+            print(f"[✓] {proto.upper()} {ip} -> {hostname}")
+            line_ip = ip if overwrite else f"{ts}\t{ip}"
+            line_rdns = f"{ts}\t{hostname}"
+            write_line(dirs[proto], WHITELIST_IPS_FILE, line_ip)
+            write_line(dirs[proto], WHITELIST_RDNS_FILE, line_rdns)
+        elif hostname:
+            resolved += 1
+            print(f"[x] {proto.upper()} {ip} -> {hostname} not in whitelist")
+            line_un = f"{ts}\t{ip}\t{hostname}"
+            write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
+        else:
+            print(f"[ ] {proto.upper()} {ip} unresolved")
         
-    print(f"[+] Resolved {resolved} of {len(candidate)} IPs to hostnames")
-    print(f"[+] {len(matched_ips)} IPs matched the whitelist")
+    print(f"[+] Resolved {resolved} of {len(candidate)} IPs")
 
-    if overwrite:
-        ips_for_cidrs = matched_ips
-    else:
-        ips_for_cidrs = _load_all_logged_ips()
-
-    cidrs = combine_generalized_and_individual_blocks(ips_for_cidrs, threshold=4)
-    for cidr in cidrs:
-        line_cidr = str(cidr)
-        write_line(WHITELIST_CIDRS_FILE, line_cidr)
+    for proto in dirs:
+        if overwrite:
+            ips_for_cidrs = matched_ips[proto]
+        else:
+            ips_for_cidrs = _load_all_logged_ips(dirs[proto])
+        cidrs = combine_generalized_and_individual_blocks(ips_for_cidrs, threshold=4)
+        for cidr in cidrs:
+            write_line(dirs[proto], WHITELIST_CIDRS_FILE, str(cidr))
 
     print("[✓] Done.")
 

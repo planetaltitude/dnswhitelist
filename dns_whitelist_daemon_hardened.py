@@ -45,21 +45,35 @@ def init_firewall():
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-s", LAN_SUBNET_V4, "-d", LAN_SUBNET_V4, "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-d", LAN_SUBNET_V4, "-p", "udp", "--sport", "53", "-j", "ACCEPT"])
 
-    with open("whitelist_cidrs", "r") as f:
-        whitelist_ips = [line.strip() for line in f if line.strip()]
+    whitelist_ips = {"udp": [], "tcp": []}
+    for proto in ("udp", "tcp"):
+        path = os.path.join(proto, "whitelist_cidrs")
+        if os.path.isfile(path):
+            with open(path, "r") as f:
+                whitelist_ips[proto] = [line.strip() for line in f if line.strip()]
 
-    for ip in whitelist_ips:
-        # hardcoded UDPs for client viewing.
+    for ip in whitelist_ips.get("udp", []):
         subprocess.run([
             "sudo", "iptables", "-A", WHITELIST_CHAIN,
             "-s", LAN_SUBNET_V4, "-d", ip,
             "-p", "udp", "-j", "ACCEPT"
         ], check=True)
-        # Inbound UDP replies from 74.125.247.0/24
         subprocess.run([
             "sudo", "iptables", "-A", WHITELIST_CHAIN,
             "-s", ip, "-d", LAN_SUBNET_V4,
             "-p", "udp", "-j", "ACCEPT"
+        ], check=True)
+
+    for ip in whitelist_ips.get("tcp", []):
+        subprocess.run([
+            "sudo", "iptables", "-A", WHITELIST_CHAIN,
+            "-s", LAN_SUBNET_V4, "-d", ip,
+            "-p", "tcp", "-j", "ACCEPT"
+        ], check=True)
+        subprocess.run([
+            "sudo", "iptables", "-A", WHITELIST_CHAIN,
+            "-s", ip, "-d", LAN_SUBNET_V4,
+            "-p", "tcp", "-j", "ACCEPT"
         ], check=True)
 
  #   # hardcoded UDPs for client viewing.
