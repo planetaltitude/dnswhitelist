@@ -1,0 +1,55 @@
+{
+  "dns_domain_list": {
+    "INPUT_FILE": "dns_query_logs.json",
+    "OUTPUT_FILE": "whitelist.txt",
+    "DEVICE_NAME": "Starlink New",
+    "FIXED_DOMAINS": ["google.com", "www.google.com"]
+  },
+  "dns_ip_tables_2": {
+    "LOG_FILE": "dns_query_logs.json",
+    "DEVICE_NAME": "Starlink New",
+    "OUTPUT_SCRIPT": "iptables_forward_whitelist.sh",
+    "LOCAL_SUBNET": "192.168.45.0/24",
+    "FIXED_DOMAINS": ["www.google.com", "google.com"]
+  },
+  "extract_whitelist": {
+    "INPUT_FILE": "datad/dns_query_logs.json",
+    "OUTPUT_FILE": "whitelist_server.txt",
+    "DEVICE_NAME": "mofo",
+    "FIXED_DOMAINS": ["google.com", "www.google.com"]
+  },
+  "dns_whitelist_daemon": {
+    "LAN_IFACE": "wlo1",
+    "LAN_SUBNET_V4": "192.168.45.0/24",
+    "WHITELIST_FILE": "whitelist.txt",
+    "MAIN_CHAIN": "FORWARD",
+    "WHITELIST_CHAIN": "WHITELIST",
+    "LOG_PREFIX": "DNS-WHITELIST",
+    "LOG_FILE": "dns_whitelist_daemon.log"
+  },
+  "dns_whitelist_daemon_hardened": {
+    "LAN_IFACE": "wg0",
+    "LAN_SUBNET_V4": "10.0.0.0/24",
+    "WHITELIST_FILE": "/home/ubuntu/dnswhitelist/whitelist.txt",
+    "MAIN_CHAIN": "FORWARD",
+    "WHITELIST_CHAIN": "WHITELIST",
+    "LOG_PREFIX": "DNS-WHITELIST",
+    "MAX_ENTRIES": 10000
+  },
+  "stubby_install": {
+    "adguard_address": "44f5ecad.d.adguard-dns.com",
+    "stubby_conf_dir": "/etc/stubby",
+    "stubby_port": "5353",
+    "stubby_listen_ip": "10.0.0.1"
+  },
+  "extract_ip_whitelist": {
+    "WHITELIST_DOMAINS_FILE": "whitelist.txt",
+    "OUTPUT_DIR_UDP": "udp",
+    "OUTPUT_DIR_TCP": "tcp",
+    "WHITELIST_IPS_FILE": "whitelist_ips",
+    "WHITELIST_RDNS_FILE": "whitelist_rdns",
+    "WHITELIST_CIDRS_FILE": "whitelist_cidrs",
+    "UNVERIFIED_IPS_FILE": "unverified_ips",
+    "MAX_LOG_SIZE": 10485760
+  }
+}

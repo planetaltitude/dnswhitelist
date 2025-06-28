@@ -5,15 +5,18 @@ import subprocess
 import ipaddress
 import os
 import datetime
+from config_utils import load_script_config
 
 # === Configuration ===
-LAN_IFACE = "wlo1"                     # Where DNS responses arrive to clients
-LAN_SUBNET_V4 = "192.168.45.0/24"
-WHITELIST_FILE = "whitelist.txt"
-MAIN_CHAIN = "FORWARD"
-WHITELIST_CHAIN = "WHITELIST"
-LOG_PREFIX = "DNS-WHITELIST"
-LOG_FILE = "dns_whitelist_daemon.log"
+cfg = load_script_config("dns_whitelist_daemon")
+
+LAN_IFACE = cfg["LAN_IFACE"]                     # Where DNS responses arrive to clients
+LAN_SUBNET_V4 = cfg["LAN_SUBNET_V4"]
+WHITELIST_FILE = cfg["WHITELIST_FILE"]
+MAIN_CHAIN = cfg["MAIN_CHAIN"]
+WHITELIST_CHAIN = cfg["WHITELIST_CHAIN"]
+LOG_PREFIX = cfg["LOG_PREFIX"]
+LOG_FILE = cfg["LOG_FILE"]
 
 def log(msg):
     ts = datetime.datetime.now().isoformat()
