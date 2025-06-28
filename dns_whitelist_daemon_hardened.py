@@ -5,15 +5,19 @@ import subprocess
 import ipaddress
 import resource
 from scapy.all import sniff, DNSRR, DNSQR, IP, UDP
+from config_utils import load_script_config
 
 # === Config ===
-LAN_IFACE = "wg0"
-LAN_SUBNET_V4 = "10.0.0.0/24"
-WHITELIST_FILE = "/home/ubuntu/dnswhitelist/whitelist.txt"
-MAIN_CHAIN = "FORWARD"
-WHITELIST_CHAIN = "WHITELIST"
-LOG_PREFIX = "DNS-WHITELIST"
-MAX_ENTRIES = 10000  # limit memory
+cfg = load_script_config("dns_whitelist_daemon_hardened")
+
+LAN_IFACE = cfg["LAN_IFACE"]
+LAN_SUBNET_V4 = cfg["LAN_SUBNET_V4"]
+WHITELIST_FILE = cfg["WHITELIST_FILE"]
+MAIN_CHAIN = cfg["MAIN_CHAIN"]
+WHITELIST_CHAIN = cfg["WHITELIST_CHAIN"]
+LOG_PREFIX = cfg["LOG_PREFIX"]
+MAX_ENTRIES = cfg["MAX_ENTRIES"]
+
 dns_seen_v4 = set()
 whitelist_domains = set()
 

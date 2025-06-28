@@ -1,9 +1,12 @@
 import json
+from config_utils import load_script_config
 
-INPUT_FILE = "dns_query_logs.json"
-OUTPUT_FILE = "whitelist.txt"
-DEVICE_NAME = "Starlink New"
-FIXED_DOMAINS = {"google.com", "www.google.com"}
+cfg = load_script_config("dns_domain_list")
+
+INPUT_FILE = cfg["INPUT_FILE"]
+OUTPUT_FILE = cfg["OUTPUT_FILE"]
+DEVICE_NAME = cfg["DEVICE_NAME"]
+FIXED_DOMAINS = set(cfg.get("FIXED_DOMAINS", []))
 
 def extract_domains_with_constraints(input_path):
     domains = set(FIXED_DOMAINS)

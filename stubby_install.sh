@@ -2,11 +2,12 @@
 set -e
 
 # === Config ===
-ADGUARD_HOST=$(jq -r '.adguard_address' /home/ubuntu/config.json)
-STUBBY_CONF_DIR="/etc/stubby"
+CONFIG_FILE="$(dirname "$0")/config.json"
+ADGUARD_HOST=$(jq -r '.stubby_install.adguard_address' "$CONFIG_FILE")
+STUBBY_CONF_DIR=$(jq -r '.stubby_install.stubby_conf_dir' "$CONFIG_FILE")
 STUBBY_CONF_FILE="$STUBBY_CONF_DIR/stubby.yml"
-STUBBY_PORT="5353"
-STUBBY_LISTEN_IP="10.0.0.1"
+STUBBY_PORT=$(jq -r '.stubby_install.stubby_port' "$CONFIG_FILE")
+STUBBY_LISTEN_IP=$(jq -r '.stubby_install.stubby_listen_ip' "$CONFIG_FILE")
 
 # === Resolve AdGuard IP ===
 ADGUARD_IP=$(getent ahosts "$ADGUARD_HOST" | grep -m1 STREAM | awk '{ print $1 }')
