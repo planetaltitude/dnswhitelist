@@ -7,21 +7,24 @@ import os
 import time
 import datetime
 from collections import defaultdict
+from config_utils import load_script_config
 
-WHITELIST_DOMAINS_FILE = "whitelist.txt"
-OUTPUT_DIR_UDP = os.path.join("udp")
-OUTPUT_DIR_TCP = os.path.join("tcp")
+cfg = load_script_config("extract_ip_whitelist")
 
-WHITELIST_IPS_FILE = "whitelist_ips"
-WHITELIST_RDNS_FILE = "whitelist_rdns"
-WHITELIST_CIDRS_FILE = "whitelist_cidrs"
-UNVERIFIED_IPS_FILE = "unverified_ips"
+WHITELIST_DOMAINS_FILE = cfg["WHITELIST_DOMAINS_FILE"]
+OUTPUT_DIR_UDP = os.path.join(cfg["OUTPUT_DIR_UDP"])
+OUTPUT_DIR_TCP = os.path.join(cfg["OUTPUT_DIR_TCP"])
+
+WHITELIST_IPS_FILE = cfg["WHITELIST_IPS_FILE"]
+WHITELIST_RDNS_FILE = cfg["WHITELIST_RDNS_FILE"]
+WHITELIST_CIDRS_FILE = cfg["WHITELIST_CIDRS_FILE"]
+UNVERIFIED_IPS_FILE = cfg["UNVERIFIED_IPS_FILE"]
 
 ip_regex = re.compile(r'\bSRC=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)|DST=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)')
 proto_regex = re.compile(r"PROTO=(\w+)")
 timestamp_regex = re.compile(r'^(\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2})')
 
-MAX_LOG_SIZE = 10 * 1024 * 1024  # 10MB
+MAX_LOG_SIZE = int(cfg["MAX_LOG_SIZE"])
 
 
 def ensure_dir(path):

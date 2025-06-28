@@ -1,11 +1,14 @@
 import json
 from dns import resolver
+from config_utils import load_script_config
 
-LOG_FILE = "dns_query_logs.json"
-DEVICE_NAME = "Starlink New"
-OUTPUT_SCRIPT = "iptables_forward_whitelist.sh"
-LOCAL_SUBNET = "192.168.45.0/24"
-FIXED_DOMAINS = {"www.google.com", "google.com"}
+cfg = load_script_config("dns_ip_tables_2")
+
+LOG_FILE = cfg["LOG_FILE"]
+DEVICE_NAME = cfg["DEVICE_NAME"]
+OUTPUT_SCRIPT = cfg["OUTPUT_SCRIPT"]
+LOCAL_SUBNET = cfg["LOCAL_SUBNET"]
+FIXED_DOMAINS = set(cfg.get("FIXED_DOMAINS", []))
 
 # DNS Resolver setup
 dns_resolver = resolver.Resolver(configure=True)
