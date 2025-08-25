@@ -6,6 +6,7 @@ SSID="${1:-SecureHotspot}"
 PASSPHRASE="${2:-strongpassword123}"
 INTERNET_IF="enx421705315841" # pen phone
 INTERNET_IF="enxb21107b94c83" # tether phone
+INTERNET_IF="enxdecaad9b72dc" # eel phone 
 WIFI_IF="wlo1"
 WIFI_IP="192.168.45.1"
 WIFI_SUBNET="192.168.45.0/24"
@@ -13,7 +14,7 @@ DNS_V4="8.8.8.8"
 DNS_V6="2a10:50c0:c000::9b75:3b91"
 #TETHER_DNS_V4="45.156.136.227"
 #TETHER_DNS_V6="2a10:50c0:c000::1cbd:46ce"
-DOT_SERVER="44f5ecad.d.adguard-dns.com"
+DOT_SERVER="3b5665a4.d.adguard-dns.com"
 # ==================================
 
 echo "[*] Stopping systemd-resolved stub listener..."
@@ -34,7 +35,7 @@ edns_client_subnet_private: 1
 
 upstream_recursive_servers:
   - address_data: 94.140.14.49
-    tls_auth_name: "44f5ecad.d.adguard-dns.com"
+    tls_auth_name: "3b5665a4.d.adguard-dns.com"
 
 listen_addresses:
   - 127.0.0.1@5353
@@ -84,12 +85,15 @@ echo "[*] Configuring iptables rules..."
 iptables -t nat -F
 iptables -F
 
-# NAT for internet sharing
+## NAT for internet sharing
 iptables -t nat -A POSTROUTING -o "$INTERNET_IF" -j MASQUERADE
 
-# Allow DNS traffic to tethering gateway
+## Allow DNS traffic to tethering gateway
 iptables -A INPUT -i "$WIFI_IF" -p udp --dport 53 -d "$WIFI_IP" -j ACCEPT
 iptables -A INPUT -i "$WIFI_IF" -p tcp --dport 53 -d "$WIFI_IP" -j ACCEPT
+
+# Allow DHCP traffic to and from the gateway
+iptables -A INPUT -p udp --dport 67:68 -d 255.255.255.255 -j ACCEPT
 
 # Allow traffic forwarding
 iptables -A FORWARD -i "$INTERNET_IF" -o "$WIFI_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT
