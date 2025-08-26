@@ -7,6 +7,7 @@ PASSPHRASE="${2:-strongpassword123}"
 INTERNET_IF="enx421705315841" # pen phone
 INTERNET_IF="enxb21107b94c83" # tether phone
 INTERNET_IF="enxdecaad9b72dc" # eel phone 
+INTERNET_IF="enx5a4384c3e138" # eel phone
 WIFI_IF="wlo1"
 WIFI_IP="192.168.45.1"
 WIFI_SUBNET="192.168.45.0/24"
@@ -58,9 +59,10 @@ ssid=$SSID
 hw_mode=g
 channel=6
 wpa=2
-wpa_key_mgmt=SAE
+wpa_key_mgmt=SAE WPA-PSK
 rsn_pairwise=CCMP
-ieee80211w=2
+ieee80211w=1
+sae_pwe=2
 auth_algs=1
 wpa_passphrase=$PASSPHRASE
 EOF
@@ -88,16 +90,59 @@ iptables -F
 ## NAT for internet sharing
 iptables -t nat -A POSTROUTING -o "$INTERNET_IF" -j MASQUERADE
 
+# log everything
+#iptables -A INPUT -j LOG --log-prefix "iptables input:" 
+#iptables -A FORWARD -j LOG --log-prefix "iptables forward:" 
+
 ## Allow DNS traffic to tethering gateway
 iptables -A INPUT -i "$WIFI_IF" -p udp --dport 53 -d "$WIFI_IP" -j ACCEPT
 iptables -A INPUT -i "$WIFI_IF" -p tcp --dport 53 -d "$WIFI_IP" -j ACCEPT
 
+## Allow DNS over HTTPS requests to the tethering gateway
+iptables -A INPUT -i "$WIFI_IF" -s "$WIFI_IP" -p tcp --dport 853 -j ACCEPT
+iptables -A INPUT -i "$WIFI_IF" -s "$WIFI_IP" -p udp --dport 853 -j ACCEPT
+
 # Allow DHCP traffic to and from the gateway
 iptables -A INPUT -p udp --dport 67:68 -d 255.255.255.255 -j ACCEPT
+
+# Allow DNS server replies from Adguard server
+iptables -A INPUT -s 94.140.14.49 -j ACCEPT
+iptables -A OUTPUT -d 94.140.14.49 -j ACCEPT
+
+# Allow mDNS protocol within the local network
+iptables -A OUTPUT -d 224.0.0.251 -o wlo1 -p udp --sport 5353 -j ACCEPT
+iptables -A INPUT -d 224.0.0.251 -i wlo1 -p udp --sport 5353 -j ACCEPT
+
+# Allow loopback traffic
+iptables -A INPUT  -i lo -j ACCEPT
+iptables -A OUTPUT -o lo -j ACCEPT
+
+# allow LAN multicast groups
+iptables -A INPUT -i "$WIFI_IF" -p 2 -j ACCEPT   # proto 2 = IGMP
+
+# Allow DNS replies on wlo (including those that may have broken connection tracking).
+iptables -A OUTPUT -o wlo1 -p udp --sport 53 -d 192.168.45.0/24 -j ACCEPT
+iptables -A OUTPUT -o wlo1 -p tcp --sport 53 -d 192.168.45.0/24 -j ACCEPT
+iptables -A OUTPUT -o wlo1 -p udp --sport 853 -d 192.168.45.0/24 -j ACCEPT
+iptables -A OUTPUT -o wlo1 -p tcp --sport 853 -d 192.168.45.0/24 -j ACCEPT
+
+# mark returned DNS (for delay)
+iptables -t mangle -A PREROUTING -p udp --sport 53 -d 192.168.45.0/24 -j MARK --set-mark 10
+
+#iptables -A INPUT -i "$WIFI_IF" -p tcp --dport 853 -s "$WIFI_IP" -d "$WIFI_SUBNET" -j ACCEPT
+#
+# allow ICMP replies
+iptables -A OUTPUT -p icmp -j ACCEPT
 
 # Allow traffic forwarding
 iptables -A FORWARD -i "$INTERNET_IF" -o "$WIFI_IF" -m state --state RELATED,ESTABLISHED -j ACCEPT
 iptables -A FORWARD -i "$WIFI_IF" -o "$INTERNET_IF" -j ACCEPT
+
+# Logging
+iptables -N LOGGING
+iptables -A INPUT -j LOGGING
+iptables -A OUTPUT -j LOGGING
+iptables -A LOGGING -m limit --limit 1/min -j LOG --log-prefix "IPTables-Dropped" --log-level 4
 
 echo "[*] Starting hostapd..."
 hostapd /etc/hostapd/hostapd.conf -B
