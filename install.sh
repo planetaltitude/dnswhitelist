@@ -74,6 +74,11 @@ sudo systemctl enable --now opensnitch || sudo systemctl enable --now opensnitch
 	&& sudo apt update \
 	&& sudo apt install gh -y
 
+# install stubby
+sudo apt-get install stubby
+
+# install hostapd
+sudo apt-get install hostapd
 
 echo "✅ All installations completed!"
 echo ""
