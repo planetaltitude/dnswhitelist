@@ -8,6 +8,7 @@ INTERNET_IF="enx421705315841" # pen phone
 INTERNET_IF="enxb21107b94c83" # tether phone
 INTERNET_IF="enxdecaad9b72dc" # eel phone 
 INTERNET_IF="enx5a4384c3e138" # eel phone
+INTERNET_IF="enxe67280c1e052" # eel phone (restart)
 WIFI_IF="wlo1"
 WIFI_IP="192.168.45.1"
 WIFI_SUBNET="192.168.45.0/24"
@@ -15,7 +16,8 @@ DNS_V4="8.8.8.8"
 DNS_V6="2a10:50c0:c000::9b75:3b91"
 #TETHER_DNS_V4="45.156.136.227"
 #TETHER_DNS_V6="2a10:50c0:c000::1cbd:46ce"
-DOT_SERVER="3b5665a4.d.adguard-dns.com"
+#DOT_SERVER="3b5665a4.d.adguard-dns.com"
+DOT_SERVER="2811affb.d.adguard-dns.com"
 # ==================================
 
 echo "[*] Stopping systemd-resolved stub listener..."
@@ -36,7 +38,7 @@ edns_client_subnet_private: 1
 
 upstream_recursive_servers:
   - address_data: 94.140.14.49
-    tls_auth_name: "3b5665a4.d.adguard-dns.com"
+    tls_auth_name: "2811affb.d.adguard-dns.com"
 
 listen_addresses:
   - 127.0.0.1@5353
@@ -121,13 +123,13 @@ iptables -A OUTPUT -o lo -j ACCEPT
 iptables -A INPUT -i "$WIFI_IF" -p 2 -j ACCEPT   # proto 2 = IGMP
 
 # Allow DNS replies on wlo (including those that may have broken connection tracking).
-iptables -A OUTPUT -o wlo1 -p udp --sport 53 -d 192.168.45.0/24 -j ACCEPT
-iptables -A OUTPUT -o wlo1 -p tcp --sport 53 -d 192.168.45.0/24 -j ACCEPT
-iptables -A OUTPUT -o wlo1 -p udp --sport 853 -d 192.168.45.0/24 -j ACCEPT
-iptables -A OUTPUT -o wlo1 -p tcp --sport 853 -d 192.168.45.0/24 -j ACCEPT
+#iptables -A OUTPUT -o wlo1 -p udp --sport 53 -d 192.168.45.0/24 -j ACCEPT
+#iptables -A OUTPUT -o wlo1 -p tcp --sport 53 -d 192.168.45.0/24 -j ACCEPT
+#iptables -A OUTPUT -o wlo1 -p udp --sport 853 -d 192.168.45.0/24 -j ACCEPT
+#iptables -A OUTPUT -o wlo1 -p tcp --sport 853 -d 192.168.45.0/24 -j ACCEPT
 
 # mark returned DNS (for delay)
-iptables -t mangle -A PREROUTING -p udp --sport 53 -d 192.168.45.0/24 -j MARK --set-mark 10
+#iptables -t mangle -A PREROUTING -p udp --sport 53 -d 192.168.45.0/24 -j MARK --set-mark 10
 
 #iptables -A INPUT -i "$WIFI_IF" -p tcp --dport 853 -s "$WIFI_IP" -d "$WIFI_SUBNET" -j ACCEPT
 #
