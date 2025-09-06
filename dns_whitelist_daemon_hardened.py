@@ -95,7 +95,7 @@ def init_firewall():
 
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-j", "LOG", "--log-prefix", LOG_PREFIX, "--log-level", "4"])
-    subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-j", "DROP"])
+    subprocess.run(["sudo", "iptables", "-A", WHITELIST_CHAIN, "-j", "REJECT"])
 
 # === Add rules safely ===
 def allow_pair(client_ip, resolved_ip):
@@ -132,6 +132,21 @@ def allow_pair(client_ip, resolved_ip):
             "sudo", "iptables", "-I", WHITELIST_CHAIN,
             "-s", resolved_ip, "-d", client_ip,
             "-p", "udp", "-m", "multiport", "--sports", allowed_ports,
+            "-j", "ACCEPT"
+        ], check=True)
+        
+        # ICMP between client and resolved IP
+        subprocess.run([
+            "sudo", "iptables", "-I", WHITELIST_CHAIN,
+            "-s", client_ip, "-d", resolved_ip,
+            "-p", "icmp",# "-m", "multiport", "--dports", allowed_ports,
+            "-j", "ACCEPT"
+        ], check=True)
+        
+        subprocess.run([
+            "sudo", "iptables", "-I", WHITELIST_CHAIN,
+            "-s", resolved_ip, "-d", client_ip,
+            "-p", "icmp", 
             "-j", "ACCEPT"
         ], check=True)
 
