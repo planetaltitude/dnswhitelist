@@ -34,6 +34,7 @@
     "MAIN_CHAIN": "FORWARD",
     "WHITELIST_CHAIN": "WHITELIST",
     "LOG_PREFIX": "DNS-WHITELIST",
+    "LOG_FILE": "dns_whitelist_daemon_hardened.log",
     "MAX_ENTRIES": 10000
   },
   "stubby_install": {
