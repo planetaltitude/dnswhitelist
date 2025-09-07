@@ -19,7 +19,7 @@ LOG_PREFIX = cfg["LOG_PREFIX"]
 LOG_FILE = cfg["LOG_FILE"]
 
 def log(msg):
-    ts = datetime.datetime.now().isoformat()
+    ts = datetime.datetime.now().strftime("%b %d %H:%M:%S")
     line = f"{ts} {msg}"
     print(line)
     with open(LOG_FILE, "a") as f:
