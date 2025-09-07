@@ -3,20 +3,29 @@
     "INPUT_FILE": "dns_query_logs.json",
     "OUTPUT_FILE": "whitelist.txt",
     "DEVICE_NAME": "Starlink New",
-    "FIXED_DOMAINS": ["google.com", "www.google.com"]
+    "FIXED_DOMAINS": [
+      "google.com",
+      "www.google.com"
+    ]
   },
   "dns_ip_tables_2": {
     "LOG_FILE": "dns_query_logs.json",
     "DEVICE_NAME": "Starlink New",
     "OUTPUT_SCRIPT": "iptables_forward_whitelist.sh",
     "LOCAL_SUBNET": "192.168.45.0/24",
-    "FIXED_DOMAINS": ["www.google.com", "google.com"]
+    "FIXED_DOMAINS": [
+      "www.google.com",
+      "google.com"
+    ]
   },
   "extract_whitelist": {
     "INPUT_FILE": "datad/dns_query_logs.json",
     "OUTPUT_FILE": "whitelist_server.txt",
     "DEVICE_NAME": "mofo",
-    "FIXED_DOMAINS": ["google.com", "www.google.com"]
+    "FIXED_DOMAINS": [
+      "google.com",
+      "www.google.com"
+    ]
   },
   "dns_whitelist_daemon": {
     "LAN_IFACE": "wlo1",
@@ -52,5 +61,27 @@
     "WHITELIST_CIDRS_FILE": "whitelist_cidrs",
     "UNVERIFIED_IPS_FILE": "unverified_ips",
     "MAX_LOG_SIZE": 10485760
+  },
+  "log_pull_daemon": {
+    "log_dir": "~/log/whitelist",
+    "interval": 60,
+    "endpoints": [
+      {
+        "device": "device1",
+        "host": "device1.example.com",
+        "user": "log",
+        "remote_path": "~/log/whitelist"
+      }
+    ]
+  },
+  "log_server_summary_daemon": {
+    "root_dir": "~/log/whitelist",
+    "interval": 86400
+  },
+  "log_mongodb_ingest": {
+    "log_dir": "~/log/whitelist",
+    "mongo_uri": "mongodb://localhost:27017",
+    "database": "dnswhitelist",
+    "collection": "logs"
   }
 }
