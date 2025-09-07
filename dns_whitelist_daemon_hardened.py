@@ -4,6 +4,7 @@ import os
 import subprocess
 import ipaddress
 import resource
+import datetime
 from scapy.all import sniff, DNSRR, DNSQR, IP, UDP
 from config_utils import load_script_config
 
@@ -16,7 +17,15 @@ WHITELIST_FILE = cfg["WHITELIST_FILE"]
 MAIN_CHAIN = cfg["MAIN_CHAIN"]
 WHITELIST_CHAIN = cfg["WHITELIST_CHAIN"]
 LOG_PREFIX = cfg["LOG_PREFIX"]
+LOG_FILE = cfg["LOG_FILE"]
 MAX_ENTRIES = cfg["MAX_ENTRIES"]
+
+def log(msg):
+    ts = datetime.datetime.now().strftime("%b %d %H:%M:%S")
+    line = f"{ts} {msg}"
+    print(line)
+    with open(LOG_FILE, "a") as f:
+        f.write(line + "\n")
 
 dns_seen_v4 = set()
 whitelist_domains = set()
@@ -32,15 +41,15 @@ def set_limits():
 def load_whitelist():
     global whitelist_domains
     if not os.path.isfile(WHITELIST_FILE):
-        print(f"[!] Whitelist file not found: {WHITELIST_FILE}")
+        log(f"[!] Whitelist file not found: {WHITELIST_FILE}")
         return
     with open(WHITELIST_FILE, "r") as f:
         whitelist_domains = {line.strip().lower() for line in f if line.strip()}
-    print(f"[*] Loaded {len(whitelist_domains)} whitelist domains")
+    log(f"[*] Loaded {len(whitelist_domains)} whitelist domains")
 
 # === Init iptables ===
 def init_firewall():
-    print("[*] Setting up iptables chains...")
+    log("[*] Setting up iptables chains...")
     subprocess.run(["sudo", "iptables", "-N", WHITELIST_CHAIN], stderr=subprocess.DEVNULL)
     subprocess.run(["sudo", "iptables", "-F", WHITELIST_CHAIN])
     subprocess.run(["sudo", "iptables", "-F", MAIN_CHAIN])
@@ -183,11 +192,11 @@ def allow_pair(client_ip, resolved_ip):
        #     "-p", "udp",
        #     "-m", "state", "--state", "ESTABLISHED",
        #     "-j", "ACCEPT"])
-        print(f"[+] Rules inserted: {client_ip} ↔ {resolved_ip}")
+        log(f"[+] Rules inserted: {client_ip} ↔ {resolved_ip}")
     except subprocess.CalledProcessError as e:
-        print(f"[!] iptables failed: {e}")
+        log(f"[!] iptables failed: {e}")
     except Exception as e:
-        print(f"[!] Error inserting iptables rules: {e}")
+        log(f"[!] Error inserting iptables rules: {e}")
 
 # === Handle DNS packets ===
 def handle_dns(packet):
@@ -205,7 +214,7 @@ def handle_dns(packet):
         try:
             domain = dns.qd.qname.decode().rstrip('.').lower()
         except Exception as e:
-            print(f"[!] Domain decode error: {e}")
+            log(f"[!] Domain decode error: {e}")
             return
 
         
@@ -215,16 +224,16 @@ def handle_dns(packet):
         ips = extract_valid_ips(dns)
         
         if not (in_whitelist or ips):
-            print(f"[-] Ignored domain: {domain}")
+            log(f"[-] Ignored domain: {domain}")
             return
 
         client_ip = ip_layer.dst
         for resolved_ip in ips:
-            print(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
+            log(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
             allow_pair(str(client_ip), str(resolved_ip))
 
     except Exception as e:
-        print(f"[!] Packet processing error: {e}")
+        log(f"[!] Packet processing error: {e}")
 
 def extract_valid_ips(dns):
     if not hasattr(dns, "an") or dns.ancount == 0:
@@ -255,7 +264,7 @@ def main():
     set_limits()
     load_whitelist()
     init_firewall()
-    print(f"[*] Sniffing DNS on {LAN_IFACE}")
+    log(f"[*] Sniffing DNS on {LAN_IFACE}")
     sniff(filter="udp port 53", iface=LAN_IFACE, store=0, prn=handle_dns)
 
 if __name__ == "__main__":
