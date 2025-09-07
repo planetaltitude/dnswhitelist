@@ -83,6 +83,9 @@ sudo apt-get install hostapd
 # scapy
 sudo apt-get install python3-scapy
 
+# dnsmasq
+sudo apt-get install dnsmasq
+
 echo "✅ All installations completed!"
 echo ""
 echo "Launch apps from your app menu or use:"
