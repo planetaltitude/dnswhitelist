@@ -15,3 +15,8 @@ client -> local network interface (tether or VPN) -> stubby -> remote adguard DN
 2. Review and edit `config.json` to match your network environment.  Each script reads its settings from the section that shares its filename.
 3. Start the tethering (`tether4`) (optional).
 4. Run `dns_whitelist_daemon_hardened.py`, which starts the firewall.
+
+## Log Shipping and Analysis
+- **Log Puller** – `log_pull_daemon.py` runs on a management server and periodically uses `rsync` to pull logs from each client device. Logs are stored under a customizable `log_dir` (default `~/log/whitelist`) with one subdirectory per device. Install it as a service with `install_log_pull_service.sh`.
+- **Daily Summary** – `log_server_summary_daemon.py` runs once per day to summarize malicious traffic for each device using the ChatGPT API. Install it with `install_log_server_summary_service.sh`. Summaries are written alongside the source logs.
+- **MongoDB Ingest** – `log_mongodb_ingest.py` parses each device's log files and inserts entries into a MongoDB collection with fields for device, timestamp, and log line. Use any standard MongoDB viewer to browse and search the aggregated logs.
