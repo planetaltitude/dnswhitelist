@@ -75,7 +75,7 @@ def extract_entries_from_kernel_journal(since="-1h"):
             if "DNS-WHITELIST" not in line:
                 continue
             ts_match = timestamp_regex.match(line)
-            timestamp = ts_match.group(1) if ts_match else datetime.datetime.now().isoformat()
+            timestamp = ts_match.group(1) if ts_match else ""
 
             proto_match = proto_regex.search(line)
             proto = proto_match.group(1).lower() if proto_match else None
@@ -163,6 +163,7 @@ def process_journal(since, overwrite=False):
 
     for ts, ip, proto in candidate:
         hostname = reverse_dns(ip)
+        print(ts)
         if hostname and matches_whitelist(hostname, whitelist_domains):
             resolved += 1
             matched_ips[proto].append(ip)
@@ -203,7 +204,7 @@ def main():
             process_journal("-1min", overwrite=args.overwrite)
             time.sleep(60)
     else:
-        process_journal("-1h", overwrite=args.overwrite)
+        process_journal("-12h", overwrite=args.overwrite)
 
 if __name__ == "__main__":
     main()
