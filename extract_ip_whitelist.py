@@ -19,10 +19,13 @@ WHITELIST_IPS_FILE = cfg["WHITELIST_IPS_FILE"]
 WHITELIST_RDNS_FILE = cfg["WHITELIST_RDNS_FILE"]
 WHITELIST_CIDRS_FILE = cfg["WHITELIST_CIDRS_FILE"]
 UNVERIFIED_IPS_FILE = cfg["UNVERIFIED_IPS_FILE"]
+DNS_LOG_FILE = cfg.get("DNS_LOG_FILE", "dns_whitelist_daemon_hardened.log")
+INTERLEAVED_LOG_FILE = cfg.get("INTERLEAVED_LOG_FILE", "dns_blocked_interleaved.log")
 
 ip_regex = re.compile(r'\bSRC=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)|DST=([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)')
 proto_regex = re.compile(r"PROTO=(\w+)")
 timestamp_regex = re.compile(r'^(\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2})')
+dns_ip_regex = re.compile(r'Matched .*?: [0-9.]+ ↔ ([0-9.]+)')
 
 MAX_LOG_SIZE = int(cfg["MAX_LOG_SIZE"])
 
@@ -62,6 +65,46 @@ def matches_whitelist(hostname, whitelist_domains):
         for domain in whitelist_domains
     )
 
+
+def parse_timestamp(ts_str):
+    try:
+        return datetime.datetime.strptime(ts_str, "%b %d %H:%M:%S").replace(year=datetime.datetime.now().year)
+    except ValueError:
+        return datetime.datetime.now()
+
+
+def load_dns_log_entries(path):
+    entries = []
+    if not os.path.isfile(path):
+        return entries
+    with open(path, "r") as f:
+        for line in f:
+            ts_match = timestamp_regex.match(line)
+            if not ts_match:
+                continue
+            ts_str = ts_match.group(1)
+            dt = parse_timestamp(ts_str)
+            entries.append((dt, line.strip()))
+    return entries
+
+
+def extract_allowed_ips_from_dns_entries(entries):
+    allowed_ips = set()
+    for _, line in entries:
+        ip_match = dns_ip_regex.search(line)
+        if ip_match:
+            allowed_ips.add(ip_match.group(1))
+    return allowed_ips
+
+
+def write_interleaved_log(entries):
+    ensure_dir(os.path.dirname(INTERLEAVED_LOG_FILE) or ".")
+    rotate_if_needed(INTERLEAVED_LOG_FILE)
+    entries.sort(key=lambda x: x[0])
+    with open(INTERLEAVED_LOG_FILE, "a") as f:
+        for _, line in entries:
+            f.write(line + "\n")
+
 def extract_entries_from_kernel_journal(since="-1h"):
     try:
         result = subprocess.run(
@@ -75,7 +118,8 @@ def extract_entries_from_kernel_journal(since="-1h"):
             if "DNS-WHITELIST" not in line:
                 continue
             ts_match = timestamp_regex.match(line)
-            timestamp = ts_match.group(1) if ts_match else ""
+            ts_str = ts_match.group(1) if ts_match else ""
+            dt = parse_timestamp(ts_str)
 
             proto_match = proto_regex.search(line)
             proto = proto_match.group(1).lower() if proto_match else None
@@ -89,7 +133,13 @@ def extract_entries_from_kernel_journal(since="-1h"):
                     continue
                 try:
                     ipaddress.IPv4Address(ip)
-                    extracted.append((timestamp, ip, proto))
+                    extracted.append({
+                        "ts": ts_str,
+                        "dt": dt,
+                        "ip": ip,
+                        "proto": proto,
+                        "line": line.strip(),
+                    })
                 except ValueError:
                     continue
 
@@ -143,9 +193,10 @@ def _load_all_logged_ips(dir_path):
             ips.append(ip)
     return ips
 
-def process_journal(since, overwrite=False):
+def extract_ip_addresses(since, overwrite=False):
     whitelist_domains = load_whitelist_domains()
-    candidate = extract_entries_from_kernel_journal(since)
+    dns_entries = load_dns_log_entries(DNS_LOG_FILE)
+    kernel_entries = extract_entries_from_kernel_journal(since)
 
     matched_ips = {"udp": [], "tcp": []}
     resolved = 0
@@ -161,7 +212,15 @@ def process_journal(since, overwrite=False):
                 ensure_dir(dirs[proto])
                 open(path, "w").close()
 
-    for ts, ip, proto in candidate:
+    combined_entries = dns_entries + [(e["dt"], e["line"]) for e in kernel_entries]
+    write_interleaved_log(combined_entries)
+
+    allowed_ips = extract_allowed_ips_from_dns_entries(dns_entries)
+
+    for entry in kernel_entries:
+        ts = entry["ts"]
+        ip = entry["ip"]
+        proto = entry["proto"]
         hostname = reverse_dns(ip)
         print(ts)
         if hostname and matches_whitelist(hostname, whitelist_domains):
@@ -175,12 +234,13 @@ def process_journal(since, overwrite=False):
         elif hostname:
             resolved += 1
             print(f"[x] {proto.upper()} {ip} -> {hostname} not in whitelist")
-            line_un = f"{ts}\t{ip}\t{hostname}"
-            write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
+            if ip not in allowed_ips:
+                line_un = f"{ts}\t{ip}\t{hostname}"
+                write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
         else:
             print(f"[ ] {proto.upper()} {ip} unresolved")
-        
-    print(f"[+] Resolved {resolved} of {len(candidate)} IPs")
+
+    print(f"[+] Resolved {resolved} of {len(kernel_entries)} IPs")
 
     for proto in dirs:
         if overwrite:
@@ -201,10 +261,10 @@ def main():
 
     if args.daemon:
         while True:
-            process_journal("-1min", overwrite=args.overwrite)
+            extract_ip_addresses("-1min", overwrite=args.overwrite)
             time.sleep(60)
     else:
-        process_journal("-12h", overwrite=args.overwrite)
+        extract_ip_addresses("-12h", overwrite=args.overwrite)
 
 if __name__ == "__main__":
     main()
