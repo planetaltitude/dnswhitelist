@@ -239,6 +239,9 @@ def extract_ip_addresses(since, overwrite=False):
                 write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
         else:
             print(f"[ ] {proto.upper()} {ip} unresolved")
+            if ip not in allowed_ips:
+                line_un = f"{ts}\t{ip}"
+                write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
 
     print(f"[+] Resolved {resolved} of {len(kernel_entries)} IPs")
 
