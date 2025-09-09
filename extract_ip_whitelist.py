@@ -264,7 +264,7 @@ def main():
             extract_ip_addresses("-1min", overwrite=args.overwrite)
             time.sleep(60)
     else:
-        extract_ip_addresses("-12h", overwrite=args.overwrite)
+        extract_ip_addresses("-26h", overwrite=args.overwrite)
 
 if __name__ == "__main__":
     main()
