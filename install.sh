@@ -86,6 +86,12 @@ sudo apt-get install python3-scapy
 # dnsmasq
 sudo apt-get install dnsmasq
 
+# miniconda
+mkdir -p ~/miniconda3
+wget https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O ~/miniconda3/miniconda.sh
+bash ~/miniconda3/miniconda.sh -b -u -p ~/miniconda3
+rm ~/miniconda3/miniconda.sh
+
 echo "✅ All installations completed!"
 echo ""
 echo "Launch apps from your app menu or use:"
