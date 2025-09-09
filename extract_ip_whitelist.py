@@ -237,11 +237,15 @@ def extract_ip_addresses(since, overwrite=False):
             if ip not in allowed_ips:
                 line_un = f"{ts}\t{ip}\t{hostname}"
                 write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
+            else:
+                printf(f"{ip} matches {allowed_ips[ip] via DNS")
         else:
             print(f"[ ] {proto.upper()} {ip} unresolved")
             if ip not in allowed_ips:
                 line_un = f"{ts}\t{ip}"
                 write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
+            else:
+                printf(f"{ip} matches {allowed_ips[ip] via DNS")
 
     print(f"[+] Resolved {resolved} of {len(kernel_entries)} IPs")
 
