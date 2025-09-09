@@ -60,6 +60,8 @@
     "WHITELIST_RDNS_FILE": "whitelist_rdns",
     "WHITELIST_CIDRS_FILE": "whitelist_cidrs",
     "UNVERIFIED_IPS_FILE": "unverified_ips",
+    "DNS_LOG_FILE": "dns_whitelist_daemon_hardened.log",
+    "INTERLEAVED_LOG_FILE": "dns_blocked_interleaved.log",
     "MAX_LOG_SIZE": 10485760
   },
   "log_pull_daemon": {
