@@ -6,6 +6,7 @@ import ipaddress
 import os
 import datetime
 from config_utils import load_script_config
+from dns_cname_utils import extract_valid_ips
 
 # === Configuration ===
 cfg = load_script_config("dns_whitelist_daemon")
@@ -115,13 +116,14 @@ def handle_dns(packet):
         log(f"[-] Ignored domain: {domain}")
         return
 
+    ips = extract_valid_ips(dns)
+    if not ips:
+        return
+
     client_ip = ip_layer.dst  # DNS reply target = client
-    for i in range(dns.ancount):
-        rr = dns.an[i]
-        if rr.type == 1:  # A record (IPv4)
-            resolved_ip = rr.rdata
-            log(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
-            allow_pair(str(client_ip), str(resolved_ip))
+    for resolved_ip in ips:
+        log(f"[.] Matched {domain}: {client_ip} ↔ {resolved_ip}")
+        allow_pair(str(client_ip), str(resolved_ip))
 
 # === Main entry point ===
 def main():
