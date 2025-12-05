@@ -21,9 +21,19 @@ LOG_PREFIX = cfg["LOG_PREFIX"]
 LOG_FILE = cfg["LOG_FILE"]
 MAX_ENTRIES = cfg["MAX_ENTRIES"]
 
+def sanitize_log_message(msg, max_length=512):
+    """Return a single-line, size-bounded log message."""
+    text = str(msg)
+    text = " ".join(text.split())
+    if len(text) > max_length:
+        text = text[: max_length - 3] + "..."
+    return text
+
+
 def log(msg):
     ts = datetime.datetime.now().strftime("%b %d %H:%M:%S")
-    line = f"{ts} {msg}"
+    safe_msg = sanitize_log_message(msg)
+    line = f"{ts} {safe_msg}"
     print(line)
     with open(LOG_FILE, "a") as f:
         f.write(line + "\n")
