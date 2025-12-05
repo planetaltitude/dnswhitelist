@@ -7,6 +7,7 @@ import resource
 import datetime
 from scapy.all import sniff, DNSRR, DNSQR, IP, UDP
 from config_utils import load_script_config
+from dns_cname_utils import extract_valid_ips
 
 # === Config ===
 cfg = load_script_config("dns_whitelist_daemon_hardened")
@@ -234,30 +235,6 @@ def handle_dns(packet):
 
     except Exception as e:
         log(f"[!] Packet processing error: {e}")
-
-def extract_valid_ips(dns):
-    if not hasattr(dns, "an") or dns.ancount == 0:
-        return []
-
-    cname_targets = set()
-    valid_ips = []
-
-    rr = dns.an
-    for _ in range(dns.ancount):
-        if rr.type == 5:  # CNAME
-            # Normalize to string without trailing dot
-            cname_targets.add(rr.rdata.decode().rstrip('.'))
-        rr = rr.payload
-
-    rr = dns.an
-    for _ in range(dns.ancount):
-        if rr.type == 1 and rr.rdata != "0.0.0.0":
-            name = rr.rrname.decode().rstrip('.')
-            if not cname_targets or name in cname_targets:
-                valid_ips.append(rr.rdata)
-        rr = rr.payload
-
-    return valid_ips
 
 # === Main ===
 def main():

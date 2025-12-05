@@ -8,6 +8,8 @@ import time
 import datetime
 from collections import defaultdict
 from config_utils import load_script_config
+from dns_cname_utils import extract_valid_ips
+from scapy.all import DNS, DNSQR, IP, UDP, conf, sr1
 
 cfg = load_script_config("extract_ip_whitelist")
 
@@ -58,6 +60,36 @@ def reverse_dns(ip):
         return socket.gethostbyaddr(ip)[0].rstrip('.').lower()
     except socket.herror:
         return None
+
+
+def _query_forward_dns(hostname, timeout=2):
+    nameserver = conf.nameservers[0] if conf.nameservers else "8.8.8.8"
+    try:
+        return sr1(
+            IP(dst=nameserver) / UDP(dport=53) / DNS(rd=1, qd=DNSQR(qname=hostname)),
+            timeout=timeout,
+            verbose=0,
+        )
+    except Exception:
+        return None
+
+
+def ptr_matches_forward_resolution(ip, hostname):
+    response = _query_forward_dns(hostname)
+    resolved_ips = set(extract_valid_ips(response)) if response else set()
+    visited_hosts = {hostname}
+
+    if response and hasattr(response, "an") and response.ancount:
+        rr = response.an
+        for _ in range(response.ancount):
+            name = rr.rrname.decode().rstrip(".").lower()
+            visited_hosts.add(name)
+            if rr.type == 5:  # CNAME
+                cname_target = rr.rdata.decode().rstrip(".").lower()
+                visited_hosts.add(cname_target)
+            rr = rr.payload
+
+    return ip in resolved_ips, resolved_ips, visited_hosts
 
 def matches_whitelist(hostname, whitelist_domains):
     return any(
@@ -223,29 +255,44 @@ def extract_ip_addresses(since, overwrite=False):
         proto = entry["proto"]
         hostname = reverse_dns(ip)
         print(ts)
-        if hostname and matches_whitelist(hostname, whitelist_domains):
+        if hostname:
             resolved += 1
-            matched_ips[proto].append(ip)
-            print(f"[✓] {proto.upper()} {ip} -> {hostname}")
-            line_ip = ip if overwrite else f"{ts}\t{ip}"
-            line_rdns = f"{ts}\t{hostname}"
-            write_line(dirs[proto], WHITELIST_IPS_FILE, line_ip)
-            write_line(dirs[proto], WHITELIST_RDNS_FILE, line_rdns)
-        elif hostname:
-            resolved += 1
-            print(f"[x] {proto.upper()} {ip} -> {hostname} not in whitelist")
-            if ip not in allowed_ips:
-                line_un = f"{ts}\t{ip}\t{hostname}"
-                write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
+            matches_forward, forward_ips, visited_hosts = ptr_matches_forward_resolution(ip, hostname)
+            cname_whitelisted = any(matches_whitelist(h, whitelist_domains) for h in visited_hosts)
+            forward_list = ",".join(sorted(forward_ips)) if forward_ips else "no forward DNS match"
+
+            if not matches_forward:
+                print(f"[x] {proto.upper()} {ip} -> {hostname} PTR/forward mismatch ({forward_list})")
+                if ip not in allowed_ips:
+                    write_line(dirs[proto], UNVERIFIED_IPS_FILE, f"{ts}\t{ip}\t{hostname}\t{forward_list}")
+                else:
+                    print(f"[~] {ip} observed in DNS logs")
+                continue
+
+            if matches_whitelist(hostname, whitelist_domains) or cname_whitelisted:
+                matched_ips[proto].append(ip)
+                used_name = hostname if matches_whitelist(hostname, whitelist_domains) else next(
+                    (h for h in visited_hosts if matches_whitelist(h, whitelist_domains)),
+                    hostname,
+                )
+                print(f"[✓] {proto.upper()} {ip} -> {hostname} (via {used_name})")
+                line_ip = ip if overwrite else f"{ts}\t{ip}"
+                line_rdns = f"{ts}\t{hostname}"
+                write_line(dirs[proto], WHITELIST_IPS_FILE, line_ip)
+                write_line(dirs[proto], WHITELIST_RDNS_FILE, line_rdns)
             else:
-                printf(f"{ip} matches {allowed_ips[ip]} via DNS")
+                print(f"[x] {proto.upper()} {ip} -> {hostname} not in whitelist")
+                if ip not in allowed_ips:
+                    write_line(dirs[proto], UNVERIFIED_IPS_FILE, f"{ts}\t{ip}\t{hostname}")
+                else:
+                    print(f"[~] {ip} observed in DNS logs")
         else:
             print(f"[ ] {proto.upper()} {ip} unresolved")
             if ip not in allowed_ips:
                 line_un = f"{ts}\t{ip}"
                 write_line(dirs[proto], UNVERIFIED_IPS_FILE, line_un)
             else:
-                printf(f"{ip} matches {allowed_ips[ip]} via DNS")
+                print(f"[~] {ip} observed in DNS logs")
 
     print(f"[+] Resolved {resolved} of {len(kernel_entries)} IPs")
 
