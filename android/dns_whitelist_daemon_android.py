@@ -427,10 +427,12 @@ def _orig_dst_from_msg(msghdr):
         for cmsg_level, cmsg_type, cmsg_data in msghdr:
             # IPPROTO_IP=0, IP_RECVORIGDSTADDR=20: cmsg data is sockaddr_in
             if cmsg_level == socket.IPPROTO_IP and cmsg_type == 20:
-                family, port, raw_addr = struct.unpack_from("!HH4s", cmsg_data)
+                # sa_family is host byte order; sin_port is network order
+                family = struct.unpack_from("=H", cmsg_data)[0]
                 if family != socket.AF_INET:
                     return None
-                ip = ".".join(str(b) for b in raw_addr)
+                port = struct.unpack_from("!H", cmsg_data, 2)[0]
+                ip = ".".join(str(b) for b in struct.unpack_from("4s", cmsg_data, 4)[0])
                 return (ip, port)
         return None
     except (struct.error, TypeError, ValueError):
@@ -722,12 +724,15 @@ class Daemon:
         reply_socks = {}  # (ip, port) -> bound socket, closed on shutdown
         while not self._stop.is_set():
             try:
-                data, addr, ancdata, _flags, _dst = (
-                    sock.recvmsg(4096, 512) if recv_orig_dst
-                    else (*sock.recvfrom(4096), [], None, None))
+                if recv_orig_dst:
+                    # recvmsg -> (data, ancdata, flags, address)
+                    data, ancdata, _flags, addr = sock.recvmsg(4096, 512)
+                    orig_dst = _orig_dst_from_msg(ancdata)
+                else:
+                    data, addr = sock.recvfrom(4096)
+                    orig_dst = None
             except OSError:
                 break
-            orig_dst = _orig_dst_from_msg(ancdata) if recv_orig_dst else None
             if not self.rate_limiter.allow(addr[0]):
                 self.log(f"[-] Rate limited: {addr[0]}")
                 continue
