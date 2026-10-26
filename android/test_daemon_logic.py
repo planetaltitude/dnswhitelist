@@ -1,0 +1,243 @@
+import importlib.util
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+spec = importlib.util.spec_from_file_location(
+    "daemon", os.path.join(HERE, "dns_whitelist_daemon_android.py"))
+daemon = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(daemon)
+
+from dns_parser_utils import TYPE_A, build_blocked_response
+
+
+def make_cfg(**overrides):
+    cfg = {
+        "TETHER_INTERFACES": ["wlan1", "eth0"],
+        "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
+        "PROXY_LISTEN_PORT": 5353,
+        "UPSTREAM_DNS": "10.64.0.1",
+        "WHITELIST_FILE": os.path.join(HERE, "whitelist.txt"),
+        "MAIN_CHAIN": "FORWARD",
+        "WHITELIST_CHAIN": "WHITELIST",
+        "LOG_PREFIX": "DNS-WHITELIST",
+        "LOG_FILE": os.path.join(tempfile.gettempdir(), "test_daemon.log"),
+        "MAX_ENTRIES": 10000,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+class WhitelistMatchTests(unittest.TestCase):
+    def setUp(self):
+        self.domains = {"google.com", "example.org"}
+
+    def test_exact(self):
+        self.assertTrue(daemon.domain_in_whitelist("google.com", self.domains))
+
+    def test_subdomain(self):
+        self.assertTrue(daemon.domain_in_whitelist("maps.google.com", self.domains))
+
+    def test_case_insensitive(self):
+        self.assertTrue(daemon.domain_in_whitelist("Google.COM", self.domains))
+
+    def test_no_false_positive(self):
+        self.assertFalse(daemon.domain_in_whitelist("notgoogle.com", self.domains))
+        self.assertFalse(daemon.domain_in_whitelist("google.com.evil.net", self.domains))
+        self.assertFalse(daemon.domain_in_whitelist("example.com", self.domains))
+
+
+class LogFormatTests(unittest.TestCase):
+    """Log contract consumed by extract_ip_whitelist.py and Mongo ingest."""
+
+    MATCHED_REGEX = re.compile(r"Matched .*?: [0-9.]+ ↔ ([0-9.]+)")
+
+    def setUp(self):
+        self.log_path = tempfile.mktemp()
+        self.log = daemon.make_logger(self.log_path)
+
+    def tearDown(self):
+        if os.path.exists(self.log_path):
+            os.remove(self.log_path)
+
+    def test_matched_line_matches_extractor_regex(self):
+        line = "Matched www.google.com: 192.168.43.50 ↔ 1.2.3.4"
+        self.assertIsNotNone(self.MATCHED_REGEX.search(line))
+        self.assertEqual(self.MATCHED_REGEX.search(line).group(1), "1.2.3.4")
+
+    def test_logged_matched_line_matches_extractor_regex(self):
+        self.log("[.] Matched www.google.com: 192.168.43.50 ↔ 1.2.3.4")
+        with open(self.log_path) as f:
+            content = f.read()
+        self.assertIsNotNone(self.MATCHED_REGEX.search(content))
+
+    def test_blocked_prefix_distinct_from_error(self):
+        self.log("[-] Blocked: ads.example.com from 192.168.43.50")
+        self.log("[!] Upstream DNS error: down.example.com from 192.168.43.50")
+        with open(self.log_path) as f:
+            lines = f.read().strip().splitlines()
+        self.assertTrue(lines[0].endswith("[-] Blocked: ads.example.com from 192.168.43.50"))
+        self.assertTrue(lines[1].endswith("[!] Upstream DNS error: down.example.com from 192.168.43.50"))
+        self.assertNotIn("Blocked", lines[1])
+
+    def test_sanitize_collapses_newlines(self):
+        self.log("evil\nINJECTED LINE\nmore")
+        with open(self.log_path) as f:
+            lines = f.read().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("\n", lines[0][len("Oct 25 00:00:00 "):])
+
+    def test_sanitize_bounds_length(self):
+        self.log("x" * 10000)
+        with open(self.log_path) as f:
+            content = f.read().strip()
+        self.assertLessEqual(len(content), 512 + len("Oct 25 00:00:00 ") + 3)
+
+
+class IptablesCommandTests(unittest.TestCase):
+    def test_setup_commands(self):
+        cfg = make_cfg()
+        cmds = daemon.build_iptables_commands(cfg)
+        joined = [" ".join(c) for c in cmds]
+        # nat REDIRECT for every interface/proto
+        for iface in ("wlan1", "eth0"):
+            for proto in ("udp", "tcp"):
+                self.assertIn(
+                    f"-t nat -I PREROUTING 1 -i {iface} -p {proto} --dport 53 "
+                    f"-j REDIRECT --to-ports 5353", joined)
+        # forward jump inserted at position 1
+        self.assertIn("-I FORWARD 1 -j WHITELIST", joined)
+        # DoT rejected
+        self.assertIn("-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT", joined)
+        self.assertIn("-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT", joined)
+        # chain tail identical to hardened
+        self.assertIn("-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", joined)
+        self.assertIn("-A WHITELIST -j LOG --log-prefix DNS-WHITELIST --log-level 4", joined)
+        self.assertIn("-A WHITELIST -j REJECT", joined)
+
+    def test_pair_commands_match_hardened(self):
+        cfg = make_cfg()
+        cmds = daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")
+        joined = [" ".join(c) for c in cmds]
+        self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport "
+                      "--dports 80,123,443,1025:65535 -j ACCEPT", joined)
+        self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport "
+                      "--sports 80,123,443,1025:65535 -j ACCEPT", joined)
+        self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport "
+                      "--dports 80,123,443,1025:65535 -j ACCEPT", joined)
+        self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport "
+                      "--sports 80,123,443,1025:65535 -j ACCEPT", joined)
+        self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT", joined)
+        self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT", joined)
+        self.assertEqual(len(cmds), 6)
+
+    def test_teardown_removes_redirect_and_jump(self):
+        cfg = make_cfg()
+        cmds = daemon.build_teardown_commands(cfg)
+        joined = [" ".join(c) for c in cmds]
+        self.assertIn("-t nat -D PREROUTING -i wlan1 -p udp --dport 53 "
+                      "-j REDIRECT --to-ports 5353", joined)
+        self.assertIn("-D FORWARD -j WHITELIST", joined)
+
+
+class HandleQueryTests(unittest.TestCase):
+    def _daemon(self, whitelist, tmpdir):
+        whitelist_path = os.path.join(tmpdir, "whitelist.txt")
+        with open(whitelist_path, "w") as f:
+            f.write("\n".join(whitelist) + "\n")
+        cfg = make_cfg(WHITELIST_FILE=whitelist_path)
+        d = daemon.Daemon(cfg, check_only=True)
+        return d
+
+    def _query(self, qname, query_id=0x1234):
+        header = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+        name_bytes = b""
+        for label in qname.split("."):
+            raw = label.encode()
+            name_bytes += bytes([len(raw)]) + raw
+        return header + name_bytes + b"\x00" + struct.pack("!HH", TYPE_A, 1)
+
+    def test_blocked_query_gets_zero_address(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(["google.com"], tmpdir)
+            response = d.handle_query(self._query("ads.example.com"), "192.168.43.50")
+            self.assertEqual(response, build_blocked_response(0x1234, "ads.example.com", TYPE_A))
+
+    def test_upstream_error_gets_servfail_not_blocked(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(["google.com"], tmpdir)
+            with mock.patch.object(d, "query_upstream", return_value=None):
+                response = d.handle_query(self._query("google.com"), "192.168.43.50")
+            self.assertEqual(struct.unpack_from("!H", response, 2)[0] & 0xF, 2)
+            self.assertNotEqual(response, build_blocked_response(0x1234, "google.com", TYPE_A))
+
+    def test_forwarded_response_learns_pairs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(["google.com"], tmpdir)
+            header = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+            question = b"\x06google\x03com\x00" + struct.pack("!HH", TYPE_A, 1)
+            answer = b"\x06google\x03com\x00" + struct.pack("!HHIH", TYPE_A, 1, 60, 4) + \
+                bytes([1, 2, 3, 4])
+            upstream = header + question + answer
+            with mock.patch.object(d, "query_upstream", return_value=upstream):
+                response = d.handle_query(self._query("google.com"), "192.168.43.50")
+            self.assertEqual(response, upstream)
+            self.assertIn(("192.168.43.50", "1.2.3.4"), d.dns_seen_v4)
+
+    def test_duplicate_pair_not_reinserted(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(["google.com"], tmpdir)
+            with mock.patch.object(d, "query_upstream", return_value=None):
+                d.handle_query(self._query("google.com"), "192.168.43.50")
+            d.allow_pair("192.168.43.50", "1.2.3.4")
+            self.assertEqual(d.entry_count, 1)
+
+    def test_max_entries_cap(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            whitelist_path = os.path.join(tmpdir, "whitelist.txt")
+            with open(whitelist_path, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=whitelist_path, MAX_ENTRIES=2)
+            d = daemon.Daemon(cfg, check_only=True)
+            d.allow_pair("192.168.43.50", "1.1.1.1")
+            d.allow_pair("192.168.43.50", "2.2.2.2")
+            d.allow_pair("192.168.43.50", "3.3.3.3")
+            self.assertEqual(d.entry_count, 2)
+            self.assertNotIn(("192.168.43.50", "3.3.3.3"), d.dns_seen_v4)
+
+
+class WhitelistReloadTests(unittest.TestCase):
+    def test_hot_reload_on_mtime_change(self):
+        tmpdir = tempfile.mkdtemp()
+        self.addTest = None
+        try:
+            whitelist_path = os.path.join(tmpdir, "whitelist.txt")
+            with open(whitelist_path, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=whitelist_path)
+            d = daemon.Daemon(cfg, check_only=True)
+            d.maybe_reload_whitelist()
+            self.assertEqual(d.whitelist_domains, {"google.com"})
+            # rewrite with a new domain, bump mtime
+            with open(whitelist_path, "w") as f:
+                f.write("google.com\ne example.org\n# comment\n")
+            future = os.path.getmtime(whitelist_path) + 10
+            os.utime(whitelist_path, (future, future))
+            d.maybe_reload_whitelist()
+            self.assertEqual(d.whitelist_domains, {"google.com", "e example.org"} | set())
+            self.assertIn("e example.org", d.whitelist_domains)
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir)
+
+
+if __name__ == "__main__":
+    unittest.main()
