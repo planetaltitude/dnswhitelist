@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import socket
 import struct
 import tempfile
 import threading
@@ -423,3 +424,41 @@ class LoopbackQueryTests(unittest.TestCase):
             d = self._daemon(tmpdir, self._upstream())
             d.handle_query(build_query("google.com", qtype=1), "192.168.43.50")
             self.assertEqual(d.entry_count, 1)
+
+
+class OrigDstParsingTests(unittest.TestCase):
+    """IP_RECVORIGDSTADDR ancillary parsing must yield the client-facing
+    address replies must egress from (kernel reverse-NAT requirement)."""
+
+    def _sockaddr_in(self, ip, port):
+        return struct.pack("!HH4s8x", socket.AF_INET, port,
+                           bytes(int(x) for x in ip.split(".")))
+
+    def _cmsg(self, ip="10.30.241.33", port=53):
+        # recvmsg ancdata payload is JUST the sockaddr (header stripped)
+        return self._sockaddr_in(ip, port)
+
+    def test_valid_cmsg_parsed(self):
+        ancillary = [(socket.IPPROTO_IP, 20, self._cmsg())]
+        result = daemon._orig_dst_from_msg(ancillary)
+        self.assertEqual(result, ("10.30.241.33", 53))
+
+    def test_wrong_type_ignored(self):
+        self.assertIsNone(daemon._orig_dst_from_msg(
+            [(socket.IPPROTO_IP, 99, b"\x00" * 20)]))
+
+    def test_wrong_family_ignored(self):
+        data = struct.pack("!HH4s8x", 99, 53, bytes([1, 2, 3, 4]))
+        cmsg = struct.pack("Iii", 12 + len(data), socket.IPPROTO_IP, 20) + data
+        self.assertIsNone(daemon._orig_dst_from_msg([(socket.IPPROTO_IP, 20, cmsg)]))
+
+    def test_truncated_cmsg_safe(self):
+        self.assertIsNone(daemon._orig_dst_from_msg(
+            [(socket.IPPROTO_IP, 20, b"\x00" * 4)]))
+
+    def test_empty_ancillary(self):
+        self.assertIsNone(daemon._orig_dst_from_msg([]))
+
+    def test_garbage_data_safe(self):
+        self.assertIsNone(daemon._orig_dst_from_msg(
+            [(socket.IPPROTO_IP, 20, b"\xff" * 3)]))  # too short for header
