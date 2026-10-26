@@ -1,0 +1,89 @@
+# Android Daemon Test Plan
+
+Environment: Python 3.x on Termux, `unittest` only (no pytest). Run all tests:
+
+```
+python -m unittest discover -s android -p 'test_*.py' -t .
+```
+
+iptables/root behavior cannot be exercised off-device; those paths are covered
+by `--check` dry-run output inspection plus the on-device smoke checklist in
+`android/README.md`.
+
+## Stage 1 — `dns_parser_utils.py`
+
+API under test:
+
+- `parse_query(data)` -> `(qname, qtype, is_valid)`
+- `extract_valid_ips_from_wire(data)` -> `list[str]`
+- `build_blocked_response(query_id, qname, qtype)` -> `bytes` (A 0.0.0.0)
+- `build_servfail(query_id, qname)` -> `bytes`
+- `strip_aaaa_answers(data)` -> `bytes`
+
+Cases:
+
+1. A-only response -> all non-zero A IPs, in wire order.
+2. CNAME -> A chain -> only the A record whose owner name matches a CNAME
+   target (semantics identical to `dns_cname_utils.extract_valid_ips`).
+3. `0.0.0.0` answers excluded.
+4. No CNAMEs present -> all non-zero A records accepted.
+5. Malformed / truncated input -> empty result or `is_valid=False`, never raises.
+6. `build_blocked_response` round-trip: parse back, yields `["0.0.0.0"]`,
+   qname echoed intact.
+7. AAAA answer removed by `strip_aaaa_answers`; A records preserved.
+8. Query parse: trailing dot stripped, case lowered, unknown qtype tolerated.
+
+Gate: full suite green -> commit `Add stdlib DNS parser utils for Android daemon`.
+
+## Stage 2 — `dns_whitelist_daemon_android.py` (logic only, no root needed)
+
+Pure functions kept importable: whitelist matching, blocked-decision, log
+formatting, iptables command construction.
+
+Cases:
+
+1. Whitelist match: exact, subdomain, case-insensitive, no false positives.
+2. Blocked decision -> `A 0.0.0.0` response built; allowed -> forward path.
+3. Log format contract:
+   - `Matched <domain>: <ip> ↔ <ip>` matches the regex used by
+     `extract_ip_whitelist.py` (`Matched .*?: [0-9.]+ ↔ ([0-9.]+)`).
+   - Blocked lines prefixed `[-] Blocked:`; upstream errors `[!]`; never mixed.
+   - `sanitize_log_message` collapses newlines (log-injection safety).
+4. iptables command construction (dry run): REDIRECT rules for every tether
+   interface (udp+tcp 53 -> 5353), DoT 853 REJECT, FORWARD jump, multiport
+   tcp/udp pairs, ICMP pairs, chain tail (LOG, REJECT).
+5. `MAX_ENTRIES` cap: inserts beyond cap refused and logged.
+
+Gate: suite green; `python android/dns_whitelist_daemon_android.py --check`
+output reviewed -> commit `Add Android DNS whitelist daemon with local resolver`.
+
+## Stage 2.5 — `whitelist.py` helper
+
+Cases:
+
+1. `add` new domain -> appears, list lowercased/deduped/sorted, comments kept.
+2. `remove` existing -> gone, comments preserved.
+3. `remove` nonexistent -> clean error, exit code 1.
+4. Atomic write: file is never truncated mid-write (temp file + `os.replace`).
+
+Gate: suite green -> commit `Add whitelist management helper`.
+
+## Stage 3 — `config.json`
+
+`json.load` validation; required keys present (daemon asserts them in `--check`).
+
+Gate -> commit `Add Android daemon config`.
+
+## Stage 4 — `README.md`
+
+Includes on-device smoke checklist (root run, tether client resolution,
+blocked-domain lookup returns 0.0.0.0, `iptables -L WHITELIST` populated,
+AFWall restart survival).
+
+Gate -> commit `Add Android README`.
+
+## Post-implementation
+
+- Full unittest run across `android/`.
+- Log-format strings cross-checked against `extract_ip_whitelist.py` regexes.
+- `git log` shows incremental commits; no diffs outside `android/`.
