@@ -222,23 +222,63 @@ def _cmd_op(cmd):
     return "?"
 
 
+def build_inbound_baseline_commands(cfg):
+    """Tether-INPUT baseline. All rules insert at INPUT 1, so the LAST
+    emitted rule for an iface ends up topmost: emit DROP tails first, then
+    the DHCP hole (build_input_rules' :5353 ACCEPTs are emitted after these
+    and stack above the hole). Protocol-agnostic rules — no conntrack (DNS
+    replies egress via OUTPUT; nothing legitimate runs on the phone for
+    tether clients to hold connections to):
+      v4: DROP everything on the iface, plus a DHCP hole above it
+          (vpnhotspot's dnsmasq)
+      v6: single unconditional DROP — tether clients have no legitimate v6
+          path to the phone (AAAA stripped, v6 transit REJECTed in FORWARD)
+    Our rules sit above the afwall-input jump, so tether INPUT is
+    deterministic regardless of AFWall config drift."""
+    cmds = []
+    for iface in cfg["TETHER_INTERFACES"]:
+        cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-j", "DROP"]))
+        cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]))
+        cmds.append(("v6", ["-C", "INPUT", "-i", iface, "-j", "DROP"]))
+        cmds.append(("v6", ["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]))
+        cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-p", "udp",
+                            "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
+        cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-p", "udp",
+                            "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
+    return cmds
+
+
+def build_inbound_baseline_teardown_commands(cfg):
+    """Exact inverses of build_inbound_baseline_commands, plus the per-subnet
+    :5353 ACCEPTs (whose inserts live in build_input_rules)."""
+    cmds = []
+    port = str(cfg["PROXY_LISTEN_PORT"])
+    for iface in cfg["TETHER_INTERFACES"]:
+        cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+        cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
+                            "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
+        cmds.append(("v6", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+        for proto in ("udp", "tcp"):
+            for subnet in cfg["TETHER_SUBNETS"]:
+                cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-s", subnet,
+                                    "-p", proto, "--dport", port, "-j", "ACCEPT"]))
+    return cmds
+
+
 def build_input_rules(cfg):
-    """INPUT scoping for the resolver port, per tether interface: allow
-    tether subnets, drop everything else on tether ifaces so the phone's
-    own apps and other LAN hosts cannot use (or reflect off) :5353."""
+    """Per-subnet ACCEPTs for the resolver port on tether interfaces. The
+    general tether-INPUT default-deny lives in
+    build_inbound_baseline_commands; these ACCEPTs must stack above its
+    DROP tail (they are inserted after the baseline at INPUT 1)."""
     cmds = []
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
         for proto in ("udp", "tcp"):
             for subnet in cfg["TETHER_SUBNETS"]:
-                cmds.append(["-C", "INPUT", "-i", iface, "-s", subnet,
-                             "-p", proto, "--dport", port, "-j", "ACCEPT"])
-                cmds.append(["-I", "INPUT", "1", "-i", iface, "-s", subnet,
-                             "-p", proto, "--dport", port, "-j", "ACCEPT"])
-            cmds.append(["-C", "INPUT", "-i", iface, "-p", proto,
-                         "--dport", port, "-j", "DROP"])
-            cmds.append(["-A", "INPUT", "-i", iface, "-p", proto,
-                         "--dport", port, "-j", "DROP"])
+                cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-s", subnet,
+                                    "-p", proto, "--dport", port, "-j", "ACCEPT"]))
+                cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-s", subnet,
+                                    "-p", proto, "--dport", port, "-j", "ACCEPT"]))
     return cmds
 
 
@@ -264,14 +304,20 @@ def build_iptables_commands(cfg):
     cmds.append(["-C", main_chain, "-j", chain])
     cmds.append(["-I", main_chain, "1", "-j", chain])
 
-    cmds.extend(build_input_rules(cfg))
+    tagged = [("v4", c) for c in cmds]
+
+    # Tether-INPUT baseline: inserted BEFORE the :5353 ACCEPTs so that
+    # ACCEPTs (later -I INPUT 1) stack above the baseline DROP tail.
+    # These builders return pre-tagged (family, argv) tuples.
+    tagged.extend(build_inbound_baseline_commands(cfg))
+    tagged.extend(build_input_rules(cfg))
 
     # AFWall REJECTs uid-0 LAN egress in its per-uid chains (no RETURN for
     # root): daemon reply sockets run as root and need to egress to tether
     # clients. -C/-I pairs re-assert after every AFWall reload (watchdog).
     for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
-        cmds.append(["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"])
-        cmds.append(["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"])
+        tagged.append(("v4", ["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
+        tagged.append(("v4", ["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
 
     for subnet in subnets:
         # intra-subnet DNS and replies (-C + -A pairs; -C lets the watchdog
@@ -282,8 +328,8 @@ def build_iptables_commands(cfg):
             ["-s", subnet, "-p", "tcp", "--dport", "853", "-j", "REJECT"],
             ["-s", subnet, "-p", "udp", "--dport", "853", "-j", "REJECT"],
         ):
-            cmds.append(["-C", chain] + rule)
-            cmds.append(["-A", chain] + rule)
+            tagged.append(("v4", ["-C", chain] + rule))
+            tagged.append(("v4", ["-A", chain] + rule))
 
     for rule in (
         ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
@@ -291,9 +337,8 @@ def build_iptables_commands(cfg):
          "-j", "NFLOG", "--nflog-group", "1"],
         ["-j", "REJECT"],
     ):
-        cmds.append(["-C", chain] + rule)
-        cmds.append(["-A", chain] + rule)
-    tagged = [("v4", c) for c in cmds]
+        tagged.append(("v4", ["-C", chain] + rule))
+        tagged.append(("v4", ["-A", chain] + rule))
     tagged.extend(build_ipv6_block_commands(cfg))
     return tagged
 
@@ -345,6 +390,22 @@ def build_duplicate_purge_commands(cfg):
     # FORWARD jump
     jump = ["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]]
     cmds.extend([("v4", jump)] * 30)
+    # INPUT baseline + :5353 ACCEPTs (older runs stacked per-proto DROPs too)
+    port = str(cfg["PROXY_LISTEN_PORT"])
+    for iface in cfg["TETHER_INTERFACES"]:
+        for family in ("v4", "v6"):
+            cmds.extend([(family, ["-D", "INPUT", "-i", iface, "-j", "DROP"])] * 30)
+        dhcp = ["-D", "INPUT", "-i", iface, "-p", "udp",
+                "--sport", "68", "--dport", "67", "-j", "ACCEPT"]
+        cmds.extend([("v4", dhcp)] * 30)
+        for proto in ("udp", "tcp"):
+            for subnet in cfg["TETHER_SUBNETS"]:
+                acc = ["-D", "INPUT", "-i", iface, "-s", subnet,
+                       "-p", proto, "--dport", port, "-j", "ACCEPT"]
+                cmds.extend([("v4", acc)] * 30)
+            legacy = ["-D", "INPUT", "-i", iface, "-p", proto,
+                      "--dport", port, "-j", "DROP"]
+            cmds.extend([("v4", legacy)] * 30)
     # WHITELIST chain itself is flushed with -F in setup, duplicates there self-heal
     return cmds
 
@@ -353,26 +414,30 @@ def build_teardown_commands(cfg):
     cmds = []
     for iface in cfg["TETHER_INTERFACES"]:
         for proto in ("udp", "tcp"):
-            cmds.append(["-t", "nat", "-D", "PREROUTING", "-i", iface,
-                         "-p", proto, "--dport", "53", "-j", "REDIRECT",
-                         "--to-ports", str(cfg["PROXY_LISTEN_PORT"])])
-    cmds.append(["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]])
+            cmds.append(("v4", ["-t", "nat", "-D", "PREROUTING", "-i", iface,
+                                "-p", proto, "--dport", "53", "-j", "REDIRECT",
+                                "--to-ports", str(cfg["PROXY_LISTEN_PORT"])]))
+    cmds.append(("v4", ["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]]))
     # AFWall uid-0 RETURN rules: delete one copy (best-effort, may already
     # be gone or AFWall reloaded since)
     for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
-        cmds.append(["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"])
-    # INPUT scoping teardown: remove per-subnet ACCEPTs and the DROP tail
+        cmds.append(("v4", ["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
+    # INPUT teardown: baseline DROPs, DHCP hole, :5353 ACCEPTs, and the
+    # legacy per-proto :5353 DROP tails from older runs
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
+        cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+        cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
+                            "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
+        cmds.append(("v6", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
         for proto in ("udp", "tcp"):
             for subnet in cfg["TETHER_SUBNETS"]:
-                cmds.append(["-D", "INPUT", "-i", iface, "-s", subnet,
-                             "-p", proto, "--dport", port, "-j", "ACCEPT"])
-            cmds.append(["-D", "INPUT", "-i", iface, "-p", proto,
-                         "--dport", port, "-j", "DROP"])
-    tagged = [("v4", c) for c in cmds]
-    tagged.extend(build_ipv6_teardown_commands(cfg))
-    return tagged
+                cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-s", subnet,
+                                    "-p", proto, "--dport", port, "-j", "ACCEPT"]))
+            cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", proto,
+                                "--dport", port, "-j", "DROP"]))
+    cmds.extend(build_ipv6_teardown_commands(cfg))
+    return cmds
 
 
 class Iptables:
@@ -550,6 +615,7 @@ class Daemon:
         self.rate_limiter = RateLimiter(cfg.get("RATE_LIMIT_QPS", 25))
         self.tcp_semaphore = threading.BoundedSemaphore(cfg.get("MAX_TCP_CLIENTS", 32))
         self.firewall_ready = bool(check_only)  # --check doesn't enforce
+        self.baseline_repaired = False  # last watchdog cycle found baseline missing
         self.udp_sock = None
         self.tcp_sock = None
         self._stop = threading.Event()
@@ -627,16 +693,27 @@ class Daemon:
             try:
                 self.rate_limiter.prune()
                 check_failed = False
+                baseline_missing = False
                 for family, cmd in build_iptables_commands(self.cfg):
                     op = _cmd_op(cmd)
                     if op in ("-N", "-F"):
                         continue
                     if op == "-C":
                         check_failed = not self.ipt.run((family, cmd))
+                        if (check_failed and len(cmd) >= 5 and cmd[0] == "INPUT"
+                                and cmd[1] == "-i" and cmd[-1] == "DROP"):
+                            # baseline DROP tail (-C INPUT -i <iface> -j DROP)
+                            baseline_missing = True
                     elif check_failed:
                         self.ipt.run((family, cmd))
                         check_failed = False
                     # else: rule present, skip its add (no duplicates)
+                if baseline_missing and not self.baseline_repaired:
+                    self.log("[!] Inbound baseline missing; re-asserting")
+                    self.baseline_repaired = True
+                elif not baseline_missing and self.baseline_repaired:
+                    self.log("[*] Inbound baseline restored")
+                    self.baseline_repaired = False
                 self._reassert_prerouting_position()
                 self.firewall_ready = self._firewall_ready()
             except Exception as e:
@@ -689,11 +766,21 @@ class Daemon:
         finally:
             sock.close()
 
+    def _inbound_baseline_ready(self):
+        """True when the tether-INPUT baseline DROPs are present (v4 + v6)."""
+        for family, iface in ((f, i) for i in self.cfg["TETHER_INTERFACES"]
+                              for f in ("v4", "v6")):
+            if not self.ipt.run((family, ["-C", "INPUT", "-i", iface, "-j", "DROP"])):
+                return False
+        return True
+
     def _firewall_ready(self):
-        """Listeners serve nothing until our FORWARD jump and one REDIRECT
-        are confirmed present: queries answered before the firewall enforces
-        would be unfilterable at the connection level (fail-closed startup).
-        Also re-checked by the watchdog so mid-run rule loss re-gates."""
+        """Listeners serve nothing until our FORWARD jump, one REDIRECT, and
+        the tether-INPUT baseline are confirmed present: queries answered
+        before the firewall enforces would be unfilterable at the connection
+        level, and open tether INPUT bypasses the default-deny posture
+        (fail-closed startup). Also re-checked by the watchdog so mid-run
+        rule loss re-gates."""
         ok = self.ipt.run(("v4", ["-C", self.cfg["MAIN_CHAIN"], "-j", self.cfg["WHITELIST_CHAIN"]]))
         if not ok:
             return False
@@ -703,7 +790,7 @@ class Daemon:
                                       "--to-ports", str(self.cfg["PROXY_LISTEN_PORT"])]))
             if not ok:
                 return False
-        return True
+        return self._inbound_baseline_ready()
 
     def _await_firewall(self):
         """Block until the firewall is confirmed in place (or shutdown)."""

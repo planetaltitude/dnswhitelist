@@ -118,28 +118,43 @@ other implementation work. **Second risk**: Android 10+ W^X restricts
 3. **Logs** — live tail with prefix filter chips (`Matched` / `Blocked` /
    `Raw block` / `[!]` / `[*]`), scroll-lock, copy.
 
-## 5. Inbound firewall (decided: AFWall owns, daemon verifies)
+## 5. Inbound firewall (decided: daemon owns tether INPUT, AFWall owns the rest)
 
-**Policy** on tether interfaces (`wlan1`/`eth0`) only — the phone's own
-INPUT stays as the AFWall user configures it:
+**Ownership (revised after on-device inspection 2026-10-26):** AFWall's
+`afwall-input` default-denies internet-facing INPUT (conntrack RETURN,
+DHCP 67/68 + DHCPv6 546/547 holes, NEW DROP) but **RETURNs the tether
+interfaces unfiltered** — so AFWall cannot be the owner of the tether
+posture. The daemon owns the tether-INPUT baseline; the phone's own INPUT
+stays as AFWall configures it (observed sound for internet-facing INPUT).
+
+**Baseline built by `build_inbound_baseline_commands`** — per tether
+interface (`wlan1`/`eth0`), inserted at `INPUT 1` so our rules evaluate
+above the `afwall-input` jump (deterministic regardless of AFWall drift):
 
 ```
-ACCEPT  ESTABLISHED,RELATED        (conntrack — "related" inbound only)
-ACCEPT  narrow service holes       (DHCP udp 67/68 for vpnhotspot's dnsmasq;
-                                    verify actual needs on-device)
-DROP    INVALID                    (conntrack-invalid)
-DROP    everything else            (NFLOG group 1, rate-limited — reuses
-                                    the existing daemon consumer for visibility)
+v4: DROP   all on the iface            (protocol-agnostic, no conntrack)
+    ACCEPT udp --sport 68 --dport 67  (DHCP hole for vpnhotspot's dnsmasq)
+    ACCEPT tether subnets :5353       (resolver port, build_input_rules)
+v6: DROP   all on the iface            (unconditional — AAAA stripped, v6
+                                        transit already REJECTed in FORWARD)
 ```
 
-- **AFWall+ custom script owns the rules** — it already starts first and
-  establishes the baseline posture; the daemon never inserts INPUT policy.
-- **Daemon gains `verify_inbound_baseline()`** — watchdog verify-only
-  check; logs `[!]` when the baseline is missing. Fail-closed *visibility*
-  without a second writer racing AFWall reloads.
-- Deliverables: `afwall_inbound.sh` (checked into the repo), the verify
-  function + tests, README threat-model row, on-device checklist items
-  (DHCP still works; phone's own apps unaffected).
+No conntrack: DNS replies egress via OUTPUT (reply sockets), nothing
+legitimate runs on the phone for tether clients to hold established
+connections to, and dropping conntrack use avoids table-exhaustion
+surface. Tether clients lose ping-to-phone (accepted; add a hole only if
+debugging demands it).
+
+- **Watchdog re-asserts** the baseline via the existing `-C`-gated add
+  pattern; logs `[!] Inbound baseline missing; re-asserting` on the
+  missing→repaired transition and `[*] Inbound baseline restored` when
+  re-confirmed (state-change dedup, no per-cycle spam).
+- **Fail-closed**: `_firewall_ready()` requires the v4+ v6 baseline DROPs
+  in addition to the FORWARD jump and REDIRECTs — the daemon serves no
+  queries with tether INPUT open.
+- On-device checklist (TEST_PLAN): DHCP lease works from a tether client;
+  phone's own apps unaffected; tether client cannot reach phone services
+  on other ports; AFWall reload does not strand the baseline.
 
 ## 6. Work breakdown (spike-first order)
 
@@ -148,7 +163,7 @@ DROP    everything else            (NFLOG group 1, rate-limited — reuses
 | 1 | **Spike A: CPython on bionic** | Extract relocatable aarch64 build, `import socket/struct/json`, resolve a query over the tether path. Gate for everything else. |
 | 2 | **Spike B: libsu helper on target ROM** | FD passing + SELinux denials + iptables template invocation as app-spawned root. |
 | 3 | Daemon: `HELPER_MODE` | Delegate `_run()`, `_nflog_consumer()`, `_apply_reply_mark()`; protocol unit tests (pure Python). |
-| 4 | Daemon: `verify_inbound_baseline()` | Watchdog verify-only check + tests. |
+| 4 | Daemon: tether-INPUT baseline | `build_inbound_baseline_commands` + watchdog re-assert/drift warning + fail-closed gate + tests. Done (Termux mode). |
 | 5 | APK: Compose scaffold + 3 pages | File IPC only (§3, §4). |
 | 6 | APK: helper integration | libsu daemon channel, FD passing, template registry. |
 | 7 | Boot script + manifest | `service.d` starter; `android:memtagMode="sync"` for defense-in-depth. |
