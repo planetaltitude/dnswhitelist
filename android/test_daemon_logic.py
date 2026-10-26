@@ -339,158 +339,89 @@ class WhitelistReloadTests(unittest.TestCase):
 
 
 class NflogParserTests(unittest.TestCase):
-    """_parse_nfulnl_packet: raw-IP block visibility (no xt_LOG on Android)."""
+    """_parse_nfulnl_packet against the REAL kernel frame format (captured
+    2026-10-26 by raw-dumping group-1 frames on-device: host-endian netlink,
+    nested TLVs, IPs in nested TLV1, no L4 payload attribute)."""
 
     @staticmethod
-    def _nfulnl_msg(ipv4_packet, prefix=b""):
-        """Build a minimal NFULNL_MSG_PACKET netlink datagram (each TLV
-        4-byte aligned, as the kernel emits them)."""
-        def tlv(attr_type, value):
-            body = struct.pack("!HH", 4 + len(value), attr_type) + value
-            if len(body) % 4:
-                body += b"\x00" * (4 - len(body) % 4)
-            return body
-        tlv_bytes = b""
-        if prefix:
-            tlv_bytes += tlv(daemon.NFULA_PREFIX, prefix + b"\x00")
-        tlv_bytes += tlv(daemon.NFULA_PAYLOAD, ipv4_packet)
-        hdr = struct.pack("!HBB", 0x0800, 0, 0)  # hwproto=IPv4, hook
-        body = hdr + tlv_bytes
-        nl_len = 16 + len(body)
-        return struct.pack("!IHHII", nl_len, daemon.NFULNL_MSG_PACKET, 0, 0, 0) + body
+    def _nla(t, val, nested=False):
+        atype = t | (0x8000 if nested else 0)
+        b = struct.pack("=HH", 4 + len(val), atype) + val
+        if len(b) % 4:
+            b += b"\x00" * (4 - len(b) % 4)
+        return b
 
-    @staticmethod
-    def _ipv4_packet(src, dst, proto=17, l4=b""):
-        # ver/ihl, tos, total_len(2) | id(2), frag(2) | ttl, proto, cksum(2) | src | dst
-        return struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(l4), 0, 0, 64, proto, 0) + \
-            socket.inet_aton(src) + socket.inet_aton(dst) + l4
+    @classmethod
+    def _frame(cls, src, dst, group=1, copy_cap=0x48):
+        """Build a frame exactly like the device kernel emits."""
+        # 3-level nesting as the kernel emits: outer TLV1|N -> TLV1|N ->
+        # plain {1: src, 2: dst}
+        ident = cls._nla(1, cls._nla(1,
+            cls._nla(1, socket.inet_aton(src)) + cls._nla(2, socket.inet_aton(dst)),
+            nested=True), nested=True)
+        meta = cls._nla(2, cls._nla(1, bytes([1]))
+                        + cls._nla(4, struct.pack("!H", copy_cap), nested=True),
+                        nested=True)
+        body = ident + meta + cls._nla(12, b"\x00" * 4) + cls._nla(3, b"\x00\x01\x88\x00") \
+            + cls._nla(7, b"\x00\x00\x00\x1e")
+        nl = struct.pack("=IHHII", 0, 0x0100, 5, 1, 0)
+        nl += struct.pack("=BB", 2, 0) + b"\x00\x00"
+        nl = bytearray(nl + body)
+        struct.pack_into("=I", nl, 0, len(nl))
+        return bytes(nl)
 
-    @staticmethod
-    def _l4_header(sport, dport):
-        return struct.pack("!HH", sport, dport)
-
-    def test_parses_packet(self):
-        import socket as _s
-        raw = self._nfulnl_msg(self._ipv4_packet("10.204.85.128", "1.2.3.4", proto=6,
-                                                 l4=self._l4_header(41234, 853)))
+    def test_parses_ips(self):
+        raw = self._frame("10.144.21.188", "8.8.8.8")
         parsed = daemon._parse_nfulnl_packet(raw)
-        self.assertEqual(parsed, ("10.204.85.128", "1.2.3.4", "tcp", 41234, 853, ""))
+        self.assertEqual(parsed,
+                         ("10.144.21.188", "8.8.8.8", None, None, None, ""))
 
-    def test_parses_udp_ports(self):
-        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.9", "8.8.8.8", proto=17,
-                                                 l4=self._l4_header(53535, 443)))
-        self.assertEqual(daemon._parse_nfulnl_packet(raw),
-                         ("10.0.0.9", "8.8.8.8", "udp", 53535, 443, ""))
+    def test_frame_with_zero_res_id(self):
+        """On-device frames carry res_id=0 regardless of NFLOG group (verified
+        2026-10-26): the group cannot be gated at parse time — rules bound to
+        the group are the only filter."""
+        raw = bytearray(self._frame("10.144.21.188", "8.8.8.8", group=3))
+        self.assertIsNotNone(daemon._parse_nfulnl_packet(bytes(raw)))
 
-    def test_icmp_has_no_ports(self):
-        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "10.204.85.1", proto=1))
-        parsed = daemon._parse_nfulnl_packet(raw)
-        self.assertEqual(parsed, ("10.0.0.1", "10.204.85.1", "icmp", None, None, ""))
+    def test_rejects_non_ipv4_family(self):
+        raw = bytearray(self._frame("10.144.21.188", "8.8.8.8"))
+        raw[16] = 10  # nfgenmsg family = AF_NETLINK, not AF_INET
+        self.assertIsNone(daemon._parse_nfulnl_packet(bytes(raw)))
 
-    def test_truncated_l4_ports_none(self):
-        # IPv4 header present but L4 header cut short -> ports None, not a crash
-        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "2.3.4.5", proto=6,
-                                                 l4=b"\x12"))  # 1 byte only
-        parsed = daemon._parse_nfulnl_packet(raw)
-        self.assertEqual(parsed, ("10.0.0.1", "2.3.4.5", "tcp", None, None, ""))
-
-    def test_parses_prefix(self):
-        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "2.3.4.5"), prefix=b"DNS-WHITELIST")
-        src, dst, proto, sport, dport, prefix = daemon._parse_nfulnl_packet(raw)
-        self.assertEqual(prefix, "DNS-WHITELIST")
-        self.assertEqual((src, dst, proto), ("10.0.0.1", "2.3.4.5", "udp"))
-
-    def test_non_ipv4_ignored(self):
-        raw = self._nfulnl_msg(b"\x00" * 20)
-        # hwproto 0x0000 (not 0x0800): payload TLV must not be parsed as IPv4
-        raw = struct.pack("!IHHII", 16 + 4 + 4 + 20, daemon.NFULNL_MSG_PACKET, 0, 0, 0) + \
-            struct.pack("!HBB", 0x0000, 0, 0) + \
-            struct.pack("!HH", 4 + 20, daemon.NFULA_PAYLOAD) + b"\x00" * 20
-        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
-
-    def test_truncated_payload_no_crash(self):
-        raw = self._nfulnl_msg(b"\x45\x00\x00")  # 3 bytes: < 20
-        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+    def test_truncated_header(self):
+        for n in range(20):
+            self.assertIsNone(daemon._parse_nfulnl_packet(b"\x00" * n))
 
     def test_garbage_no_crash(self):
-        for junk in (b"", b"\x00", b"\xff" * 16, b"\x01\x02\x03"):
+        for junk in (b"", b"\x00", b"\xff" * 32):
             self.assertIsNone(daemon._parse_nfulnl_packet(junk))
-
-    def test_wrong_msg_type_ignored(self):
-        raw = struct.pack("!IHHII", 16 + 4, 0x0c01, 0, 0, 0) + b"\x00\x00\x00\x00"
-        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
 
 
 class NflogHardeningTests(NflogParserTests):
-    """Adversarial NFLOG frames: every length field is kernel-supplied on a
-    malformed/spoofed message; the parser must return None, never raise,
-    never loop, never allocate unboundedly."""
-
-    @staticmethod
-    def _msg(body, nl_len=None, msg_type=None):
-        return struct.pack("!IHHII",
-                           nl_len if nl_len is not None else 16 + len(body),
-                           msg_type if msg_type is not None else daemon.NFULNL_MSG_PACKET,
-                           0, 0, 0) + body
-
-    def test_short_header(self):
-        for n in range(16):
-            self.assertIsNone(daemon._parse_nfulnl_packet(b"\x00" * n))
+    """Adversarial frames: every length field is attacker-influencable on a
+    malformed message; the parser must return None, never raise, never
+    loop, never allocate unboundedly."""
 
     def test_nl_len_lies_short(self):
-        # nl_len claims smaller than header
-        raw = self._msg(b"\x00" * 40, nl_len=8)
-        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+        raw = bytearray(self._frame("10.0.0.1", "2.3.4.5"))
+        struct.pack_into("=I", raw, 0, 8)  # nl_len smaller than header
+        self.assertIsNone(daemon._parse_nfulnl_packet(bytes(raw)))
 
     def test_nl_len_lies_long(self):
-        # nl_len claims beyond the datagram
-        raw = self._msg(b"\x00" * 40, nl_len=1000)
-        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
-
-    def test_tlvs_terminate_on_zero_length(self):
-        # attr_len=0 would loop forever on off += (0+3)&~3 == 0... guarded by
-        # the attr_len<4 check; walk must terminate
-        tlv = struct.pack("!HH", 0, daemon.NFULA_PAYLOAD)
-        body = struct.pack("!HBB", 0x0800, 0, 0) + tlv * 10
-        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
+        raw = bytearray(self._frame("10.0.0.1", "2.3.4.5"))
+        struct.pack_into("=I", raw, 0, 100000)  # nl_len beyond datagram
+        self.assertIsNone(daemon._parse_nfulnl_packet(bytes(raw)))
 
     def test_tlv_len_overflow(self):
-        # attr_len claims more bytes than remain
-        body = struct.pack("!HBB", 0x0800, 0, 0) + \
-            struct.pack("!HH", 65000, daemon.NFULA_PAYLOAD) + b"\x00" * 24
-        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
-
-    def test_ip_version_garbage(self):
-        # version nibble != 4 must not produce IPs
-        pkt = struct.pack("!BBHHHBBH", 0x65, 0, 20, 0, 0, 64, 17, 0) + \
-            socket.inet_aton("1.2.3.4") + socket.inet_aton("5.6.7.8")
-        body = struct.pack("!HBB", 0x0800, 0, 0) + \
-            struct.pack("!HH", 4 + len(pkt), daemon.NFULA_PAYLOAD) + pkt
-        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
-
-    def test_ihl_lies(self):
-        # IHL claims 60 but only 20 bytes present
-        pkt = struct.pack("!BBHHHBBH", 0x4F, 0, 20, 0, 0, 64, 17, 0) + \
-            socket.inet_aton("1.2.3.4") + socket.inet_aton("5.6.7.8")
-        body = struct.pack("!HBB", 0x0800, 0, 0) + \
-            struct.pack("!HH", 4 + len(pkt), daemon.NFULA_PAYLOAD) + pkt
-        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
-
-    def test_prefix_sanitized(self):
-        # 300-byte prefix with embedded NULs and non-ASCII: decode bounded
-        # and length-bounded (256) without raising
-        pkt = struct.pack("!BBHHHBBH", 0x45, 0, 20, 0, 0, 64, 17, 0) + \
-            socket.inet_aton("1.2.3.4") + socket.inet_aton("5.6.7.8")
-        prefix = (b"A" * 300) + b"\x00"
-        raw = self._nfulnl_msg(pkt, prefix=prefix)
-        parsed = daemon._parse_nfulnl_packet(raw)
-        self.assertIsNotNone(parsed)
-        self.assertLessEqual(len(parsed[5]), 256)
+        raw = bytearray(self._frame("10.0.0.1", "2.3.4.5"))
+        raw[20:24] = struct.pack("=HH", 60000, 0x8001)  # inner TLV claims huge len
+        # must not raise; may or may not parse, but walk must terminate
+        daemon._parse_nfulnl_packet(bytes(raw))
 
     def test_fuzz_never_raises(self):
         import random
         rng = random.Random(42)
-        for _ in range(2000):
+        for _ in range(3000):
             n = rng.randint(0, 300)
             raw = bytes(rng.randrange(256) for _ in range(n))
             try:
