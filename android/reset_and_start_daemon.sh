@@ -27,7 +27,9 @@ STALE=""
 for p in $(ls /proc | grep -E '^[0-9]+$'); do
   cmd=$(cat /proc/$p/cmdline 2>/dev/null | tr '\0' ' ')
   case "$cmd" in
-    *usr/bin/python*dns_whitelist_daemon_android*) STALE="$STALE $p" ;;
+    # match ANY python invocation of the daemon (absolute or relative path)
+    *python*dns_whitelist_daemon_android*) STALE="$STALE $p" ;;
+    *dns_whitelist_daemon_android.py*) STALE="$STALE $p" ;;
     *python*nflog*) STALE="$STALE $p" ;;
   esac
 done
@@ -47,6 +49,13 @@ done
 # duplicate-detection handles the residue)
 for p in $ALIVE; do kill -9 $p 2>/dev/null; done
 sleep 1
+
+# verify :5353 is actually free before starting (EADDRINUSE = pointless run)
+if ss -tlnu 2>/dev/null | grep -q ':5353'; then
+  echo "[FAIL] port 5353 still held by another process after the sweep:" >&2
+  ss -tlnup 2>/dev/null | grep ':5353' >&2
+  exit 1
+fi
 
 echo "[*] Starting daemon as root..."
 cd $BASE
