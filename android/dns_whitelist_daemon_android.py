@@ -46,6 +46,16 @@ WATCHDOG_INTERVAL = 10
 # tether interface. Applied to client-facing REPLY sockets only — upstream
 # queries must keep riding the tunnel to reach the in-tunnel resolver.
 DEFAULT_REPLY_FWMARK = 0x20000
+# NFLOG group the WHITELIST chain tail logs rejected packets to (rate-limited
+# 5/min by the kernel). Android kernels have no xt_LOG, so these are visible
+# only to a userspace netlink consumer — this daemon itself.
+NFLOG_GROUP = 1
+NETLINK_NETFILTER = 12
+# NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_PACKET
+NFULNL_MSG_PACKET = 0x0c00
+# nfulnl message TLV types (attr headers are 2-byte len + 2-byte type)
+NFULA_PREFIX = 1
+NFULA_PAYLOAD = 9
 
 REQUIRED_KEYS = (
     "TETHER_INTERFACES",
@@ -457,6 +467,43 @@ def _orig_dst_from_msg(msghdr):
         return None
 
 
+def _parse_nfulnl_packet(raw):
+    """Parse one NFLOG netlink datagram into (src_ip, dst_ip, proto_str)
+    or None. IPv4 only; must never raise (runs per-message in a listener
+    thread)."""
+    try:
+        nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from("!IHHII", raw, 0)
+        if nl_type != NFULNL_MSG_PACKET or nl_len > len(raw):
+            return None
+        payload = raw[16:nl_len]
+        # nfulnl_msg_packet_hdr: hwproto (be16), hook (u8), pad (u8)
+        hwproto, _hook, _pad = struct.unpack_from("!HBB", payload, 0)
+        off = 4
+        prefix = ""
+        src = dst = None
+        proto = None
+        while off + 4 <= len(payload):
+            attr_len, attr_type = struct.unpack_from("!HH", payload, off)
+            if attr_len < 4 or off + attr_len > len(payload):
+                break
+            value = payload[off + 4: off + attr_len]
+            if attr_type == NFULA_PREFIX:
+                prefix = value.rstrip(b"\x00").decode("latin-1")
+            elif attr_type == NFULA_PAYLOAD and len(value) >= 20 and hwproto == 0x0800:
+                # IPv4 header: version/IHL at 0, protocol at 9, src at 12, dst at 16
+                ihl = (value[0] & 0x0F) * 4
+                if value[0] >> 4 == 4 and len(value) >= ihl:
+                    src = socket.inet_ntoa(value[12:16])
+                    dst = socket.inet_ntoa(value[16:20])
+                    proto = {1: "icmp", 6: "tcp", 17: "udp"}.get(value[9], f"ip{value[9]}")
+            off += (attr_len + 3) & ~3
+        if src and dst:
+            return (src, dst, proto, prefix)
+        return None
+    except (struct.error, IndexError, OSError, UnicodeDecodeError):
+        return None
+
+
 class RateLimiter:
     """Per-client token bucket (default capacity 10, refill RATE_LIMIT_QPS/s)."""
 
@@ -720,6 +767,44 @@ class Daemon:
                 self.log(f"[.] Matched {qname}: loopback (no pair) ↔ {resolved_ip}")
         return response
 
+    def _nflog_consumer(self):
+        """Read WHITELIST-chain rejections from NFLOG group 1 and log the raw
+        client/IP pairs ('[-] Raw block:'). Android has no xt_LOG and no
+        journald, so without this consumer connection-level blocks (hardcoded
+        IPs that never touch DNS) are invisible. The kernel-side limit
+        (5/min) already bounds volume; dedup here guards against bursts."""
+        try:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
+            # bind to the NFLOG group; pid 0 lets the kernel assign it
+            sock.bind((0, 1 << (NFLOG_GROUP - 1)))
+            sock.settimeout(1.0)
+        except OSError as e:
+            self.log(f"[!] NFLOG consumer unavailable ({e}); raw blocks not logged")
+            return
+        self.log(f"[*] NFLOG consumer listening on group {NFLOG_GROUP}")
+        last_logged = {}
+        while not self._stop.is_set():
+            try:
+                raw = sock.recv(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            parsed = _parse_nfulnl_packet(raw)
+            if parsed is None:
+                continue
+            src, dst, proto, prefix = parsed
+            now = time.monotonic()
+            key = (src, dst)
+            if now - last_logged.get(key, 0.0) < 60.0:
+                continue
+            last_logged[key] = now
+            suffix = f" [{sanitize_log_message(prefix)}]" if prefix.strip() else ""
+            self.log(f"[-] Raw block: {src} -> {dst} proto={proto}{suffix}")
+            if len(last_logged) > 1024:
+                last_logged = {k: t for k, t in last_logged.items() if now - t < 300.0}
+        sock.close()
+
     # === servers ===
     def _apply_reply_mark(self, sock):
         """Best-effort SO_MARK on a client-facing reply socket.
@@ -886,6 +971,7 @@ class Daemon:
             threading.Thread(target=_serve, args=(self.serve_udp,), daemon=True),
             threading.Thread(target=_serve, args=(self.serve_tcp,), daemon=True),
             threading.Thread(target=self.watchdog, daemon=True),
+            threading.Thread(target=self._nflog_consumer, daemon=True),
         ]
         for t in threads:
             t.start()
