@@ -524,7 +524,7 @@ class Daemon:
             self.entry_count += 1
         try:
             for cmd in build_pair_commands(self.cfg, client_ip, resolved_ip):
-                self.ipt.run(cmd)
+                self.ipt.run(("v4", cmd))
             self.log(f"[+] Rules inserted: {client_ip} ↔ {resolved_ip}")
         except Exception as e:
             self.log(f"[!] Error inserting iptables rules: {e}")
