@@ -106,7 +106,7 @@ class IptablesCommandTests(unittest.TestCase):
     def test_setup_commands(self):
         cfg = make_cfg()
         cmds = daemon.build_iptables_commands(cfg)
-        joined = [" ".join(c) for c in cmds]
+        joined = [" ".join(c) for _, c in cmds]
         # nat REDIRECT for every interface/proto
         for iface in ("wlan1", "eth0"):
             for proto in ("udp", "tcp"):
@@ -142,7 +142,7 @@ class IptablesCommandTests(unittest.TestCase):
     def test_teardown_removes_redirect_and_jump(self):
         cfg = make_cfg()
         cmds = daemon.build_teardown_commands(cfg)
-        joined = [" ".join(c) for c in cmds]
+        joined = [" ".join(c) for _, c in cmds]
         self.assertIn("-t nat -D PREROUTING -i wlan1 -p udp --dport 53 "
                       "-j REDIRECT --to-ports 5353", joined)
         self.assertIn("-D FORWARD -j WHITELIST", joined)
@@ -154,8 +154,8 @@ class IptablesCommandTests(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(log_path) and os.remove(log_path))
         ipt = daemon.Iptables(lambda m: None, check_only=False)
         with mock.patch.object(daemon.subprocess, "run", side_effect=FileNotFoundError):
-            self.assertFalse(ipt.run(["-L", "-n"]))  # direct attempt fails
-            self.assertFalse(ipt.run(["-L", "-n"]))  # su fallback also missing
+            self.assertFalse(ipt.run(("v4", ["-L", "-n"])))  # direct attempt fails
+            self.assertFalse(ipt.run(("v4", ["-L", "-n"])))  # su fallback also missing
         self.assertTrue(ipt._use_su)
 
 

@@ -174,12 +174,12 @@ class InputScopingTests(unittest.TestCase):
         self.assertIn("-A INPUT -i eth0 -p udp --dport 5353 -j DROP", cmds)
 
     def test_setup_includes_input_rules(self):
-        cmds = [" ".join(c) for c in daemon.build_iptables_commands(make_cfg())]
+        cmds = [" ".join(c) for _, c in daemon.build_iptables_commands(make_cfg())]
         self.assertTrue(any("-I INPUT 1" in c and "--dport 5353" in c for c in cmds))
 
     def test_teardown_removes_input_rules(self):
         cfg = make_cfg()
-        cmds = [" ".join(c) for c in daemon.build_teardown_commands(cfg)]
+        cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
         self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
         self.assertIn("-D INPUT -i wlan1 -p udp --dport 5353 -j DROP", cmds)
 
@@ -203,6 +203,61 @@ class TcpCapTests(unittest.TestCase):
         self.assertTrue(d.tcp_semaphore.acquire(blocking=False))
         self.assertFalse(d.tcp_semaphore.acquire(blocking=False))
         d.tcp_semaphore.release()
+
+
+class Ipv6BlockTests(unittest.TestCase):
+    """IPv6 must be fully blocked for tethered clients: AAAA is stripped at
+    DNS level, so any v6 reachability bypasses the IPv4 whitelist."""
+
+    def test_v6_rules_use_ip6tables_family(self):
+        cmds = daemon.build_ipv6_block_commands(make_cfg())
+        self.assertTrue(cmds)
+        for family, _ in cmds:
+            self.assertEqual(family, "v6")
+
+    def test_v6_dns_and_dot_egress_rejected(self):
+        cfg = make_cfg()
+        joined = [" ".join(c) for _, c in daemon.build_ipv6_block_commands(cfg)]
+        for iface in ("wlan1", "eth0"):
+            for proto in ("udp", "tcp"):
+                self.assertIn(f"-I OUTPUT 1 -o {iface} -p {proto} --dport 53 -j REJECT", joined)
+                self.assertIn(f"-I OUTPUT 1 -o {iface} -p {proto} --dport 853 -j REJECT", joined)
+
+    def test_v6_forward_all_protocols_rejected(self):
+        cfg = make_cfg()
+        joined = [" ".join(c) for _, c in daemon.build_ipv6_block_commands(cfg)]
+        for iface in ("wlan1", "eth0"):
+            for proto in ("udp", "tcp", "icmp", "ipv6-icmp", "sctp"):
+                self.assertIn(f"-I FORWARD 1 -i {iface} -p {proto} -j REJECT", joined)
+
+    def test_setup_includes_v6_and_teardown_symmetric(self):
+        cfg = make_cfg()
+        setup = daemon.build_iptables_commands(cfg)
+        teardown = daemon.build_teardown_commands(cfg)
+        setup_v6 = [" ".join(c) for f, c in setup if f == "v6"]
+        teardown_v6 = [" ".join(c) for f, c in teardown if f == "v6"]
+        self.assertTrue(setup_v6)
+        self.assertTrue(teardown_v6)
+        # every -I in setup has a matching -D in teardown (-C is just the
+        # existence check and is not torn down)
+        for insert in setup_v6:
+            if not insert.startswith("-I "):
+                continue
+            # "-I OUTPUT 1 -o ..." -> "-D OUTPUT -o ..." (drop the position arg)
+            parts = insert.split()
+            delete = " ".join(["-D"] + parts[1:2] + parts[3:])
+            self.assertIn(delete, teardown_v6, insert)
+        # no v4 rule carries a v6 family tag and vice versa
+        for family, cmd in setup:
+            if "-p ipv6-icmp" in " ".join(cmd) or "-o wlan1 -p" in " ".join(cmd):
+                self.assertEqual(family, "v6")
+
+    def test_v4_forward_icmp_pairs_untouched(self):
+        # ICMPv6 blocking (v6) must not affect the v4 ICMP pair rules
+        cfg = make_cfg()
+        pair_cmds = [" ".join(c) for c in daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")]
+        self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT", pair_cmds)
+        self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT", pair_cmds)
 
 
 if __name__ == "__main__":

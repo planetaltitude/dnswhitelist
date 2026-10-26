@@ -160,6 +160,38 @@ def _iptables_cmd(ipv6=False):
     return ["iptables"]
 
 
+def build_ipv6_block_commands(cfg):
+    """IPv6 is not supported for tethered clients: no resolver answers AAAA
+    (stripped), so any v6 reachability is a bypass of the IPv4 whitelist.
+    REJECT DNS/DoT egress (kills hardcoded-v6 resolvers fast, with errors
+    instead of silent timeouts) and REJECT all forwarded v6 from tether
+    interfaces. Rules never match if v6 is unrouted, so this is safe either
+    way. Returns (family, args) tuples: family "v4" -> iptables, "v6" ->
+    ip6tables."""
+    cmds = []
+    for iface in cfg["TETHER_INTERFACES"]:
+        # v6 egress: block DNS and DoT so hardcoded-v6 resolvers fail fast
+        for proto, port in (("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")):
+            cmds.append(("v6", ["-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]))
+            cmds.append(("v6", ["-I", "OUTPUT", "1", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]))
+        # v6 forwarding: REJECT everything leaving a tether client via v6
+        # (ipv6-icmp included; errors are informative, DROP hides faults)
+        for proto in ("udp", "tcp", "icmp", "ipv6-icmp", "sctp"):
+            cmds.append(("v6", ["-C", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"]))
+            cmds.append(("v6", ["-I", "FORWARD", "1", "-i", iface, "-p", proto, "-j", "REJECT"]))
+    return cmds
+
+
+def build_ipv6_teardown_commands(cfg):
+    cmds = []
+    for iface in cfg["TETHER_INTERFACES"]:
+        for proto, port in (("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")):
+            cmds.append(("v6", ["-D", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]))
+        for proto in ("udp", "tcp", "icmp", "ipv6-icmp", "sctp"):
+            cmds.append(("v6", ["-D", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"]))
+    return cmds
+
+
 def build_input_rules(cfg):
     """INPUT scoping for the resolver port, per tether interface: allow
     tether subnets, drop everything else on tether ifaces so the phone's
@@ -215,7 +247,9 @@ def build_iptables_commands(cfg):
     cmds.append(["-A", chain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
     cmds.append(["-A", chain, "-j", "LOG", "--log-prefix", cfg["LOG_PREFIX"], "--log-level", "4"])
     cmds.append(["-A", chain, "-j", "REJECT"])
-    return cmds
+    tagged = [("v4", c) for c in cmds]
+    tagged.extend(build_ipv6_block_commands(cfg))
+    return tagged
 
 
 def build_pair_commands(cfg, client_ip, resolved_ip):
@@ -241,8 +275,7 @@ def build_teardown_commands(cfg):
             cmds.append(["-t", "nat", "-D", "PREROUTING", "-i", iface,
                          "-p", proto, "--dport", "53", "-j", "REDIRECT",
                          "--to-ports", str(cfg["PROXY_LISTEN_PORT"])])
-    main_chain = cfg["MAIN_CHAIN"]
-    cmds.append(["-D", main_chain, "-j", cfg["WHITELIST_CHAIN"]])
+    cmds.append(["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]])
     # INPUT scoping teardown: remove per-subnet ACCEPTs and the DROP tail
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
@@ -252,7 +285,9 @@ def build_teardown_commands(cfg):
                              "-p", proto, "--dport", port, "-j", "ACCEPT"])
             cmds.append(["-D", "INPUT", "-i", iface, "-p", proto,
                          "--dport", port, "-j", "DROP"])
-    return cmds
+    tagged = [("v4", c) for c in cmds]
+    tagged.extend(build_ipv6_teardown_commands(cfg))
+    return tagged
 
 
 class Iptables:
@@ -268,14 +303,16 @@ class Iptables:
             return ["su", "-c"]
         return []
 
-    def run(self, args):
-        argv = self._base() + _iptables_cmd() + args
+    def run(self, family_args):
+        """family_args: (family, argv) tuple. family "v6" uses ip6tables."""
+        family, args = family_args
+        argv = self._base() + _iptables_cmd(family == "v6") + args
         if self.check_only:
             print(" ".join(argv))
             return True
         if self._use_su is None:
             try:
-                result = subprocess.run(_iptables_cmd() + args, capture_output=True)
+                result = subprocess.run(_iptables_cmd(family == "v6") + args, capture_output=True)
             except FileNotFoundError:
                 # iptables binary absent (e.g. not rooted yet): keep running
                 # so the resolver still works; watchdog retries later.
@@ -286,7 +323,7 @@ class Iptables:
                 self._use_su = False
                 return True
             self._use_su = True
-            argv = ["su", "-c"] + _iptables_cmd() + args
+            argv = ["su", "-c"] + _iptables_cmd(family == "v6") + args
         try:
             result = subprocess.run(argv, capture_output=True)
         except FileNotFoundError:
@@ -379,11 +416,11 @@ class Daemon:
         while not self._stop.wait(WATCHDOG_INTERVAL):
             try:
                 self.rate_limiter.prune()
-                for cmd in build_iptables_commands(self.cfg):
+                for family, cmd in build_iptables_commands(self.cfg):
                     if cmd[:2] in (["-N", self.cfg["WHITELIST_CHAIN"]],
                                    ["-F", self.cfg["WHITELIST_CHAIN"]]):
                         continue
-                    self.ipt.run(cmd)
+                    self.ipt.run((family, cmd))
             except Exception as e:
                 self.log(f"[!] Watchdog error: {e}")
 
@@ -600,14 +637,14 @@ def main():
         if missing:
             raise SystemExit(f"config missing keys: {', '.join(missing)}")
         print("# --- chain setup ---")
-        for cmd in build_iptables_commands(cfg):
-            print(" ".join(_iptables_cmd() + cmd))
+        for family, cmd in build_iptables_commands(cfg):
+            print(" ".join(_iptables_cmd(family == "v6") + cmd))
         print("# --- per-pair rules (example) ---")
         for cmd in build_pair_commands(cfg, "192.168.43.100", "1.2.3.4"):
             print(" ".join(_iptables_cmd() + cmd))
         print("# --- teardown ---")
-        for cmd in build_teardown_commands(cfg):
-            print(" ".join(_iptables_cmd() + cmd))
+        for family, cmd in build_teardown_commands(cfg):
+            print(" ".join(_iptables_cmd(family == "v6") + list(cmd)))
         print(f"# whitelist: {cfg['WHITELIST_FILE']}")
         print(f"# upstream: {cfg['UPSTREAM_DNS']} port 53")
         print(f"# listen: 0.0.0.0:{cfg['PROXY_LISTEN_PORT']} (udp+tcp)")
