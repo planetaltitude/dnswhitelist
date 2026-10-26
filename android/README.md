@@ -32,10 +32,24 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
   learned through a whitelisted DNS answer.
 - **IPv6** — AAAA answers are stripped from forwarded responses so tethered
   clients can't leak past the IPv4-only firewall.
-- **AFWall coexistence** — AFWall re-inserts blanket tether-ACCEPT rules at
-  the top of FORWARD on every restart. A watchdog thread (10 s) re-asserts
-  the `WHITELIST` jump and nat redirects so filtering survives AFWall
-  restarts. Rules are torn down on SIGTERM/SIGINT.
+- **AFWall coexistence** — AFWall must start FIRST (it establishes the
+  default-deny posture everything else inherits). With its script kept to
+  DROPs-only in FORWARD, a re-insertion on restart cannot bypass filtering;
+  our watchdog re-asserts the WHITELIST jump at FORWARD position 1 within
+  10 s. Worst case after any restart is a brief *drop* (fail-closed), never
+  a bypass.
+- **vpnhotspot coexistence** — vpnhotspot inserts its own port-53 DNAT
+  (→ its internal forwarder on `127.0.0.1:38220`) and re-inserts it when it
+  (re)starts. The watchdog detects displacement via `iptables -t nat -S
+  PREROUTING` and re-inserts our REDIRECT at position 1. During a race
+  window (≤10 s) queries arrive via loopback: they are answered (filtering
+  continues at the connection level) but logged `Matched <domain>: loopback
+  (no pair)` and learn no pairs — fail-closed, self-healing. Per-client
+  pair rules are preserved once our REDIRECT wins the race again.
+- **Fail-closed startup** — listeners refuse to serve until the FORWARD
+  jump and REDIRECTs verify present (`-C` checks); the firewall is set up
+  *before* any DNS is answered, and mid-run rule loss re-gates the
+  listeners via the watchdog.
 - **Same rule behavior** as hardened: per pair, TCP+UDP multiport
   `80,123,443,1025:65535` both directions plus ICMP, inserted into
   `WHITELIST`, deduplicated, capped at `MAX_ENTRIES`.
@@ -158,6 +172,24 @@ adding its FTL/web/PHP surface (not Termux-supported anyway). Its good ideas
 (rate limiting, strict qname hygiene, response validation) are already
 implemented here.
 
+## Startup order (all fail-closed)
+
+```
+1. AFWall       — default-deny baseline (FORWARD DROPs, input NEW DROP)
+2. Mullvad      — tunnel up (if down: whitelisted queries SERVFAIL, no leak)
+3. vpnhotspot   — tethering + its DNAT (inherits AFWall posture)
+4. Our daemon   — last: asserts rules, then gates listeners on firewall
+                  readiness before answering any query
+```
+
+| Failure | Result |
+|---|---|
+| Daemon dead | AFWall FORWARD DROPs hold → tether traffic blocked (fail-closed) |
+| Daemon running without root | startup script prints `[FAIL]`; `-C` checks fail → listeners stay gated, watchdog retries |
+| Mullvad down | whitelisted queries → SERVFAIL (never 0.0.0.0, never a leak) |
+| vpnhotspot restart race | loopback queries answered, no pairs learned (≤10 s) |
+| Mid-run rule loss | watchdog re-asserts + re-gates listeners |
+
 ## On-device smoke checklist
 
 - [ ] `sudo python dns_whitelist_daemon_android.py` starts, logs whitelist count
@@ -171,6 +203,12 @@ implemented here.
       non-whitelisted browsing blocked
 - [ ] `whitelist.py add/remove` while daemon runs → next query reflects it
 - [ ] `iptables -L INPUT -n` shows :5353 ACCEPTs for tether subnets + DROP tail
+- [ ] `sudo iptables -t nat -S PREROUTING` — the FIRST `--dport 53` rule for
+      each tether iface is our `REDIRECT --to-ports 5353` (not vpnhotspot's
+      DNAT); after a vpnhotspot restart it returns to first within 10 s
+- [ ] From a tethered client, a whitelisted site loads (reply path: daemon
+      answers FROM the client-facing address; log shows `[+] Rules inserted`
+      and pair rules carry the real client IP, not 127.0.0.1)
 
 ## Integration test results (2026-10-25, un-rooted Termux)
 
