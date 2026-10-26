@@ -118,9 +118,11 @@ class IptablesCommandTests(unittest.TestCase):
         # DoT rejected
         self.assertIn("-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT", joined)
         self.assertIn("-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT", joined)
-        # chain tail identical to hardened
+        # chain tail identical to hardened, except logging: Android kernels
+        # ship NFLOG instead of xt_LOG, rate-limited to bound log volume
         self.assertIn("-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", joined)
-        self.assertIn("-A WHITELIST -j LOG --log-prefix DNS-WHITELIST --log-level 4", joined)
+        self.assertIn("-A WHITELIST -m limit --limit 5/min --limit-burst 5 "
+                      "-j NFLOG --nflog-group 1", joined)
         self.assertIn("-A WHITELIST -j REJECT", joined)
 
     def test_pair_commands_match_hardened(self):
