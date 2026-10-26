@@ -192,6 +192,16 @@ def build_ipv6_teardown_commands(cfg):
     return cmds
 
 
+
+def _cmd_op(cmd):
+    """Return the operation token (-C/-I/-A/-N/-F) from an iptables argv,
+    skipping leading -t table flags."""
+    for token in cmd:
+        if token in ("-C", "-I", "-A", "-N", "-F"):
+            return token
+    return "?"
+
+
 def build_input_rules(cfg):
     """INPUT scoping for the resolver port, per tether interface: allow
     tether subnets, drop everything else on tether ifaces so the phone's
@@ -205,6 +215,8 @@ def build_input_rules(cfg):
                              "-p", proto, "--dport", port, "-j", "ACCEPT"])
                 cmds.append(["-I", "INPUT", "1", "-i", iface, "-s", subnet,
                              "-p", proto, "--dport", port, "-j", "ACCEPT"])
+            cmds.append(["-C", "INPUT", "-i", iface, "-p", proto,
+                         "--dport", port, "-j", "DROP"])
             cmds.append(["-A", "INPUT", "-i", iface, "-p", proto,
                          "--dport", port, "-j", "DROP"])
     return cmds
@@ -235,20 +247,25 @@ def build_iptables_commands(cfg):
     cmds.extend(build_input_rules(cfg))
 
     for subnet in subnets:
-        # intra-subnet DNS and replies
-        cmds.append(["-A", chain, "-s", subnet, "-d", subnet,
-                     "-p", "udp", "--dport", "53", "-j", "ACCEPT"])
-        cmds.append(["-A", chain, "-d", subnet,
-                     "-p", "udp", "--sport", "53", "-j", "ACCEPT"])
-        # block DoT bypass from tethered clients
-        cmds.append(["-A", chain, "-s", subnet, "-p", "tcp", "--dport", "853", "-j", "REJECT"])
-        cmds.append(["-A", chain, "-s", subnet, "-p", "udp", "--dport", "853", "-j", "REJECT"])
+        # intra-subnet DNS and replies (-C + -A pairs; -C lets the watchdog
+        # skip adds when the rule already exists)
+        for rule in (
+            ["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"],
+            ["-d", subnet, "-p", "udp", "--sport", "53", "-j", "ACCEPT"],
+            ["-s", subnet, "-p", "tcp", "--dport", "853", "-j", "REJECT"],
+            ["-s", subnet, "-p", "udp", "--dport", "853", "-j", "REJECT"],
+        ):
+            cmds.append(["-C", chain] + rule)
+            cmds.append(["-A", chain] + rule)
 
-    cmds.append(["-A", chain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-    # Android kernels ship NFLOG, not xt_LOG (Extension LOG rev 0 not supported)
-    cmds.append(["-A", chain, "-m", "limit", "--limit", "5/min", "--limit-burst", "5",
-                 "-j", "NFLOG", "--nflog-group", "1"])
-    cmds.append(["-A", chain, "-j", "REJECT"])
+    for rule in (
+        ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
+        ["-m", "limit", "--limit", "5/min", "--limit-burst", "5",
+         "-j", "NFLOG", "--nflog-group", "1"],
+        ["-j", "REJECT"],
+    ):
+        cmds.append(["-C", chain] + rule)
+        cmds.append(["-A", chain] + rule)
     tagged = [("v4", c) for c in cmds]
     tagged.extend(build_ipv6_block_commands(cfg))
     return tagged
@@ -443,8 +460,18 @@ class Daemon:
         self.log("[*] Setting up iptables chains...")
         for cmd in build_duplicate_purge_commands(self.cfg):
             self.ipt.run(cmd)
-        for cmd in build_iptables_commands(self.cfg):
-            self.ipt.run(cmd)
+        # Same -C-gated add pattern as the watchdog: a restart only adds
+        # rules that are missing, so startup is idempotent.
+        check_failed = False
+        for family, cmd in build_iptables_commands(self.cfg):
+            op = _cmd_op(cmd)
+            if op == "-C":
+                check_failed = not self.ipt.run((family, cmd))
+            elif op in ("-N", "-F"):
+                self.ipt.run((family, cmd))
+            elif check_failed:
+                self.ipt.run((family, cmd))
+                check_failed = False
 
     def teardown_firewall(self):
         if self.check_only:
@@ -454,16 +481,26 @@ class Daemon:
             self.ipt.run(cmd)
 
     def watchdog(self):
-        """AFWall re-inserts blanket ACCEPT rules at the top of FORWARD on
-        restart; re-assert our jump and nat redirects periodically."""
+        """AFWall/vpnhotspot may re-insert rules above ours on restart;
+        re-assert our rules periodically WITHOUT duplicating them.
+
+        build_iptables_commands emits a [-C check, add] pair per managed
+        rule (in that order). In watchdog mode the add runs only when its
+        -C check failed (rule missing)."""
         while not self._stop.wait(WATCHDOG_INTERVAL):
             try:
                 self.rate_limiter.prune()
+                check_failed = False
                 for family, cmd in build_iptables_commands(self.cfg):
-                    if cmd[:2] in (["-N", self.cfg["WHITELIST_CHAIN"]],
-                                   ["-F", self.cfg["WHITELIST_CHAIN"]]):
+                    op = _cmd_op(cmd)
+                    if op in ("-N", "-F"):
                         continue
-                    self.ipt.run((family, cmd))
+                    if op == "-C":
+                        check_failed = not self.ipt.run((family, cmd))
+                    elif check_failed:
+                        self.ipt.run((family, cmd))
+                        check_failed = False
+                    # else: rule present, skip its add (no duplicates)
             except Exception as e:
                 self.log(f"[!] Watchdog error: {e}")
 
