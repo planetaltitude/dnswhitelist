@@ -197,10 +197,10 @@ def build_ipv6_teardown_commands(cfg):
 
 
 def _cmd_op(cmd):
-    """Return the operation token (-C/-I/-A/-N/-F) from an iptables argv,
+    """Return the operation token (-C/-I/-A/-D/-N/-F) from an iptables argv,
     skipping leading -t table flags."""
     for token in cmd:
-        if token in ("-C", "-I", "-A", "-N", "-F"):
+        if token in ("-C", "-I", "-A", "-D", "-N", "-F"):
             return token
     return "?"
 
@@ -387,9 +387,12 @@ class Iptables:
             return True
         stderr = (result.stderr or "").strip().splitlines()
         stderr_excerpt = stderr[-1] if stderr else f"rc={result.returncode}"
+        op = _cmd_op(args)
         if "Chain already exists" in stderr_excerpt:
             return True  # idempotent -N on restart
-        if args and args[0] == "-D" and "No chain/target/match" in stderr_excerpt:
+        if op == "-C":
+            return False  # rule absent: expected signal for the gating logic, never logged
+        if op == "-D" and "No chain/target/match" in stderr_excerpt:
             return True  # purge of a rule that doesn't exist: fine
         if signature not in self._failed_once:
             self._failed_once.add(signature)

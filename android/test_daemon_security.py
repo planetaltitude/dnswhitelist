@@ -4,6 +4,7 @@ import struct
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -194,6 +195,50 @@ class PairValidationTests(unittest.TestCase):
             d = daemon.Daemon(cfg, check_only=True)
             d.allow_pair("192.168.43.50", "1.2.3.4 -j ACCEPT")  # injection attempt
             self.assertEqual(d.entry_count, 0)
+
+
+class IptablesLogNoiseTests(unittest.TestCase):
+    """iptables control-flow failures (-C absent rule, -D absent rule) are
+    expected signals, not errors: never logged, correct return values."""
+
+    def setUp(self):
+        self.logged = []
+        self.ipt = daemon.Iptables(self.logged.append, check_only=False)
+        self.ipt._use_su = False
+
+    def _mock(self, rc, stderr):
+        return mock.patch.object(daemon.subprocess, "run",
+                                 return_value=mock.Mock(returncode=rc, stderr=stderr))
+
+    def test_check_failure_not_logged(self):
+        with self._mock(1, "iptables: Bad rule (does a matching rule exist in that chain?).\n"):
+            self.assertFalse(self.ipt.run(("v4", ["-C", "INPUT", "-i", "wlan1",
+                                                  "-p", "udp", "--dport", "5353", "-j", "DROP"])))
+        self.assertEqual(self.logged, [])
+
+    def test_delete_absent_nat_rule_silent_success(self):
+        with self._mock(1, "iptables: No chain/target/match by that name.\n"):
+            self.assertTrue(self.ipt.run(("v4", ["-t", "nat", "-D", "PREROUTING", "-i", "wlan1",
+                                                 "-p", "udp", "--dport", "53", "-j", "REDIRECT",
+                                                 "--to-ports", "5353"])))
+        self.assertEqual(self.logged, [])
+
+    def test_delete_absent_plain_rule_silent_success(self):
+        with self._mock(1, "iptables: No chain/target/match by that name.\n"):
+            self.assertTrue(self.ipt.run(("v4", ["-D", "FORWARD", "-j", "WHITELIST"])))
+        self.assertEqual(self.logged, [])
+
+    def test_real_failure_logged_once_only(self):
+        with self._mock(4, "iptables: Some real error.\n"):
+            self.ipt._failed_once.clear()
+            self.assertFalse(self.ipt.run(("v4", ["-A", "WHITELIST", "-j", "REJECT"])))
+            self.assertFalse(self.ipt.run(("v4", ["-A", "WHITELIST", "-j", "REJECT"])))
+        self.assertEqual(len(self.logged), 1)
+
+    def test_check_failure_preserves_gating_signal(self):
+        with self._mock(1, "Bad rule\n"):
+            check_failed = not self.ipt.run(("v4", ["-C", "FORWARD", "-j", "WHITELIST"]))
+        self.assertTrue(check_failed)  # watchdog must see the rule as missing
 
 
 class TcpCapTests(unittest.TestCase):
