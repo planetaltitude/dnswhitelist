@@ -496,35 +496,43 @@ def build_teardown_commands(cfg):
 # skip the -F flush and fall back to exact per-rule deletes.
 def _whitelisted_chain_rule(line, cfg):
     """True when an `iptables -S WHITELIST` line matches a rule shape we
-    generate (chain declaration, base rules, pair ACCEPTs, tail).
-    Normalized-substring matching: a rule is ours iff it ends in one of our
-    target/match combinations and contains no match module we never emit
-    (LOG, DNAT, SNAT, mark...)."""
+    generate. Tolerates kernel -S normalizations observed on-device:
+    - REJECT emitted with `--reject-with icmp-port-unreachable` suffix
+    - `--limit-burst 5` dropped (kernel default)
+    - `-m udp/tcp` match-module suffix added
+    - conntrack states reordered (RELATED,ESTABLISHED)
+    Foreign detection: targets/modules we never emit are rejected outright."""
     s = " ".join(line.split())
     if s.startswith("-P ") or s.startswith("-N "):
         return True
     if not (s.startswith("-A ") or s.startswith("-I ")):
         return False
     body = s.split(None, 2)[2]  # strip "-A WHITELIST"
-    # foreign match modules we never emit
-    for foreign in ("-m log", "-j LOG", "-j DNAT", "-j SNAT", "-j MARK",
-                    "-m mark", "--log-prefix"):
+    # foreign targets/match modules we never emit
+    for foreign in ("-j LOG", "--log-prefix", "-j DNAT", "-j SNAT",
+                    "-j MARK", "-m mark", "-j RETURN"):
         if foreign in body:
             return False
+    # normalize: strip the reject-with suffix, unify conntrack order
+    body = body.replace(" --reject-with icmp-port-unreachable", "")
+    body = body.replace("--ctstate RELATED,ESTABLISHED", "--ctstate ESTABLISHED,RELATED")
     # tail rules
     if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT":
         return True
-    if body == "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1":
+    if body == "-m limit --limit 5/min -j NFLOG --nflog-group 1" or \
+            body == "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1":
         return True
     if body == "-j REJECT":
         return True
-    # intra-subnet DNS ACCEPT / DNS reply ACCEPT
-    if "-p udp" in body and "--dport 53" in body and body.endswith("-j ACCEPT"):
+    # intra-subnet DNS ACCEPT / DNS reply ACCEPT (-m udp suffix tolerated)
+    if ("-p udp" in body and "--dport 53" in body
+            and body.endswith("-j ACCEPT") and "-m multiport" not in body):
         return True
     if "-p udp" in body and "--sport 53" in body and body.endswith("-j ACCEPT"):
         return True
     # 853 NFLOG / REJECT per subnet
-    if "--dport 853" in body and (body.endswith("-j REJECT") or body.endswith("-j NFLOG --nflog-group 1")):
+    if "--dport 853" in body and (body.endswith("-j REJECT")
+                                  or body.endswith("-j NFLOG --nflog-group 1")):
         return True
     # per-pair ACCEPTs: multiport with ALLOWED_PORTS, or icmp
     if body.endswith("-j ACCEPT"):
@@ -850,22 +858,26 @@ class Daemon:
     def _reassert_prerouting_position(self):
         """vpnhotspot re-inserts its DNAT above our REDIRECT when it (re)starts,
         which hides tether DNS from us (no per-client attribution). Re-insert
-        ours at position 1 when displaced. Logs once per displacement."""
+        ours at position 1 when displaced. Every insert is -C-gated so a
+        transient displaced-detection (xtables lock contention making -S
+        reads fail or race a purge) cannot pump duplicates."""
         try:
             result = subprocess.run(_iptables_cmd() + ["-t", "nat", "-S", "PREROUTING"],
                                     capture_output=True, text=True, timeout=10)
             if result.returncode != 0:
                 return
             rules = [l for l in result.stdout.splitlines() if l.startswith("-A ")]
-            if not _prerouting_dns_owner(rules, self.cfg["PROXY_LISTEN_PORT"]):
+            if _prerouting_dns_owner(rules, self.cfg["PROXY_LISTEN_PORT"]):
                 return  # we own position 1 for every tether iface
             self.log("[*] Re-asserting DNS redirect above vpnhotspot DNAT")
             for iface in self.cfg["TETHER_INTERFACES"]:
                 for proto in ("udp", "tcp"):
-                    self.ipt.run(("v4", ["-t", "nat", "-I", "PREROUTING", "1",
-                                         "-i", iface, "-p", proto, "--dport", "53",
-                                         "-j", "REDIRECT",
-                                         "--to-ports", str(self.cfg["PROXY_LISTEN_PORT"])]))
+                    spec = ["-i", iface, "-p", proto, "--dport", "53",
+                            "-j", "REDIRECT",
+                            "--to-ports", str(self.cfg["PROXY_LISTEN_PORT"])]
+                    if self.ipt.run(("v4", ["-t", "nat", "-C", "PREROUTING"] + spec)):
+                        continue  # already present anywhere in the chain
+                    self.ipt.run(("v4", ["-t", "nat", "-I", "PREROUTING", "1"] + spec))
         except Exception as e:
             self.log(f"[!] PREROUTING position check failed: {e}")
 

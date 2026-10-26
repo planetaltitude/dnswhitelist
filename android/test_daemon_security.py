@@ -403,6 +403,31 @@ class FastTeardownTests(unittest.TestCase):
         for line in foreign:
             self.assertFalse(daemon._whitelisted_chain_rule(line, cfg), line)
 
+    def test_flush_guard_accepts_kernel_normalized_forms(self):
+        """Live `iptables -S` output normalizes our rules (--reject-with
+        suffix, --limit-burst dropped as default, -m udp/tcp suffixes,
+        conntrack state reorder). Every line captured from the device on
+        2026-10-26 must classify as ours — the 16:13 run false-positived
+        here and wrongly skipped the -F flush."""
+        cfg = make_cfg()
+        live_kernel_forms = [
+            "-N WHITELIST",
+            "-A WHITELIST -s 10.30.241.0/24 -p tcp -m tcp --dport 853 -j REJECT --reject-with icmp-port-unreachable",
+            "-A WHITELIST -s 10.30.241.0/24 -p udp -m udp --dport 853 -j REJECT --reject-with icmp-port-unreachable",
+            "-A WHITELIST -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            "-A WHITELIST -m limit --limit 5/min -j NFLOG --nflog-group 1",
+            "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable",
+            "-A WHITELIST -s 10.30.241.0/24 -d 10.30.241.0/24 -p udp -m udp --dport 53 -j ACCEPT",
+            "-A WHITELIST -d 10.30.241.0/24 -p udp -m udp --sport 53 -j ACCEPT",
+            "-A WHITELIST -s 10.30.241.0/24 -p tcp -m tcp --dport 853 -m limit --limit 5/min -j NFLOG --nflog-group 1",
+            "-A WHITELIST -s 10.30.241.0/24 -p udp -m udp --dport 853 -m limit --limit 5/min -j NFLOG --nflog-group 1",
+            # the setup-emitted (non-normalized) forms must also still pass
+            "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+            "-A WHITELIST -j REJECT",
+        ]
+        for line in live_kernel_forms:
+            self.assertTrue(daemon._whitelisted_chain_rule(line, cfg), line)
+
 
 class PairValidationTests(unittest.TestCase):
     def test_invalid_ip_refused(self):
@@ -488,6 +513,57 @@ class PreroutingPositionTests(unittest.TestCase):
             "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
         ]
         self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
+
+    def test_reassert_is_c_gated_no_dupe_pump(self):
+        """Re-assert inserts must each carry a -C check: a transient
+        displaced-detection (xtables lock contention) must NEVER pump
+        duplicate REDIRECTs (the 432-dupe incident)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            d = daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=True)
+            d.log = mock.Mock()
+            # -S says displaced (vpnhotspot DNAT above ours); -C says every
+            # rule already exists anywhere in the chain -> no inserts at all
+            with mock.patch.object(daemon.subprocess, "run",
+                                   return_value=mock.Mock(returncode=0, stdout=(
+                                       "-A PREROUTING -i wlan1 -p udp --dport 53 "
+                                       "-j DNAT --to-destination 127.0.0.1:38220\n"))), \
+                 mock.patch.object(d.ipt, "run", return_value=True) as run_mock:
+                d._reassert_prerouting_position()
+            inserted = [c for c in run_mock.call_args_list
+                        if c.args[0][1][0:2] == ["-I", "PREROUTING"]
+                        or (len(c.args[0][1]) > 3 and c.args[0][1][3:5] == ["-I", "PREROUTING"])]
+            self.assertEqual(inserted, [])
+            # -C checks were issued (gating happened)
+            checked = [c for c in run_mock.call_args_list
+                       if "-C" in c.args[0][1]]
+            self.assertTrue(checked)
+            # displaced warning still logged (visibility kept)
+            self.assertTrue(any("Re-asserting" in c.args[0] for c in d.log.call_args_list))
+
+    def test_reassert_inserts_when_actually_missing(self):
+        """Genuine displacement (rule absent): -C fails -> insert happens."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            d = daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=True)
+            d.log = mock.Mock()
+            def run_side_effect(family_args):
+                family, args = family_args
+                return "-C" not in args  # -C fails (absent), others succeed
+            with mock.patch.object(daemon.subprocess, "run",
+                                   return_value=mock.Mock(returncode=0, stdout=(
+                                       "-A PREROUTING -i wlan1 -p udp --dport 53 "
+                                       "-j DNAT --to-destination 127.0.0.1:38220\n"))), \
+                 mock.patch.object(d.ipt, "run", side_effect=run_side_effect) as run_mock:
+                d._reassert_prerouting_position()
+            inserted = [c for c in run_mock.call_args_list
+                        if len(c.args[0][1]) > 4 and "-I" in c.args[0][1]
+                        and "PREROUTING" in c.args[0][1]]
+            self.assertEqual(len(inserted), 4)  # 2 ifaces x 2 protos
 
 
 class TcpCapTests(unittest.TestCase):
