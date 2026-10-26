@@ -19,11 +19,13 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from dns_parser_utils import (
     TYPE_A,
+    _read_name as _read_name_public,
     build_blocked_response,
     build_servfail,
     extract_valid_ips_from_wire,
@@ -87,6 +89,64 @@ def domain_in_whitelist(domain, whitelist_domains):
     return any(domain == base or domain.endswith("." + base) for base in whitelist_domains)
 
 
+# Hostname grammar (RFC 1123): letters, digits, hyphen, dot. DNS wire labels
+# may contain arbitrary bytes; anything outside this set must never reach the
+# logs (log poisoning -> firewall bypass via extract_ip_whitelist regex) or
+# the firewall (iptables argv injection).
+QNAME_ALLOWED = set("abcdefghijklmnopqrstuvwxyz0123456789.-_")  # keep underscore (DNS SD)
+
+
+def qname_is_safe(qname):
+    """True if qname contains only hostname characters and sane lengths."""
+    if not qname or len(qname) > 253:
+        return False
+    if not set(qname) <= QNAME_ALLOWED:
+        return False
+    if ".." in qname or qname.startswith("."):
+        return False
+    for label in qname.split("."):
+        if len(label) > 63:
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+    return True
+
+
+def valid_ipv4(value):
+    """Strict dotted-quad check for anything entering an iptables command."""
+    try:
+        return str(ipaddress.IPv4Address(value)) == str(value)
+    except (ipaddress.AddressValueError, ValueError):
+        return False
+
+
+def response_matches_query(response, query_id, query_bytes):
+    """Response must echo the query ID and the question section verbatim."""
+    try:
+        if len(response) < 12:
+            return False
+        if struct.unpack_from("!H", response, 0)[0] != query_id:
+            return False
+        if not struct.unpack_from("!H", response, 2)[0] & 0x8000:
+            return False  # not a response
+        qdcount = struct.unpack_from("!H", response, 4)[0]
+        if qdcount != 1:
+            return False
+        # locate end of question in the query
+        offset = 12
+        while query_bytes[offset] != 0:
+            offset += query_bytes[offset] + 1
+        query_question_end = offset + 5
+        # locate end of question in the response (compressed names allowed)
+        name, offset = _read_name_public(response, 12)
+        if name is None:
+            return False
+        response_question = response[12:offset + 4]
+        return response_question == query_bytes[12:query_question_end]
+    except (IndexError, struct.error):
+        return False
+
+
 def load_whitelist_file(path):
     if not os.path.isfile(path):
         return set()
@@ -98,6 +158,24 @@ def _iptables_cmd(ipv6=False):
     if ipv6:
         return ["ip6tables"]
     return ["iptables"]
+
+
+def build_input_rules(cfg):
+    """INPUT scoping for the resolver port, per tether interface: allow
+    tether subnets, drop everything else on tether ifaces so the phone's
+    own apps and other LAN hosts cannot use (or reflect off) :5353."""
+    cmds = []
+    port = str(cfg["PROXY_LISTEN_PORT"])
+    for iface in cfg["TETHER_INTERFACES"]:
+        for proto in ("udp", "tcp"):
+            for subnet in cfg["TETHER_SUBNETS"]:
+                cmds.append(["-C", "INPUT", "-i", iface, "-s", subnet,
+                             "-p", proto, "--dport", port, "-j", "ACCEPT"])
+                cmds.append(["-I", "INPUT", "1", "-i", iface, "-s", subnet,
+                             "-p", proto, "--dport", port, "-j", "ACCEPT"])
+            cmds.append(["-A", "INPUT", "-i", iface, "-p", proto,
+                         "--dport", port, "-j", "DROP"])
+    return cmds
 
 
 def build_iptables_commands(cfg):
@@ -121,6 +199,8 @@ def build_iptables_commands(cfg):
     cmds.append(["-F", chain])
     cmds.append(["-C", main_chain, "-j", chain])
     cmds.append(["-I", main_chain, "1", "-j", chain])
+
+    cmds.extend(build_input_rules(cfg))
 
     for subnet in subnets:
         # intra-subnet DNS and replies
@@ -163,6 +243,15 @@ def build_teardown_commands(cfg):
                          "--to-ports", str(cfg["PROXY_LISTEN_PORT"])])
     main_chain = cfg["MAIN_CHAIN"]
     cmds.append(["-D", main_chain, "-j", cfg["WHITELIST_CHAIN"]])
+    # INPUT scoping teardown: remove per-subnet ACCEPTs and the DROP tail
+    port = str(cfg["PROXY_LISTEN_PORT"])
+    for iface in cfg["TETHER_INTERFACES"]:
+        for proto in ("udp", "tcp"):
+            for subnet in cfg["TETHER_SUBNETS"]:
+                cmds.append(["-D", "INPUT", "-i", iface, "-s", subnet,
+                             "-p", proto, "--dport", port, "-j", "ACCEPT"])
+            cmds.append(["-D", "INPUT", "-i", iface, "-p", proto,
+                         "--dport", port, "-j", "DROP"])
     return cmds
 
 
@@ -209,6 +298,38 @@ class Iptables:
         return result.returncode == 0
 
 
+class RateLimiter:
+    """Per-client token bucket (default capacity 10, refill RATE_LIMIT_QPS/s)."""
+
+    def __init__(self, qps, burst=10):
+        self.qps = float(qps)
+        self.burst = float(burst)
+        self.buckets = {}
+        self.lock = threading.Lock()
+
+    def allow(self, client_ip, now=None):
+        if self.qps <= 0:
+            return True  # disabled
+        now = now if now is not None else time.monotonic()
+        with self.lock:
+            tokens, last = self.buckets.get(client_ip, (self.burst, now))
+            elapsed = max(0.0, now - last)
+            tokens = min(self.burst, tokens + elapsed * self.qps)
+            if tokens < 1.0:
+                self.buckets[client_ip] = (tokens, now)
+                return False
+            self.buckets[client_ip] = (tokens - 1.0, now)
+            return True
+
+    def prune(self, older_than=300.0, now=None):
+        """Drop stale buckets to bound memory under rotating spoofed sources."""
+        now = now if now is not None else time.monotonic()
+        with self.lock:
+            stale = [ip for ip, (_, last) in self.buckets.items() if now - last > older_than]
+            for ip in stale:
+                del self.buckets[ip]
+
+
 class Daemon:
     def __init__(self, cfg, check_only=False):
         self.cfg = cfg
@@ -220,6 +341,8 @@ class Daemon:
         self.entry_count = 0
         self.entry_lock = threading.Lock()
         self.ipt = Iptables(self.log, check_only=check_only)
+        self.rate_limiter = RateLimiter(cfg.get("RATE_LIMIT_QPS", 25))
+        self.tcp_semaphore = threading.BoundedSemaphore(cfg.get("MAX_TCP_CLIENTS", 32))
         self._stop = threading.Event()
 
     # === whitelist ===
@@ -255,6 +378,7 @@ class Daemon:
         restart; re-assert our jump and nat redirects periodically."""
         while not self._stop.wait(WATCHDOG_INTERVAL):
             try:
+                self.rate_limiter.prune()
                 for cmd in build_iptables_commands(self.cfg):
                     if cmd[:2] in (["-N", self.cfg["WHITELIST_CHAIN"]],
                                    ["-F", self.cfg["WHITELIST_CHAIN"]]):
@@ -266,6 +390,9 @@ class Daemon:
     # === rule insertion ===
     def allow_pair(self, client_ip, resolved_ip):
         if client_ip == resolved_ip:
+            return
+        if not (valid_ipv4(client_ip) and valid_ipv4(resolved_ip)):
+            self.log(f"[!] Refusing pair with invalid IP: {client_ip} <-> {resolved_ip}")
             return
         with self.entry_lock:
             if (client_ip, resolved_ip) in self.dns_seen_v4:
@@ -284,16 +411,25 @@ class Daemon:
 
     # === upstream ===
     def query_upstream(self, query_bytes):
+        """Send query to UPSTREAM_DNS over a CONNECTED socket (kernel drops
+        packets from any other source) and verify the response echoes the
+        query ID and question before returning it."""
+        upstream = (self.cfg["UPSTREAM_DNS"], 53)
+        query_id = struct.unpack_from("!H", query_bytes, 0)[0]
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(UPSTREAM_TIMEOUT)
         try:
+            sock.connect(upstream)
             for _ in range(UPSTREAM_RETRIES):
                 try:
-                    sock.sendto(query_bytes, (self.cfg["UPSTREAM_DNS"], 53))
-                    data, _ = sock.recvfrom(4096)
-                    return data
+                    sock.send(query_bytes)
+                    data = sock.recv(4096)
                 except socket.timeout:
                     continue
+                if not response_matches_query(data, query_id, query_bytes):
+                    # Spoofed or mismatched reply; ignore and keep waiting.
+                    continue
+                return data
             return None
         finally:
             sock.close()
@@ -304,7 +440,14 @@ class Daemon:
         qname, qtype, is_valid = parse_query(query_bytes)
         if not is_valid:
             return None
+        if not valid_ipv4(client_ip):
+            self.log(f"[!] Rejected query from invalid source: {client_ip}")
+            return None
         self.maybe_reload_whitelist()
+
+        if not qname_is_safe(qname):
+            self.log(f"[!] Rejected malformed qname from {client_ip}")
+            return None
 
         if not domain_in_whitelist(qname, self.whitelist_domains):
             self.log(f"[-] Blocked: {qname} from {client_ip}")
@@ -339,6 +482,9 @@ class Daemon:
                 data, addr = sock.recvfrom(4096)
             except OSError:
                 break
+            if not self.rate_limiter.allow(addr[0]):
+                self.log(f"[-] Rate limited: {addr[0]}")
+                continue
             response = self.handle_query(data, addr[0])
             if response:
                 try:
@@ -362,12 +508,19 @@ class Daemon:
                 continue
             except OSError:
                 break
+            if not self.tcp_semaphore.acquire(blocking=False):
+                self.log(f"[-] TCP connection cap reached: {addr[0]}")
+                conn.close()
+                continue
             threading.Thread(target=self._serve_tcp_client, args=(conn, addr), daemon=True).start()
         server.close()
 
     def _serve_tcp_client(self, conn, addr):
         client_ip = addr[0]
         try:
+            if not self.rate_limiter.allow(client_ip):
+                self.log(f"[-] Rate limited: {client_ip}")
+                return
             conn.settimeout(UPSTREAM_TIMEOUT)
             length_data = conn.recv(2)
             if len(length_data) < 2:
@@ -389,6 +542,7 @@ class Daemon:
             self.log(f"[!] TCP client error from {client_ip}: {e}")
         finally:
             conn.close()
+            self.tcp_semaphore.release()
 
     def set_limits(self):
         # Android seccomp/memory layout differs from Linux; RLIMIT_AS has been

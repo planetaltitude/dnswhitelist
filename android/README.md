@@ -118,6 +118,38 @@ Blocked queries are answered `A 0.0.0.0` (consistent with the parser's
 sentinel convention) and logged only as `[-] Blocked:` — resolver failures
 are logged `[!]` and answered SERVFAIL, so logs never conflate the two.
 
+## Security model
+
+The resolver is deliberately tiny (stdlib only, no cache, no recursion), but
+it is network-facing from tethered clients, so it hardens the realistic
+attacks:
+
+| Threat | Mitigation |
+|---|---|
+| **Log poisoning → firewall bypass** — DNS labels may contain arbitrary bytes; a crafted qname could make a `Matched` log line embed attacker-chosen IPs, which `extract_ip_whitelist.py` would harvest into permanent firewall allows | `qname_is_safe()`: RFC-1123 hostname grammar only (letters/digits/`-_.`, label ≤63, name ≤253); malformed qnames are rejected and logged `[!] Rejected malformed qname`, never matched or blocked |
+| **Upstream response spoofing** — unconnected UDP sockets accept forged replies from any source (e.g. on-phone malware spoofing `10.64.0.1`) | Upstream socket is `connect()`ed (kernel filters to the one peer) and every response must echo the query ID and question section verbatim (`response_matches_query`); mismatches are ignored |
+| **Unauthorized resolver use / DNS reflection** — anything that can reach :5353 (other LAN hosts, phone's own apps) could use or reflect off it | INPUT chain scoped: `:5353` ACCEPTed only from `TETHER_SUBNETS` on tether interfaces, DROP for everything else on those interfaces; torn down on exit |
+| **DoS: rule spam** — cycling subdomains of whitelisted CDNs inserts 6 iptables rules per pair (MAX_ENTRIES cap bounds it) | `MAX_ENTRIES` cap + `(client, ip)` dedup (inherited from hardened) |
+| **DoS: query flood** — per-query upstream socket work | Per-client token bucket (`RATE_LIMIT_QPS`, burst 10); excess dropped as `[-] Rate limited:`; stale buckets pruned by the watchdog |
+| **DoS: TCP connection flood** — thread-per-connection | `MAX_TCP_CLIENTS` semaphore cap; excess connections closed immediately |
+| **iptables argv injection** — resolved IPs flow into iptables commands | `valid_ipv4()` strict dotted-quad check on every IP entering `allow_pair` |
+| **DoT bypass** — clients with hardcoded DoT resolvers | `:853` REJECTed from tether subnets; DoH unreachable by construction (no non-learned IPs pass FORWARD) |
+| **IPv6 leak** | AAAA answers stripped from all relayed responses |
+
+Residual/inherited risks (accepted, same as hardened):
+- Any tethered client may query any whitelisted domain and thereby unlock
+  client↔IP pairs for itself; whitelist breadth = per-client reach.
+- The upstream resolver is the root of trust; a compromised tunnel/upstream
+  could steer clients to attacker IPs which we would then allow.
+- No response cache: every whitelisted query hits the tunnel. Cache is a
+  deferred feature (adds poisoning surface; only add if upstream load matters).
+
+**Why not Pi-hole?** Pi-hole sinkholes adlists but has no client↔IP firewall
+learning — you would still need this daemon for the iptables half, while
+adding its FTL/web/PHP surface (not Termux-supported anyway). Its good ideas
+(rate limiting, strict qname hygiene, response validation) are already
+implemented here.
+
 ## On-device smoke checklist
 
 - [ ] `sudo python dns_whitelist_daemon_android.py` starts, logs whitelist count
@@ -130,6 +162,7 @@ are logged `[!]` and answered SERVFAIL, so logs never conflate the two.
 - [ ] Tethered client cannot resolve via DoT (`:853` rejected); plain
       non-whitelisted browsing blocked
 - [ ] `whitelist.py add/remove` while daemon runs → next query reflects it
+- [ ] `iptables -L INPUT -n` shows :5353 ACCEPTs for tether subnets + DROP tail
 
 ## Integration test results (2026-10-25, un-rooted Termux)
 
@@ -162,3 +195,14 @@ Bugs found and fixed by this test pass (with regression tests added):
    now opt-in via `RESOURCE_LIMITS` config flag (NOFILE only).
 2. Missing/denied `iptables` binary crashed the daemon at startup → now
    logs and continues so DNS filtering still works; watchdog keeps retrying.
+
+Second integration pass after the security hardening (2026-10-25):
+
+- Whitelisted query through Mullvad: real IPs relayed, pairs learned ✓
+- Blocked domain: `A 0.0.0.0` ✓
+- Raw-wire log-poisoning qnames (labels containing `:`, spaces, `↔` bytes):
+  dropped, logged `[!] Rejected malformed qname`, absent from `Matched` lines ✓
+- Punycode (`xn--`) hostnames: pass validation, forwarded correctly ✓
+- Rate limiter: no false positives under normal query pacing (the token
+  bucket refills during upstream RTT); burst-gating proven by unit tests ✓
+- Watchdog + INPUT scoping rules generated; SIGTERM teardown clean ✓
