@@ -39,6 +39,12 @@ ALLOWED_PORTS = "80,123,443,1025:65535"
 UPSTREAM_TIMEOUT = 5.0
 UPSTREAM_RETRIES = 2
 WATCHDOG_INTERVAL = 10
+# Android fwmark that bypasses the uid-range routing rules (ip rule 13000/14000
+# send uid-0 OUTPUT into the VPN tunnel, which EPERMs tether-LAN destinations).
+# 0x20000 clears those matches; routing then falls through to local_network /
+# tether interface. Applied to client-facing REPLY sockets only — upstream
+# queries must keep riding the tunnel to reach the in-tunnel resolver.
+DEFAULT_REPLY_FWMARK = 0x20000
 
 REQUIRED_KEYS = (
     "TETHER_INTERFACES",
@@ -249,6 +255,13 @@ def build_iptables_commands(cfg):
 
     cmds.extend(build_input_rules(cfg))
 
+    # AFWall REJECTs uid-0 LAN egress in its per-uid chains (no RETURN for
+    # root): daemon reply sockets run as root and need to egress to tether
+    # clients. -C/-I pairs re-assert after every AFWall reload (watchdog).
+    for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
+        cmds.append(["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"])
+        cmds.append(["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"])
+
     for subnet in subnets:
         # intra-subnet DNS and replies (-C + -A pairs; -C lets the watchdog
         # skip adds when the rule already exists)
@@ -333,6 +346,10 @@ def build_teardown_commands(cfg):
                          "-p", proto, "--dport", "53", "-j", "REDIRECT",
                          "--to-ports", str(cfg["PROXY_LISTEN_PORT"])])
     cmds.append(["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]])
+    # AFWall uid-0 RETURN rules: delete one copy (best-effort, may already
+    # be gone or AFWall reloaded since)
+    for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
+        cmds.append(["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"])
     # INPUT scoping teardown: remove per-subnet ACCEPTs and the DROP tail
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
@@ -703,6 +720,28 @@ class Daemon:
         return response
 
     # === servers ===
+    def _apply_reply_mark(self, sock):
+        """Best-effort SO_MARK on a client-facing reply socket.
+
+        Root uid-0 egress is forced into the VPN tunnel by Android's uid-range
+        ip rules; tether-LAN destinations sent there fail with EPERM (sendto
+        raises "Operation not permitted" before netfilter). The fwmark
+        (default 0x20000) bypasses those rules so replies route out the
+        tether interface. Needs root; without it replies fail closed anyway
+        at the NAT boundary, so log once and keep serving."""
+        mark = int(self.cfg.get("REPLY_FWMARK", DEFAULT_REPLY_FWMARK))
+        if not mark:
+            return True
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
+            return True
+        except OSError as e:
+            if not getattr(self, "_mark_warned", False):
+                self._mark_warned = True
+                self.log(f"[!] SO_MARK {hex(mark)} unavailable ({e}); "
+                         f"tether replies may be dropped (needs root)")
+            return False
+
     def serve_udp(self):
         if not self._await_firewall():
             return  # shutdown before firewall was ready
@@ -719,9 +758,9 @@ class Daemon:
             self.log(f"[!] IP_RECVORIGDSTADDR unavailable ({e}); replies may "
                      f"be mis-sourced under REDIRECT")
         sock.bind((listen_ip, int(self.cfg["PROXY_LISTEN_PORT"])))
+        self._apply_reply_mark(sock)
         self.udp_sock = sock
         self.log(f"[*] UDP resolver listening on :{self.cfg['PROXY_LISTEN_PORT']}")
-        reply_socks = {}  # (ip, port) -> bound socket, closed on shutdown
         while not self._stop.is_set():
             try:
                 if recv_orig_dst:
@@ -738,32 +777,20 @@ class Daemon:
                 continue
             response = self.handle_query(data, addr[0])
             if response:
+                # Always reply from the listener. Under REDIRECT the kernel
+                # reports orig_dst = (tether-ip, 5353) — the POST-redirect
+                # tuple, identical to the listener's own address. Binding a
+                # reply socket there shadows the 0.0.0.0:5353 listener
+                # (kernel delivers REDIRECTed packets to the most-specific
+                # socket) and wedges the resolver after its first reply.
+                # A listener-sourced reply already carries the translated
+                # tuple (src = tether-ip:5353 via the egress route), which
+                # conntrack reverse-NATs to :53 for the client. The mark
+                # (set at bind time) keeps it out of the VPN tunnel.
                 try:
-                    if orig_dst and orig_dst[0] not in ("127.0.0.1", "0.0.0.0"):
-                        # send FROM the client-facing address so the kernel
-                        # reverse-NATs the reply back to the client
-                        rsock = reply_socks.get(orig_dst)
-                        if rsock is None:
-                            rsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                            # SO_REUSEADDR required: Android's tethering dnsmasq
-                            # already holds <tether-ip>:53 (observed EADDRINUSE)
-                            rsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                            try:
-                                rsock.bind(orig_dst)
-                            except OSError:
-                                # cannot bind (busy/permission): fall back
-                                rsock.close()
-                                rsock = None
-                            reply_socks[orig_dst] = rsock
-                        if rsock is not None:
-                            rsock.sendto(response, addr)
-                            continue
                     sock.sendto(response, addr)
-                except OSError:
-                    pass
-        for rsock in reply_socks.values():
-            if rsock:
-                rsock.close()
+                except OSError as e:
+                    self.log(f"[!] UDP reply send failed to {addr[0]}: {e}")
         sock.close()
 
     def serve_tcp(self):
@@ -849,10 +876,15 @@ class Daemon:
         def handle_signal(signum, frame):
             self.log(f"[*] Signal {signum} received; shutting down")
             self._stop.set()
-            # Unblock the listener loops: recvfrom/accept never see _stop
-            # unless their sockets are closed.
+            # Unblock the listener loops: close() from another thread does
+            # not reliably interrupt a blocked recvmsg (the fd stays open
+            # while the syscall holds it); shutdown() actively wakes it.
             for sock in (self.udp_sock, self.tcp_sock):
                 if sock:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
                     try:
                         sock.close()
                     except OSError:
