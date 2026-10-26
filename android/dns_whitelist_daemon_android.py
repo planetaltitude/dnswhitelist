@@ -185,14 +185,24 @@ class Iptables:
             print(" ".join(argv))
             return True
         if self._use_su is None:
-            direct = _iptables_cmd() + args
-            result = subprocess.run(direct, capture_output=True)
+            try:
+                result = subprocess.run(_iptables_cmd() + args, capture_output=True)
+            except FileNotFoundError:
+                # iptables binary absent (e.g. not rooted yet): keep running
+                # so the resolver still works; watchdog retries later.
+                self._use_su = True
+                self.log("[!] iptables not found directly; will retry via su")
+                return False
             if result.returncode == 0:
                 self._use_su = False
                 return True
             self._use_su = True
             argv = ["su", "-c"] + _iptables_cmd() + args
-        result = subprocess.run(argv, capture_output=True)
+        try:
+            result = subprocess.run(argv, capture_output=True)
+        except FileNotFoundError:
+            self.log("[!] iptables unavailable (no root?); rules not applied")
+            return False
         if result.returncode != 0:
             self.log(f"[!] iptables failed: {result.returncode} "
                      f"{' '.join(sanitize_log_message(a) for a in args)}")
@@ -381,11 +391,13 @@ class Daemon:
             conn.close()
 
     def set_limits(self):
-        # Android seccomp may deny some rlimit calls; hardening is best-effort.
+        # Android seccomp/memory layout differs from Linux; RLIMIT_AS has been
+        # observed to cause MemoryError on Android's Python, so it is
+        # opt-in via config (RESOURCE_LIMITS) and applied best-effort.
+        if not self.cfg.get("RESOURCE_LIMITS", False):
+            return
         try:
             import resource
-            resource.setrlimit(resource.RLIMIT_AS,
-                               (256 * 1024 * 1024, 256 * 1024 * 1024 * 8))
             resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
         except Exception as e:
             self.log(f"[!] rlimit hardening unavailable: {e}")

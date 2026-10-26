@@ -147,6 +147,17 @@ class IptablesCommandTests(unittest.TestCase):
                       "-j REDIRECT --to-ports 5353", joined)
         self.assertIn("-D FORWARD -j WHITELIST", joined)
 
+    def test_missing_iptables_binary_does_not_raise(self):
+        # Rootless environments may lack the iptables binary entirely; the
+        # daemon must survive (resolver still useful) and log instead.
+        log_path = tempfile.mktemp()
+        self.addCleanup(lambda: os.path.exists(log_path) and os.remove(log_path))
+        ipt = daemon.Iptables(lambda m: None, check_only=False)
+        with mock.patch.object(daemon.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertFalse(ipt.run(["-L", "-n"]))  # direct attempt fails
+            self.assertFalse(ipt.run(["-L", "-n"]))  # su fallback also missing
+        self.assertTrue(ipt._use_su)
+
 
 class HandleQueryTests(unittest.TestCase):
     def _daemon(self, whitelist, tmpdir):
@@ -212,6 +223,21 @@ class HandleQueryTests(unittest.TestCase):
             d.allow_pair("192.168.43.50", "3.3.3.3")
             self.assertEqual(d.entry_count, 2)
             self.assertNotIn(("192.168.43.50", "3.3.3.3"), d.dns_seen_v4)
+
+
+    def test_rlimits_opt_in(self):
+        # RLIMIT_AS caused MemoryError on Android; hardening is opt-in and
+        # must never raise.
+        whitelist_path = os.path.join(tempfile.gettempdir(), "wl_limited.txt")
+        with open(whitelist_path, "w") as f:
+            f.write("google.com\n")
+        self.addCleanup(lambda: os.path.exists(whitelist_path) and os.remove(whitelist_path))
+        cfg_off = make_cfg(WHITELIST_FILE=whitelist_path)
+        d_off = daemon.Daemon(cfg_off, check_only=True)
+        d_off.set_limits()  # default: no limits, no exception
+        cfg_on = make_cfg(WHITELIST_FILE=whitelist_path, RESOURCE_LIMITS=True)
+        d_on = daemon.Daemon(cfg_on, check_only=True)
+        d_on.set_limits()  # opt-in: must not raise even if seccomp denies
 
 
 class WhitelistReloadTests(unittest.TestCase):
