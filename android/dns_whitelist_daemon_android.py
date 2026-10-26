@@ -940,7 +940,15 @@ class Daemon:
         except OSError as e:
             self.log(f"[!] NFLOG consumer unavailable ({e}); raw blocks not logged")
             return
-        self.log(f"[*] NFLOG consumer listening on group {NFLOG_GROUP}")
+        # Single-consumer invariant: the kernel multicasts group-1 events to
+        # EVERY bound socket, so a stale consumer (e.g. a leftover test
+        # script) does not block us — it DUPLICATES consumers while each
+        # instance independently rate-limits, doubling log lines. Worse, an
+        # unprivileged-stale consumer proves some other process grabbed the
+        # group earlier. Record our port id so /proc inspection can find us.
+        self._nflog_portid = sock.getsockname()[0]
+        self.log(f"[*] NFLOG consumer listening on group {NFLOG_GROUP} "
+                 f"(portid {self._nflog_portid})")
         last_logged = {}
         while not self._stop.is_set():
             try:
