@@ -126,6 +126,57 @@ class IptablesCommandTests(unittest.TestCase):
                       "-j NFLOG --nflog-group 1", joined)
         self.assertIn("-A WHITELIST -j REJECT", joined)
 
+    def test_dot_blocks_nflog_logged(self):
+        """:853 REJECTs sit above the chain tail, so without their own NFLOG
+        hardcoded-IP DoT (8.8.8.8:853) is blocked invisibly."""
+        cfg = make_cfg()
+        tagged = daemon.build_iptables_commands(cfg)
+        joined = [" ".join(c) for _, c in tagged]
+        for subnet in ("192.168.43.0/24", "192.168.42.0/24"):
+            for proto in ("tcp", "udp"):
+                nflog = (f"-A WHITELIST -s {subnet} -p {proto} --dport 853 "
+                         f"-m limit --limit 5/min --limit-burst 5 "
+                         f"-j NFLOG --nflog-group 1")
+                reject = f"-A WHITELIST -s {subnet} -p {proto} --dport 853 -j REJECT"
+                self.assertIn(nflog, joined)
+                self.assertIn(reject, joined)
+                # NFLOG rule is appended before the REJECT (chain order)
+                self.assertLess(joined.index(nflog), joined.index(reject))
+        # idempotent: every -A has a matching -C check emitted first
+        for f, c in tagged:
+            if c[0] == "-A" and c[1] == "WHITELIST" and "--dport 853" in c:
+                check = ["-C"] + c[1:]
+                self.assertIn(("v4", check), tagged)
+
+    def test_init_firewall_warns_when_jump_missing(self):
+        """Post-setup verification: a missing FORWARD jump after setup is a
+        silent kill of packet-level filtering AND raw-block logging."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=wl, LOG_FILE=os.path.join(tmpdir, "d.log"))
+            d = daemon.Daemon(cfg, check_only=False)
+            # -C FORWARD -j WHITELIST fails; everything else succeeds
+            def run_side_effect(family_args):
+                family, args = family_args
+                if args[:2] == ["-C", "FORWARD"] and args[-1] == "WHITELIST":
+                    return False
+                return True
+            with mock.patch.object(d.ipt, "run", side_effect=run_side_effect):
+                d.log = mock.Mock()
+                d.init_firewall()
+            warn_calls = [c.args[0] for c in d.log.call_args_list
+                          if "FORWARD jump missing" in c.args[0]]
+            self.assertEqual(len(warn_calls), 1)
+            # present jump -> no warning
+            with mock.patch.object(d.ipt, "run", return_value=True):
+                d.log = mock.Mock()
+                d.init_firewall()
+            warns = [c.args[0] for c in d.log.call_args_list
+                     if "FORWARD jump missing" in c.args[0]]
+            self.assertEqual(warns, [])
+
     def test_pair_commands_match_hardened(self):
         cfg = make_cfg()
         cmds = daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")
@@ -309,20 +360,43 @@ class NflogParserTests(unittest.TestCase):
         return struct.pack("!IHHII", nl_len, daemon.NFULNL_MSG_PACKET, 0, 0, 0) + body
 
     @staticmethod
-    def _ipv4_packet(src, dst, proto=17):
+    def _ipv4_packet(src, dst, proto=17, l4=b""):
         # ver/ihl, tos, total_len(2) | id(2), frag(2) | ttl, proto, cksum(2) | src | dst
-        return struct.pack("!BBHHHBBH", 0x45, 0, 20, 0, 0, 64, proto, 0) + \
-            socket.inet_aton(src) + socket.inet_aton(dst)
+        return struct.pack("!BBHHHBBH", 0x45, 0, 20 + len(l4), 0, 0, 64, proto, 0) + \
+            socket.inet_aton(src) + socket.inet_aton(dst) + l4
+
+    @staticmethod
+    def _l4_header(sport, dport):
+        return struct.pack("!HH", sport, dport)
 
     def test_parses_packet(self):
         import socket as _s
-        raw = self._nfulnl_msg(self._ipv4_packet("10.204.85.128", "1.2.3.4", proto=6))
+        raw = self._nfulnl_msg(self._ipv4_packet("10.204.85.128", "1.2.3.4", proto=6,
+                                                 l4=self._l4_header(41234, 853)))
         parsed = daemon._parse_nfulnl_packet(raw)
-        self.assertEqual(parsed, ("10.204.85.128", "1.2.3.4", "tcp", ""))
+        self.assertEqual(parsed, ("10.204.85.128", "1.2.3.4", "tcp", 41234, 853, ""))
+
+    def test_parses_udp_ports(self):
+        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.9", "8.8.8.8", proto=17,
+                                                 l4=self._l4_header(53535, 443)))
+        self.assertEqual(daemon._parse_nfulnl_packet(raw),
+                         ("10.0.0.9", "8.8.8.8", "udp", 53535, 443, ""))
+
+    def test_icmp_has_no_ports(self):
+        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "10.204.85.1", proto=1))
+        parsed = daemon._parse_nfulnl_packet(raw)
+        self.assertEqual(parsed, ("10.0.0.1", "10.204.85.1", "icmp", None, None, ""))
+
+    def test_truncated_l4_ports_none(self):
+        # IPv4 header present but L4 header cut short -> ports None, not a crash
+        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "2.3.4.5", proto=6,
+                                                 l4=b"\x12"))  # 1 byte only
+        parsed = daemon._parse_nfulnl_packet(raw)
+        self.assertEqual(parsed, ("10.0.0.1", "2.3.4.5", "tcp", None, None, ""))
 
     def test_parses_prefix(self):
         raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "2.3.4.5"), prefix=b"DNS-WHITELIST")
-        src, dst, proto, prefix = daemon._parse_nfulnl_packet(raw)
+        src, dst, proto, sport, dport, prefix = daemon._parse_nfulnl_packet(raw)
         self.assertEqual(prefix, "DNS-WHITELIST")
         self.assertEqual((src, dst, proto), ("10.0.0.1", "2.3.4.5", "udp"))
 
@@ -345,6 +419,84 @@ class NflogParserTests(unittest.TestCase):
     def test_wrong_msg_type_ignored(self):
         raw = struct.pack("!IHHII", 16 + 4, 0x0c01, 0, 0, 0) + b"\x00\x00\x00\x00"
         self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+
+
+class NflogHardeningTests(NflogParserTests):
+    """Adversarial NFLOG frames: every length field is kernel-supplied on a
+    malformed/spoofed message; the parser must return None, never raise,
+    never loop, never allocate unboundedly."""
+
+    @staticmethod
+    def _msg(body, nl_len=None, msg_type=None):
+        return struct.pack("!IHHII",
+                           nl_len if nl_len is not None else 16 + len(body),
+                           msg_type if msg_type is not None else daemon.NFULNL_MSG_PACKET,
+                           0, 0, 0) + body
+
+    def test_short_header(self):
+        for n in range(16):
+            self.assertIsNone(daemon._parse_nfulnl_packet(b"\x00" * n))
+
+    def test_nl_len_lies_short(self):
+        # nl_len claims smaller than header
+        raw = self._msg(b"\x00" * 40, nl_len=8)
+        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+
+    def test_nl_len_lies_long(self):
+        # nl_len claims beyond the datagram
+        raw = self._msg(b"\x00" * 40, nl_len=1000)
+        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+
+    def test_tlvs_terminate_on_zero_length(self):
+        # attr_len=0 would loop forever on off += (0+3)&~3 == 0... guarded by
+        # the attr_len<4 check; walk must terminate
+        tlv = struct.pack("!HH", 0, daemon.NFULA_PAYLOAD)
+        body = struct.pack("!HBB", 0x0800, 0, 0) + tlv * 10
+        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
+
+    def test_tlv_len_overflow(self):
+        # attr_len claims more bytes than remain
+        body = struct.pack("!HBB", 0x0800, 0, 0) + \
+            struct.pack("!HH", 65000, daemon.NFULA_PAYLOAD) + b"\x00" * 24
+        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
+
+    def test_ip_version_garbage(self):
+        # version nibble != 4 must not produce IPs
+        pkt = struct.pack("!BBHHHBBH", 0x65, 0, 20, 0, 0, 64, 17, 0) + \
+            socket.inet_aton("1.2.3.4") + socket.inet_aton("5.6.7.8")
+        body = struct.pack("!HBB", 0x0800, 0, 0) + \
+            struct.pack("!HH", 4 + len(pkt), daemon.NFULA_PAYLOAD) + pkt
+        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
+
+    def test_ihl_lies(self):
+        # IHL claims 60 but only 20 bytes present
+        pkt = struct.pack("!BBHHHBBH", 0x4F, 0, 20, 0, 0, 64, 17, 0) + \
+            socket.inet_aton("1.2.3.4") + socket.inet_aton("5.6.7.8")
+        body = struct.pack("!HBB", 0x0800, 0, 0) + \
+            struct.pack("!HH", 4 + len(pkt), daemon.NFULA_PAYLOAD) + pkt
+        self.assertIsNone(daemon._parse_nfulnl_packet(self._msg(body)))
+
+    def test_prefix_sanitized(self):
+        # 300-byte prefix with embedded NULs and non-ASCII: decode bounded
+        # and length-bounded (256) without raising
+        pkt = struct.pack("!BBHHHBBH", 0x45, 0, 20, 0, 0, 64, 17, 0) + \
+            socket.inet_aton("1.2.3.4") + socket.inet_aton("5.6.7.8")
+        prefix = (b"A" * 300) + b"\x00"
+        raw = self._nfulnl_msg(pkt, prefix=prefix)
+        parsed = daemon._parse_nfulnl_packet(raw)
+        self.assertIsNotNone(parsed)
+        self.assertLessEqual(len(parsed[5]), 256)
+
+    def test_fuzz_never_raises(self):
+        import random
+        rng = random.Random(42)
+        for _ in range(2000):
+            n = rng.randint(0, 300)
+            raw = bytes(rng.randrange(256) for _ in range(n))
+            try:
+                daemon._parse_nfulnl_packet(raw)
+            except Exception as e:  # pragma: no cover
+                self.fail(f"parser raised on {raw!r}: {e}")
 
 
 if __name__ == "__main__":

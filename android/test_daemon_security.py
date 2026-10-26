@@ -192,13 +192,43 @@ class InboundBaselineTests(unittest.TestCase):
         for iface in ("wlan1", "eth0"):
             self.assertIn(f"-I INPUT 1 -i {iface} -p udp --sport 68 --dport 67 -j ACCEPT", cmds)
             self.assertIn(f"-I INPUT 1 -i {iface} -j DROP", cmds)
-        # v6 unconditional DROP per iface
+            # rate-limited NFLOG beside every DROP (inbound-only blocks —
+            # pings, port scans — never reach FORWARD)
+            self.assertIn(f"-I INPUT 1 -i {iface} -m limit --limit 5/min "
+                          f"--limit-burst 5 -j NFLOG --nflog-group 1", cmds)
+        # per iface: (-C,-I) x (DROP, NFLOG) per family, DHCP hole v4-only
         v6 = [" ".join(c) for f, c in daemon.build_inbound_baseline_commands(cfg) if f == "v6"]
         self.assertIn("-C INPUT -i wlan1 -j DROP", v6)
         self.assertIn("-I INPUT 1 -i eth0 -j DROP", v6)
-        self.assertEqual(len(v6), 4)  # 2 ifaces x (-C, -I)
+        self.assertEqual(len(v6), 8)  # 2 ifaces x (-C,-I) x (DROP, NFLOG)
+        self.assertTrue(any("NFLOG" in c for c in v6))
         # no conntrack anywhere in the baseline
         self.assertFalse(any("conntrack" in c for c in cmds))
+
+    def test_baseline_nflog_stacks_below_drop(self):
+        """Stack must be DHCP > NFLOG > DROP (log-then-drop). With -I 1 the
+        last-emitted rule lands topmost, so DROP must be emitted first."""
+        cfg = make_cfg()
+        tagged = daemon.build_inbound_baseline_commands(cfg)
+        inserts = [" ".join(c) for _, c in tagged
+                   if c[0] == "-I" and c[1] == "INPUT"]
+        iface = "wlan1"
+        drop_idx = min(i for i, s in enumerate(inserts) if iface in s and s.endswith("-j DROP"))
+        nflog_idx = min(i for i, s in enumerate(inserts) if iface in s and "NFLOG" in s)
+        dhcp_idx = min(i for i, s in enumerate(inserts) if iface in s and "--dport 67" in s)
+        self.assertLess(drop_idx, nflog_idx)
+        self.assertLess(nflog_idx, dhcp_idx)
+
+    def test_teardown_removes_baseline_nflog(self):
+        cfg = make_cfg()
+        for family in ("v4", "v6"):
+            cmds = [" ".join(c) for f, c in daemon.build_teardown_commands(cfg) if f == family]
+            self.assertIn("-D INPUT -i wlan1 -j DROP", cmds)
+            self.assertIn("-D INPUT -i wlan1 -m limit --limit 5/min "
+                          "--limit-burst 5 -j NFLOG --nflog-group 1", cmds)
+        purge = [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(cfg)]
+        for family_cmd in ("-D INPUT -i wlan1 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",):
+            self.assertIn(family_cmd, purge)
 
     def test_baseline_stacks_above_5353_accepts(self):
         """The :5353 ACCEPTs are inserted after the baseline DROP, so final

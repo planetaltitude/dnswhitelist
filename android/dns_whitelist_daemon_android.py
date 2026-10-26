@@ -229,18 +229,31 @@ def build_inbound_baseline_commands(cfg):
     and stack above the hole). Protocol-agnostic rules — no conntrack (DNS
     replies egress via OUTPUT; nothing legitimate runs on the phone for
     tether clients to hold connections to):
-      v4: DROP everything on the iface, plus a DHCP hole above it
-          (vpnhotspot's dnsmasq)
-      v6: single unconditional DROP — tether clients have no legitimate v6
-          path to the phone (AAAA stripped, v6 transit REJECTed in FORWARD)
+      v4: DROP everything on the iface (NFLOG'd: pings, port scans and
+          other phone-directed traffic never reach FORWARD and would be
+          invisible otherwise), plus a DHCP hole above it (vpnhotspot's
+          dnsmasq)
+      v6: unconditional DROP, same NFLOG'd pattern (no holes — tether
+          clients have no legitimate v6 path to the phone: AAAA stripped,
+          v6 transit REJECTed in FORWARD)
     Our rules sit above the afwall-input jump, so tether INPUT is
     deterministic regardless of AFWall config drift."""
     cmds = []
     for iface in cfg["TETHER_INTERFACES"]:
-        cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-j", "DROP"]))
-        cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]))
-        cmds.append(("v6", ["-C", "INPUT", "-i", iface, "-j", "DROP"]))
-        cmds.append(("v6", ["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]))
+        # INPUT DROP with its own rate-limited NFLOG: inbound-only drops
+        # (pings, port scans to the phone) never reach FORWARD, so without
+        # this they are invisible. Emission order per iface is DROP, NFLOG,
+        # DHCP: -I 1 puts the last-emitted topmost, so the final stack is
+        # DHCP > NFLOG > DROP (mirrors the WHITELIST tail: log then drop).
+        for family in ("v4", "v6"):
+            cmds.append((family, ["-C", "INPUT", "-i", iface, "-j", "DROP"]))
+            cmds.append((family, ["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]))
+            cmds.append((family, ["-C", "INPUT", "-i", iface, "-m", "limit",
+                                  "--limit", "5/min", "--limit-burst", "5",
+                                  "-j", "NFLOG", "--nflog-group", "1"]))
+            cmds.append((family, ["-I", "INPUT", "1", "-i", iface, "-m", "limit",
+                                  "--limit", "5/min", "--limit-burst", "5",
+                                  "-j", "NFLOG", "--nflog-group", "1"]))
         cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
         cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-p", "udp",
@@ -254,10 +267,13 @@ def build_inbound_baseline_teardown_commands(cfg):
     cmds = []
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
-        cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+        for family in ("v4", "v6"):
+            cmds.append((family, ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+            cmds.append((family, ["-D", "INPUT", "-i", iface, "-m", "limit",
+                                  "--limit", "5/min", "--limit-burst", "5",
+                                  "-j", "NFLOG", "--nflog-group", "1"]))
         cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
-        cmds.append(("v6", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
         for proto in ("udp", "tcp"):
             for subnet in cfg["TETHER_SUBNETS"]:
                 cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-s", subnet,
@@ -325,11 +341,26 @@ def build_iptables_commands(cfg):
         for rule in (
             ["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"],
             ["-d", subnet, "-p", "udp", "--sport", "53", "-j", "ACCEPT"],
-            ["-s", subnet, "-p", "tcp", "--dport", "853", "-j", "REJECT"],
-            ["-s", subnet, "-p", "udp", "--dport", "853", "-j", "REJECT"],
         ):
             tagged.append(("v4", ["-C", chain] + rule))
             tagged.append(("v4", ["-A", chain] + rule))
+        # DoT from hardcoded-IP resolvers (8.8.8.8:853 etc.) is rejected here,
+        # ABOVE the chain tail: without its own NFLOG these blocks would be
+        # invisible (same rate limit as the tail; dedup happens in the
+        # consumer)
+        for proto in ("tcp", "udp"):
+            tagged.append(("v4", ["-C", chain, "-s", subnet, "-p", proto,
+                                  "--dport", "853", "-m", "limit",
+                                  "--limit", "5/min", "--limit-burst", "5",
+                                  "-j", "NFLOG", "--nflog-group", "1"]))
+            tagged.append(("v4", ["-A", chain, "-s", subnet, "-p", proto,
+                                  "--dport", "853", "-m", "limit",
+                                  "--limit", "5/min", "--limit-burst", "5",
+                                  "-j", "NFLOG", "--nflog-group", "1"]))
+            tagged.append(("v4", ["-C", chain, "-s", subnet, "-p", proto,
+                                  "--dport", "853", "-j", "REJECT"]))
+            tagged.append(("v4", ["-A", chain, "-s", subnet, "-p", proto,
+                                  "--dport", "853", "-j", "REJECT"]))
 
     for rule in (
         ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
@@ -395,6 +426,10 @@ def build_duplicate_purge_commands(cfg):
     for iface in cfg["TETHER_INTERFACES"]:
         for family in ("v4", "v6"):
             cmds.extend([(family, ["-D", "INPUT", "-i", iface, "-j", "DROP"])] * 30)
+            nflog = ["-D", "INPUT", "-i", iface, "-m", "limit",
+                     "--limit", "5/min", "--limit-burst", "5",
+                     "-j", "NFLOG", "--nflog-group", "1"]
+            cmds.extend([(family, nflog)] * 30)
         dhcp = ["-D", "INPUT", "-i", iface, "-p", "udp",
                 "--sport", "68", "--dport", "67", "-j", "ACCEPT"]
         cmds.extend([("v4", dhcp)] * 30)
@@ -422,14 +457,17 @@ def build_teardown_commands(cfg):
     # be gone or AFWall reloaded since)
     for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
         cmds.append(("v4", ["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
-    # INPUT teardown: baseline DROPs, DHCP hole, :5353 ACCEPTs, and the
-    # legacy per-proto :5353 DROP tails from older runs
+    # INPUT teardown: baseline DROPs + their NFLOGs, DHCP hole, :5353
+    # ACCEPTs, and the legacy per-proto :5353 DROP tails from older runs
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
-        cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+        for family in ("v4", "v6"):
+            cmds.append((family, ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
+            cmds.append((family, ["-D", "INPUT", "-i", iface, "-m", "limit",
+                                  "--limit", "5/min", "--limit-burst", "5",
+                                  "-j", "NFLOG", "--nflog-group", "1"]))
         cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
-        cmds.append(("v6", ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
         for proto in ("udp", "tcp"):
             for subnet in cfg["TETHER_SUBNETS"]:
                 cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-s", subnet,
@@ -533,37 +571,59 @@ def _orig_dst_from_msg(msghdr):
 
 
 def _parse_nfulnl_packet(raw):
-    """Parse one NFLOG netlink datagram into (src_ip, dst_ip, proto_str)
-    or None. IPv4 only; must never raise (runs per-message in a listener
-    thread)."""
+    """Parse one NFLOG netlink datagram into
+    (src_ip, dst_ip, proto_str, src_port, dst_port, prefix) or None.
+    IPv4 TCP/UDP/ICMP; ports are None when absent (icmp) or unparsable.
+    Must never raise (runs per-message in a listener thread).
+
+    Hardening: every length field comes from kernel-supplied bytes — all are
+    validated before use; malformed frames return None instead of raising or
+    looping (TLV advance is guaranteed >= 4 bytes so the walk terminates)."""
     try:
+        # netlink header: len, type, flags, seq, pid (16 bytes)
+        if len(raw) < 16:
+            return None
         nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from("!IHHII", raw, 0)
-        if nl_type != NFULNL_MSG_PACKET or nl_len > len(raw):
+        # nl_len must cover the header and fit in the datagram
+        if nl_type != NFULNL_MSG_PACKET or nl_len < 16 or nl_len > len(raw):
             return None
         payload = raw[16:nl_len]
+        if len(payload) < 4:
+            return None
         # nfulnl_msg_packet_hdr: hwproto (be16), hook (u8), pad (u8)
         hwproto, _hook, _pad = struct.unpack_from("!HBB", payload, 0)
         off = 4
         prefix = ""
         src = dst = None
         proto = None
+        sport = dport = None
         while off + 4 <= len(payload):
             attr_len, attr_type = struct.unpack_from("!HH", payload, off)
-            if attr_len < 4 or off + attr_len > len(payload):
+            # attr_len is attacker-influencable garbage on a malformed frame:
+            # reject < 4 (TLV header size), overlong, or non-advancing values
+            # before any use
+            if attr_len < 4 or attr_len > len(payload) - off:
                 break
             value = payload[off + 4: off + attr_len]
             if attr_type == NFULA_PREFIX:
-                prefix = value.rstrip(b"\x00").decode("latin-1")
-            elif attr_type == NFULA_PAYLOAD and len(value) >= 20 and hwproto == 0x0800:
+                # bound before decode; NUL-terminated C string, strip NULs
+                prefix = value[:256].rstrip(b"\x00").decode("latin-1", "replace")
+            elif attr_type == NFULA_PAYLOAD and hwproto == 0x0800 and len(value) >= 20:
                 # IPv4 header: version/IHL at 0, protocol at 9, src at 12, dst at 16
                 ihl = (value[0] & 0x0F) * 4
-                if value[0] >> 4 == 4 and len(value) >= ihl:
+                # a real IPv4 header is at least 20 bytes; version must be 4
+                if value[0] >> 4 == 4 and 20 <= ihl <= len(value):
                     src = socket.inet_ntoa(value[12:16])
                     dst = socket.inet_ntoa(value[16:20])
-                    proto = {1: "icmp", 6: "tcp", 17: "udp"}.get(value[9], f"ip{value[9]}")
+                    proto_num = value[9]
+                    proto = {1: "icmp", 6: "tcp", 17: "udp"}.get(proto_num, f"ip{proto_num}")
+                    # L4 header follows the IPv4 header: src port (be16) at
+                    # +0, dst port at +2 (tcp/udp only)
+                    if proto_num in (6, 17) and len(value) >= ihl + 4:
+                        sport, dport = struct.unpack_from("!HH", value, ihl)
             off += (attr_len + 3) & ~3
         if src and dst:
-            return (src, dst, proto, prefix)
+            return (src, dst, proto, sport, dport, prefix)
         return None
     except (struct.error, IndexError, OSError, UnicodeDecodeError):
         return None
@@ -652,6 +712,13 @@ class Daemon:
             elif check_failed:
                 self.ipt.run((family, cmd))
                 check_failed = False
+        # The FORWARD jump is what routes tether traffic into the WHITELIST
+        # chain; without it nothing is filtered AND nothing is logged (the
+        # raw-block pipeline is dead silently). Confirm it survived setup.
+        if not self.ipt.run(("v4", ["-C", self.cfg["MAIN_CHAIN"],
+                                    "-j", self.cfg["WHITELIST_CHAIN"]])):
+            self.log("[!] FORWARD jump missing after setup; packet-level "
+                     "filtering and raw-block logging are OFF")
 
     def teardown_firewall(self):
         if self.check_only:
@@ -700,9 +767,14 @@ class Daemon:
                         continue
                     if op == "-C":
                         check_failed = not self.ipt.run((family, cmd))
-                        if (check_failed and len(cmd) >= 5 and cmd[0] == "INPUT"
-                                and cmd[1] == "-i" and cmd[-1] == "DROP"):
-                            # baseline DROP tail (-C INPUT -i <iface> -j DROP)
+                        if (check_failed and len(cmd) >= 6 and cmd[1] == "INPUT"
+                                and cmd[2] == "-i" and cmd[-1] == "DROP"
+                                and "--dport" not in cmd):
+                            # baseline DROP tail (-C INPUT -i <iface> -j DROP);
+                            # protocol-agnostic (no --dport) excludes the
+                            # legacy per-proto :5353 drops. cmd[0] is "-C",
+                            # other chains (FORWARD etc.) lack cmd[1]=="INPUT"
+                            # so the membership guard never triggers there.
                             baseline_missing = True
                     elif check_failed:
                         self.ipt.run((family, cmd))
@@ -877,19 +949,38 @@ class Daemon:
                 continue
             except OSError:
                 break
+            # A netlink datagram is at most nl_len bytes of kernel-supplied
+            # structure; anything larger than one message cannot parse.
+            if not raw or len(raw) > 65535:
+                continue
             parsed = _parse_nfulnl_packet(raw)
             if parsed is None:
                 continue
-            src, dst, proto, prefix = parsed
+            src, dst, proto, sport, dport, prefix = parsed
             now = time.monotonic()
-            key = (src, dst)
+            key = (src, dst, sport, dport)
             if now - last_logged.get(key, 0.0) < 60.0:
                 continue
             last_logged[key] = now
+            # ports shown when present: scan/probe traffic is identifiable
+            # per-port (port scans fan out across dst ports); icmp has none
+            if sport is not None:
+                ports = f" sport={sport} dport={dport}"
+            else:
+                ports = ""
             suffix = f" [{sanitize_log_message(prefix)}]" if prefix.strip() else ""
-            self.log(f"[-] Raw block: {src} -> {dst} proto={proto}{suffix}")
-            if len(last_logged) > 1024:
-                last_logged = {k: t for k, t in last_logged.items() if now - t < 300.0}
+            self.log(f"[-] Raw block: {src} -> {dst} proto={proto}{ports}{suffix}")
+            # Dedup cache bound: drop entries older than the dedup window
+            # (60s of silence never needs an older timestamp) and hard-cap
+            # size so a spoofed-source flood cannot grow it unboundedly.
+            if len(last_logged) > 256:
+                last_logged = {k: t for k, t in last_logged.items()
+                               if now - t < 60.0}
+                if len(last_logged) > 256:
+                    # keep the most recent 256 under a fully-stale flood
+                    keep = sorted(last_logged.items(), key=lambda kv: kv[1],
+                                  reverse=True)[:256]
+                    last_logged = dict(keep)
         sock.close()
 
     # === servers ===
@@ -995,6 +1086,7 @@ class Daemon:
 
     def _serve_tcp_client(self, conn, addr):
         client_ip = addr[0]
+        client_port = addr[1]
         try:
             if not self.rate_limiter.allow(client_ip):
                 self.log(f"[-] Rate limited: {client_ip}")
@@ -1002,6 +1094,8 @@ class Daemon:
             conn.settimeout(UPSTREAM_TIMEOUT)
             length_data = conn.recv(2)
             if len(length_data) < 2:
+                self.log(f"[.] TCP client {client_ip}:{client_port} "
+                         f"disconnected without sending a query")
                 return
             length = struct.unpack("!H", length_data)[0]
             chunks = []
@@ -1017,7 +1111,7 @@ class Daemon:
             if response:
                 conn.sendall(struct.pack("!H", len(response)) + response)
         except Exception as e:
-            self.log(f"[!] TCP client error from {client_ip}: {e}")
+            self.log(f"[!] TCP client error from {client_ip}:{client_port}: {e}")
         finally:
             conn.close()
             self.tcp_semaphore.release()
