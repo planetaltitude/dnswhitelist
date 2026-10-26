@@ -841,6 +841,14 @@ class Daemon:
         def handle_signal(signum, frame):
             self.log(f"[*] Signal {signum} received; shutting down")
             self._stop.set()
+            # Unblock the listener loops: recvfrom/accept never see _stop
+            # unless their sockets are closed.
+            for sock in (self.udp_sock, self.tcp_sock):
+                if sock:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
 
         signal.signal(signal.SIGTERM, handle_signal)
         signal.signal(signal.SIGINT, handle_signal)
@@ -850,6 +858,14 @@ class Daemon:
                 self._stop.wait(1.0)
         finally:
             self.teardown_firewall()
+            # Join briefly; if a listener is wedged in a blocking call, exit
+            # hard so no zombie process holds :5353.
+            for t in threads:
+                t.join(timeout=3.0)
+            if any(t.is_alive() for t in threads):
+                self.log("[*] Listener thread wedged; forcing exit")
+                import os as _os
+                _os._exit(0)
             self.log("[*] Stopped")
 
 

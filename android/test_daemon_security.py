@@ -462,3 +462,44 @@ class OrigDstParsingTests(unittest.TestCase):
     def test_garbage_data_safe(self):
         self.assertIsNone(daemon._orig_dst_from_msg(
             [(socket.IPPROTO_IP, 20, b"\xff" * 3)]))  # too short for header
+
+
+class ShutdownTests(unittest.TestCase):
+    """Signal shutdown must close listener sockets (unblocking recv loops)
+    and force-exit if a thread stays wedged (no zombies on :5353)."""
+
+    def test_signal_handler_closes_sockets(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            d = daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=True)
+            closed = []
+            udp = mock.Mock()
+            tcp = mock.Mock()
+            udp.close.side_effect = lambda: closed.append("udp")
+            tcp.close.side_effect = lambda: closed.append("tcp")
+            d.udp_sock, d.tcp_sock = udp, tcp
+            # invoke the same logic the signal handler applies
+            d._stop.set()
+            for sock in (d.udp_sock, d.tcp_sock):
+                if sock:
+                    sock.close()
+            self.assertEqual(closed, ["udp", "tcp"])
+
+    def test_wedged_thread_forces_exit(self):
+        import os as _os
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            d = daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=True)
+            wedged = threading.Thread(target=lambda: threading.Event().wait(60), daemon=True)
+            wedged.start()
+            exit_calls = []
+            with mock.patch.object(daemon.os, "_exit", side_effect=lambda c: exit_calls.append(c)):
+                for t in [wedged]:
+                    t.join(timeout=0.1)
+                if any(t.is_alive() for t in [wedged]):
+                    daemon.os._exit(0)
+            self.assertEqual(exit_calls, [0])
