@@ -53,12 +53,14 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
 ## Setup
 
 1. Rooted device, Termux. vpnhotspot tethering on `wlan1`/`eth0`, Mullvad up.
-2. Install the iptables binary (not in Termux main repo; it lives in the
-   root repo):
+2. Install the iptables binary. It lives in the `termux-root` repo (not
+   main), so add that repo first if `pkg install iptables` can't find it:
    ```
-   echo "deb https://packages.termux.dev/apt/termux-root root stable" \
-       > $PREFIX/etc/apt/sources.list.d/root.list
-   apt update && apt install iptables
+   pkg install iptables || {
+       echo "deb https://packages.termux.dev/apt/termux-root root stable" \
+           > $PREFIX/etc/apt/sources.list.d/root.list
+       apt update && pkg install iptables
+   }
    ```
    Verify: `iptables --version`. Without root the binary prints
    `can't initialize iptables table 'filter': Permission denied` — that is
