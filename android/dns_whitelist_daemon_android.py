@@ -745,6 +745,9 @@ class Daemon:
                         rsock = reply_socks.get(orig_dst)
                         if rsock is None:
                             rsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            # SO_REUSEADDR required: Android's tethering dnsmasq
+                            # already holds <tether-ip>:53 (observed EADDRINUSE)
+                            rsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                             try:
                                 rsock.bind(orig_dst)
                             except OSError:
@@ -878,11 +881,22 @@ def main():
     parser = argparse.ArgumentParser(description="Android DNS whitelist daemon")
     parser.add_argument("--check", action="store_true",
                         help="print iptables commands without executing")
+    parser.add_argument("--no-root-guard", action="store_true",
+                        help="allow running without root (testing only; "
+                             "iptables rules cannot be enforced)")
     args = parser.parse_args()
 
     cfg = load_config()
     if args.check:
         cfg["LOG_FILE"] = os.devnull
+    if not args.check and not args.no_root_guard:
+        if os.geteuid() != 0:
+            raise SystemExit(
+                "[!] This daemon must run as root (iptables + binding the "
+                "reply socket to the client-facing address). Start it with: "
+                "sudo sh reset_and_start_daemon.sh\n"
+                "    (or pass --no-root-guard for a test run that will log "
+                "iptables failures and cannot enforce filtering)")
     daemon = Daemon(cfg, check_only=args.check)
     if args.check:
         missing = [key for key in REQUIRED_KEYS if key not in cfg]
