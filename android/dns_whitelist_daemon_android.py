@@ -155,9 +155,12 @@ def load_whitelist_file(path):
 
 
 def _iptables_cmd(ipv6=False):
+    # -w: wait for the xtables lock instead of failing when AFWall/vpnhotspot
+    # hold it (observed on-device as 'Another app is currently holding the
+    # xtables lock').
     if ipv6:
-        return ["ip6tables"]
-    return ["iptables"]
+        return ["ip6tables", "-w", "5"]
+    return ["iptables", "-w", "5"]
 
 
 def build_ipv6_block_commands(cfg):
