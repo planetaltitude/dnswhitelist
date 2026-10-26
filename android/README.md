@@ -53,21 +53,34 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
 ## Setup
 
 1. Rooted device, Termux. vpnhotspot tethering on `wlan1`/`eth0`, Mullvad up.
-2. AFWall: keep your custom script but **remove** the two
+2. Install the iptables binary (not in Termux main repo; it lives in the
+   root repo):
+   ```
+   echo "deb https://packages.termux.dev/apt/termux-root root stable" \
+       > $PREFIX/etc/apt/sources.list.d/root.list
+   apt update && apt install iptables
+   ```
+   Verify: `iptables --version`. Without root the binary prints
+   `can't initialize iptables table 'filter': Permission denied` — that is
+   the expected rootless failure mode; the daemon logs it and keeps running
+   (DNS filtering still works, firewall enforcement does not).
+3. AFWall: keep your custom script but **remove** the two
    `-I FORWARD 1 -i <iface> -o tun+ -j ACCEPT` lines (watchdog manages
    ordering; leaving them lets tethered traffic bypass the whitelist).
-3. Edit `config.json`:
+4. Edit `config.json`:
    - `TETHER_INTERFACES` / `TETHER_SUBNETS` — TODO: verify actual subnets
      assigned by vpnhotspot on next connect (defaults are the common
      `192.168.43.0/24` wifi / `192.168.42.0/24` ethernet).
    - `UPSTREAM_DNS` — Mullvad's in-tunnel resolver (`10.64.0.1`).
-4. Dry run: `python dns_whitelist_daemon_android.py --check`
-5. Run as root:
+5. Dry run: `python dns_whitelist_daemon_android.py --check`
+6. Run as root:
    ```
    sudo python dns_whitelist_daemon_android.py
    ```
    (or `tsu`); iptables falls back to `su -c` automatically when a direct
-   call is denied.
+   call is denied. `RESOURCE_LIMITS: true` in config enables RLIMIT_NOFILE
+   hardening; RLIMIT_AS is intentionally not set — it caused MemoryError on
+   Android's Python during integration testing.
 
 ## Managing the whitelist
 
@@ -117,3 +130,35 @@ are logged `[!]` and answered SERVFAIL, so logs never conflate the two.
 - [ ] Tethered client cannot resolve via DoT (`:853` rejected); plain
       non-whitelisted browsing blocked
 - [ ] `whitelist.py add/remove` while daemon runs → next query reflects it
+
+## Integration test results (2026-10-25, un-rooted Termux)
+
+Exercised the real resolver end-to-end against the live Mullvad tunnel
+(`10.64.0.1` reachable through `tun0`). iptables enforcement was root-denied
+(`Permission denied` from netfilter) — the daemon logged and continued as
+designed, so the *resolver/filter* path is fully verified; firewall
+enforcement needs the rooted retest above.
+
+Verified:
+
+- UDP query for whitelisted `example.com` → real A records relayed from
+  Mullvad (`172.66.147.243`, `104.20.23.154`), pairs learned, log shows
+  `[.] Matched ...` and `[+] Rules inserted` (iptables calls failed with the
+  rootless denial but did not crash the daemon)
+- Blocked domain → exactly one answer, `A 0.0.0.0` on the wire, logged
+  `[-] Blocked:`; never forwarded to the tunnel
+- TCP path: length-prefixed framing, correct ID echo, full answer set
+- Hot-reload: `whitelist.py add httpbin.org` while running → subsequent
+  query resolved (previously blocked), mtime reload logged
+- Watchdog: retried iptables rules every ~11 s during the run
+- SIGTERM: `[*] Signal 15 received; shutting down` → teardown → `Stopped`,
+  clean exit, port 5353 released
+- Rootless `FileNotFoundError`/`Permission denied` from iptables: logged,
+  resolver unaffected
+
+Bugs found and fixed by this test pass (with regression tests added):
+
+1. `RLIMIT_AS` hardening caused `MemoryError` on Android's Python → limits
+   now opt-in via `RESOURCE_LIMITS` config flag (NOFILE only).
+2. Missing/denied `iptables` binary crashed the daemon at startup → now
+   logs and continues so DNS filtering still works; watchdog keeps retrying.
