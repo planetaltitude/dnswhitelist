@@ -350,6 +350,37 @@ class FirewallGateTests(unittest.TestCase):
             f.write("google.com\n")
         return daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=check_only)
 
+    def test_reply_mark_applied_best_effort(self):
+        """SO_MARK on reply sockets is the fix for uid-0 tether egress EPERM
+        (Android forces root OUTPUT into the VPN tunnel). Rootless: log once,
+        keep serving (fail closed at the NAT boundary anyway)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            d.log = mock.Mock()
+            sock = mock.Mock()
+            sock.setsockopt = mock.Mock()
+            self.assertTrue(d._apply_reply_mark(sock))
+            mark_arg = sock.setsockopt.call_args[0][2]
+            self.assertEqual(mark_arg, daemon.DEFAULT_REPLY_FWMARK)
+            # EPERM path: logged exactly once across repeated calls
+            failing = mock.Mock()
+            failing.setsockopt = mock.Mock(side_effect=OSError(1, "Operation not permitted"))
+            self.assertFalse(d._apply_reply_mark(failing))
+            self.assertFalse(d._apply_reply_mark(failing))
+            self.assertEqual(d.log.call_count, 1)
+            self.assertIn("SO_MARK", d.log.call_args[0][0])
+
+    def test_reply_mark_disabled_by_zero_config(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=wl, REPLY_FWMARK=0)
+            d = daemon.Daemon(cfg, check_only=True)
+            sock = mock.Mock()
+            self.assertTrue(d._apply_reply_mark(sock))
+            sock.setsockopt.assert_not_called()
+
     def test_unready_firewall_drops_queries(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             d = self._daemon(tmpdir)

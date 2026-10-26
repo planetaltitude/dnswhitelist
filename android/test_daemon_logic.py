@@ -149,6 +149,25 @@ class IptablesCommandTests(unittest.TestCase):
                       "-j REDIRECT --to-ports 5353", joined)
         self.assertIn("-D FORWARD -j WHITELIST", joined)
 
+    def test_afwall_return_rules_emitted_when_configured(self):
+        cfg = make_cfg(AFWALL_RETURN_CHAINS=["afwall-wifi-lan", "afwall-tether"])
+        joined = [" ".join(c) for _, c in daemon.build_iptables_commands(cfg)]
+        for chain in ("afwall-wifi-lan", "afwall-tether"):
+            self.assertIn(f"-C {chain} -m owner --uid-owner 0 -j RETURN", joined)
+            self.assertIn(f"-I {chain} 1 -m owner --uid-owner 0 -j RETURN", joined)
+        # check precedes add (watchdog gating contract)
+        self.assertLess(joined.index("-C afwall-wifi-lan -m owner --uid-owner 0 -j RETURN"),
+                        joined.index("-I afwall-wifi-lan 1 -m owner --uid-owner 0 -j RETURN"))
+        tjoined = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
+        self.assertIn("-D afwall-wifi-lan -m owner --uid-owner 0 -j RETURN", tjoined)
+        self.assertIn("-D afwall-tether -m owner --uid-owner 0 -j RETURN", tjoined)
+
+    def test_afwall_return_rules_absent_by_default(self):
+        joined = [" ".join(c) for _, c in daemon.build_iptables_commands(make_cfg())]
+        self.assertFalse(any("afwall" in c for c in joined))
+        tjoined = [" ".join(c) for _, c in daemon.build_teardown_commands(make_cfg())]
+        self.assertFalse(any("afwall" in c for c in tjoined))
+
     def test_missing_iptables_binary_does_not_raise(self):
         # Rootless environments may lack the iptables binary entirely; the
         # daemon must survive (resolver still useful) and log instead.

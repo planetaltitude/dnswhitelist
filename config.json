@@ -39,7 +39,7 @@
   "dns_whitelist_daemon_hardened": {
     "LAN_IFACE": "wg0",
     "LAN_SUBNET_V4": "10.0.0.0/24",
-    "WHITELIST_FILE": "/home/ubuntu/dnswhitelist/whitelist.txt",
+    "WHITELIST_FILE": "/data/data/com.termux/files/home/dnswhitelist/whitelist.txt",
     "MAIN_CHAIN": "FORWARD",
     "WHITELIST_CHAIN": "WHITELIST",
     "LOG_PREFIX": "DNS-WHITELIST",

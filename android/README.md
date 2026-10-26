@@ -46,6 +46,23 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
   continues at the connection level) but logged `Matched <domain>: loopback
   (no pair)` and learn no pairs — fail-closed, self-healing. Per-client
   pair rules are preserved once our REDIRECT wins the race again.
+- **Reply egress under root/VPN routing** — Android's `ip rule` uid-range
+  rules send uid-0 OUTPUT into the VPN tunnel (`tun0`); tether-LAN
+  destinations sent there fail with kernel EPERM (observed: `sendto` →
+  "Operation not permitted", DNS answered but clients got nothing).
+  Client-facing reply sockets therefore set `SO_MARK 0x20000`
+  (`REPLY_FWMARK`, config-overridable) which bypasses the uid-range rules
+  and routes via the tether interface. Upstream queries stay unmarked so
+  they keep riding the tunnel to the in-tunnel resolver. Best-effort:
+  without root the mark cannot be set (logged once) and replies fail
+  closed at the NAT boundary anyway.
+- **AFWall coexistence** — AFWall's per-uid OUTPUT chains
+  (`afwall-wifi-lan`, `afwall-tether`) REJECT uid-0 LAN egress (no RETURN
+  rule for root), which also EPERMs daemon replies. When
+  `AFWALL_RETURN_CHAINS` lists them (enabled in `config.json`), the
+  daemon inserts `-m owner --uid-owner 0 -j RETURN` at position 1 of each
+  chain via the standard `-C`-gated add (idempotent) and the watchdog
+  re-asserts them after every AFWall reload; teardown deletes them.
 - **Fail-closed startup** — listeners refuse to serve until the FORWARD
   jump and REDIRECTs verify present (`-C` checks); the firewall is set up
   *before* any DNS is answered, and mid-run rule loss re-gates the
@@ -189,6 +206,7 @@ implemented here.
 | Mullvad down | whitelisted queries → SERVFAIL (never 0.0.0.0, never a leak) |
 | vpnhotspot restart race | loopback queries answered, no pairs learned (≤10 s) |
 | Mid-run rule loss | watchdog re-asserts + re-gates listeners |
+| Tether replies EPERM (`sendto` "Operation not permitted", log shows queries but clients get nothing) | missing `SO_MARK 0x20000` (uid-0 egress forced into tun0) — set `REPLY_FWMARK`; or AFWall rejecting uid-0 LAN egress — add chains to `AFWALL_RETURN_CHAINS` |
 
 ## On-device smoke checklist
 

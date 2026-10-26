@@ -1,7 +1,7 @@
 {
   "dns_whitelist_daemon_android": {
     "TETHER_INTERFACES": ["wlan1", "eth0"],
-    "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
+    "TETHER_SUBNETS": ["10.30.241.33/24", "10.204.85.35/24"],
     "PROXY_LISTEN_PORT": 5353,
     "UPSTREAM_DNS": "10.64.0.1",
     "WHITELIST_FILE": "/data/data/com.termux/files/home/dnswhitelist/android/whitelist.txt",
@@ -12,6 +12,8 @@
     "MAX_ENTRIES": 10000,
     "RESOURCE_LIMITS": false,
     "RATE_LIMIT_QPS": 25,
-    "MAX_TCP_CLIENTS": 32
+    "MAX_TCP_CLIENTS": 32,
+    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+    "REPLY_FWMARK": 131072
   }
 }
