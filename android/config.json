@@ -1,0 +1,14 @@
+{
+  "dns_whitelist_daemon_android": {
+    "TETHER_INTERFACES": ["wlan1", "eth0"],
+    "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
+    "PROXY_LISTEN_PORT": 5353,
+    "UPSTREAM_DNS": "10.64.0.1",
+    "WHITELIST_FILE": "/data/data/com.termux/files/home/dnswhitelist/android/whitelist.txt",
+    "MAIN_CHAIN": "FORWARD",
+    "WHITELIST_CHAIN": "WHITELIST",
+    "LOG_PREFIX": "DNS-WHITELIST",
+    "LOG_FILE": "/data/data/com.termux/files/home/dnswhitelist/android/dns_whitelist_daemon_android.log",
+    "MAX_ENTRIES": 10000
+  }
+}
