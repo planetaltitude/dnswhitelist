@@ -431,8 +431,11 @@ class OrigDstParsingTests(unittest.TestCase):
     address replies must egress from (kernel reverse-NAT requirement)."""
 
     def _sockaddr_in(self, ip, port):
-        return struct.pack("!HH4s8x", socket.AF_INET, port,
-                           bytes(int(x) for x in ip.split(".")))
+        # sa_family is host byte order; sin_port is network byte order
+        return (struct.pack("=H", socket.AF_INET) +
+                struct.pack("!H", port) +
+                bytes(int(x) for x in ip.split(".")) +
+                b"\x00" * 8)
 
     def _cmsg(self, ip="10.30.241.33", port=53):
         # recvmsg ancdata payload is JUST the sockaddr (header stripped)
