@@ -241,6 +241,36 @@ class IptablesLogNoiseTests(unittest.TestCase):
         self.assertTrue(check_failed)  # watchdog must see the rule as missing
 
 
+class PreroutingPositionTests(unittest.TestCase):
+    """vpnhotspot's DNAT must never sit above our REDIRECT: the first
+    port-53 rule per tether iface decides whether we see real client IPs."""
+
+    def test_ours_first_is_owner(self):
+        rules = [
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p tcp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
+        ]
+        self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
+
+    def test_vpnhotspot_dnat_first_displaces_us(self):
+        rules = [
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
+            "-A PREROUTING -i wlan1 -p tcp --dport 53 -j REDIRECT --to-ports 5353",
+        ]
+        self.assertFalse(daemon._prerouting_dns_owner(rules, 5353))
+
+    def test_no_dns_rules_is_owner(self):
+        self.assertTrue(daemon._prerouting_dns_owner(
+            ["-A PREROUTING -j oem_nat_pre"], 5353))
+
+    def test_other_port_rules_ignored(self):
+        rules = [
+            "-A PREROUTING -i wlan1 -p udp --dport 123 -j REDIRECT --to-ports 1234",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
+        ]
+        self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
+
+
 class TcpCapTests(unittest.TestCase):
     def test_semaphore_bounds_concurrency(self):
         cfg = make_cfg(MAX_TCP_CLIENTS=1)
