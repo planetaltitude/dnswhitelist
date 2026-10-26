@@ -405,59 +405,72 @@ def _prerouting_dns_owner(list_rules, proxy_port):
     return True  # no dns rules at all: nothing displaced (adds happen elsewhere)
 
 
-def build_duplicate_purge_commands(cfg):
-    """Previous daemon runs accumulated duplicate -A/-I rules (the watchdog
-    re-added them every cycle and old AFWall scripts stacked hundreds of
-    rules). Remove all but one copy of every rule we manage. Pure -D loops:
-    iptables -D deletes one matching rule per call."""
+def build_duplicate_purge_commands(cfg, snapshot_forward="", snapshot_input="",
+                                   snapshot_prerouting="", snapshot_v6_forward="",
+                                   snapshot_v6_input=""):
+    """Crash-residue fallback: delete duplicated copies of OUR rules from
+    SHARED chains (FORWARD/INPUT/PREROUTING). Happy path runs none of these
+    — a clean teardown removes everything; this only fires when -S shows
+    more than one copy of a managed rule (bug/kill -9 residue).
+
+    Safety: every spec is daemon-unique by construction (exact target +
+    match set); a wildcard like `-j DROP` with no iface would risk matching
+    foreign rules and is deliberately absent. Callers pass `iptables -S`
+    snapshots; duplicates = lines beyond the first occurrence.
+
+    Deletes are exact: one -D per duplicate copy found in the snapshot (the
+    first occurrence is kept)."""
     cmds = []
-    # nat REDIRECTs (both protocols, both interfaces)
-    for iface in cfg["TETHER_INTERFACES"]:
-        for proto in ("udp", "tcp"):
-            rule = ["-t", "nat", "-D", "PREROUTING", "-i", iface,
-                    "-p", proto, "--dport", "53", "-j", "REDIRECT",
-                    "--to-ports", str(cfg["PROXY_LISTEN_PORT"])]
-            cmds.extend([("v4", rule)] * 30)  # bounded: -D of a missing rule fails harmlessly
-    # FORWARD jump
-    jump = ["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]]
-    cmds.extend([("v4", jump)] * 30)
-    # INPUT baseline + :5353 ACCEPTs (older runs stacked per-proto DROPs too)
-    port = str(cfg["PROXY_LISTEN_PORT"])
-    for iface in cfg["TETHER_INTERFACES"]:
-        for family in ("v4", "v6"):
-            cmds.extend([(family, ["-D", "INPUT", "-i", iface, "-j", "DROP"])] * 30)
-            nflog = ["-D", "INPUT", "-i", iface, "-m", "limit",
-                     "--limit", "5/min", "--limit-burst", "5",
-                     "-j", "NFLOG", "--nflog-group", "1"]
-            cmds.extend([(family, nflog)] * 30)
-        dhcp = ["-D", "INPUT", "-i", iface, "-p", "udp",
-                "--sport", "68", "--dport", "67", "-j", "ACCEPT"]
-        cmds.extend([("v4", dhcp)] * 30)
-        for proto in ("udp", "tcp"):
-            for subnet in cfg["TETHER_SUBNETS"]:
-                acc = ["-D", "INPUT", "-i", iface, "-s", subnet,
-                       "-p", proto, "--dport", port, "-j", "ACCEPT"]
-                cmds.extend([("v4", acc)] * 30)
-            legacy = ["-D", "INPUT", "-i", iface, "-p", proto,
-                      "--dport", port, "-j", "DROP"]
-            cmds.extend([("v4", legacy)] * 30)
-    # WHITELIST chain itself is flushed with -F in setup, duplicates there self-heal
+
+    def _dup_lines(snapshot, match):
+        seen = 0
+        for line in snapshot.splitlines():
+            if match(line):
+                seen += 1
+                if seen > 1:  # keep first copy, delete subsequent
+                    yield line
+
+    # FORWARD jump duplicates — one exact -D per duplicate copy (snapshot-
+    # driven: we know precisely how many extra copies exist)
+    jump_pred = lambda l: "-j " + cfg["WHITELIST_CHAIN"] in l and l.startswith("-A ")
+    for line in _dup_lines(snapshot_forward, jump_pred):
+        cmds.append(("v4", ["-D"] + line.split()[1:]))  # "-A FORWARD ..." -> "-D FORWARD ..."
+    # nat REDIRECT duplicates (exact --to-ports match; vpnhotspot DNAT never matches)
+    red_pred = lambda l: "REDIRECT" in l and "--to-ports" in l and l.startswith("-A ")
+    for line in _dup_lines(snapshot_prerouting, red_pred):
+        cmds.append(("v4", ["-t", "nat", "-D"] + line.split()[1:]))
+    # INPUT duplicates (v4+v6): daemon-unique bare DROPs/NFLOGs on tether ifaces
+    for family, snap in (("v4", snapshot_input), ("v6", snapshot_v6_input)):
+        for line in _dup_lines(snap, lambda l: "-j DROP" in l and "-i " in l):
+            cmds.append((family, ["-D"] + line.split()[1:]))
     return cmds
 
 
 def build_teardown_commands(cfg):
+    """Shared-chain teardown: everything EXCEPT the WHITELIST chain contents.
+
+    WHITELIST is daemon-private (-N WHITELIST; no foreign chain jumps to it),
+    so its contents (base rules, per-pair ACCEPTs, tail) are removed with
+    -F + -X in teardown_firewall — O(1) regardless of pair count. Every rule
+    here is an EXACT daemon-unique spec: never matches an AFWall or
+    vpnhotspot rule (theirs carry different targets or extra match specs)."""
     cmds = []
     for iface in cfg["TETHER_INTERFACES"]:
         for proto in ("udp", "tcp"):
             cmds.append(("v4", ["-t", "nat", "-D", "PREROUTING", "-i", iface,
                                 "-p", proto, "--dport", "53", "-j", "REDIRECT",
                                 "--to-ports", str(cfg["PROXY_LISTEN_PORT"])]))
-    cmds.append(("v4", ["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]]))
-    # AFWall uid-0 RETURN rules: delete one copy (best-effort, may already
-    # be gone or AFWall reloaded since)
+    # Remove the jump (bounded extra -D's sweep legacy duplicates; the -C
+    # -gated first delete lives in teardown_firewall). The flush-and-delete
+    # of the chain itself happens in teardown_firewall.
+    for _ in range(2):
+        cmds.append(("v4", ["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]]))
+    # AFWall uid-0 RETURN rule: OUR rule inside THEIR chain — exactly one
+    # exact-spec delete (never a loop; their own uid-0 rules carry port
+    # specs and cannot match this bare form).
     for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
         cmds.append(("v4", ["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
-    # INPUT teardown: baseline DROPs + their NFLOGs, DHCP hole, :5353
+    # INPUT baseline teardown: DROPs + their NFLOGs, DHCP hole, :5353
     # ACCEPTs, and the legacy per-proto :5353 DROP tails from older runs
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
@@ -476,6 +489,50 @@ def build_teardown_commands(cfg):
                                 "--dport", port, "-j", "DROP"]))
     cmds.extend(build_ipv6_teardown_commands(cfg))
     return cmds
+
+
+# Rule shapes permitted inside the daemon-private WHITELIST chain. Anything
+# else found in -S output means a foreign rule landed in "our" chain (bug):
+# skip the -F flush and fall back to exact per-rule deletes.
+def _whitelisted_chain_rule(line, cfg):
+    """True when an `iptables -S WHITELIST` line matches a rule shape we
+    generate (chain declaration, base rules, pair ACCEPTs, tail).
+    Normalized-substring matching: a rule is ours iff it ends in one of our
+    target/match combinations and contains no match module we never emit
+    (LOG, DNAT, SNAT, mark...)."""
+    s = " ".join(line.split())
+    if s.startswith("-P ") or s.startswith("-N "):
+        return True
+    if not (s.startswith("-A ") or s.startswith("-I ")):
+        return False
+    body = s.split(None, 2)[2]  # strip "-A WHITELIST"
+    # foreign match modules we never emit
+    for foreign in ("-m log", "-j LOG", "-j DNAT", "-j SNAT", "-j MARK",
+                    "-m mark", "--log-prefix"):
+        if foreign in body:
+            return False
+    # tail rules
+    if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT":
+        return True
+    if body == "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1":
+        return True
+    if body == "-j REJECT":
+        return True
+    # intra-subnet DNS ACCEPT / DNS reply ACCEPT
+    if "-p udp" in body and "--dport 53" in body and body.endswith("-j ACCEPT"):
+        return True
+    if "-p udp" in body and "--sport 53" in body and body.endswith("-j ACCEPT"):
+        return True
+    # 853 NFLOG / REJECT per subnet
+    if "--dport 853" in body and (body.endswith("-j REJECT") or body.endswith("-j NFLOG --nflog-group 1")):
+        return True
+    # per-pair ACCEPTs: multiport with ALLOWED_PORTS, or icmp
+    if body.endswith("-j ACCEPT"):
+        if "-m multiport" in body and ALLOWED_PORTS in body:
+            return True
+        if "-p icmp" in body and "-s" in body and "-d" in body:
+            return True
+    return False
 
 
 class Iptables:
@@ -697,8 +754,14 @@ class Daemon:
 
     # === firewall ===
     def init_firewall(self):
+        # Happy path: NO purge. A clean teardown removed everything; a
+        # crashed run's residue inside our private WHITELIST chain is wiped
+        # by the -F below. Shared-chain residue (duplicate jump/REDIRECTs
+        # from kill -9 mid-watchdog) is detected via -S snapshots and purged
+        # only when actually duplicated.
         self.log("[*] Setting up iptables chains...")
-        for cmd in build_duplicate_purge_commands(self.cfg):
+        purge_cmds = self._residue_purge_commands()
+        for cmd in purge_cmds:
             self.ipt.run(cmd)
         # Same -C-gated add pattern as the watchdog: a restart only adds
         # rules that are missing, so startup is idempotent.
@@ -720,12 +783,69 @@ class Daemon:
             self.log("[!] FORWARD jump missing after setup; packet-level "
                      "filtering and raw-block logging are OFF")
 
+    def _residue_purge_commands(self):
+        """Snapshot shared chains and build -D commands for duplicated
+        managed rules (crash residue). Empty list on the happy path."""
+        def _snap(args):
+            r = subprocess.run(_iptables_cmd() + args,
+                               capture_output=True, text=True, timeout=10)
+            return r.stdout if r.returncode == 0 else ""
+        cfg = self.cfg
+        fw = _snap(["-S", cfg["MAIN_CHAIN"]])
+        inp = _snap(["-S", "INPUT"])
+        pre = _snap(["-t", "nat", "-S", "PREROUTING"])
+        fw6 = _snap(["-S", cfg["MAIN_CHAIN"]])
+        in6 = _snap(["-S", "INPUT"])
+        # cheap pre-check: any duplicate managed line at all?
+        def has_dup(snapshot, needle):
+            return snapshot.count(needle) > 1
+        dupes = (has_dup(fw, "-j " + cfg["WHITELIST_CHAIN"])
+                 or has_dup(pre, "REDIRECT")
+                 or has_dup(inp, "-j DROP")
+                 or has_dup(in6, "-j DROP"))
+        if not dupes:
+            return []
+        self.log("[*] Residue from a previous crash detected; purging "
+                 "duplicates of managed rules")
+        return build_duplicate_purge_commands(cfg, snapshot_forward=fw,
+                                              snapshot_input=inp,
+                                              snapshot_prerouting=pre,
+                                              snapshot_v6_forward=fw6,
+                                              snapshot_v6_input=in6)
+
     def teardown_firewall(self):
         if self.check_only:
             return
         self.log("[*] Tearing down iptables rules...")
+        # Shared-chain rules first (jump must go before the chain flush so
+        # -X succeeds). -C-gate the jump: teardown of an already-absent jump
+        # is normal (fresh AFWall reload), don't warn.
+        jump_cmd = ("v4", ["-D", self.cfg["MAIN_CHAIN"], "-j", self.cfg["WHITELIST_CHAIN"]])
+        if not self.ipt.run(("v4", ["-C", self.cfg["MAIN_CHAIN"],
+                                    "-j", self.cfg["WHITELIST_CHAIN"]])):
+            self.ipt.run(jump_cmd)
         for cmd in build_teardown_commands(self.cfg):
             self.ipt.run(cmd)
+        # WHITELIST chain: flush + delete = O(1) pair removal. Guard against
+        # a foreign rule landing in our private chain (bug): if -S shows
+        # anything we didn't generate, skip the flush and fall back to
+        # exact per-rule deletes of only our own shapes.
+        chain = self.cfg["WHITELIST_CHAIN"]
+        listing = subprocess.run(_iptables_cmd() + ["-S", chain],
+                                 capture_output=True, text=True, timeout=10)
+        lines = listing.stdout.splitlines() if listing.returncode == 0 else []
+        foreign = [l for l in lines
+                   if not _whitelisted_chain_rule(l, self.cfg)]
+        if foreign:
+            self.log(f"[!] {len(foreign)} foreign rule(s) in {chain}; "
+                     f"skipping -F, deleting known rules individually")
+            for l in lines:
+                if _whitelisted_chain_rule(l, self.cfg) and l.startswith("-A"):
+                    self.ipt.run(("v4", ["-D"] + l.split()[1:]))
+        else:
+            self.ipt.run(("v4", ["-F", chain]))
+        # -X fails harmlessly if a foreign jump still references the chain
+        self.ipt.run(("v4", ["-X", chain]))
 
     def _reassert_prerouting_position(self):
         """vpnhotspot re-inserts its DNAT above our REDIRECT when it (re)starts,

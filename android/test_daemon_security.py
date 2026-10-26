@@ -226,9 +226,44 @@ class InboundBaselineTests(unittest.TestCase):
             self.assertIn("-D INPUT -i wlan1 -j DROP", cmds)
             self.assertIn("-D INPUT -i wlan1 -m limit --limit 5/min "
                           "--limit-burst 5 -j NFLOG --nflog-group 1", cmds)
-        purge = [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(cfg)]
-        for family_cmd in ("-D INPUT -i wlan1 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",):
-            self.assertIn(family_cmd, purge)
+        # purge is snapshot-driven now: no snapshots -> no commands
+        self.assertEqual(daemon.build_duplicate_purge_commands(cfg), [])
+
+    def test_purge_handles_duplicates(self):
+        """Bug-fallback purge: driven by -S snapshots, deletes only
+        duplicated copies (first occurrence kept), never foreign rules."""
+        cfg = make_cfg()
+        forward = "\n".join([
+            "-P FORWARD ACCEPT",
+            "-A FORWARD -j WHITELIST",
+            "-A FORWARD -j WHITELIST",
+            "-A FORWARD -j WHITELIST",
+            "-A FORWARD -j oem_fwd",       # foreign: never matched
+        ])
+        prerouting = "\n".join([
+            "-P PREROUTING ACCEPT",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i eth0 -p tcp --dport 53 -j DNAT --to-destination 1.2.3.4",  # vpnhotspot
+        ])
+        input_ = "\n".join([
+            "-P INPUT ACCEPT",
+            "-A INPUT -i wlan1 -j DROP",
+            "-A INPUT -i wlan1 -j DROP",
+            "-A INPUT -j afwall-input",    # foreign: never matched
+        ])
+        cmds = [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(
+            cfg, snapshot_forward=forward, snapshot_prerouting=prerouting,
+            snapshot_input=input_)]
+        # exactly the duplicate copies: 2 jump dupes + 1 redirect dupe + 1 input drop dupe
+        self.assertEqual(cmds.count("-D FORWARD -j WHITELIST"), 2)
+        self.assertEqual(cmds.count("-t nat -D PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353"), 1)
+        self.assertEqual(cmds.count("-D INPUT -i wlan1 -j DROP"), 1)
+        self.assertFalse(any("oem_fwd" in c for c in cmds))
+        self.assertFalse(any("DNAT" in c for c in cmds))
+        self.assertFalse(any("afwall" in c for c in cmds))
+        # no snapshots -> empty (happy path purges nothing)
+        self.assertEqual(daemon.build_duplicate_purge_commands(cfg), [])
 
     def test_baseline_stacks_above_5353_accepts(self):
         """The :5353 ACCEPTs are inserted after the baseline DROP, so final
@@ -259,11 +294,114 @@ class InboundBaselineTests(unittest.TestCase):
         self.assertIn("-D INPUT -i wlan1 -j DROP", v6)
         self.assertIn("-D INPUT -i eth0 -j DROP", v6)
 
-    def test_purge_handles_duplicates(self):
+
+class FastTeardownTests(unittest.TestCase):
+    """Teardown removes the daemon-private WHITELIST chain with -F + -X
+    (O(1) regardless of pair count) and never touches AFWall/vpnhotspot
+    rules."""
+
+    def _daemon(self, tmpdir):
+        wl = os.path.join(tmpdir, "whitelist.txt")
+        with open(wl, "w") as f:
+            f.write("google.com\n")
+        # check_only=False: teardown_firewall() must actually run (its real
+        # ipt/subprocess calls are mocked per-test)
+        return daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=False)
+
+    def test_flush_and_delete_chain(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            # everything present; -S returns only known rule shapes
+            snapshot = "\n".join([
+                "-P WHITELIST ACCEPT",
+                "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 80,123,443,1025:65535 -j ACCEPT",
+                "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp --dport 53 -j ACCEPT",
+                "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+                "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-A WHITELIST -j REJECT",
+            ])
+            with mock.patch.object(d.ipt, "run", return_value=True), \
+                 mock.patch.object(daemon.subprocess, "run",
+                                   return_value=mock.Mock(returncode=0, stdout=snapshot)):
+                d.log = mock.Mock()
+                d.teardown_firewall()
+                calls = [" ".join(c.args[0][1]) if len(c.args[0]) == 2 else " ".join(c.args[0])
+                         for c in d.ipt.run.call_args_list]
+            self.assertIn("-F WHITELIST", calls)
+            self.assertIn("-X WHITELIST", calls)
+            # jump removed BEFORE the flush (call order)
+            jump_idx = next(i for i, c in enumerate(calls) if "-D FORWARD -j WHITELIST" in c)
+            flush_idx = calls.index("-F WHITELIST")
+            self.assertLess(jump_idx, flush_idx)
+
+    def test_foreign_rule_in_chain_skips_flush(self):
+        """A foreign rule inside the private chain means a bug: never flush
+        someone else's rule; delete only our own shapes individually."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            snapshot = "\n".join([
+                "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+                "-A WHITELIST -p tcp --dport 9999 -j LOG --log-prefix EVIL",  # foreign
+                "-A WHITELIST -j REJECT",
+            ])
+            with mock.patch.object(d.ipt, "run", return_value=True), \
+                 mock.patch.object(daemon.subprocess, "run",
+                                   return_value=mock.Mock(returncode=0, stdout=snapshot)):
+                d.log = mock.Mock()
+                d.teardown_firewall()
+                calls = [" ".join(c.args[0][1]) if len(c.args[0]) == 2 else " ".join(c.args[0])
+                         for c in d.ipt.run.call_args_list]
+            self.assertNotIn("-F WHITELIST", calls)  # guarded
+            self.assertTrue(any("EVIL" not in c and "-D WHITELIST -m conntrack" in c for c in calls))
+            self.assertIn("-X WHITELIST", calls)  # still attempted; fails harmlessly if jump remains
+            # warning logged
+            self.assertTrue(any("foreign rule" in c.args[0] for c in d.log.call_args_list))
+
+    def test_afwall_return_deleted_once(self):
+        """The AFWall uid-0 RETURN is our rule in THEIR chain: exactly one
+        exact-spec -D, never a loop."""
+        cfg = make_cfg(AFWALL_RETURN_CHAINS=["afwall-wifi-lan", "afwall-tether"])
+        cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
+        self.assertEqual(cmds.count("-D afwall-wifi-lan -m owner --uid-owner 0 -j RETURN"), 1)
+        self.assertEqual(cmds.count("-D afwall-tether -m owner --uid-owner 0 -j RETURN"), 1)
+
+    def test_residue_purge_skipped_when_clean(self):
+        """Happy path: no -S snapshots show duplicates -> zero purge commands
+        executed at startup."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            clean = "-P FORWARD ACCEPT\n-A FORWARD -j WHITELIST\n"
+            with mock.patch.object(daemon.subprocess, "run",
+                                   return_value=mock.Mock(returncode=0, stdout=clean)):
+                cmds = d._residue_purge_commands()
+            self.assertEqual(cmds, [])
+
+    def test_flush_guard_rejects_foreign_shapes(self):
+        """_whitelisted_chain_rule must reject anything we don't generate —
+        LOG/DNAT/MARK targets, unknown modules, unexpected ports."""
         cfg = make_cfg()
-        cmds = [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(cfg)]
-        self.assertTrue(any("-D INPUT -i wlan1 -j DROP" in c for c in cmds))
-        self.assertTrue(any("-D INPUT -i eth0 -p udp --sport 68 --dport 67 -j ACCEPT" in c for c in cmds))
+        ours = [
+            "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+            "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+            "-A WHITELIST -j REJECT",
+            "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp --dport 53 -j ACCEPT",
+            "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 80,123,443,1025:65535 -j ACCEPT",
+            "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT",
+            "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT",
+            "-P WHITELIST ACCEPT",
+        ]
+        for line in ours:
+            self.assertTrue(daemon._whitelisted_chain_rule(line, cfg), line)
+        foreign = [
+            "-A WHITELIST -p tcp --dport 9999 -j LOG --log-prefix EVIL",
+            "-A WHITELIST -d 1.2.3.4 -j DNAT --to-destination 5.6.7.8",
+            "-A WHITELIST -m mark --mark 0x80000000 -j RETURN",
+            "-A WHITELIST -s 9.9.9.9 -j ACCEPT",          # no proto/port: not our pair shape
+            "-X WHITELIST",                                # not an -A/-I line
+            "",
+        ]
+        for line in foreign:
+            self.assertFalse(daemon._whitelisted_chain_rule(line, cfg), line)
 
 
 class PairValidationTests(unittest.TestCase):
@@ -500,9 +638,11 @@ class FirewallGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             d = self._daemon(tmpdir)
             d.firewall_ready = True
-            # simulate watchdog's flag update with failing checks
-            d.firewall_ready = d._firewall_ready()
-            self.assertFalse(d.firewall_ready)  # real (mocked) iptables absent
+            # simulate watchdog's flag update with failing checks (mocked:
+            # live iptables state must not decide test outcomes)
+            with mock.patch.object(d.ipt, "run", return_value=False):
+                d.firewall_ready = d._firewall_ready()
+            self.assertFalse(d.firewall_ready)
 
     def test_firewall_ready_requires_inbound_baseline(self):
         """Fail-closed: even with FORWARD jump + REDIRECT confirmed, missing
