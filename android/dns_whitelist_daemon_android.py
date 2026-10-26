@@ -50,6 +50,10 @@ DEFAULT_REPLY_FWMARK = 0x20000
 # 5/min by the kernel). Android kernels have no xt_LOG, so these are visible
 # only to a userspace netlink consumer — this daemon itself.
 NFLOG_GROUP = 1
+# per-rule payload capture bytes: without --nflog-size the kernel emits
+# metadata-only frames (no NFULA_PAYLOAD) on this device and raw blocks
+# cannot be parsed. 512 covers full headers + typical payloads.
+NFLOG_SNAPLEN = 512
 NETLINK_NETFILTER = 12
 # NFNL_SUBSYS_ULOG << 8 | NFULNL_MSG_PACKET
 NFULNL_MSG_PACKET = 0x0c00
@@ -250,10 +254,10 @@ def build_inbound_baseline_commands(cfg):
             cmds.append((family, ["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]))
             cmds.append((family, ["-C", "INPUT", "-i", iface, "-m", "limit",
                                   "--limit", "5/min", "--limit-burst", "5",
-                                  "-j", "NFLOG", "--nflog-group", "1"]))
+                                  "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
             cmds.append((family, ["-I", "INPUT", "1", "-i", iface, "-m", "limit",
                                   "--limit", "5/min", "--limit-burst", "5",
-                                  "-j", "NFLOG", "--nflog-group", "1"]))
+                                  "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
         cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
         cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-p", "udp",
@@ -271,7 +275,7 @@ def build_inbound_baseline_teardown_commands(cfg):
             cmds.append((family, ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
             cmds.append((family, ["-D", "INPUT", "-i", iface, "-m", "limit",
                                   "--limit", "5/min", "--limit-burst", "5",
-                                  "-j", "NFLOG", "--nflog-group", "1"]))
+                                  "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
         cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
         for proto in ("udp", "tcp"):
@@ -352,11 +356,11 @@ def build_iptables_commands(cfg):
             tagged.append(("v4", ["-C", chain, "-s", subnet, "-p", proto,
                                   "--dport", "853", "-m", "limit",
                                   "--limit", "5/min", "--limit-burst", "5",
-                                  "-j", "NFLOG", "--nflog-group", "1"]))
+                                  "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
             tagged.append(("v4", ["-A", chain, "-s", subnet, "-p", proto,
                                   "--dport", "853", "-m", "limit",
                                   "--limit", "5/min", "--limit-burst", "5",
-                                  "-j", "NFLOG", "--nflog-group", "1"]))
+                                  "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
             tagged.append(("v4", ["-C", chain, "-s", subnet, "-p", proto,
                                   "--dport", "853", "-j", "REJECT"]))
             tagged.append(("v4", ["-A", chain, "-s", subnet, "-p", proto,
@@ -365,7 +369,7 @@ def build_iptables_commands(cfg):
     for rule in (
         ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"],
         ["-m", "limit", "--limit", "5/min", "--limit-burst", "5",
-         "-j", "NFLOG", "--nflog-group", "1"],
+         "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"],
         ["-j", "REJECT"],
     ):
         tagged.append(("v4", ["-C", chain] + rule))
@@ -478,7 +482,7 @@ def build_teardown_commands(cfg):
             cmds.append((family, ["-D", "INPUT", "-i", iface, "-j", "DROP"]))
             cmds.append((family, ["-D", "INPUT", "-i", iface, "-m", "limit",
                                   "--limit", "5/min", "--limit-burst", "5",
-                                  "-j", "NFLOG", "--nflog-group", "1"]))
+                                  "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
         cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
         for proto in ("udp", "tcp"):
@@ -520,7 +524,9 @@ def _whitelisted_chain_rule(line, cfg):
     if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT":
         return True
     if body == "-m limit --limit 5/min -j NFLOG --nflog-group 1" or \
-            body == "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1":
+            body == "-m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1" or \
+            body == "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1" or \
+            body == "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1":
         return True
     if body == "-j REJECT":
         return True
@@ -532,7 +538,8 @@ def _whitelisted_chain_rule(line, cfg):
         return True
     # 853 NFLOG / REJECT per subnet
     if "--dport 853" in body and (body.endswith("-j REJECT")
-                                  or body.endswith("-j NFLOG --nflog-group 1")):
+                                  or body.endswith("-j NFLOG --nflog-group 1")
+                                  or body.endswith("-j NFLOG --nflog-size 512 --nflog-group 1")):
         return True
     # per-pair ACCEPTs: multiport with ALLOWED_PORTS, or icmp
     if body.endswith("-j ACCEPT"):

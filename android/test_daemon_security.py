@@ -195,7 +195,7 @@ class InboundBaselineTests(unittest.TestCase):
             # rate-limited NFLOG beside every DROP (inbound-only blocks —
             # pings, port scans — never reach FORWARD)
             self.assertIn(f"-I INPUT 1 -i {iface} -m limit --limit 5/min "
-                          f"--limit-burst 5 -j NFLOG --nflog-group 1", cmds)
+                          f"--limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1", cmds)
         # per iface: (-C,-I) x (DROP, NFLOG) per family, DHCP hole v4-only
         v6 = [" ".join(c) for f, c in daemon.build_inbound_baseline_commands(cfg) if f == "v6"]
         self.assertIn("-C INPUT -i wlan1 -j DROP", v6)
@@ -225,7 +225,7 @@ class InboundBaselineTests(unittest.TestCase):
             cmds = [" ".join(c) for f, c in daemon.build_teardown_commands(cfg) if f == family]
             self.assertIn("-D INPUT -i wlan1 -j DROP", cmds)
             self.assertIn("-D INPUT -i wlan1 -m limit --limit 5/min "
-                          "--limit-burst 5 -j NFLOG --nflog-group 1", cmds)
+                          "--limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1", cmds)
         # purge is snapshot-driven now: no snapshots -> no commands
         self.assertEqual(daemon.build_duplicate_purge_commands(cfg), [])
 
@@ -316,7 +316,7 @@ class FastTeardownTests(unittest.TestCase):
                 "-P WHITELIST ACCEPT",
                 "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 80,123,443,1025:65535 -j ACCEPT",
                 "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp --dport 53 -j ACCEPT",
-                "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+                "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
                 "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
                 "-A WHITELIST -j REJECT",
             ])
@@ -382,7 +382,7 @@ class FastTeardownTests(unittest.TestCase):
         cfg = make_cfg()
         ours = [
             "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
-            "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+            "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
             "-A WHITELIST -j REJECT",
             "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp --dport 53 -j ACCEPT",
             "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 80,123,443,1025:65535 -j ACCEPT",
@@ -415,14 +415,14 @@ class FastTeardownTests(unittest.TestCase):
             "-A WHITELIST -s 10.30.241.0/24 -p tcp -m tcp --dport 853 -j REJECT --reject-with icmp-port-unreachable",
             "-A WHITELIST -s 10.30.241.0/24 -p udp -m udp --dport 853 -j REJECT --reject-with icmp-port-unreachable",
             "-A WHITELIST -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
-            "-A WHITELIST -m limit --limit 5/min -j NFLOG --nflog-group 1",
+            "-A WHITELIST -m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1",
             "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable",
             "-A WHITELIST -s 10.30.241.0/24 -d 10.30.241.0/24 -p udp -m udp --dport 53 -j ACCEPT",
             "-A WHITELIST -d 10.30.241.0/24 -p udp -m udp --sport 53 -j ACCEPT",
-            "-A WHITELIST -s 10.30.241.0/24 -p tcp -m tcp --dport 853 -m limit --limit 5/min -j NFLOG --nflog-group 1",
-            "-A WHITELIST -s 10.30.241.0/24 -p udp -m udp --dport 853 -m limit --limit 5/min -j NFLOG --nflog-group 1",
+            "-A WHITELIST -s 10.30.241.0/24 -p tcp -m tcp --dport 853 -m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1",
+            "-A WHITELIST -s 10.30.241.0/24 -p udp -m udp --dport 853 -m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1",
             # the setup-emitted (non-normalized) forms must also still pass
-            "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+            "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
             "-A WHITELIST -j REJECT",
         ]
         for line in live_kernel_forms:

@@ -123,7 +123,7 @@ class IptablesCommandTests(unittest.TestCase):
         # ship NFLOG instead of xt_LOG, rate-limited to bound log volume
         self.assertIn("-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT", joined)
         self.assertIn("-A WHITELIST -m limit --limit 5/min --limit-burst 5 "
-                      "-j NFLOG --nflog-group 1", joined)
+                      "-j NFLOG --nflog-size 512 --nflog-group 1", joined)
         self.assertIn("-A WHITELIST -j REJECT", joined)
 
     def test_dot_blocks_nflog_logged(self):
@@ -136,7 +136,7 @@ class IptablesCommandTests(unittest.TestCase):
             for proto in ("tcp", "udp"):
                 nflog = (f"-A WHITELIST -s {subnet} -p {proto} --dport 853 "
                          f"-m limit --limit 5/min --limit-burst 5 "
-                         f"-j NFLOG --nflog-group 1")
+                         f"-j NFLOG --nflog-size 512 --nflog-group 1")
                 reject = f"-A WHITELIST -s {subnet} -p {proto} --dport 853 -j REJECT"
                 self.assertIn(nflog, joined)
                 self.assertIn(reject, joined)
