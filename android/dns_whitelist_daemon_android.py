@@ -290,6 +290,21 @@ def build_pair_commands(cfg, client_ip, resolved_ip):
     return cmds
 
 
+def _prerouting_dns_owner(list_rules, proxy_port):
+    """Given `iptables -t nat -S PREROUTING` output lines, return True if the
+    FIRST port-53 rule for each tether interface (checking by --to-ports
+    presence) is our REDIRECT. vpnhotspot inserts its own DNAT when it
+    (re)starts; if it lands above ours, per-client attribution is lost."""
+    port = str(proxy_port)
+    for iface in ("wlan1", "eth0"):
+        for line in list_rules:
+            if f"-i {iface}" not in line or "--dport 53" not in line:
+                continue
+            # first port-53 rule for this iface must be our REDIRECT
+            return ("REDIRECT" in line and f"--to-ports {port}" in line)
+    return True  # no dns rules at all: nothing displaced (adds happen elsewhere)
+
+
 def build_duplicate_purge_commands(cfg):
     """Previous daemon runs accumulated duplicate -A/-I rules (the watchdog
     re-added them every cycle and old AFWall scripts stacked hundreds of
@@ -488,6 +503,28 @@ class Daemon:
         for cmd in build_teardown_commands(self.cfg):
             self.ipt.run(cmd)
 
+    def _reassert_prerouting_position(self):
+        """vpnhotspot re-inserts its DNAT above our REDIRECT when it (re)starts,
+        which hides tether DNS from us (no per-client attribution). Re-insert
+        ours at position 1 when displaced. Logs once per displacement."""
+        try:
+            result = subprocess.run(_iptables_cmd() + ["-t", "nat", "-S", "PREROUTING"],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode != 0:
+                return
+            rules = [l for l in result.stdout.splitlines() if l.startswith("-A ")]
+            if not _prerouting_dns_owner(rules, self.cfg["PROXY_LISTEN_PORT"]):
+                return  # we own position 1 for every tether iface
+            self.log("[*] Re-asserting DNS redirect above vpnhotspot DNAT")
+            for iface in self.cfg["TETHER_INTERFACES"]:
+                for proto in ("udp", "tcp"):
+                    self.ipt.run(("v4", ["-t", "nat", "-I", "PREROUTING", "1",
+                                         "-i", iface, "-p", proto, "--dport", "53",
+                                         "-j", "REDIRECT",
+                                         "--to-ports", str(self.cfg["PROXY_LISTEN_PORT"])]))
+        except Exception as e:
+            self.log(f"[!] PREROUTING position check failed: {e}")
+
     def watchdog(self):
         """AFWall/vpnhotspot may re-insert rules above ours on restart;
         re-assert our rules periodically WITHOUT duplicating them.
@@ -509,6 +546,7 @@ class Daemon:
                         self.ipt.run((family, cmd))
                         check_failed = False
                     # else: rule present, skip its add (no duplicates)
+                self._reassert_prerouting_position()
             except Exception as e:
                 self.log(f"[!] Watchdog error: {e}")
 
