@@ -245,7 +245,9 @@ def build_iptables_commands(cfg):
         cmds.append(["-A", chain, "-s", subnet, "-p", "udp", "--dport", "853", "-j", "REJECT"])
 
     cmds.append(["-A", chain, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-    cmds.append(["-A", chain, "-j", "LOG", "--log-prefix", cfg["LOG_PREFIX"], "--log-level", "4"])
+    # Android kernels ship NFLOG, not xt_LOG (Extension LOG rev 0 not supported)
+    cmds.append(["-A", chain, "-m", "limit", "--limit", "5/min", "--limit-burst", "5",
+                 "-j", "NFLOG", "--nflog-group", "1"])
     cmds.append(["-A", chain, "-j", "REJECT"])
     tagged = [("v4", c) for c in cmds]
     tagged.extend(build_ipv6_block_commands(cfg))
@@ -265,6 +267,26 @@ def build_pair_commands(cfg, client_ip, resolved_ip):
         ("-s", resolved_ip, "-d", client_ip, "-p", "icmp", "-j", "ACCEPT"),
     ):
         cmds.append(["-I", chain] + list(spec))
+    return cmds
+
+
+def build_duplicate_purge_commands(cfg):
+    """Previous daemon runs accumulated duplicate -A/-I rules (the watchdog
+    re-added them every cycle and old AFWall scripts stacked hundreds of
+    rules). Remove all but one copy of every rule we manage. Pure -D loops:
+    iptables -D deletes one matching rule per call."""
+    cmds = []
+    # nat REDIRECTs (both protocols, both interfaces)
+    for iface in cfg["TETHER_INTERFACES"]:
+        for proto in ("udp", "tcp"):
+            rule = ["-t", "nat", "-D", "PREROUTING", "-i", iface,
+                    "-p", proto, "--dport", "53", "-j", "REDIRECT",
+                    "--to-ports", str(cfg["PROXY_LISTEN_PORT"])]
+            cmds.extend([("v4", rule)] * 30)  # bounded: -D of a missing rule fails harmlessly
+    # FORWARD jump
+    jump = ["-D", cfg["MAIN_CHAIN"], "-j", cfg["WHITELIST_CHAIN"]]
+    cmds.extend([("v4", jump)] * 30)
+    # WHITELIST chain itself is flushed with -F in setup, duplicates there self-heal
     return cmds
 
 
@@ -291,12 +313,21 @@ def build_teardown_commands(cfg):
 
 
 class Iptables:
-    """Runs iptables; falls back to su -c when direct invocation fails."""
+    """Runs iptables; falls back to su -c when direct invocation fails.
+
+    Failure memoization: a command signature that failed is logged in full
+    (with stderr excerpt) once; subsequent failures of the same signature are
+    silent so the watchdog cannot spam the log."""
+    IGNORABLE_STDERR = (
+        "Chain already exists",          # -N on restart (idempotence)
+        "Test",                          # placeholder removed below
+    )
 
     def __init__(self, log, check_only=False):
         self.log = log
         self.check_only = check_only
         self._use_su = None  # None = unknown
+        self._failed_once = set()
 
     def _base(self):
         if self._use_su:
@@ -310,9 +341,11 @@ class Iptables:
         if self.check_only:
             print(" ".join(argv))
             return True
+        signature = (family, tuple(args))
         if self._use_su is None:
             try:
-                result = subprocess.run(_iptables_cmd(family == "v6") + args, capture_output=True)
+                result = subprocess.run(_iptables_cmd(family == "v6") + args,
+                                        capture_output=True, text=True)
             except FileNotFoundError:
                 # iptables binary absent (e.g. not rooted yet): keep running
                 # so the resolver still works; watchdog retries later.
@@ -325,14 +358,22 @@ class Iptables:
             self._use_su = True
             argv = ["su", "-c"] + _iptables_cmd(family == "v6") + args
         try:
-            result = subprocess.run(argv, capture_output=True)
+            result = subprocess.run(argv, capture_output=True, text=True)
         except FileNotFoundError:
             self.log("[!] iptables unavailable (no root?); rules not applied")
             return False
-        if result.returncode != 0:
-            self.log(f"[!] iptables failed: {result.returncode} "
-                     f"{' '.join(sanitize_log_message(a) for a in args)}")
-        return result.returncode == 0
+        if result.returncode == 0:
+            self._failed_once.discard(signature)
+            return True
+        stderr = (result.stderr or "").strip().splitlines()
+        stderr_excerpt = stderr[-1] if stderr else f"rc={result.returncode}"
+        if "Chain already exists" in stderr_excerpt:
+            return True  # idempotent -N on restart
+        if signature not in self._failed_once:
+            self._failed_once.add(signature)
+            self.log(f"[!] iptables failed: {sanitize_log_message(stderr_excerpt)} "
+                     f"[cmd: {' '.join(sanitize_log_message(a) for a in args)}]")
+        return False
 
 
 class RateLimiter:
@@ -400,6 +441,8 @@ class Daemon:
     # === firewall ===
     def init_firewall(self):
         self.log("[*] Setting up iptables chains...")
+        for cmd in build_duplicate_purge_commands(self.cfg):
+            self.ipt.run(cmd)
         for cmd in build_iptables_commands(self.cfg):
             self.ipt.run(cmd)
 
