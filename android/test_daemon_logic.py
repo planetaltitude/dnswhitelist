@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 import re
+import socket
 import struct
 import sys
 import tempfile
@@ -284,6 +285,66 @@ class WhitelistReloadTests(unittest.TestCase):
         finally:
             import shutil
             shutil.rmtree(tmpdir)
+
+
+class NflogParserTests(unittest.TestCase):
+    """_parse_nfulnl_packet: raw-IP block visibility (no xt_LOG on Android)."""
+
+    @staticmethod
+    def _nfulnl_msg(ipv4_packet, prefix=b""):
+        """Build a minimal NFULNL_MSG_PACKET netlink datagram (each TLV
+        4-byte aligned, as the kernel emits them)."""
+        def tlv(attr_type, value):
+            body = struct.pack("!HH", 4 + len(value), attr_type) + value
+            if len(body) % 4:
+                body += b"\x00" * (4 - len(body) % 4)
+            return body
+        tlv_bytes = b""
+        if prefix:
+            tlv_bytes += tlv(daemon.NFULA_PREFIX, prefix + b"\x00")
+        tlv_bytes += tlv(daemon.NFULA_PAYLOAD, ipv4_packet)
+        hdr = struct.pack("!HBB", 0x0800, 0, 0)  # hwproto=IPv4, hook
+        body = hdr + tlv_bytes
+        nl_len = 16 + len(body)
+        return struct.pack("!IHHII", nl_len, daemon.NFULNL_MSG_PACKET, 0, 0, 0) + body
+
+    @staticmethod
+    def _ipv4_packet(src, dst, proto=17):
+        # ver/ihl, tos, total_len(2) | id(2), frag(2) | ttl, proto, cksum(2) | src | dst
+        return struct.pack("!BBHHHBBH", 0x45, 0, 20, 0, 0, 64, proto, 0) + \
+            socket.inet_aton(src) + socket.inet_aton(dst)
+
+    def test_parses_packet(self):
+        import socket as _s
+        raw = self._nfulnl_msg(self._ipv4_packet("10.204.85.128", "1.2.3.4", proto=6))
+        parsed = daemon._parse_nfulnl_packet(raw)
+        self.assertEqual(parsed, ("10.204.85.128", "1.2.3.4", "tcp", ""))
+
+    def test_parses_prefix(self):
+        raw = self._nfulnl_msg(self._ipv4_packet("10.0.0.1", "2.3.4.5"), prefix=b"DNS-WHITELIST")
+        src, dst, proto, prefix = daemon._parse_nfulnl_packet(raw)
+        self.assertEqual(prefix, "DNS-WHITELIST")
+        self.assertEqual((src, dst, proto), ("10.0.0.1", "2.3.4.5", "udp"))
+
+    def test_non_ipv4_ignored(self):
+        raw = self._nfulnl_msg(b"\x00" * 20)
+        # hwproto 0x0000 (not 0x0800): payload TLV must not be parsed as IPv4
+        raw = struct.pack("!IHHII", 16 + 4 + 4 + 20, daemon.NFULNL_MSG_PACKET, 0, 0, 0) + \
+            struct.pack("!HBB", 0x0000, 0, 0) + \
+            struct.pack("!HH", 4 + 20, daemon.NFULA_PAYLOAD) + b"\x00" * 20
+        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+
+    def test_truncated_payload_no_crash(self):
+        raw = self._nfulnl_msg(b"\x45\x00\x00")  # 3 bytes: < 20
+        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
+
+    def test_garbage_no_crash(self):
+        for junk in (b"", b"\x00", b"\xff" * 16, b"\x01\x02\x03"):
+            self.assertIsNone(daemon._parse_nfulnl_packet(junk))
+
+    def test_wrong_msg_type_ignored(self):
+        raw = struct.pack("!IHHII", 16 + 4, 0x0c01, 0, 0, 0) + b"\x00\x00\x00\x00"
+        self.assertIsNone(daemon._parse_nfulnl_packet(raw))
 
 
 if __name__ == "__main__":
