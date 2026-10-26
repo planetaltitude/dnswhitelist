@@ -389,6 +389,8 @@ class Iptables:
         stderr_excerpt = stderr[-1] if stderr else f"rc={result.returncode}"
         if "Chain already exists" in stderr_excerpt:
             return True  # idempotent -N on restart
+        if args and args[0] == "-D" and "No chain/target/match" in stderr_excerpt:
+            return True  # purge of a rule that doesn't exist: fine
         if signature not in self._failed_once:
             self._failed_once.add(signature)
             self.log(f"[!] iptables failed: {sanitize_log_message(stderr_excerpt)} "
