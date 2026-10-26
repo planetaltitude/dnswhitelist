@@ -461,6 +461,9 @@ class Daemon:
         self.ipt = Iptables(self.log, check_only=check_only)
         self.rate_limiter = RateLimiter(cfg.get("RATE_LIMIT_QPS", 25))
         self.tcp_semaphore = threading.BoundedSemaphore(cfg.get("MAX_TCP_CLIENTS", 32))
+        self.firewall_ready = bool(check_only)  # --check doesn't enforce
+        self.udp_sock = None
+        self.tcp_sock = None
         self._stop = threading.Event()
 
     # === whitelist ===
@@ -547,6 +550,7 @@ class Daemon:
                         check_failed = False
                     # else: rule present, skip its add (no duplicates)
                 self._reassert_prerouting_position()
+                self.firewall_ready = self._firewall_ready()
             except Exception as e:
                 self.log(f"[!] Watchdog error: {e}")
 
@@ -597,9 +601,42 @@ class Daemon:
         finally:
             sock.close()
 
+    def _firewall_ready(self):
+        """Listeners serve nothing until our FORWARD jump and one REDIRECT
+        are confirmed present: queries answered before the firewall enforces
+        would be unfilterable at the connection level (fail-closed startup).
+        Also re-checked by the watchdog so mid-run rule loss re-gates."""
+        ok = self.ipt.run(("v4", ["-C", self.cfg["MAIN_CHAIN"], "-j", self.cfg["WHITELIST_CHAIN"]]))
+        if not ok:
+            return False
+        for iface in self.cfg["TETHER_INTERFACES"]:
+            ok = self.ipt.run(("v4", ["-t", "nat", "-C", "PREROUTING", "-i", iface,
+                                      "-p", "udp", "--dport", "53", "-j", "REDIRECT",
+                                      "--to-ports", str(self.cfg["PROXY_LISTEN_PORT"])]))
+            if not ok:
+                return False
+        return True
+
+    def _await_firewall(self):
+        """Block until the firewall is confirmed in place (or shutdown)."""
+        waited = False
+        while not self._stop.is_set() and not self._firewall_ready():
+            if not waited:
+                self.log("[*] Waiting for firewall to be ready...")
+                waited = True
+            if self._stop.wait(2.0):
+                return False
+        return not self._stop.is_set()
+
     # === per-query handling ===
     def handle_query(self, query_bytes, client_ip):
         """Returns response bytes for the client, or None to drop."""
+        if self.check_only:
+            pass  # --check has no firewall; tests also set firewall_ready flag directly
+        elif not self.firewall_ready:
+            # Fail closed: listeners only run after _await_firewall, but a
+            # mid-run rule loss flips this flag; drop until re-verified.
+            return None
         qname, qtype, is_valid = parse_query(query_bytes)
         if not is_valid:
             return None
@@ -611,6 +648,12 @@ class Daemon:
         if not qname_is_safe(qname):
             self.log(f"[!] Rejected malformed qname from {client_ip}")
             return None
+
+        # Queries arriving on loopback lost the PREROUTING race to vpnhotspot's
+        # DNAT (or come via its forwarder): the true client is unknowable, so
+        # per-client pair learning is impossible. Relay the answer (filtering
+        # continues at the connection level) but never insert loopback pairs.
+        is_loopback = client_ip == "127.0.0.1" or client_ip == "::1"
 
         if not domain_in_whitelist(qname, self.whitelist_domains):
             self.log(f"[-] Blocked: {qname} from {client_ip}")
@@ -626,19 +669,25 @@ class Daemon:
             return response
 
         response = strip_aaaa_answers(upstream_response)
-        if qtype == TYPE_A:
+        if qtype == TYPE_A and not is_loopback:
             query_id = struct.unpack_from("!H", query_bytes, 0)[0]
             for resolved_ip in extract_valid_ips_from_wire(response):
                 self.log(f"[.] Matched {qname}: {client_ip} ↔ {resolved_ip}")
                 self.allow_pair(client_ip, resolved_ip)
+        elif qtype == TYPE_A and is_loopback:
+            for resolved_ip in extract_valid_ips_from_wire(response):
+                self.log(f"[.] Matched {qname}: loopback (no pair) ↔ {resolved_ip}")
         return response
 
     # === servers ===
     def serve_udp(self):
+        if not self._await_firewall():
+            return  # shutdown before firewall was ready
         listen_ip = "0.0.0.0"
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind((listen_ip, int(self.cfg["PROXY_LISTEN_PORT"])))
+        self.udp_sock = sock
         self.log(f"[*] UDP resolver listening on :{self.cfg['PROXY_LISTEN_PORT']}")
         while not self._stop.is_set():
             try:
@@ -657,12 +706,15 @@ class Daemon:
         sock.close()
 
     def serve_tcp(self):
+        if not self._await_firewall():
+            return  # shutdown before firewall was ready
         listen_ip = "0.0.0.0"
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((listen_ip, int(self.cfg["PROXY_LISTEN_PORT"])))
         server.listen(16)
         server.settimeout(1.0)
+        self.tcp_sock = server
         self.log(f"[*] TCP resolver listening on :{self.cfg['PROXY_LISTEN_PORT']}")
         while not self._stop.is_set():
             try:

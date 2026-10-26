@@ -337,3 +337,89 @@ class Ipv6BlockTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FirewallGateTests(unittest.TestCase):
+    """Fail-closed startup: no DNS is served until the firewall is verified
+    in place; mid-run rule loss re-gates via the watchdog."""
+
+    def _daemon(self, tmpdir, check_only=False):
+        wl = os.path.join(tmpdir, "whitelist.txt")
+        with open(wl, "w") as f:
+            f.write("google.com\n")
+        return daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=check_only)
+
+    def test_unready_firewall_drops_queries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            d.firewall_ready = False
+            q = build_query("ads.example.com")
+            self.assertIsNone(d.handle_query(q, "192.168.43.50"))
+
+    def test_ready_firewall_processes_queries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            d.firewall_ready = True
+            q = build_query("ads.example.com")
+            response = d.handle_query(q, "192.168.43.50")
+            self.assertIsNotNone(response)  # blocked answer, not a drop
+
+    def test_check_only_mode_always_ready(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir, check_only=True)
+            self.assertTrue(d.firewall_ready)
+
+    def test_await_firewall_gates_on_checks(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            # firewall never ready -> _await_firewall loops; run in thread
+            # and confirm it hasn't returned after 2 wait cycles
+            with mock.patch.object(d.ipt, "run", return_value=False):
+                result = []
+                t = threading.Thread(target=lambda: result.append(d._await_firewall()), daemon=True)
+                t.start()
+                t.join(3.0)
+                self.assertTrue(t.is_alive())  # still waiting, not returned
+                d._stop.set()
+                t.join(3.0)
+                self.assertFalse(t.is_alive())  # exits promptly on shutdown
+
+    def test_watchdog_clears_flag_when_rules_lost(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            d.firewall_ready = True
+            # simulate watchdog's flag update with failing checks
+            d.firewall_ready = d._firewall_ready()
+            self.assertFalse(d.firewall_ready)  # real (mocked) iptables absent
+
+
+class LoopbackQueryTests(unittest.TestCase):
+    """Queries that lost the PREROUTING race arrive via loopback (vpnhotspot
+    forwarder): relay answers but never learn pairs (attribution impossible)."""
+
+    def _daemon(self, tmpdir, upstream_response):
+        wl = os.path.join(tmpdir, "whitelist.txt")
+        with open(wl, "w") as f:
+            f.write("google.com\n")
+        d = daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=True)
+        d.query_upstream = lambda q: upstream_response
+        return d
+
+    def _upstream(self, qtype=1):
+        header = struct.pack("!HHHHHH", 0x1234, 0x8180, 1, 1, 0, 0)
+        question = b"\x06google\x03com\x00" + struct.pack("!HH", qtype, 1)
+        answer = b"\x06google\x03com\x00" + struct.pack("!HHIH", qtype, 1, 60, 4) + bytes([1, 2, 3, 4])
+        return header + question + answer
+
+    def test_loopback_relays_without_pairs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir, self._upstream())
+            response = d.handle_query(build_query("google.com", qtype=1), "127.0.0.1")
+            self.assertIsNotNone(response)
+            self.assertEqual(d.entry_count, 0)
+
+    def test_real_client_learns_pairs(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir, self._upstream())
+            d.handle_query(build_query("google.com", qtype=1), "192.168.43.50")
+            self.assertEqual(d.entry_count, 1)
