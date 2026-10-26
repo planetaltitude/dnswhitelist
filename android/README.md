@@ -136,7 +136,7 @@ attacks:
 | **DoS: TCP connection flood** — thread-per-connection | `MAX_TCP_CLIENTS` semaphore cap; excess connections closed immediately |
 | **iptables argv injection** — resolved IPs flow into iptables commands | `valid_ipv4()` strict dotted-quad check on every IP entering `allow_pair` |
 | **DoT bypass** — clients with hardcoded DoT resolvers | `:853` REJECTed from tether subnets; DoH unreachable by construction (no non-learned IPs pass FORWARD) |
-| **IPv6 leak** | AAAA answers stripped from all relayed responses |
+| **IPv6 leak** | AAAA answers stripped from all relayed responses; **all** tether-originated IPv6 REJECTed via ip6tables (DNS/DoT egress on udp/tcp 53+853, forwarded udp/tcp/icmp/ipv6-icmp/sctp) |
 
 Residual/inherited risks (accepted, same as hardened):
 - Any tethered client may query any whitelisted domain and thereby unlock
@@ -208,3 +208,20 @@ Second integration pass after the security hardening (2026-10-25):
 - Rate limiter: no false positives under normal query pacing (the token
   bucket refills during upstream RTT); burst-gating proven by unit tests ✓
 - Watchdog + INPUT scoping rules generated; SIGTERM teardown clean ✓
+
+Third pass — side-channel live probes (2026-10-25, seconds-long, same sandbox):
+
+- AAAA query for whitelisted domain through real Mullvad (dual-stack
+  answers): 0 answers relayed — AAAA stripping confirmed live ✓
+- `A` query: 2 A records relayed, no AAAA ✓
+- MX/TXT/HTTPS (qtype 65) for whitelisted domains: relayed cleanly, no
+  pair learning ✓
+- AAAA query for blocked domain: single `A 0.0.0.0` answer regardless of
+  requested qtype ✓
+- Garbage resilience: 25 malformed/oversized UDP payloads + 4 malformed
+  TCP connections — daemon survived; subsequent garbage was correctly
+  rate-limited (`[-] Rate limited:`) and a legit query after the burst
+  window was answered normally ✓
+- IPv6: all tether-originated v6 (DNS/DoT egress, forwarded udp/tcp/
+  icmp/ipv6-icmp/sctp) now REJECTed via ip6tables — added after side-
+  channel audit found v6 could bypass the IPv4-only whitelist ✓
