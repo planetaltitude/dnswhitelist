@@ -75,12 +75,18 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
      `192.168.43.0/24` wifi / `192.168.42.0/24` ethernet).
    - `UPSTREAM_DNS` — Mullvad's in-tunnel resolver (`10.64.0.1`).
 5. Dry run: `python dns_whitelist_daemon_android.py --check`
-6. Run as root:
+6. Run as root — **verify it actually holds root**:
    ```
-   sudo python dns_whitelist_daemon_android.py
+   sudo sh reset_and_start_daemon.sh
    ```
-   (or `tsu`); iptables falls back to `su -c` automatically when a direct
-   call is denied. `RESOURCE_LIMITS: true` in config enables RLIMIT_NOFILE
+   The script kills stale instances, purges duplicate rules, starts the
+   daemon, then verifies the daemon's uid is 0 and that the watchdog does
+   not grow rule counts. A daemon started without root logs a stream of
+   `iptables failed: ... Permission denied` / `xtables lock` errors and its
+   watchdog duplicates rules every cycle (each failed -C check reads as
+   "rule missing"); the script's `[FAIL]` line makes this obvious.
+   iptables falls back to `su -c` automatically when a direct call is
+   denied. `RESOURCE_LIMITS: true` in config enables RLIMIT_NOFILE
    hardening; RLIMIT_AS is intentionally not set — it caused MemoryError on
    Android's Python during integration testing.
 
