@@ -1,0 +1,209 @@
+import importlib.util
+import os
+import struct
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+spec = importlib.util.spec_from_file_location(
+    "daemon", os.path.join(HERE, "dns_whitelist_daemon_android.py"))
+daemon = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(daemon)
+
+
+def make_cfg(**overrides):
+    cfg = {
+        "TETHER_INTERFACES": ["wlan1", "eth0"],
+        "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
+        "PROXY_LISTEN_PORT": 5353,
+        "UPSTREAM_DNS": "10.64.0.1",
+        "WHITELIST_FILE": os.path.join(tempfile.gettempdir(), "wl_sec.txt"),
+        "MAIN_CHAIN": "FORWARD",
+        "WHITELIST_CHAIN": "WHITELIST",
+        "LOG_PREFIX": "DNS-WHITELIST",
+        "LOG_FILE": os.path.join(tempfile.gettempdir(), "test_sec_daemon.log"),
+        "MAX_ENTRIES": 100,
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def build_query(qname, query_id=0x1234, qtype=1):
+    header = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
+    q = b""
+    for label in qname.split("."):
+        raw = label.encode("latin-1")
+        q += bytes([len(raw)]) + raw
+    q += b"\x00" + struct.pack("!HH", qtype, 1)
+    return header + q
+
+
+class QnameSafetyTests(unittest.TestCase):
+    def test_valid_hostnames(self):
+        for name in ("example.com", "a-b.c.d", "www3.google.com", "x" * 63 + ".com",
+                     "xn--80ak6aa92e.com", "_service._tcp.example.com"):
+            self.assertTrue(daemon.qname_is_safe(name), name)
+
+    def test_log_injection_payloads_rejected(self):
+        # These would poison '[.] Matched <qname>: <ip> ↔ <ip>' lines that
+        # extract_ip_whitelist.py parses into firewall rules.
+        for name in ("1.2.3.4 ↔ 5.6.7.8", "x: 9.9.9.9 ↔ 8.8.8.8",
+                     "a b", "evil/../../x", "a\tb", "a\nb", "a↔b",
+                     "host:1.2.3.4:evil", "sp ace.example.com"):
+            self.assertFalse(daemon.qname_is_safe(name), name)
+
+    def test_structural_rejections(self):
+        for name in ("", "." * 2, ".example.com", "a.." + "b.com",
+                     "x" * 64 + ".com", "x" * 254, "-bad.example.com",
+                     "bad-.example.com"):
+            self.assertFalse(daemon.qname_is_safe(name), name)
+
+    def test_length_bound(self):
+        # 253 total chars across valid (<=63) labels is fine
+        name = ".".join(["x" * 63] * 3) + "." + "x" * (253 - 63 * 3 - 3 - 1)
+        self.assertEqual(len(name), 252)
+        self.assertTrue(daemon.qname_is_safe(name))
+        self.assertFalse(daemon.qname_is_safe("x" * 254))
+        # single label over 63 chars is invalid regardless of total length
+        self.assertFalse(daemon.qname_is_safe("x" * 64 + ".com"))
+
+
+class ValidIPv4Tests(unittest.TestCase):
+    def test_accepts_dotted_quad(self):
+        self.assertTrue(daemon.valid_ipv4("192.168.43.50"))
+        self.assertTrue(daemon.valid_ipv4("0.0.0.0"))
+
+    def test_rejects_injection_and_garbage(self):
+        for bad in ("1.2.3.4 -j ACCEPT", "999.1.1.1", "1.2.3", "abc",
+                    "1.2.3.4.5", "", "0x7f.0.0.1", "1.2.3.4/24"):
+            self.assertFalse(daemon.valid_ipv4(bad), bad)
+
+
+class UpstreamVerificationTests(unittest.TestCase):
+    def _response(self, query_id=0x1234, question=None):
+        if question is None:
+            question = build_query("example.com")[12:]  # question section
+        return struct.pack("!HHHHHH", query_id, 0x8180, 1, 0, 0, 0) + question
+
+    def test_matching_response_accepted(self):
+        q = build_query("example.com", 0x1234)
+        resp = self._response(0x1234, q[12:])
+        self.assertTrue(daemon.response_matches_query(resp, 0x1234, q))
+
+    def test_wrong_id_rejected(self):
+        q = build_query("example.com", 0x1234)
+        resp = self._response(0x9999, q[12:])
+        self.assertFalse(daemon.response_matches_query(resp, 0x1234, q))
+
+    def test_query_mismatch_rejected(self):
+        q = build_query("example.com", 0x1234)
+        other_q = build_query("other.com", 0x1234)
+        resp = self._response(0x1234, other_q[12:])
+        self.assertFalse(daemon.response_matches_query(resp, 0x1234, q))
+
+    def test_truncated_response_rejected(self):
+        q = build_query("example.com", 0x1234)
+        self.assertFalse(daemon.response_matches_query(b"\x00" * 4, 0x1234, q))
+        self.assertFalse(daemon.response_matches_query(b"", 0x1234, q))
+
+    def test_non_response_flag_rejected(self):
+        q = build_query("example.com", 0x1234)
+        resp = struct.pack("!HHHHHH", 0x1234, 0x0180, 1, 0, 0, 0) + q[12:]
+        self.assertFalse(daemon.response_matches_query(resp, 0x1234, q))
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_burst_then_block(self):
+        rl = daemon.RateLimiter(qps=1, burst=3)
+        allowed = [rl.allow("c1", now=t) for t in (0.0, 0.1, 0.2)]
+        self.assertEqual(allowed, [True, True, True])
+        self.assertFalse(rl.allow("c1", now=0.3))
+
+    def test_refill_over_time(self):
+        rl = daemon.RateLimiter(qps=10, burst=1)
+        self.assertTrue(rl.allow("c1", now=0.0))
+        self.assertFalse(rl.allow("c1", now=0.05))
+        self.assertTrue(rl.allow("c1", now=0.2))  # 10 qps * 0.2s = 2 tokens
+
+    def test_per_client_isolation(self):
+        rl = daemon.RateLimiter(qps=1, burst=1)
+        self.assertTrue(rl.allow("c1", now=0.0))
+        self.assertTrue(rl.allow("c2", now=0.0))
+        self.assertFalse(rl.allow("c1", now=0.0))
+
+    def test_disabled_when_zero(self):
+        rl = daemon.RateLimiter(qps=0)
+        for _ in range(1000):
+            self.assertTrue(rl.allow("c1"))
+
+    def test_prune_drops_stale(self):
+        rl = daemon.RateLimiter(qps=1, burst=1)
+        rl.allow("stale", now=0.0)
+        rl.allow("fresh", now=100.0)
+        rl.prune(older_than=50.0, now=100.0)
+        self.assertNotIn("stale", rl.buckets)
+        self.assertIn("fresh", rl.buckets)
+
+    def test_handle_query_rate_limited(self):
+        # Enforcement lives in serve_udp/serve_tcp (limiter is consulted
+        # before handle_query); a server-level rejection means handle_query
+        # is never reached, so simulate exactly that contract here.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=wl, RATE_LIMIT_QPS=1)
+            d = daemon.Daemon(cfg, check_only=True)
+            # exhaust the bucket
+            for _ in range(20):
+                d.rate_limiter.allow("192.168.43.50", now=0.0)
+            # server loop would drop here; assert the limiter verdict:
+            self.assertFalse(d.rate_limiter.allow("192.168.43.50", now=0.0))
+            # a different client is unaffected
+            self.assertTrue(d.rate_limiter.allow("192.168.43.51", now=0.0))
+
+
+class InputScopingTests(unittest.TestCase):
+    def test_input_rules_generated(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for c in daemon.build_input_rules(cfg)]
+        self.assertIn("-I INPUT 1 -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
+        self.assertIn("-A INPUT -i wlan1 -p tcp --dport 5353 -j DROP", cmds)
+        self.assertIn("-A INPUT -i eth0 -p udp --dport 5353 -j DROP", cmds)
+
+    def test_setup_includes_input_rules(self):
+        cmds = [" ".join(c) for c in daemon.build_iptables_commands(make_cfg())]
+        self.assertTrue(any("-I INPUT 1" in c and "--dport 5353" in c for c in cmds))
+
+    def test_teardown_removes_input_rules(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for c in daemon.build_teardown_commands(cfg)]
+        self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
+        self.assertIn("-D INPUT -i wlan1 -p udp --dport 5353 -j DROP", cmds)
+
+
+class PairValidationTests(unittest.TestCase):
+    def test_invalid_ip_refused(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=wl)
+            d = daemon.Daemon(cfg, check_only=True)
+            d.allow_pair("192.168.43.50", "1.2.3.4 -j ACCEPT")  # injection attempt
+            self.assertEqual(d.entry_count, 0)
+
+
+class TcpCapTests(unittest.TestCase):
+    def test_semaphore_bounds_concurrency(self):
+        cfg = make_cfg(MAX_TCP_CLIENTS=1)
+        d = daemon.Daemon(cfg, check_only=True)
+        self.assertTrue(d.tcp_semaphore.acquire(blocking=False))
+        self.assertFalse(d.tcp_semaphore.acquire(blocking=False))
+        d.tcp_semaphore.release()
+
+
+if __name__ == "__main__":
+    unittest.main()

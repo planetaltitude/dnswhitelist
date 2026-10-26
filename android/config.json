@@ -10,6 +10,8 @@
     "LOG_PREFIX": "DNS-WHITELIST",
     "LOG_FILE": "/data/data/com.termux/files/home/dnswhitelist/android/dns_whitelist_daemon_android.log",
     "MAX_ENTRIES": 10000,
-    "RESOURCE_LIMITS": false
+    "RESOURCE_LIMITS": false,
+    "RATE_LIMIT_QPS": 25,
+    "MAX_TCP_CLIENTS": 32
   }
 }
