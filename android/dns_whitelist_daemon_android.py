@@ -645,60 +645,97 @@ def _orig_dst_from_msg(msghdr):
 def _parse_nfulnl_packet(raw):
     """Parse one NFLOG netlink datagram into
     (src_ip, dst_ip, proto_str, src_port, dst_port, prefix) or None.
-    IPv4 TCP/UDP/ICMP; ports are None when absent (icmp) or unparsable.
     Must never raise (runs per-message in a listener thread).
 
+    REAL on-device format (verified 2026-10-26 by raw-dumping kernel frames —
+    this differs from mainline uapi on several points):
+    - netlink header is HOST byte order; nlmsg_type = subsys1|msg0 (0x0100)
+    - nfgenmsg (4B) follows the 16B nlmsghdr; res_id is the group
+    - attributes are host-endian TLVs, possibly NESTED (type | 0x8000):
+      nested TLV 1 contains the packet identity:
+        nested TLV 1: { 1: src_ip(4B), 2: dst_ip(4B) }
+        nested TLV 2: config echo { 1: mode, 4: cap_len, ... }
+      frame1 of a pair carries hwproto/uid — we only parse frame0-style.
+    - NO L4 payload attribute exists in this format: ports are reported as
+      None. src/dst IPs are the values the raw-block pipeline needs.
     Hardening: every length field comes from kernel-supplied bytes — all are
     validated before use; malformed frames return None instead of raising or
     looping (TLV advance is guaranteed >= 4 bytes so the walk terminates)."""
     try:
-        # netlink header: len, type, flags, seq, pid (16 bytes)
-        if len(raw) < 16:
+        # netlink header: len, type, flags, seq, pid (16 bytes, host order)
+        if len(raw) < 20:
             return None
-        nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from("!IHHII", raw, 0)
-        # nl_len must cover the header and fit in the datagram
-        if nl_type != NFULNL_MSG_PACKET or nl_len < 16 or nl_len > len(raw):
+        nl_len, nl_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", raw, 0)
+        # nl_len must cover the header+nfgenmsg and fit in the datagram;
+        # msg low byte must be NFULNL_MSG_PACKET (0)
+        if nl_len < 20 or nl_len > len(raw) or (nl_type & 0xFF) != 0:
             return None
-        payload = raw[16:nl_len]
-        if len(payload) < 4:
+        # nfgenmsg: family(1) version(1) res_id(2) — on-device frames carry
+        # res_id=0 regardless of the NFLOG group, so it cannot be gated on
+        family, = struct.unpack_from("=B", raw, 16)
+        if family != socket.AF_INET:
             return None
-        # nfulnl_msg_packet_hdr: hwproto (be16), hook (u8), pad (u8)
-        hwproto, _hook, _pad = struct.unpack_from("!HBB", payload, 0)
-        off = 4
-        prefix = ""
+        body = raw[20:nl_len]
+
         src = dst = None
-        proto = None
-        sport = dport = None
-        while off + 4 <= len(payload):
-            attr_len, attr_type = struct.unpack_from("!HH", payload, off)
-            # attr_len is attacker-influencable garbage on a malformed frame:
-            # reject < 4 (TLV header size), overlong, or non-advancing values
-            # before any use
-            if attr_len < 4 or attr_len > len(payload) - off:
+        # walk the top-level TLVs (host order, nested flag respected)
+        off = 0
+        while off + 4 <= len(body):
+            alen, atype = struct.unpack_from("=HH", body, off)
+            if alen < 4 or alen > len(body) - off:
                 break
-            value = payload[off + 4: off + attr_len]
-            if attr_type == NFULA_PREFIX:
-                # bound before decode; NUL-terminated C string, strip NULs
-                prefix = value[:256].rstrip(b"\x00").decode("latin-1", "replace")
-            elif attr_type == NFULA_PAYLOAD and hwproto == 0x0800 and len(value) >= 20:
-                # IPv4 header: version/IHL at 0, protocol at 9, src at 12, dst at 16
-                ihl = (value[0] & 0x0F) * 4
-                # a real IPv4 header is at least 20 bytes; version must be 4
-                if value[0] >> 4 == 4 and 20 <= ihl <= len(value):
-                    src = socket.inet_ntoa(value[12:16])
-                    dst = socket.inet_ntoa(value[16:20])
-                    proto_num = value[9]
-                    proto = {1: "icmp", 6: "tcp", 17: "udp"}.get(proto_num, f"ip{proto_num}")
-                    # L4 header follows the IPv4 header: src port (be16) at
-                    # +0, dst port at +2 (tcp/udp only)
-                    if proto_num in (6, 17) and len(value) >= ihl + 4:
-                        sport, dport = struct.unpack_from("!HH", value, ihl)
-            off += (attr_len + 3) & ~3
+            nested = bool(atype & 0x8000)
+            if nested and alen > 4:
+                # recursively find the packet-identity block: plain TLVs
+                # {1: src_ip(4B), 2: dst_ip(4B)} at any nesting depth (the
+                # kernel wraps them in two nested levels on-device)
+                for ct, cv in _find_ips(body[off + 4: off + alen], depth=0):
+                    if ct == 1:
+                        src = socket.inet_ntoa(cv)
+                    elif ct == 2:
+                        dst = socket.inet_ntoa(cv)
+            off += (alen + 3) & ~3
         if src and dst:
-            return (src, dst, proto, sport, dport, prefix)
+            return (src, dst, None, None, None, "")
         return None
     except (struct.error, IndexError, OSError, UnicodeDecodeError):
         return None
+
+
+def _nla_walk(buf):
+    """Yield (type, nested_flag, value) for each host-order TLV in a buffer.
+    Bounded and non-raising: malformed lengths terminate the walk."""
+    off = 0
+    while off + 4 <= len(buf):
+        alen, atype = struct.unpack_from("=HH", buf, off)
+        if alen < 4 or alen > len(buf) - off:
+            return
+        yield atype & 0x3FFF, bool(atype & 0x8000), buf[off + 4: off + alen]
+        off += (alen + 3) & ~3
+
+
+def _find_ips(buf, depth=0):
+    """Depth-bounded recursive search: yields (1, src4B) / (2, dst4B) plain
+    TLVs wherever they appear inside a nested attribute blob."""
+    if depth > 4:
+        return
+    for t, nested, val in _nla_walk(buf):
+        if not nested and len(val) == 4 and t in (1, 2):
+            yield t, val
+        elif nested:
+            yield from _find_ips(val, depth + 1)
+
+
+def _tlv_walk(buf):
+    """Yield (type, value) for each plain TLV in a host-order nested buffer.
+    Bounded and non-raising: malformed lengths terminate the walk."""
+    off = 0
+    while off + 4 <= len(buf):
+        alen, atype = struct.unpack_from("=HH", buf, off)
+        if alen < 4 or alen > len(buf) - off:
+            return
+        yield atype & 0x3FFF, buf[off + 4: off + alen]
+        off += (alen + 3) & ~3
 
 
 class RateLimiter:
@@ -1105,18 +1142,13 @@ class Daemon:
                 continue
             src, dst, proto, sport, dport, prefix = parsed
             now = time.monotonic()
-            key = (src, dst, sport, dport)
+            key = (src, dst)
             if now - last_logged.get(key, 0.0) < 60.0:
                 continue
             last_logged[key] = now
-            # ports shown when present: scan/probe traffic is identifiable
-            # per-port (port scans fan out across dst ports); icmp has none
-            if sport is not None:
-                ports = f" sport={sport} dport={dport}"
-            else:
-                ports = ""
-            suffix = f" [{sanitize_log_message(prefix)}]" if prefix.strip() else ""
-            self.log(f"[-] Raw block: {src} -> {dst} proto={proto}{ports}{suffix}")
+            # this kernel's NFLOG format carries IPs only (no L4 payload
+            # attr) — proto/ports unknown at packet level, so no fields
+            self.log(f"[-] Raw block: {src} -> {dst}")
             # Dedup cache bound: drop entries older than the dedup window
             # (60s of silence never needs an older timestamp) and hard-cap
             # size so a spoofed-source flood cannot grow it unboundedly.
