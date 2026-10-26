@@ -416,6 +416,27 @@ class Iptables:
         return False
 
 
+def _orig_dst_from_msg(msghdr):
+    """Extract the original destination address from recvmsg ancillary data
+    (IP_RECVORIGDSTADDR). Returns (ip, port) or None.
+
+    Without this, replies to REDIRECTed/DNATed queries egress from
+    127.0.0.1:5353 — the kernel cannot reverse-NAT them and tethered
+    clients drop the martian packet (observed: DNS answered, page dead)."""
+    try:
+        for cmsg_level, cmsg_type, cmsg_data in msghdr:
+            # IPPROTO_IP=0, IP_RECVORIGDSTADDR=20: cmsg data is sockaddr_in
+            if cmsg_level == socket.IPPROTO_IP and cmsg_type == 20:
+                family, port, raw_addr = struct.unpack_from("!HH4s", cmsg_data)
+                if family != socket.AF_INET:
+                    return None
+                ip = ".".join(str(b) for b in raw_addr)
+                return (ip, port)
+        return None
+    except (struct.error, TypeError, ValueError):
+        return None
+
+
 class RateLimiter:
     """Per-client token bucket (default capacity 10, refill RATE_LIMIT_QPS/s)."""
 
@@ -686,23 +707,55 @@ class Daemon:
         listen_ip = "0.0.0.0"
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Learn the packet's original destination (client-facing :53) so
+        # replies can be sent FROM it — required for reverse NAT.
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_RECVORIGDSTADDR, 1)
+            recv_orig_dst = True
+        except OSError as e:
+            recv_orig_dst = False
+            self.log(f"[!] IP_RECVORIGDSTADDR unavailable ({e}); replies may "
+                     f"be mis-sourced under REDIRECT")
         sock.bind((listen_ip, int(self.cfg["PROXY_LISTEN_PORT"])))
         self.udp_sock = sock
         self.log(f"[*] UDP resolver listening on :{self.cfg['PROXY_LISTEN_PORT']}")
+        reply_socks = {}  # (ip, port) -> bound socket, closed on shutdown
         while not self._stop.is_set():
             try:
-                data, addr = sock.recvfrom(4096)
+                data, addr, ancdata, _flags, _dst = (
+                    sock.recvmsg(4096, 512) if recv_orig_dst
+                    else (*sock.recvfrom(4096), [], None, None))
             except OSError:
                 break
+            orig_dst = _orig_dst_from_msg(ancdata) if recv_orig_dst else None
             if not self.rate_limiter.allow(addr[0]):
                 self.log(f"[-] Rate limited: {addr[0]}")
                 continue
             response = self.handle_query(data, addr[0])
             if response:
                 try:
+                    if orig_dst and orig_dst[0] not in ("127.0.0.1", "0.0.0.0"):
+                        # send FROM the client-facing address so the kernel
+                        # reverse-NATs the reply back to the client
+                        rsock = reply_socks.get(orig_dst)
+                        if rsock is None:
+                            rsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                            try:
+                                rsock.bind(orig_dst)
+                            except OSError:
+                                # cannot bind (busy/permission): fall back
+                                rsock.close()
+                                rsock = None
+                            reply_socks[orig_dst] = rsock
+                        if rsock is not None:
+                            rsock.sendto(response, addr)
+                            continue
                     sock.sendto(response, addr)
                 except OSError:
                     pass
+        for rsock in reply_socks.values():
+            if rsock:
+                rsock.close()
         sock.close()
 
     def serve_tcp(self):
