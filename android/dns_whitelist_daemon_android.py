@@ -12,6 +12,7 @@ client <-> resolved IP pair — identical rule behavior to the hardened daemon.
 
 import argparse
 import datetime
+import errno
 import ipaddress
 import os
 import socket
@@ -772,6 +773,8 @@ class Daemon:
                     orig_dst = None
             except OSError:
                 break
+            if addr is None or not data:
+                break  # socket shut down by signal handler
             if not self.rate_limiter.allow(addr[0]):
                 self.log(f"[-] Rate limited: {addr[0]}")
                 continue
@@ -863,9 +866,25 @@ class Daemon:
         self.set_limits()
         self.maybe_reload_whitelist()
         self.init_firewall()
+        bind_err = None
+
+        def _serve(server_fn):
+            """Run a listener thread; capture EADDRINUSE so run() can exit
+            with a clear message instead of a per-thread traceback (another
+            daemon instance still holding :5353 is the usual cause)."""
+            try:
+                server_fn()
+            except OSError as e:
+                if e.errno == errno.EADDRINUSE:
+                    nonlocal bind_err
+                    bind_err = e
+                    self._stop.set()
+                else:
+                    raise
+
         threads = [
-            threading.Thread(target=self.serve_udp, daemon=True),
-            threading.Thread(target=self.serve_tcp, daemon=True),
+            threading.Thread(target=_serve, args=(self.serve_udp,), daemon=True),
+            threading.Thread(target=_serve, args=(self.serve_tcp,), daemon=True),
             threading.Thread(target=self.watchdog, daemon=True),
         ]
         for t in threads:
@@ -896,6 +915,12 @@ class Daemon:
         try:
             while not self._stop.is_set():
                 self._stop.wait(1.0)
+            if bind_err is not None:
+                raise SystemExit(
+                    f"cannot bind :{self.cfg['PROXY_LISTEN_PORT']} "
+                    f"({bind_err.strerror}) — another daemon instance is "
+                    f"likely still running; kill it first "
+                    f"(pkill -f dns_whitelist_daemon_android.py)")
         finally:
             self.teardown_firewall()
             # Join briefly; if a listener is wedged in a blocking call, exit
