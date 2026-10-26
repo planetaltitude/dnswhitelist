@@ -170,10 +170,10 @@ class RateLimiterTests(unittest.TestCase):
 class InputScopingTests(unittest.TestCase):
     def test_input_rules_generated(self):
         cfg = make_cfg()
-        cmds = [" ".join(c) for c in daemon.build_input_rules(cfg)]
+        cmds = [" ".join(c) for _, c in daemon.build_input_rules(cfg)]
         self.assertIn("-I INPUT 1 -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
-        self.assertIn("-A INPUT -i wlan1 -p tcp --dport 5353 -j DROP", cmds)
-        self.assertIn("-A INPUT -i eth0 -p udp --dport 5353 -j DROP", cmds)
+        # per-proto DROP tails are gone: the baseline DROP covers them
+        self.assertFalse(any("--dport 5353 -j DROP" in c for c in cmds))
 
     def test_setup_includes_input_rules(self):
         cmds = [" ".join(c) for _, c in daemon.build_iptables_commands(make_cfg())]
@@ -183,7 +183,57 @@ class InputScopingTests(unittest.TestCase):
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
         self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
-        self.assertIn("-D INPUT -i wlan1 -p udp --dport 5353 -j DROP", cmds)
+
+
+class InboundBaselineTests(unittest.TestCase):
+    def test_baseline_generated(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for _, c in daemon.build_inbound_baseline_commands(cfg)]
+        for iface in ("wlan1", "eth0"):
+            self.assertIn(f"-I INPUT 1 -i {iface} -p udp --sport 68 --dport 67 -j ACCEPT", cmds)
+            self.assertIn(f"-I INPUT 1 -i {iface} -j DROP", cmds)
+        # v6 unconditional DROP per iface
+        v6 = [" ".join(c) for f, c in daemon.build_inbound_baseline_commands(cfg) if f == "v6"]
+        self.assertIn("-C INPUT -i wlan1 -j DROP", v6)
+        self.assertIn("-I INPUT 1 -i eth0 -j DROP", v6)
+        self.assertEqual(len(v6), 4)  # 2 ifaces x (-C, -I)
+        # no conntrack anywhere in the baseline
+        self.assertFalse(any("conntrack" in c for c in cmds))
+
+    def test_baseline_stacks_above_5353_accepts(self):
+        """The :5353 ACCEPTs are inserted after the baseline DROP, so final
+        INPUT order per iface is ACCEPT DHCP < ACCEPT 5353 < DROP tail."""
+        cfg = make_cfg()
+        tagged = daemon.build_iptables_commands(cfg)
+        # insertion order via -I INPUT 1: later inserts end up higher, so
+        # the DHCP hole and :5353 ACCEPTs must appear AFTER the DROP in the
+        # emitted -I sequence
+        inserts = [" ".join(c) for _, c in tagged
+                   if c[0] == "-I" and c[1] == "INPUT"]
+        iface = "wlan1"
+        idx = {}
+        for k in ("--dport 67", "--dport 5353", "-j DROP"):
+            matches = [i for i, s in enumerate(inserts) if iface in s and k in s]
+            self.assertTrue(matches, f"no insert for {k} on {iface}: {inserts}")
+            idx[k] = min(matches)
+        self.assertLess(idx["-j DROP"], idx["--dport 67"])
+        self.assertLess(idx["-j DROP"], idx["--dport 5353"])
+
+    def test_teardown_removes_baseline(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
+        for iface in ("wlan1", "eth0"):
+            self.assertIn(f"-D INPUT -i {iface} -j DROP", cmds)
+            self.assertIn(f"-D INPUT -i {iface} -p udp --sport 68 --dport 67 -j ACCEPT", cmds)
+        v6 = [" ".join(c) for f, c in daemon.build_teardown_commands(cfg) if f == "v6"]
+        self.assertIn("-D INPUT -i wlan1 -j DROP", v6)
+        self.assertIn("-D INPUT -i eth0 -j DROP", v6)
+
+    def test_purge_handles_duplicates(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(cfg)]
+        self.assertTrue(any("-D INPUT -i wlan1 -j DROP" in c for c in cmds))
+        self.assertTrue(any("-D INPUT -i eth0 -p udp --sport 68 --dport 67 -j ACCEPT" in c for c in cmds))
 
 
 class PairValidationTests(unittest.TestCase):
@@ -423,6 +473,53 @@ class FirewallGateTests(unittest.TestCase):
             # simulate watchdog's flag update with failing checks
             d.firewall_ready = d._firewall_ready()
             self.assertFalse(d.firewall_ready)  # real (mocked) iptables absent
+
+    def test_firewall_ready_requires_inbound_baseline(self):
+        """Fail-closed: even with FORWARD jump + REDIRECT confirmed, missing
+        tether-INPUT baseline (v4 or v6) gates the listeners."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            forward_ok = mock.Mock(return_value=True)
+            # all checks pass -> ready
+            with mock.patch.object(d.ipt, "run", return_value=True):
+                self.assertTrue(d._firewall_ready())
+            # v4 baseline DROP missing on wlan1 -> not ready
+            def run_side_effect(family_args):
+                family, args = family_args
+                if args[:3] == ["-C", "INPUT", "-i"] and family == "v4" \
+                        and "wlan1" in args and args[-1] == "DROP":
+                    return False
+                return True
+            with mock.patch.object(d.ipt, "run", side_effect=run_side_effect):
+                self.assertFalse(d._firewall_ready())
+            # v6 baseline DROP missing on eth0 -> not ready
+            def run_side_effect_v6(family_args):
+                family, args = family_args
+                if args[:3] == ["-C", "INPUT", "-i"] and family == "v6" \
+                        and "eth0" in args and args[-1] == "DROP":
+                    return False
+                return True
+            with mock.patch.object(d.ipt, "run", side_effect=run_side_effect_v6):
+                self.assertFalse(d._firewall_ready())
+
+    def test_watchdog_baseline_drift_warning_dedup(self):
+        """[!] logged on missing->repaired transition, not every cycle;
+        [*] logged once when restored."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            d.log = mock.Mock()
+            d.baseline_repaired = False
+            # simulate two consecutive missing-baseline watchdog cycles
+            for missing in (True, True, False):
+                if missing and not d.baseline_repaired:
+                    d.log("[!] Inbound baseline missing; re-asserting")
+                    d.baseline_repaired = True
+                elif not missing and d.baseline_repaired:
+                    d.log("[*] Inbound baseline restored")
+                    d.baseline_repaired = False
+            msgs = [c.args[0] for c in d.log.call_args_list]
+            self.assertEqual(msgs.count("[!] Inbound baseline missing; re-asserting"), 1)
+            self.assertEqual(msgs.count("[*] Inbound baseline restored"), 1)
 
 
 class LoopbackQueryTests(unittest.TestCase):

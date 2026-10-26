@@ -82,13 +82,17 @@ class SideChannelRuleTests(unittest.TestCase):
                 self.assertIn("192.168.43.0/24 -d 192.168.43.0/24", cmd)  # intra-subnet DNS only
 
     def test_no_dhcp_collateral(self):
-        # DHCP terminates at the phone (INPUT, not FORWARD); we must generate
-        # no rule touching ports 67/68 in any chain.
+        # DHCP terminates at the phone (INPUT, not FORWARD); the only rule
+        # touching ports 67/68 must be the tether-INPUT DHCP hole itself
+        # (-C/-I INPUT ... --sport 68 --dport 67). Nothing in
+        # FORWARD/WHITELIST/output paths.
         v4, v6, pair = self.all_commands()
         for cmd in v4 + v6 + pair:
             for port in ("67", "68"):
-                self.assertFalse(cmd.rstrip().endswith(f"--dport {port} -j ACCEPT"), cmd)
-                self.assertFalse(cmd.rstrip().endswith(f"--sport {port} -j ACCEPT"), cmd)
+                if f"--dport {port}" in cmd or f"--sport {port}" in cmd:
+                    self.assertIn("INPUT", cmd)
+                    self.assertIn("--sport 68", cmd)
+                    self.assertIn("--dport 67", cmd)
 
     def test_dot_blocked_both_families(self):
         v4, v6, _ = self.all_commands()

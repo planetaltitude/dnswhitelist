@@ -53,6 +53,16 @@ Cases:
    interface (udp+tcp 53 -> 5353), DoT 853 REJECT, FORWARD jump, multiport
    tcp/udp pairs, ICMP pairs, chain tail (LOG, REJECT).
 5. `MAX_ENTRIES` cap: inserts beyond cap refused and logged.
+6. Tether-INPUT baseline (`build_inbound_baseline_commands`): per iface one
+   v4 `-j DROP` + DHCP hole (`--sport 68 --dport 67 ACCEPT`) + one v6
+   `-j DROP`; no conntrack; emission order puts DROPs first so `-I 1`
+   inserts leave ACCEPTs above the DROP tail; `-C`-gated (idempotent);
+   symmetric `-D` teardown; duplicate purge covers baseline + legacy
+   per-proto `:5353 DROP`s.
+7. Fail-closed gate: `_firewall_ready()` requires the v4+v6 baseline DROPs
+   in addition to FORWARD jump and REDIRECTs; watchdog logs
+   `[!] Inbound baseline missing; re-asserting` / `[*] Inbound baseline
+   restored` on state transitions only.
 
 Gate: suite green; `python android/dns_whitelist_daemon_android.py --check`
 output reviewed -> commit `Add Android DNS whitelist daemon with local resolver`.
@@ -78,7 +88,7 @@ Gate -> commit `Add Android daemon config`.
 
 Includes on-device smoke checklist (root run, tether client resolution,
 blocked-domain lookup returns 0.0.0.0, `iptables -L WHITELIST` populated,
-AFWall restart survival).
+AFWall restart survival, tether-INPUT baseline present + drift re-assert).
 
 Gate -> commit `Add Android README`.
 
