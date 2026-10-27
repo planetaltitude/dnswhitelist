@@ -4,6 +4,12 @@ Everything below is needed to build the APK on-device. When done with the
 APK (or if disk is needed), remove in this order:
 
 ## pkg (Termux) — `pkg uninstall <name>`
+- `rust` (1.99.1) + `binutils` — v2 daemon toolchain. Targets:
+  `aarch64-linux-android` (bionic, std included, binary ~340 KB
+  stripped+lto) — chosen over `aarch64-unknown-linux-musl` (termux pkg
+  ships android-target std natively; no cross deps). Also needed the
+  `openssl` config prompt resolved (`echo N | dpkg --configure openssl`)
+  during install.
 - `openjdk-17` (pulls `openjdk-17-x`, deps: libxtst, libxrender, ... —
   remove with `pkg uninstall openjdk-17 && pkg autoremove`)
 - `openjdk-17-x` (explicitly installed, 17.0.21)
@@ -18,6 +24,7 @@ APK (or if disk is needed), remove in this order:
 - `~/gradle-tool/` — Gradle 8.7 distribution (renamed from gradle-8.7)
 - `~/spike-cpython/` — Spike A workspace: pruned python tree (`root/`),
   throwaway APK (`apk/`), findings (`FINDINGS.md`)
+- `~/spike-rust/` — Rust toolchain smoke tests (hello, stdcheck)
 - `~/tmp/libcxx30/` — libc++_shared.so v30 side-load for aapt2 (system
   libc++ upgrade failed: dpkg error; extracted from downloaded deb)
 - `~/.gradle/` — Gradle caches/daemon (grows large after builds; safe to

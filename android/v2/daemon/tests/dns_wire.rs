@@ -1,0 +1,332 @@
+//! Parity tests for dns_wire — transcribed from android/test_dns_parser_utils.py
+//! (the python suite is the spec; test IDs map to the python test names).
+
+use dns_whitelist_daemon::dns_wire::*;
+
+// --- helpers mirroring the python test builders ---
+
+fn encode_name(name: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for label in name.trim_end_matches('.').split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out
+}
+
+fn rr(name: &str, rr_type: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut out = encode_name(name);
+    out.extend_from_slice(&rr_type.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(rdata);
+    out
+}
+
+fn query(qname: &str, qtype: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes()); // query_id
+    out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    out.extend_from_slice(&1u16.to_be_bytes()); // qd
+    out.extend_from_slice(&0u16.to_be_bytes()); // an
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&encode_name(qname));
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // class IN
+    out
+}
+
+fn response(answers: &[Vec<u8>], qname: &str, qtype: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(answers.len() as u16).to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&encode_name(qname));
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    for a in answers {
+        out.extend_from_slice(a);
+    }
+    out
+}
+
+fn a(ip: &str) -> Vec<u8> {
+    ip.split('.').map(|p| p.parse::<u8>().unwrap()).collect()
+}
+
+fn be16_at(data: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([data[off], data[off + 1]])
+}
+
+// --- ParseQueryTests ---
+
+#[test]
+fn test_query_parses() {
+    let parsed = parse_query(&query("WWW.Example.com.", TYPE_A)).unwrap();
+    assert_eq!(parsed.qname, "www.example.com");
+    assert_eq!(parsed.qtype, TYPE_A);
+}
+
+#[test]
+fn test_unknown_qtype_tolerated() {
+    let parsed = parse_query(&query("example.com", 999)).unwrap();
+    assert_eq!(parsed.qname, "example.com");
+    assert_eq!(parsed.qtype, 999);
+}
+
+#[test]
+fn test_truncated_query_invalid() {
+    assert!(parse_query(&query("example.com", TYPE_A)[..7]).is_none());
+}
+
+#[test]
+fn test_response_is_not_a_query() {
+    let resp = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    assert!(parse_query(&resp).is_none());
+}
+
+// --- ExtractValidIpsTests ---
+
+#[test]
+fn test_accepts_cname_target_ips() {
+    let response = response(
+        &[
+            rr("alias.example.", TYPE_CNAME, &encode_name("target.example.")),
+            rr("target.example.", TYPE_A, &a("1.2.3.4")),
+            rr("other.example.", TYPE_A, &a("5.6.7.8")),
+        ],
+        "example.com",
+        TYPE_A,
+    );
+    assert_eq!(extract_valid_ips_from_wire(&response), vec!["1.2.3.4"]);
+}
+
+#[test]
+fn test_includes_non_zero_as_without_cname() {
+    let response = response(
+        &[
+            rr("host.example.", TYPE_A, &a("10.0.0.1")),
+            rr("host.example.", TYPE_A, &a("0.0.0.0")),
+            rr("other.example.", TYPE_A, &a("10.0.0.2")),
+        ],
+        "example.com",
+        TYPE_A,
+    );
+    assert_eq!(
+        extract_valid_ips_from_wire(&response),
+        vec!["10.0.0.1", "10.0.0.2"]
+    );
+}
+
+#[test]
+fn test_zero_address_skipped_in_cname_chain() {
+    let response = response(
+        &[
+            rr("alias.example.", TYPE_CNAME, &encode_name("target.example.")),
+            rr("target.example.", TYPE_A, &a("0.0.0.0")),
+        ],
+        "example.com",
+        TYPE_A,
+    );
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
+}
+
+#[test]
+fn test_a_only_response_keeps_order() {
+    let response = response(
+        &[
+            rr("example.com", TYPE_A, &a("9.9.9.9")),
+            rr("example.com", TYPE_A, &a("4.4.4.4")),
+        ],
+        "example.com",
+        TYPE_A,
+    );
+    assert_eq!(
+        extract_valid_ips_from_wire(&response),
+        vec!["9.9.9.9", "4.4.4.4"]
+    );
+}
+
+#[test]
+fn test_query_is_not_a_response() {
+    assert!(extract_valid_ips_from_wire(&query("example.com", TYPE_A)).is_empty());
+}
+
+#[test]
+fn test_truncated_response_returns_empty() {
+    let resp = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    for cut in [0usize, 8, 15, resp.len() - 1] {
+        assert!(extract_valid_ips_from_wire(&resp[..cut]).is_empty());
+    }
+}
+
+#[test]
+fn test_garbage_bytes_return_empty() {
+    assert!(extract_valid_ips_from_wire(&vec![0xffu8; 37]).is_empty());
+    assert!(extract_valid_ips_from_wire(&[]).is_empty());
+}
+
+#[test]
+fn test_compressed_name_in_answer() {
+    // Answer owner name is a pointer into the question section.
+    let mut resp = Vec::new();
+    resp.extend_from_slice(&0x1234u16.to_be_bytes());
+    resp.extend_from_slice(&0x8180u16.to_be_bytes());
+    resp.extend_from_slice(&1u16.to_be_bytes()); // qd
+    resp.extend_from_slice(&1u16.to_be_bytes()); // an
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&encode_name("alias.example"));
+    resp.extend_from_slice(&TYPE_A.to_be_bytes());
+    resp.extend_from_slice(&1u16.to_be_bytes());
+    // pointer RR: c0 0c -> offset 12 (question name)
+    resp.extend_from_slice(&[0xc0, 0x0c]);
+    resp.extend_from_slice(&TYPE_A.to_be_bytes());
+    resp.extend_from_slice(&1u16.to_be_bytes());
+    resp.extend_from_slice(&60u32.to_be_bytes());
+    resp.extend_from_slice(&4u16.to_be_bytes());
+    resp.extend_from_slice(&a("6.6.6.6"));
+    assert_eq!(extract_valid_ips_from_wire(&resp), vec!["6.6.6.6"]);
+}
+
+#[test]
+fn test_large_compression_loop_rejected() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&0x1234u16.to_be_bytes());
+    data.extend_from_slice(&0x8180u16.to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes()); // qd = 0
+    data.extend_from_slice(&1u16.to_be_bytes()); // an = 1
+    data.extend_from_slice(&0u16.to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes());
+    data.extend_from_slice(&[0xc0, 0x0c]); // self-referencing pointer
+    data.extend_from_slice(&TYPE_A.to_be_bytes());
+    data.extend_from_slice(&1u16.to_be_bytes());
+    data.extend_from_slice(&60u32.to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes());
+    assert!(extract_valid_ips_from_wire(&data).is_empty());
+}
+
+// --- ResponseBuilderTests ---
+
+#[test]
+fn test_blocked_response_round_trip() {
+    let response = build_blocked_response(0x1234, "blocked.example", TYPE_A).unwrap();
+    // The answer must be exactly A 0.0.0.0; extract intentionally excludes it.
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
+    // parse manually via extract-adjacent path: ancount == 1
+    assert_eq!(be16_at(&response, 6), 1);
+}
+
+#[test]
+fn test_blocked_response_echoes_query_id() {
+    let response = build_blocked_response(0xBEEF, "blocked.example", TYPE_A).unwrap();
+    assert_eq!(be16_at(&response, 0), 0xBEEF);
+}
+
+#[test]
+fn test_blocked_response_invalid_name() {
+    assert!(build_blocked_response(1, &format!("{}.example", "a".repeat(64)), TYPE_A)
+        .is_none());
+}
+
+#[test]
+fn test_servfail_has_no_answers_and_rcode_2() {
+    let response = build_servfail(0x1234, "down.example", TYPE_A).unwrap();
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
+    assert_eq!(be16_at(&response, 2) & 0xF, 2);
+}
+
+#[test]
+fn test_nxdomain_rcode_3() {
+    let response = build_nxdomain(0x1234, "missing.example", TYPE_A).unwrap();
+    assert_eq!(be16_at(&response, 2) & 0xF, 3);
+}
+
+// --- StripAaaaTests ---
+
+#[test]
+fn test_aaaa_removed_a_kept() {
+    let resp = response(
+        &[
+            rr("example.com", TYPE_A, &a("1.2.3.4")),
+            rr("example.com", TYPE_AAAA, &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ],
+        "example.com",
+        TYPE_A,
+    );
+    let stripped = strip_aaaa_answers(&resp);
+    assert_eq!(extract_valid_ips_from_wire(&stripped), vec!["1.2.3.4"]);
+    assert_eq!(be16_at(&stripped, 6), 1);
+}
+
+#[test]
+fn test_all_aaaa_leaves_zero_answers() {
+    let resp = response(
+        &[rr("example.com", TYPE_AAAA, &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+        "example.com",
+        TYPE_A,
+    );
+    let stripped = strip_aaaa_answers(&resp);
+    assert_eq!(be16_at(&stripped, 6), 0);
+    assert!(extract_valid_ips_from_wire(&stripped).is_empty());
+}
+
+#[test]
+fn test_query_passthrough() {
+    let q = query("example.com", TYPE_A);
+    assert_eq!(strip_aaaa_answers(&q), q);
+}
+
+#[test]
+fn test_garbage_passthrough() {
+    let g = vec![0xffu8; 20];
+    assert_eq!(strip_aaaa_answers(&g), g);
+}
+
+#[test]
+fn test_stripped_response_still_relatable_to_query() {
+    let resp = response(
+        &[
+            rr("example.com", TYPE_AAAA, &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            rr("example.com", TYPE_A, &a("8.8.4.4")),
+        ],
+        "example.com",
+        TYPE_A,
+    );
+    let stripped = strip_aaaa_answers(&resp);
+    assert_eq!(be16_at(&stripped, 0), 0x1234);
+}
+
+// --- response_matches_query (python: SideChannelTests / ResponseMatchTests) ---
+
+#[test]
+fn test_response_matches_query_positive() {
+    let q = query("example.com", TYPE_A);
+    let mut r = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    r[0] = q[0];
+    r[1] = q[1];
+    assert!(response_matches_query(&r, 0x1234, &q));
+}
+
+#[test]
+fn test_response_matches_query_wrong_id() {
+    let q = query("example.com", TYPE_A);
+    let r = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    assert!(!response_matches_query(&r, 0x9999, &q));
+}
+
+#[test]
+fn test_response_matches_query_wrong_question() {
+    let q = query("example.com", TYPE_A);
+    let r = response(&[rr("other.example", TYPE_A, &a("1.2.3.4"))], "other.example", TYPE_A);
+    let mut r2 = r;
+    r2[0] = 0x12;
+    r2[1] = 0x34;
+    assert!(!response_matches_query(&r2, 0x1234, &q));
+}

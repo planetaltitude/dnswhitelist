@@ -1,0 +1,503 @@
+//! iptables command builders — Rust port of the python builders
+//! (dns_whitelist_daemon_android.py:305-745). All functions return
+//! `(family, argv)` tuples with family "v4"/"v6"; no execution.
+
+pub const ALLOWED_PORTS_TCP: &str = "22,80,123,443,1025:65535";
+pub const ALLOWED_PORTS_UDP: &str = "123,443,1025:65535";
+pub const NFLOG_SNAPLEN: u32 = 512;
+pub const NFLOG_GROUP: u16 = 1;
+
+pub type FamilyArgv = (&'static str, Vec<String>);
+
+fn v(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+fn config<'a>(cfg: &'a Config, key: &str) -> &'a str {
+    match key {
+        "MAIN_CHAIN" => &cfg.main_chain,
+        "WHITELIST_CHAIN" => &cfg.whitelist_chain,
+        "PROXY_LISTEN_PORT" => &cfg.proxy_listen_port,
+        _ => unreachable!(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub tether_interfaces: Vec<String>,
+    pub tether_subnets: Vec<String>,
+    pub proxy_listen_port: String,
+    pub upstream_dns: String,
+    pub whitelist_chain: String,
+    pub main_chain: String,
+    pub afwall_return_chains: Vec<String>,
+}
+
+/// IPv6 is not supported for tethered clients: REJECT DNS/DoT egress
+/// (kills hardcoded-v6 resolvers fast) and REJECT all forwarded v6 from
+/// tether interfaces. Parity: build_ipv6_block_commands.
+pub fn build_ipv6_block_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        // v6 egress: block DNS and DoT so hardcoded-v6 resolvers fail fast
+        for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")] {
+            cmds.push((
+                "v6",
+                v(&["-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]),
+            ));
+            cmds.push((
+                "v6",
+                v(&["-I", "OUTPUT", "1", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]),
+            ));
+        }
+        // v6 forwarding: REJECT everything leaving a tether client via v6
+        for proto in ["udp", "tcp", "icmp", "ipv6-icmp", "sctp"] {
+            cmds.push(("v6", v(&["-C", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"])));
+            cmds.push(("v6", v(&["-I", "FORWARD", "1", "-i", iface, "-p", proto, "-j", "REJECT"])));
+        }
+    }
+    cmds
+}
+
+pub fn build_ipv6_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")] {
+            cmds.push((
+                "v6",
+                v(&["-D", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]),
+            ));
+        }
+        for proto in ["udp", "tcp", "icmp", "ipv6-icmp", "sctp"] {
+            cmds.push(("v6", v(&["-D", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"])));
+        }
+    }
+    cmds
+}
+
+fn nflog_tail_args() -> Vec<String> {
+    v(&[
+        "-m", "limit", "--limit", "5/min", "--limit-burst", "5",
+        "-j", "NFLOG", "--nflog-size",
+    ])
+}
+
+/// Tether-INPUT baseline. All rules insert at INPUT 1, so the LAST emitted
+/// rule for an iface ends up topmost. Parity: build_inbound_baseline_commands.
+pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        for family in ["v4", "v6"] {
+            cmds.push((family, v(&["-C", "INPUT", "-i", iface, "-j", "DROP"])));
+            cmds.push((family, v(&["-I", "INPUT", "1", "-i", iface, "-j", "DROP"])));
+            let mut nflog = vec!["-C".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
+            nflog.extend(nflog_tail_args());
+            nflog.push(NFLOG_SNAPLEN.to_string());
+            nflog.push("--nflog-group".into());
+            nflog.push(NFLOG_GROUP.to_string());
+            cmds.push((family, nflog));
+            let mut nflog_i = vec!["-I".to_string(), "INPUT".into(), "1".into(), "-i".into(), iface.clone()];
+            nflog_i.extend(nflog_tail_args());
+            nflog_i.push(NFLOG_SNAPLEN.to_string());
+            nflog_i.push("--nflog-group".into());
+            nflog_i.push(NFLOG_GROUP.to_string());
+            cmds.push((family, nflog_i));
+        }
+        cmds.push((
+            "v4",
+            v(&["-C", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
+        ));
+        cmds.push((
+            "v4",
+            v(&["-I", "INPUT", "1", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
+        ));
+    }
+    cmds
+}
+
+/// Exact inverses of build_inbound_baseline_commands (+ legacy shapes).
+pub fn build_inbound_baseline_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    let port = cfg.proxy_listen_port.clone();
+    for iface in &cfg.tether_interfaces {
+        for family in ["v4", "v6"] {
+            cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));
+            let mut nflog = vec!["-D".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
+            nflog.extend(nflog_tail_args());
+            nflog.push(NFLOG_SNAPLEN.to_string());
+            nflog.push("--nflog-group".into());
+            nflog.push(NFLOG_GROUP.to_string());
+            cmds.push((family, nflog));
+        }
+        cmds.push((
+            "v4",
+            v(&["-D", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
+        ));
+        for proto in ["udp", "tcp"] {
+            for subnet in &cfg.tether_subnets {
+                cmds.push((
+                    "v4",
+                    v(&["-D", "INPUT", "-i", iface, "-s", subnet, "-p", proto, "--dport", &port, "-j", "ACCEPT"]),
+                ));
+            }
+        }
+    }
+    cmds
+}
+
+/// Conntrack-scoped ACCEPTs for the resolver port on tether interfaces —
+/// the DELIVERY PATH for REDIRECTed traffic. Parity: build_input_rules.
+pub fn build_input_rules(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    let port = cfg.proxy_listen_port.clone();
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            cmds.push((
+                "v4",
+                v(&[
+                    "-C", "INPUT", "-i", iface,
+                    "-m", "conntrack", "--ctstate", "DNAT",
+                    "-p", proto, "--dport", &port, "-j", "ACCEPT",
+                ]),
+            ));
+            cmds.push((
+                "v4",
+                v(&[
+                    "-I", "INPUT", "1", "-i", iface,
+                    "-m", "conntrack", "--ctstate", "DNAT",
+                    "-p", proto, "--dport", &port, "-j", "ACCEPT",
+                ]),
+            ));
+        }
+    }
+    cmds
+}
+
+/// Raw-table non-gateway :53 drops (pre-conntrack; prevents reply-tuple
+/// conflicts). Parity: build_resolver_destination_rules.
+pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    for (iface, subnet) in cfg.tether_interfaces.iter().zip(cfg.tether_subnets.iter()) {
+        let gw = gateway_from_subnet(subnet);
+        for proto in ["udp", "tcp"] {
+            let base = vec![
+                "-i".to_string(), iface.clone(),
+                "-p".to_string(), proto.to_string(),
+                "--dport".to_string(), "53".to_string(),
+                "!".to_string(), "-d".to_string(), gw.clone(),
+            ];
+            let mut nflog_c = vec!["-t".to_string(), "raw".into(), "-C".to_string(), "PREROUTING".into()];
+            nflog_c.extend(base.clone());
+            nflog_c.extend(nflog_tail_args());
+            nflog_c.push(NFLOG_SNAPLEN.to_string());
+            nflog_c.push("--nflog-group".into());
+            nflog_c.push(NFLOG_GROUP.to_string());
+            cmds.push(("v4", nflog_c));
+
+            let mut nflog_i = vec!["-t".to_string(), "raw".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+            nflog_i.extend(base.clone());
+            nflog_i.extend(nflog_tail_args());
+            nflog_i.push(NFLOG_SNAPLEN.to_string());
+            nflog_i.push("--nflog-group".into());
+            nflog_i.push(NFLOG_GROUP.to_string());
+            cmds.push(("v4", nflog_i));
+
+            let mut drop_c = vec!["-t".to_string(), "raw".into(), "-C".to_string(), "PREROUTING".into()];
+            drop_c.extend(base.clone());
+            drop_c.push("-j".into());
+            drop_c.push("DROP".into());
+            cmds.push(("v4", drop_c));
+
+            let mut drop_i = vec!["-t".to_string(), "raw".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+            drop_i.extend(base);
+            drop_i.push("-j".into());
+            drop_i.push("DROP".into());
+            cmds.push(("v4", drop_i));
+        }
+    }
+    cmds
+}
+
+/// Per-proto pair rules. Parity: build_pair_commands.
+pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> Vec<Vec<String>> {
+    let chain = &cfg.whitelist_chain;
+    let mut cmds = Vec::new();
+    for spec in [
+        vec!["-s", client_ip, "-d", resolved_ip, "-p", "tcp", "-m", "multiport", "--dports", ALLOWED_PORTS_TCP, "-j", "ACCEPT"],
+        vec!["-s", resolved_ip, "-d", client_ip, "-p", "tcp", "-m", "multiport", "--sports", ALLOWED_PORTS_TCP, "-j", "ACCEPT"],
+        vec!["-s", client_ip, "-d", resolved_ip, "-p", "udp", "-m", "multiport", "--dports", ALLOWED_PORTS_UDP, "-j", "ACCEPT"],
+        vec!["-s", resolved_ip, "-d", client_ip, "-p", "udp", "-m", "multiport", "--sports", ALLOWED_PORTS_UDP, "-j", "ACCEPT"],
+        vec!["-s", client_ip, "-d", resolved_ip, "-p", "icmp", "-j", "ACCEPT"],
+        vec!["-s", resolved_ip, "-d", client_ip, "-p", "icmp", "-j", "ACCEPT"],
+    ] {
+        let mut cmd = vec!["-I".to_string(), chain.clone()];
+        cmd.extend(spec.iter().map(|s| s.to_string()));
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+/// Permanent IP-whitelist rules for one network, scoped to one protocol.
+/// Parity: build_ipset_commands.
+pub fn build_ipset_commands(cfg: &Config, network: &str, proto: &str) -> Vec<Vec<String>> {
+    let chain = &cfg.whitelist_chain;
+    let ports = if proto == "tcp" { ALLOWED_PORTS_TCP } else { ALLOWED_PORTS_UDP };
+    let mut cmds = Vec::new();
+    for spec in [
+        vec!["-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", "ACCEPT"],
+        vec!["-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", "ACCEPT"],
+    ] {
+        let mut cmd = vec!["-I".to_string(), chain.clone()];
+        cmd.extend(spec.iter().map(|s| s.to_string()));
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+/// REDIRECT rules per iface/proto (nat PREROUTING). Extracted from
+/// build_iptables_commands' first loop for reuse by the position check.
+pub fn redirect_spec(iface: &str, proto: &str, port: &str) -> Vec<String> {
+    v(&[
+        "-i", iface, "-p", proto, "--dport", "53",
+        "-j", "REDIRECT", "--to-ports", port,
+    ])
+}
+
+fn subnet_dns_rules(subnet: &str) -> Vec<Vec<String>> {
+    vec![
+        v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
+        v(&["-d", subnet, "-p", "udp", "--sport", "53", "-j", "ACCEPT"]),
+    ]
+}
+
+fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
+    // DoT from hardcoded-IP resolvers rejected above the chain tail
+    let mut out = Vec::new();
+    for proto in ["tcp", "udp"] {
+        let mut nflog = vec![
+            "-s".to_string(), subnet.to_string(), "-p".to_string(), proto.to_string(),
+            "--dport".to_string(), "853".to_string(),
+        ];
+        nflog.extend(nflog_tail_args());
+        nflog.push(NFLOG_SNAPLEN.to_string());
+        nflog.push("--nflog-group".into());
+        nflog.push(NFLOG_GROUP.to_string());
+        out.push(nflog);
+        out.push(vec![
+            "-s".to_string(), subnet.to_string(), "-p".to_string(), proto.to_string(),
+            "--dport".to_string(), "853".to_string(), "-j".to_string(), "REJECT".to_string(),
+        ]);
+    }
+    out
+}
+
+fn tail_rules() -> Vec<Vec<String>> {
+    let conntrack = v(&["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]);
+    let mut nflog = nflog_tail_args();
+    nflog.push(NFLOG_SNAPLEN.to_string());
+    nflog.push("--nflog-group".into());
+    nflog.push(NFLOG_GROUP.to_string());
+    vec![conntrack, nflog, v(&["-j", "REJECT"])]
+}
+
+/// All iptables invocations as (family, argv) tuples. Order matters.
+/// Parity: build_iptables_commands.
+pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let main_chain = &cfg.main_chain;
+    let chain = &cfg.whitelist_chain;
+    let mut cmds: Vec<FamilyArgv> = Vec::new();
+
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port);
+            cmds.push(("v4", {
+                let mut c = vec!["-t".to_string(), "nat".into(), "-C".to_string(), "PREROUTING".into()];
+                c.extend(spec.clone());
+                c
+            }));
+            cmds.push(("v4", {
+                let mut c = vec!["-t".to_string(), "nat".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+                c.extend(spec);
+                c
+            }));
+        }
+    }
+
+    cmds.push(("v4", v(&["-N", chain])));
+    cmds.push(("v4", v(&["-F", chain])));
+    cmds.push(("v4", v(&["-C", main_chain, "-j", chain])));
+    cmds.push(("v4", v(&["-I", main_chain, "1", "-j", chain])));
+
+    // Raw-table non-gateway DNS drops: emitted FIRST (pre-conntrack)
+    cmds.extend(build_resolver_destination_rules(cfg));
+    // Tether-INPUT baseline, then the :5353 delivery ACCEPTs
+    cmds.extend(build_inbound_baseline_commands(cfg));
+    cmds.extend(build_input_rules(cfg));
+
+    // AFWall REJECTs uid-0 LAN egress; our RETURN rules re-assert
+    for afwall_chain in &cfg.afwall_return_chains {
+        cmds.push((
+            "v4",
+            v(&["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]),
+        ));
+        cmds.push((
+            "v4",
+            v(&["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]),
+        ));
+    }
+
+    for subnet in &cfg.tether_subnets {
+        for rule in subnet_dns_rules(subnet) {
+            cmds.push(("v4", {
+                let mut c = vec!["-C".to_string(), chain.clone()];
+                c.extend(rule.clone());
+                c
+            }));
+            cmds.push(("v4", {
+                let mut c = vec!["-A".to_string(), chain.clone()];
+                c.extend(rule);
+                c
+            }));
+        }
+        for rule in dot_rules(subnet) {
+            cmds.push(("v4", {
+                let mut c = vec!["-C".to_string(), chain.clone()];
+                c.extend(rule.clone());
+                c
+            }));
+            cmds.push(("v4", {
+                let mut c = vec!["-A".to_string(), chain.clone()];
+                c.extend(rule);
+                c
+            }));
+        }
+    }
+
+    for rule in tail_rules() {
+        cmds.push(("v4", {
+            let mut c = vec!["-C".to_string(), chain.clone()];
+            c.extend(rule.clone());
+            c
+        }));
+        cmds.push(("v4", {
+            let mut c = vec!["-A".to_string(), chain.clone()];
+            c.extend(rule);
+            c
+        }));
+    }
+    cmds.extend(build_ipv6_block_commands(cfg));
+    cmds
+}
+
+/// Shared-chain teardown. Parity: build_teardown_commands.
+pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
+        for proto in ["udp", "tcp"] {
+            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port);
+            cmds.push(("v4", {
+                let mut c = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
+                c.extend(spec);
+                c
+            }));
+        }
+        // raw-table non-gateway DNS drops (NFLOG + DROP shapes)
+        let gw = gateway_from_subnet(&cfg.tether_subnets[idx]);
+        for proto in ["udp", "tcp"] {
+            let base = vec![
+                "-D".to_string(), "PREROUTING".into(),
+                "-i".to_string(), iface.clone(),
+                "-p".to_string(), proto.to_string(),
+                "--dport".to_string(), "53".to_string(),
+                "!".to_string(), "-d".to_string(), gw.clone(),
+            ];
+            let mut nflog = vec!["-t".to_string(), "raw".into()];
+            nflog.extend(base.clone());
+            nflog.extend(nflog_tail_args());
+            nflog.push(NFLOG_SNAPLEN.to_string());
+            nflog.push("--nflog-group".into());
+            nflog.push(NFLOG_GROUP.to_string());
+            cmds.push(("v4", nflog));
+            let mut drop = vec!["-t".to_string(), "raw".into()];
+            drop.extend(base);
+            drop.push("-j".into());
+            drop.push("DROP".into());
+            cmds.push(("v4", drop));
+        }
+    }
+    // Remove the jump (2x bounded sweep of legacy duplicates)
+    for _ in 0..2 {
+        cmds.push((
+            "v4",
+            v(&["-D", &cfg.main_chain, "-j", &cfg.whitelist_chain]),
+        ));
+    }
+    // AFWall uid-0 RETURN rule: exactly one exact-spec delete per chain
+    for afwall_chain in &cfg.afwall_return_chains {
+        cmds.push((
+            "v4",
+            v(&["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]),
+        ));
+    }
+    // INPUT baseline teardown (+ legacy shapes)
+    let port = cfg.proxy_listen_port.clone();
+    for iface in &cfg.tether_interfaces {
+        for family in ["v4", "v6"] {
+            cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));
+            let mut nflog = vec!["-D".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
+            nflog.extend(nflog_tail_args());
+            nflog.push(NFLOG_SNAPLEN.to_string());
+            nflog.push("--nflog-group".into());
+            nflog.push(NFLOG_GROUP.to_string());
+            cmds.push((family, nflog));
+        }
+        cmds.push((
+            "v4",
+            v(&["-D", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
+        ));
+        for proto in ["udp", "tcp"] {
+            cmds.push((
+                "v4",
+                v(&[
+                    "-D", "INPUT", "-i", iface,
+                    "-m", "conntrack", "--ctstate", "DNAT",
+                    "-p", proto, "--dport", &port, "-j", "ACCEPT",
+                ]),
+            ));
+            for subnet in &cfg.tether_subnets {
+                cmds.push((
+                    "v4",
+                    v(&["-D", "INPUT", "-i", iface, "-s", subnet, "-p", proto, "--dport", &port, "-j", "ACCEPT"]),
+                ));
+            }
+            cmds.push((
+                "v4",
+                v(&["-D", "INPUT", "-i", iface, "-p", proto, "--dport", &port, "-j", "DROP"]),
+            ));
+        }
+    }
+    cmds.extend(build_ipv6_teardown_commands(cfg));
+    cmds
+}
+
+/// Return the operation token (-C/-I/-A/-D/-N/-F) from an iptables argv,
+/// skipping leading -t table flags. Parity: _cmd_op.
+pub fn cmd_op(cmd: &[String]) -> &'static str {
+    for token in cmd {
+        match token.as_str() {
+            "-C" => return "-C",
+            "-I" => return "-I",
+            "-A" => return "-A",
+            "-D" => return "-D",
+            "-N" => return "-N",
+            "-F" => return "-F",
+            "-t" => {}
+            _ => {}
+        }
+    }
+    "?"
+}
+
+fn gateway_from_subnet(subnet: &str) -> String {
+    subnet.split('/').next().unwrap_or("").to_string()
+}

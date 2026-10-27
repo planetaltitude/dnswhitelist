@@ -1,0 +1,17 @@
+[package]
+name = "dns_whitelist_daemon"
+version = "2.0.0"
+edition = "2021"
+
+[[bin]]
+name = "dns_whitelist_daemon"
+path = "src/main.rs"
+
+[lib]
+name = "dns_whitelist_daemon"
+path = "src/lib.rs"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

@@ -1,0 +1,246 @@
+//! Parity tests for iptables builders — transcribed from
+//! android/test_daemon_logic.py IptablesCommandTests (+ IpSetTests shapes).
+
+use dns_whitelist_daemon::iptables::*;
+
+fn make_cfg() -> Config {
+    Config {
+        tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+        tether_subnets: vec!["192.168.43.0/24".into(), "192.168.42.0/24".into()],
+        proxy_listen_port: "5353".into(),
+        upstream_dns: "10.64.0.1".into(),
+        whitelist_chain: "WHITELIST".into(),
+        main_chain: "FORWARD".into(),
+        afwall_return_chains: vec![],
+    }
+}
+
+#[test]
+fn test_setup_commands() {
+    let cfg = make_cfg();
+    let cmds = build_iptables_commands(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    // nat REDIRECT for every interface/proto
+    for iface in ["wlan1", "eth0"] {
+        for proto in ["udp", "tcp"] {
+            assert!(joined.contains(&format!(
+                "-t nat -I PREROUTING 1 -i {iface} -p {proto} --dport 53 -j REDIRECT --to-ports 5353"
+            )));
+        }
+    }
+    // forward jump inserted at position 1
+    assert!(joined.iter().any(|c| c == "-I FORWARD 1 -j WHITELIST"));
+    // DoT rejected
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT"));
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT"));
+    // chain tail
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1"));
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT"));
+}
+
+#[test]
+fn test_dot_blocks_nflog_logged() {
+    let cfg = make_cfg();
+    let tagged = build_iptables_commands(&cfg);
+    let joined: Vec<String> = tagged.iter().map(|(_, c)| c.join(" ")).collect();
+    for subnet in ["192.168.43.0/24", "192.168.42.0/24"] {
+        for proto in ["tcp", "udp"] {
+            let nflog = format!(
+                "-A WHITELIST -s {subnet} -p {proto} --dport 853 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1"
+            );
+            let reject = format!("-A WHITELIST -s {subnet} -p {proto} --dport 853 -j REJECT");
+            assert!(joined.contains(&nflog), "{}", nflog);
+            assert!(joined.contains(&reject), "{}", reject);
+            // NFLOG rule is appended before the REJECT (chain order)
+            assert!(joined.iter().position(|c| *c == nflog).unwrap()
+                < joined.iter().position(|c| *c == reject).unwrap());
+        }
+    }
+    // idempotent: every -A has a matching -C check emitted first
+    for (f, c) in &tagged {
+        if c.len() > 2 && c[0] == "-A" && c[1] == "WHITELIST" && c.join(" ").contains("--dport 853") {
+            let check = {
+                let mut v = vec!["-C".to_string()];
+                v.extend(c[1..].iter().cloned());
+                v
+            };
+            assert!(tagged.iter().any(|(f2, c2)| *f2 == *f && *c2 == check));
+        }
+    }
+}
+
+#[test]
+fn test_pair_commands() {
+    // Pair rule shape; per-proto port lists (linux organization) — SSH (22)
+    // is tcp-only, udp omits it.
+    let cfg = make_cfg();
+    let cmds = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4");
+    let joined: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport --dports 123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport --sports 123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT"));
+    assert_eq!(cmds.len(), 6);
+}
+
+#[test]
+fn test_ssh_port_in_pair_rules() {
+    // 22/SSH must stay in the TCP pair list for whitelisted pairs.
+    let cfg = make_cfg();
+    let joined: Vec<String> = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4")
+        .iter().map(|c| c.join(" ")).collect();
+    assert!(joined.iter().any(|c| c.contains("--dports 22,") && c.contains("-p tcp")));
+}
+
+#[test]
+fn test_no_ssh_in_udp_pair_rules() {
+    let cfg = make_cfg();
+    let joined: Vec<String> = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4")
+        .iter().map(|c| c.join(" ")).collect();
+    let udp_specs: Vec<&String> = joined.iter().filter(|c| c.contains("-p udp")).collect();
+    assert!(!udp_specs.is_empty());
+    assert!(!udp_specs.iter().any(|c| c.contains("22,")));
+}
+
+#[test]
+fn test_853_never_in_pair_rules() {
+    // :853 (DoT) must stay out of whitelisted-pair ports.
+    let cfg = make_cfg();
+    let joined: Vec<String> = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4")
+        .iter().map(|c| c.join(" ")).collect();
+    assert!(!joined.iter().any(|c| c.contains("853")));
+}
+
+#[test]
+fn test_teardown_removes_redirect_and_jump() {
+    let cfg = make_cfg();
+    let cmds = build_teardown_commands(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    assert!(joined.iter().any(|c| c == "-t nat -D PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+    assert!(joined.iter().any(|c| c == "-D FORWARD -j WHITELIST"));
+}
+
+#[test]
+fn test_afwall_return_rules_emitted_when_configured() {
+    let mut cfg = make_cfg();
+    cfg.afwall_return_chains = vec!["afwall-wifi-lan".into(), "afwall-tether".into()];
+    let joined: Vec<String> = build_iptables_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    for chain in ["afwall-wifi-lan", "afwall-tether"] {
+        assert!(joined.iter().any(|c| c == &format!("-C {chain} -m owner --uid-owner 0 -j RETURN")));
+        assert!(joined.iter().any(|c| c == &format!("-I {chain} 1 -m owner --uid-owner 0 -j RETURN")));
+    }
+    // check precedes add (watchdog gating contract)
+    let c_pos = joined.iter().position(|c| c == "-C afwall-wifi-lan -m owner --uid-owner 0 -j RETURN").unwrap();
+    let i_pos = joined.iter().position(|c| c == "-I afwall-wifi-lan 1 -m owner --uid-owner 0 -j RETURN").unwrap();
+    assert!(c_pos < i_pos);
+    let tjoined: Vec<String> = build_teardown_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    assert!(tjoined.iter().any(|c| c == "-D afwall-wifi-lan -m owner --uid-owner 0 -j RETURN"));
+    assert!(tjoined.iter().any(|c| c == "-D afwall-tether -m owner --uid-owner 0 -j RETURN"));
+}
+
+#[test]
+fn test_afwall_return_rules_absent_by_default() {
+    let cfg = make_cfg();
+    let joined: Vec<String> = build_iptables_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    assert!(!joined.iter().any(|c| c.contains("afwall")));
+    let tjoined: Vec<String> = build_teardown_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    assert!(!tjoined.iter().any(|c| c.contains("afwall")));
+}
+
+#[test]
+fn test_cmd_op() {
+    assert_eq!(cmd_op(&v(&["-t", "nat", "-C", "PREROUTING"])), "-C");
+    assert_eq!(cmd_op(&v(&["-I", "INPUT", "1"])), "-I");
+    assert_eq!(cmd_op(&v(&["-N", "WHITELIST"])), "-N");
+    assert_eq!(cmd_op(&v(&["-j", "DROP"])), "?");
+}
+
+fn v(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+// --- ipset shapes (IpSetTests) ---
+
+#[test]
+fn test_ipset_commands_proto_scoped() {
+    // A tcp-file entry never creates udp rules (linux organization).
+    let cfg = make_cfg();
+    let tcp_cmds: Vec<String> = build_ipset_commands(&cfg, "192.0.2.0/24", "tcp")
+        .iter().map(|c| c.join(" ")).collect();
+    let udp_cmds: Vec<String> = build_ipset_commands(&cfg, "192.0.2.0/24", "udp")
+        .iter().map(|c| c.join(" ")).collect();
+    assert!(tcp_cmds.iter().any(|c| c.contains("-p tcp") && c.contains("22,80,123,443,1025:65535")));
+    assert!(udp_cmds.iter().any(|c| c.contains("-p udp") && c.contains("123,443,1025:65535")));
+    assert!(!tcp_cmds.iter().any(|c| c.contains("-p udp")));
+    assert!(!udp_cmds.iter().any(|c| c.contains("-p tcp")));
+}
+
+#[test]
+fn test_ipset_commands_cidr() {
+    let cfg = make_cfg();
+    let cmds: Vec<String> = build_ipset_commands(&cfg, "198.51.100.0/24", "tcp")
+        .iter().map(|c| c.join(" ")).collect();
+    assert!(cmds.iter().any(|c| c.contains("-s 198.51.100.0/24")));
+    assert!(cmds.iter().any(|c| c.contains("-d 198.51.100.0/24")));
+}
+
+// --- raw-table drops (RawTableDropTests in test_daemon_security.py) ---
+
+#[test]
+fn test_raw_table_drops_shape() {
+    let cfg = make_cfg();
+    let cmds = build_resolver_destination_rules(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    for (iface, subnet) in cfg.tether_interfaces.iter().zip(cfg.tether_subnets.iter()) {
+        let gw = subnet.split('/').next().unwrap();
+        for proto in ["udp", "tcp"] {
+            assert!(joined.iter().any(|c| c == &format!(
+                "-t raw -I PREROUTING 1 -i {iface} -p {proto} --dport 53 ! -d {gw} -j DROP")));
+            assert!(joined.iter().any(|c| c == &format!(
+                "-t raw -C PREROUTING -i {iface} -p {proto} --dport 53 ! -d {gw} -j DROP")));
+        }
+    }
+}
+
+// --- baseline ordering (INPUT stack: DHCP > NFLOG > DROP) ---
+
+#[test]
+fn test_baseline_insertion_order() {
+    let cfg = make_cfg();
+    let cmds = build_inbound_baseline_commands(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    // per iface the DROP is emitted first, NFLOG second, DHCP last — so at
+    // -I 1 the final stack is DHCP > NFLOG > DROP
+    let drop_pos = joined.iter().position(|c| c == "-I INPUT 1 -i wlan1 -j DROP").unwrap();
+    let nflog_pos = joined.iter().position(|c| c.starts_with("-I INPUT 1 -i wlan1 -m limit")).unwrap();
+    let dhcp_pos = joined.iter().position(|c| c == "-I INPUT 1 -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT").unwrap();
+    assert!(drop_pos < nflog_pos && nflog_pos < dhcp_pos);
+}
+
+// --- v6 block/teardown symmetry ---
+
+#[test]
+fn test_ipv6_block_and_teardown_symmetric() {
+    let cfg = make_cfg();
+    let block: Vec<String> = build_ipv6_block_commands(&cfg)
+        .iter().filter(|(f, _)| *f == "v6")
+        .map(|(_, c)| c.join(" "))
+        .collect();
+    let teardown: Vec<String> = build_ipv6_teardown_commands(&cfg)
+        .iter().filter(|(f, _)| *f == "v6")
+        .map(|(_, c)| {
+            let mut c = c.clone();
+            c[0] = "-I".to_string(); // -D -> -I for shape comparison
+            if c.len() > 2 && c[2] == "1" { c.remove(2); c.remove(1); }
+            c.join(" ")
+        })
+        .collect();
+    for t in &teardown {
+        // each teardown -D shape has a matching -C/-I add shape
+        let t_norm = t.replace("-I OUTPUT ", "-C OUTPUT ").replace("-I FORWARD ", "-C FORWARD ");
+        assert!(block.iter().any(|b| *b == t_norm || b.contains(&t_norm[3..])), "{}", t);
+    }
+}
