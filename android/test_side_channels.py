@@ -28,7 +28,7 @@ def make_cfg(**overrides):
     cfg = {
         "TETHER_INTERFACES": ["wlan1", "eth0"],
         "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
-        "PROXY_LISTEN_PORT": 53,
+        "PROXY_LISTEN_PORT": 5353,
         "UPSTREAM_DNS": "10.64.0.1",
         "WHITELIST_FILE": os.path.join(tempfile.gettempdir(), "wl_sc.txt"),
         "MAIN_CHAIN": "FORWARD",

@@ -19,7 +19,7 @@ def make_cfg(**overrides):
     cfg = {
         "TETHER_INTERFACES": ["wlan1", "eth0"],
         "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
-        "PROXY_LISTEN_PORT": 53,
+        "PROXY_LISTEN_PORT": 5353,
         "UPSTREAM_DNS": "10.64.0.1",
         "WHITELIST_FILE": os.path.join(tempfile.gettempdir(), "wl_sec.txt"),
         "MAIN_CHAIN": "FORWARD",
@@ -171,18 +171,18 @@ class InputScopingTests(unittest.TestCase):
     def test_input_rules_generated(self):
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_input_rules(cfg)]
-        self.assertIn("-I INPUT 1 -i wlan1 -s 192.168.43.0/24 -p udp --dport 53 -j ACCEPT", cmds)
+        self.assertIn("-I INPUT 1 -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
         # per-proto DROP tails are gone: the baseline DROP covers them
-        self.assertFalse(any("--dport 53 -j DROP" in c for c in cmds))
+        self.assertFalse(any("--dport 5353 -j DROP" in c for c in cmds))
 
     def test_setup_includes_input_rules(self):
         cmds = [" ".join(c) for _, c in daemon.build_iptables_commands(make_cfg())]
-        self.assertTrue(any("-I INPUT 1" in c and "--dport 53" in c for c in cmds))
+        self.assertTrue(any("-I INPUT 1" in c and "--dport 5353" in c for c in cmds))
 
     def test_teardown_removes_input_rules(self):
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
-        self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 53 -j ACCEPT", cmds)
+        self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
 
 
 class InboundBaselineTests(unittest.TestCase):
@@ -242,8 +242,8 @@ class InboundBaselineTests(unittest.TestCase):
         ])
         prerouting = "\n".join([
             "-P PREROUTING ACCEPT",
-            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 53",
-            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
             "-A PREROUTING -i eth0 -p tcp --dport 53 -j DNAT --to-destination 1.2.3.4",  # vpnhotspot
         ])
         input_ = "\n".join([
@@ -257,7 +257,7 @@ class InboundBaselineTests(unittest.TestCase):
             snapshot_input=input_)]
         # exactly the duplicate copies: 2 jump dupes + 1 redirect dupe + 1 input drop dupe
         self.assertEqual(cmds.count("-D FORWARD -j WHITELIST"), 2)
-        self.assertEqual(cmds.count("-t nat -D PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 53"), 1)
+        self.assertEqual(cmds.count("-t nat -D PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353"), 1)
         self.assertEqual(cmds.count("-D INPUT -i wlan1 -j DROP"), 1)
         self.assertFalse(any("oem_fwd" in c for c in cmds))
         self.assertFalse(any("DNAT" in c for c in cmds))
@@ -265,24 +265,24 @@ class InboundBaselineTests(unittest.TestCase):
         # no snapshots -> empty (happy path purges nothing)
         self.assertEqual(daemon.build_duplicate_purge_commands(cfg), [])
 
-    def test_baseline_stacks_above_53_accepts(self):
-        """The :53 ACCEPTs are inserted after the baseline DROP, so final
-        INPUT order per iface is ACCEPT DHCP < ACCEPT 53 < DROP tail."""
+    def test_baseline_stacks_above_5353_accepts(self):
+        """The :5353 ACCEPTs are inserted after the baseline DROP, so final
+        INPUT order per iface is ACCEPT DHCP < ACCEPT 5353 < DROP tail."""
         cfg = make_cfg()
         tagged = daemon.build_iptables_commands(cfg)
         # insertion order via -I INPUT 1: later inserts end up higher, so
-        # the DHCP hole and :53 ACCEPTs must appear AFTER the DROP in the
+        # the DHCP hole and :5353 ACCEPTs must appear AFTER the DROP in the
         # emitted -I sequence
         inserts = [" ".join(c) for _, c in tagged
                    if c[0] == "-I" and c[1] == "INPUT"]
         iface = "wlan1"
         idx = {}
-        for k in ("--dport 67", "--dport 53", "-j DROP"):
+        for k in ("--dport 67", "--dport 5353", "-j DROP"):
             matches = [i for i, s in enumerate(inserts) if iface in s and k in s]
             self.assertTrue(matches, f"no insert for {k} on {iface}: {inserts}")
             idx[k] = min(matches)
         self.assertLess(idx["-j DROP"], idx["--dport 67"])
-        self.assertLess(idx["-j DROP"], idx["--dport 53"])
+        self.assertLess(idx["-j DROP"], idx["--dport 5353"])
 
     def test_teardown_removes_baseline(self):
         cfg = make_cfg()
@@ -457,14 +457,14 @@ class IptablesLogNoiseTests(unittest.TestCase):
     def test_check_failure_not_logged(self):
         with self._mock(1, "iptables: Bad rule (does a matching rule exist in that chain?).\n"):
             self.assertFalse(self.ipt.run(("v4", ["-C", "INPUT", "-i", "wlan1",
-                                                  "-p", "udp", "--dport", "53", "-j", "DROP"])))
+                                                  "-p", "udp", "--dport", "5353", "-j", "DROP"])))
         self.assertEqual(self.logged, [])
 
     def test_delete_absent_nat_rule_silent_success(self):
         with self._mock(1, "iptables: No chain/target/match by that name.\n"):
             self.assertTrue(self.ipt.run(("v4", ["-t", "nat", "-D", "PREROUTING", "-i", "wlan1",
                                                  "-p", "udp", "--dport", "53", "-j", "REDIRECT",
-                                                 "--to-ports", "53"])))
+                                                 "--to-ports", "5353"])))
         self.assertEqual(self.logged, [])
 
     def test_delete_absent_plain_rule_silent_success(self):
@@ -491,28 +491,28 @@ class PreroutingPositionTests(unittest.TestCase):
 
     def test_ours_first_is_owner(self):
         rules = [
-            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
             "-A PREROUTING -i wlan1 -p tcp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
         ]
-        self.assertTrue(daemon._prerouting_dns_owner(rules, 53))
+        self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
 
     def test_vpnhotspot_dnat_first_displaces_us(self):
         rules = [
             "-A PREROUTING -i wlan1 -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
-            "-A PREROUTING -i wlan1 -p tcp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i wlan1 -p tcp --dport 53 -j REDIRECT --to-ports 5353",
         ]
-        self.assertFalse(daemon._prerouting_dns_owner(rules, 53))
+        self.assertFalse(daemon._prerouting_dns_owner(rules, 5353))
 
     def test_no_dns_rules_is_owner(self):
         self.assertTrue(daemon._prerouting_dns_owner(
-            ["-A PREROUTING -j oem_nat_pre"], 53))
+            ["-A PREROUTING -j oem_nat_pre"], 5353))
 
     def test_other_port_rules_ignored(self):
         rules = [
             "-A PREROUTING -i wlan1 -p udp --dport 123 -j REDIRECT --to-ports 1234",
-            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353",
         ]
-        self.assertTrue(daemon._prerouting_dns_owner(rules, 53))
+        self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
 
     def test_per_iface_check_not_short_circuited(self):
         """Regression (live 2026-10-26): the old check returned after the
@@ -522,29 +522,29 @@ class PreroutingPositionTests(unittest.TestCase):
         rules = [
             "-A PREROUTING -d 10.204.85.35/32 -i eth0 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:54032",
             "-A PREROUTING -d 10.204.85.35/32 -i eth0 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:46755",
-            "-A PREROUTING -i eth0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 53",
-            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53",
-            "-A PREROUTING -i wlan1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 53",
-            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i eth0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
         ]
-        self.assertFalse(daemon._prerouting_dns_owner(rules, 53))  # eth0 displaced
+        self.assertFalse(daemon._prerouting_dns_owner(rules, 5353))  # eth0 displaced
 
     def test_displaced_wlan1_detected_when_eth0_owned(self):
         # inverse order: eth0 fine, wlan1 displaced — must also be caught
         rules = [
-            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
             "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
-            "-A PREROUTING -i wlan1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i wlan1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353",
         ]
-        self.assertFalse(daemon._prerouting_dns_owner(rules, 53))
+        self.assertFalse(daemon._prerouting_dns_owner(rules, 5353))
 
     def test_iface_without_dns_rules_neutral(self):
         # eth0 has no dns rules at all: nothing to displace -> owner
         rules = [
-            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53",
+            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
             "-A PREROUTING -j oem_nat_pre",
         ]
-        self.assertTrue(daemon._prerouting_dns_owner(rules, 53))
+        self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
 
     def test_reassert_is_c_gated_no_dupe_pump(self):
         """Re-assert inserts must each carry a -C check: a transient
@@ -875,7 +875,7 @@ class OrigDstParsingTests(unittest.TestCase):
 
 class ShutdownTests(unittest.TestCase):
     """Signal shutdown must close listener sockets (unblocking recv loops)
-    and force-exit if a thread stays wedged (no zombies on :53)."""
+    and force-exit if a thread stays wedged (no zombies on :5353)."""
 
     def test_signal_handler_closes_sockets(self):
         with tempfile.TemporaryDirectory() as tmpdir:

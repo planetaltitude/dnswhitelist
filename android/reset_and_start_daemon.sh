@@ -50,10 +50,10 @@ done
 for p in $ALIVE; do kill -9 $p 2>/dev/null; done
 sleep 1
 
-# verify :53 is actually free before starting (EADDRINUSE = pointless run)
-if ss -tlnu 2>/dev/null | grep -q ':53 '; then
-  echo "[FAIL] port 53 still held by another process after the sweep:" >&2
-  ss -tlnup 2>/dev/null | grep ':53 ' >&2
+# verify :5353 is actually free before starting (EADDRINUSE = pointless run)
+if ss -tlnu 2>/dev/null | grep -q ':5353'; then
+  echo "[FAIL] port 5353 still held by another process after the sweep:" >&2
+  ss -tlnup 2>/dev/null | grep ':5353' >&2
   exit 1
 fi
 
