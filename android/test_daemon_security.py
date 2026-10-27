@@ -514,6 +514,38 @@ class PreroutingPositionTests(unittest.TestCase):
         ]
         self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
 
+    def test_per_iface_check_not_short_circuited(self):
+        """Regression (live 2026-10-26): the old check returned after the
+        FIRST iface's first rule, so displaced eth0 was invisible while
+        owned wlan1 short-circuited True — tether clients on eth0 silently
+        resolved via vpnhotspot's forwarder. Live -S fixture."""
+        rules = [
+            "-A PREROUTING -d 10.204.85.35/32 -i eth0 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:54032",
+            "-A PREROUTING -d 10.204.85.35/32 -i eth0 -p tcp -m tcp --dport 53 -j DNAT --to-destination 127.0.0.1:46755",
+            "-A PREROUTING -i eth0 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+        ]
+        self.assertFalse(daemon._prerouting_dns_owner(rules, 5353))  # eth0 displaced
+
+    def test_displaced_wlan1_detected_when_eth0_owned(self):
+        # inverse order: eth0 fine, wlan1 displaced — must also be caught
+        rules = [
+            "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
+            "-A PREROUTING -i wlan1 -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 5353",
+        ]
+        self.assertFalse(daemon._prerouting_dns_owner(rules, 5353))
+
+    def test_iface_without_dns_rules_neutral(self):
+        # eth0 has no dns rules at all: nothing to displace -> owner
+        rules = [
+            "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+            "-A PREROUTING -j oem_nat_pre",
+        ]
+        self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
+
     def test_reassert_is_c_gated_no_dupe_pump(self):
         """Re-assert inserts must each carry a -C check: a transient
         displaced-detection (xtables lock contention) must NEVER pump

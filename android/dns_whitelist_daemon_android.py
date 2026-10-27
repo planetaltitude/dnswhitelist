@@ -396,17 +396,34 @@ def build_pair_commands(cfg, client_ip, resolved_ip):
 
 def _prerouting_dns_owner(list_rules, proxy_port):
     """Given `iptables -t nat -S PREROUTING` output lines, return True if the
-    FIRST port-53 rule for each tether interface (checking by --to-ports
-    presence) is our REDIRECT. vpnhotspot inserts its own DNAT when it
-    (re)starts; if it lands above ours, per-client attribution is lost."""
+    FIRST port-53 rule for EVERY tether interface is our REDIRECT.
+    vpnhotspot inserts its own per-client DNAT above ours when it (re)starts;
+    if it lands above ours on any interface, per-client attribution is lost.
+
+    Per-iface semantics are load-bearing: an early version returned on the
+    first matching rule overall, so a displaced eth0 was invisible whenever
+    wlan1 was owned (observed live: tether clients on eth0 silently resolved
+    through vpnhotspot's forwarder instead of this daemon)."""
     port = str(proxy_port)
-    for iface in ("wlan1", "eth0"):
-        for line in list_rules:
-            if f"-i {iface}" not in line or "--dport 53" not in line:
-                continue
-            # first port-53 rule for this iface must be our REDIRECT
-            return ("REDIRECT" in line and f"--to-ports {port}" in line)
-    return True  # no dns rules at all: nothing displaced (adds happen elsewhere)
+    ifaces = ("wlan1", "eth0")
+    first_rule = {}  # iface -> first port-53 rule seen, in chain order
+    for line in list_rules:
+        if "--dport 53" not in line:
+            continue
+        for iface in ifaces:
+            if iface not in first_rule and f"-i {iface}" in line:
+                first_rule[iface] = line
+        if len(first_rule) == len(ifaces):
+            break
+    if not first_rule:
+        return True  # no dns rules at all: nothing displaced (adds happen elsewhere)
+    for iface in ifaces:
+        rule = first_rule.get(iface)
+        if rule is None:
+            return True  # iface has no dns rules: nothing to displace yet
+        if "REDIRECT" not in rule or f"--to-ports {port}" not in rule:
+            return False  # something else (vpnhotspot DNAT) sits above ours
+    return True
 
 
 def build_duplicate_purge_commands(cfg, snapshot_forward="", snapshot_input="",
