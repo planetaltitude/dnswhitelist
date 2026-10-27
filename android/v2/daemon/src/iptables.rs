@@ -13,15 +13,6 @@ fn v(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
-fn config<'a>(cfg: &'a Config, key: &str) -> &'a str {
-    match key {
-        "MAIN_CHAIN" => &cfg.main_chain,
-        "WHITELIST_CHAIN" => &cfg.whitelist_chain,
-        "PROXY_LISTEN_PORT" => &cfg.proxy_listen_port,
-        _ => unreachable!(),
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub tether_interfaces: Vec<String>,
