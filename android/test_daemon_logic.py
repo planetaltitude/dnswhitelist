@@ -177,21 +177,30 @@ class IptablesCommandTests(unittest.TestCase):
                      if "FORWARD jump missing" in c.args[0]]
             self.assertEqual(warns, [])
 
-    def test_pair_commands_match_hardened(self):
+    def test_pair_commands(self):
+        """Pair rule shape; allowed ports intentionally differ from hardened
+        (Android adds 22/SSH for whitelisted pairs)."""
         cfg = make_cfg()
         cmds = daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")
         joined = [" ".join(c) for c in cmds]
         self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport "
-                      "--dports 80,123,443,1025:65535 -j ACCEPT", joined)
+                      "--dports 22,80,123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport "
-                      "--sports 80,123,443,1025:65535 -j ACCEPT", joined)
+                      "--sports 22,80,123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport "
-                      "--dports 80,123,443,1025:65535 -j ACCEPT", joined)
+                      "--dports 22,80,123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport "
-                      "--sports 80,123,443,1025:65535 -j ACCEPT", joined)
+                      "--sports 22,80,123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT", joined)
         self.assertEqual(len(cmds), 6)
+
+    def test_ssh_port_in_pair_rules(self):
+        """22/SSH must stay in ALLOWED_PORTS for whitelisted pairs — a
+        refactor dropping it would silently break tether-client SSH."""
+        cfg = make_cfg()
+        joined = [" ".join(c) for c in daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")]
+        self.assertTrue(any("--dports 22," in c for c in joined), joined)
 
     def test_teardown_removes_redirect_and_jump(self):
         cfg = make_cfg()

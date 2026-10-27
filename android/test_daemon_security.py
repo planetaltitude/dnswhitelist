@@ -314,7 +314,7 @@ class FastTeardownTests(unittest.TestCase):
             # everything present; -S returns only known rule shapes
             snapshot = "\n".join([
                 "-P WHITELIST ACCEPT",
-                "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 80,123,443,1025:65535 -j ACCEPT",
+                "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT",
                 "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp --dport 53 -j ACCEPT",
                 "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
                 "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
@@ -385,7 +385,7 @@ class FastTeardownTests(unittest.TestCase):
             "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
             "-A WHITELIST -j REJECT",
             "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp --dport 53 -j ACCEPT",
-            "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 80,123,443,1025:65535 -j ACCEPT",
+            "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT",
             "-A WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT",
             "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT",
             "-P WHITELIST ACCEPT",

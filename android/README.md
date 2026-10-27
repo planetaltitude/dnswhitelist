@@ -67,9 +67,11 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
   jump and REDIRECTs verify present (`-C` checks); the firewall is set up
   *before* any DNS is answered, and mid-run rule loss re-gates the
   listeners via the watchdog.
-- **Same rule behavior** as hardened: per pair, TCP+UDP multiport
-  `80,123,443,1025:65535` both directions plus ICMP, inserted into
-  `WHITELIST`, deduplicated, capped at `MAX_ENTRIES`.
+- **Pair rules** — per whitelisted pair, TCP+UDP multiport
+  `22,80,123,443,1025:65535` both directions plus ICMP (22/SSH included for
+  tether-client SSH to whitelisted hosts; the hardened/Linux daemon's list
+  stays `80,123,443,1025:65535`), inserted into `WHITELIST`, deduplicated,
+  capped at `MAX_ENTRIES`.
 
 ## Files
 

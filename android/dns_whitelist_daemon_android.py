@@ -36,7 +36,7 @@ from dns_parser_utils import (
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
-ALLOWED_PORTS = "80,123,443,1025:65535"
+ALLOWED_PORTS = "22,80,123,443,1025:65535"
 UPSTREAM_TIMEOUT = 5.0
 UPSTREAM_RETRIES = 2
 WATCHDOG_INTERVAL = 10
