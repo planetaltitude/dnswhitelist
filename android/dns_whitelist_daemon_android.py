@@ -337,6 +337,12 @@ def build_iptables_commands(cfg):
 
     tagged = [("v4", c) for c in cmds]
 
+    # Raw-table non-gateway DNS drops: emitted FIRST. The raw table precedes
+    # conntrack in the kernel pipeline, so these DROPs (pre-tagged tuples,
+    # see build_resolver_destination_rules) execute before any conntrack
+    # entry is created for the packet.
+    tagged.extend(build_resolver_destination_rules(cfg))
+
     # Tether-INPUT baseline: inserted BEFORE the :5353 ACCEPTs so that
     # ACCEPTs (later -I INPUT 1) stack above the baseline DROP tail.
     # These builders return pre-tagged (family, argv) tuples.
@@ -437,9 +443,58 @@ def _prerouting_dns_owner(list_rules, proxy_port):
     return True
 
 
+def _gateway_from_subnet(subnet):
+    """TETHER_SUBNETS entries are the tether interface ADDRESSES with prefix
+    length ("10.231.221.198/24" — the DHCP gateway clients resolve through).
+    Extract the gateway address. Config note: entries in network-address
+    form ("10.231.221.0/24") would yield the wrong gateway — keep the
+    interface-address form."""
+    return subnet.split("/")[0]
+
+
+def build_resolver_destination_rules(cfg):
+    """Drop non-gateway :53 queries from tether clients in the RAW table,
+    BEFORE conntrack: raw precedes conntrack in the kernel pipeline, so a
+    dropped packet never creates a conntrack entry and can never contribute
+    to reply-tuple conflicts.
+
+    Why: ChromeOS-style clients query several resolvers in parallel
+    (gateway + 8.8.8.8/8.8.4.4 — observed via conntrack). Our REDIRECT is
+    destination-agnostic, so every leg gets DNAT-transformed to the same
+    <tether-ip>:listen-port, and the entries' reply tuples collide —
+    consistent client timeouts. Dropping the non-gateway legs pre-conntrack
+    leaves one conntrack namespace per query, exactly like the Android
+    clients that never exhibited the problem. Non-gateway DNS is simply a
+    subset of IP blocking (same philosophy, one layer earlier); it stays
+    visible via the rate-limited NFLOG.
+
+    Applies to udp AND tcp (ChromeOS also emits TCP DNS). NFLOG is
+    non-terminating: logged, then dropped by the next rule. -C-gated for
+    watchdog idempotence."""
+    cmds = []
+    for iface, subnet in zip(cfg["TETHER_INTERFACES"], cfg["TETHER_SUBNETS"]):
+        gw = _gateway_from_subnet(subnet)
+        for proto in ("udp", "tcp"):
+            base = ["-i", iface, "-p", proto, "--dport", "53",
+                    "!", "-d", gw]
+            cmds.append(("v4", ["-t", "raw", "-C", "PREROUTING"] + base + [
+                "-m", "limit", "--limit", "5/min", "--limit-burst", "5",
+                "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN),
+                "--nflog-group", "1"]))
+            cmds.append(("v4", ["-t", "raw", "-I", "PREROUTING", "1"] + base + [
+                "-m", "limit", "--limit", "5/min", "--limit-burst", "5",
+                "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN),
+                "--nflog-group", "1"]))
+            cmds.append(("v4", ["-t", "raw", "-C", "PREROUTING"] + base + [
+                "-j", "DROP"]))
+            cmds.append(("v4", ["-t", "raw", "-I", "PREROUTING", "1"] + base + [
+                "-j", "DROP"]))
+    return cmds
+
+
 def build_duplicate_purge_commands(cfg, snapshot_forward="", snapshot_input="",
                                    snapshot_prerouting="", snapshot_v6_forward="",
-                                   snapshot_v6_input=""):
+                                   snapshot_v6_input="", snapshot_raw=""):
     """Crash-residue fallback: delete duplicated copies of OUR rules from
     SHARED chains (FORWARD/INPUT/PREROUTING). Happy path runs none of these
     — a clean teardown removes everything; this only fires when -S shows
@@ -482,6 +537,12 @@ def build_duplicate_purge_commands(cfg, snapshot_forward="", snapshot_input="",
         for line in _dup_lines(snap, lambda l: "--ctstate DNAT" in l
                                and f"--dport {port}" in l and "-j ACCEPT" in l):
             cmds.append((family, ["-D"] + line.split()[1:]))
+    # raw-table non-gateway DNS drops: duplicate copies of the ! -d gateway
+    # NFLOG/DROP shapes. Predicate includes the negation + port-53 so foreign
+    # raw rules (e.g. other tools' NFLOG users) never match.
+    for line in _dup_lines(snapshot_raw, lambda l: "--dport 53" in l
+                           and "! -d" in l and ("-j DROP" in l or "-j NFLOG" in l)):
+        cmds.append(("v4", ["-t", "raw", "-D"] + line.split()[1:]))
     return cmds
 
 
@@ -499,6 +560,17 @@ def build_teardown_commands(cfg):
             cmds.append(("v4", ["-t", "nat", "-D", "PREROUTING", "-i", iface,
                                 "-p", proto, "--dport", "53", "-j", "REDIRECT",
                                 "--to-ports", str(cfg["PROXY_LISTEN_PORT"])]))
+        # raw-table non-gateway DNS drops (NFLOG + DROP shapes)
+        gw = _gateway_from_subnet(
+            cfg["TETHER_SUBNETS"][cfg["TETHER_INTERFACES"].index(iface)])
+        for proto in ("udp", "tcp"):
+            base = ["-D", "PREROUTING", "-i", iface, "-p", proto,
+                    "--dport", "53", "!", "-d", gw]
+            cmds.append(("v4", ["-t", "raw"] + base + ["-m", "limit", "--limit", "5/min",
+                                       "--limit-burst", "5",
+                                       "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN),
+                                       "--nflog-group", "1"]))
+            cmds.append(("v4", ["-t", "raw"] + base + ["-j", "DROP"]))
     # Remove the jump (bounded extra -D's sweep legacy duplicates; the -C
     # -gated first delete lives in teardown_firewall). The flush-and-delete
     # of the chain itself happens in teardown_firewall.
@@ -889,13 +961,15 @@ class Daemon:
         pre = _snap(["-t", "nat", "-S", "PREROUTING"])
         fw6 = _snap(["-S", cfg["MAIN_CHAIN"]])
         in6 = _snap(["-S", "INPUT"])
+        raw = _snap(["-t", "raw", "-S", "PREROUTING"])
         # cheap pre-check: any duplicate managed line at all?
         def has_dup(snapshot, needle):
             return snapshot.count(needle) > 1
         dupes = (has_dup(fw, "-j " + cfg["WHITELIST_CHAIN"])
                  or has_dup(pre, "REDIRECT")
                  or has_dup(inp, "-j DROP")
-                 or has_dup(in6, "-j DROP"))
+                 or has_dup(in6, "-j DROP")
+                 or has_dup(raw, "! -d"))
         if not dupes:
             return []
         self.log("[*] Residue from a previous crash detected; purging "
@@ -904,7 +978,8 @@ class Daemon:
                                               snapshot_input=inp,
                                               snapshot_prerouting=pre,
                                               snapshot_v6_forward=fw6,
-                                              snapshot_v6_input=in6)
+                                              snapshot_v6_input=in6,
+                                              snapshot_raw=raw)
 
     def teardown_firewall(self):
         if self.check_only:
@@ -1226,23 +1301,28 @@ class Daemon:
                          f"tether replies may be dropped (needs root)")
             return False
 
-    def serve_udp(self):
-        if not self._await_firewall():
-            return  # shutdown before firewall was ready
-        listen_ip = "0.0.0.0"
+    def _make_udp_listener(self):
+        """Create+bind the UDP listener socket with all its options (REUSEADDR,
+        IP_RECVORIGDSTADDR, reply fwmark). Shared factory so the listener
+        shape lives in one place."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # Learn the packet's original destination (client-facing :53) so
         # replies can be sent FROM it — required for reverse NAT.
         try:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_RECVORIGDSTADDR, 1)
-            recv_orig_dst = True
         except OSError as e:
-            recv_orig_dst = False
             self.log(f"[!] IP_RECVORIGDSTADDR unavailable ({e}); replies may "
                      f"be mis-sourced under REDIRECT")
-        sock.bind((listen_ip, int(self.cfg["PROXY_LISTEN_PORT"])))
+        sock.bind(("0.0.0.0", int(self.cfg["PROXY_LISTEN_PORT"])))
         self._apply_reply_mark(sock)
+        return sock
+
+    def serve_udp(self):
+        if not self._await_firewall():
+            return  # shutdown before firewall was ready
+        sock = self._make_udp_listener()
+        recv_orig_dst = True  # set in _make_udp_listener; failure logged there
         self.udp_sock = sock
         self.log(f"[*] UDP resolver listening on :{self.cfg['PROXY_LISTEN_PORT']}")
         while not self._stop.is_set():
@@ -1276,7 +1356,17 @@ class Daemon:
                 try:
                     sock.sendto(response, addr)
                 except OSError as e:
-                    self.log(f"[!] UDP reply send failed to {addr[0]}: {e}")
+                    # full tuple + errno: correlates reply failures with
+                    # conntrack state (the client's query port distinguishes
+                    # REDIRECTed :53 queries from direct :5353 ones). Root
+                    # cause of the episodic EPERM is unresolved (route lookup
+                    # verified fine; suspected conntrack/route interaction
+                    # during vpnhotspot displacement windows) — this logging
+                    # feeds the diagnosis; no in-place self-heal (rejected
+                    # after review: masks the signal without fixing it).
+                    self.log(f"[!] UDP reply send failed to {addr[0]}:{addr[1]} "
+                             f"(sport {self.cfg['PROXY_LISTEN_PORT']}, errno "
+                             f"{e.errno}): {e}")
         sock.close()
 
     def serve_tcp(self):

@@ -8,6 +8,8 @@ untouched (control plane).
 ```
 tethered client (wlan1 / eth0)
    │  plaintext :53  (nat REDIRECT catches hardcoded-DNS clients too)
+   │  ── queries NOT addressed to the tether gateway die here in the raw
+   │     table (pre-conntrack, logged as [-] Raw block) ──
    ▼
 Local resolver :5353 (stdlib only — no scapy, no tcpdump)
    ├─ not whitelisted → answered locally with A 0.0.0.0 (never enters tunnel)
@@ -111,9 +113,12 @@ re-subnetting (no subnet terms in the rule).
    `-I FORWARD 1 -i <iface> -o tun+ -j ACCEPT` lines (watchdog manages
    ordering; leaving them lets tethered traffic bypass the whitelist).
 4. Edit `config.json`:
-   - `TETHER_INTERFACES` / `TETHER_SUBNETS` — TODO: verify actual subnets
-     assigned by vpnhotspot on next connect (defaults are the common
-     `192.168.43.0/24` wifi / `192.168.42.0/24` ethernet).
+   - `TETHER_INTERFACES` / `TETHER_SUBNETS` — subnets **must be the tether
+     interface ADDRESSES with prefix (`ip/24`), not the network address**
+     (e.g. `10.231.221.198/24`): the raw-table gateway filter derives the
+     gateway IP by stripping the prefix. vpnhotspot re-subnets every tether
+     session — update after each re-tether, or resolution silently fails
+     (the old subnet's ACCEPTs/DROPs stop matching).
    - `UPSTREAM_DNS` — Mullvad's in-tunnel resolver (`10.64.0.1`).
 5. Dry run: `python dns_whitelist_daemon_android.py --check`
 6. Run as root — **verify it actually holds root**:
@@ -184,6 +189,7 @@ attacks:
 | **DoS: TCP connection flood** — thread-per-connection | `MAX_TCP_CLIENTS` semaphore cap; excess connections closed immediately |
 | **iptables argv injection** — resolved IPs flow into iptables commands | `valid_ipv4()` strict dotted-quad check on every IP entering `allow_pair` |
 | **DoT bypass** — clients with hardcoded DoT resolvers | `:853` REJECTed from tether subnets, each REJECT preceded by a rate-limited NFLOG so the attempt is logged as `[-] Raw block:` (the chain tail's NFLOG is below the REJECT and would never see it); DoH unreachable by construction (no non-learned IPs pass FORWARD) |
+| **Hardcoded-DNS resolvers / parallel-resolver reply conflicts** — ChromeOS-style clients race several resolvers in parallel (gateway + 8.8.8.8/8.8.4.4, observed via conntrack); every leg was REDIRECT-transformed into conntrack, and the entries' reply tuples collided → consistent client timeouts | Non-gateway `:53` queries (udp+tcp) are dropped in the **raw table** — which precedes conntrack in the kernel pipeline — so the dropped packet never creates a conntrack entry; one conntrack namespace per query. Dropped queries logged as `[-] Raw block: <client> -> <resolver-ip>` (rate-limited). Non-gateway DNS is a subset of IP blocking |
 | **IPv6 leak** | AAAA answers stripped from all relayed responses; **all** tether-originated IPv6 REJECTed via ip6tables (DNS/DoT egress on udp/tcp 53+853, forwarded udp/tcp/icmp/ipv6-icmp/sctp) |
 
 Residual/inherited risks (accepted, same as hardened):
@@ -232,6 +238,8 @@ implemented here.
       non-whitelisted browsing blocked
 - [ ] `whitelist.py add/remove` while daemon runs → next query reflects it
 - [ ] `iptables -S INPUT` shows the ctstate-DNAT delivery ACCEPTs (`-i <tether-iface> -m conntrack --ctstate DNAT -p udp/tcp --dport 5353 -j ACCEPT`) and **no** plain (non-DNAT) `:5353` ACCEPTs; tether-INPUT baseline DROPs present
+- [ ] `iptables -t raw -S PREROUTING` shows the non-gateway DNS drops (`! -d <gateway> --dport 53 ... NFLOG` + `... DROP`, udp+tcp, both tether ifaces)
+- [ ] Non-gateway canary: from a tether client, `dig @8.8.8.8 github.com` times out and produces `[-] Raw block: <client> -> 8.8.8.8`; gateway-directed lookup resolves normally
 - [ ] Direct-path canary: from a tether client, `nc -zvu <tether-ip> 5353` is dropped and produces `[-] Raw block: <client> -> <tether-ip>`
 - [ ] Tether-INPUT baseline: `iptables -S INPUT` shows one `-i <tether-iface> -j DROP` per tether interface with the `-p udp --sport 68 --dport 67 -j ACCEPT` DHCP hole above it (watchdog re-asserts; `[!] Inbound baseline missing` logged only on drift)
 - [ ] `ip6tables -S INPUT` shows `-i <tether-iface> -j DROP` per tether interface (v6 fully dead on tether INPUT)
