@@ -83,6 +83,60 @@ class ValidIPv4Tests(unittest.TestCase):
             self.assertFalse(daemon.valid_ipv4(bad), bad)
 
 
+class ConfigValidationTests(unittest.TestCase):
+    """load_config/_validate_config fail fast with named-key errors instead
+    of a bare ValueError deep in startup; TETHER_SUBNETS entries feed
+    _gateway_from_subnet, so garbage there would reach iptables."""
+
+    def _cfg(self, **overrides):
+        base = make_cfg()
+        base.update(overrides)
+        return base
+
+    def test_valid_config_no_errors(self):
+        self.assertEqual(daemon._validate_config(self._cfg()), [])
+
+    def test_invalid_port_named(self):
+        errors = daemon._validate_config(self._cfg(PROXY_LISTEN_PORT="abc"))
+        self.assertTrue(any("PROXY_LISTEN_PORT" in e for e in errors))
+
+    def test_invalid_max_entries_named(self):
+        errors = daemon._validate_config(self._cfg(MAX_ENTRIES="lots"))
+        self.assertTrue(any("MAX_ENTRIES" in e for e in errors))
+
+    def test_port_out_of_range(self):
+        errors = daemon._validate_config(self._cfg(PROXY_LISTEN_PORT=99999))
+        self.assertTrue(any("PROXY_LISTEN_PORT" in e for e in errors))
+
+    def test_malformed_subnet_named(self):
+        errors = daemon._validate_config(
+            self._cfg(TETHER_SUBNETS=["10.0.0.0/24", "not-a-subnet"]))
+        self.assertTrue(any("TETHER_SUBNETS" in e for e in errors))
+
+    def test_subnet_count_mismatch(self):
+        errors = daemon._validate_config(
+            self._cfg(TETHER_SUBNETS=["10.0.0.0/24"]))
+        self.assertTrue(any("TETHER_SUBNETS" in e for e in errors))
+
+    def test_invalid_upstream_named(self):
+        errors = daemon._validate_config(self._cfg(UPSTREAM_DNS="gateway.local"))
+        self.assertTrue(any("UPSTREAM_DNS" in e for e in errors))
+
+    def test_invalid_iface_name_named(self):
+        errors = daemon._validate_config(
+            self._cfg(TETHER_INTERFACES=["eth0", "bad iface;name"]))
+        self.assertTrue(any("TETHER_INTERFACES" in e for e in errors))
+
+    def test_bad_chain_name_named(self):
+        errors = daemon._validate_config(
+            self._cfg(WHITELIST_CHAIN="bad chain;name"))
+        self.assertTrue(any("WHITELIST_CHAIN" in e for e in errors))
+
+    def test_burst_validated_when_present(self):
+        errors = daemon._validate_config(self._cfg(RATE_LIMIT_BURST="fast"))
+        self.assertTrue(any("RATE_LIMIT_BURST" in e for e in errors))
+
+
 class UpstreamVerificationTests(unittest.TestCase):
     def _response(self, query_id=0x1234, question=None):
         if question is None:

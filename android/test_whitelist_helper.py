@@ -110,6 +110,31 @@ class CliTests(unittest.TestCase):
     def test_cli_add_requires_domain(self):
         self.assertEqual(self.run_cli("add"), 2)
 
+    def test_add_rejects_unsafe_domains(self):
+        """The whitelist gates firewall rule insertion — entries that are
+        not RFC-1123 hostnames are rejected at write time (same grammar the
+        daemon enforces on load), with a stderr report. A seed entry proves
+        the file survives."""
+        with open(self.wl_path, "w") as f:
+            f.write("google.com\n")
+        wl.cmd_add(self.wl_path, ["foo bar", "evil;com", "-bad-.com"])
+        with open(self.wl_path) as f:
+            content = f.read()
+        self.assertNotIn("foo bar", content)
+        self.assertNotIn("evil;com", content)
+        self.assertNotIn("-bad-.com", content)
+        self.assertIn("google.com", content)
+
+    def test_domain_is_safe_grammar(self):
+        self.assertTrue(wl.domain_is_safe("example.com"))
+        self.assertTrue(wl.domain_is_safe("my-host.example.com"))
+        self.assertFalse(wl.domain_is_safe("foo bar"))
+        self.assertFalse(wl.domain_is_safe("evil;com"))
+        self.assertFalse(wl.domain_is_safe("-bad-.com"))
+        self.assertFalse(wl.domain_is_safe("a" * 64 + ".com"))
+        self.assertFalse(wl.domain_is_safe("double..dot.com"))
+        self.assertFalse(wl.domain_is_safe(""))
+
     def test_cli_unknown_action(self):
         self.assertEqual(self.run_cli("frobnicate"), 2)
 

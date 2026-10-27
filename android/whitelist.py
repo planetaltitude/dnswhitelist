@@ -19,6 +19,28 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WHITELIST = os.path.join(HERE, "whitelist.txt")
 
+# Hostname grammar — mirrors qname_is_safe() in the daemon (kept inline: the
+# helper is stdlib-only and must not import the daemon module).
+_HOSTNAME_ALLOWED = set("abcdefghijklmnopqrstuvwxyz0123456789.-_")
+
+
+def domain_is_safe(domain):
+    """Same grammar the daemon enforces on load (qname_is_safe): entries
+    gate firewall rule insertion, so anything outside RFC-1123 hostname
+    form is rejected at write time."""
+    if not domain or len(domain) > 253:
+        return False
+    if not set(domain) <= _HOSTNAME_ALLOWED:
+        return False
+    if ".." in domain or domain.startswith("."):
+        return False
+    for label in domain.split("."):
+        if len(label) > 63:
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+    return True
+
 
 def read_entries(path):
     """Read whitelist file. Returns (domains, lines) where domains is a
@@ -79,9 +101,16 @@ def cmd_add(path, domains):
     if not lines or lines[-1].strip():
         lines.append("\n")
     added = []
+    rejected = []
     for domain in domains:
         domain = domain.strip().lower().rstrip(".")
         if not domain or domain.startswith("#"):
+            continue
+        # The whitelist gates firewall rule insertion — reject entries that
+        # are not valid hostnames (spaces, path components, non-ASCII,
+        # overlong labels). Same grammar the daemon enforces on load.
+        if not domain_is_safe(domain):
+            rejected.append(domain)
             continue
         if domain not in current:
             lines.append(domain + "\n")
@@ -89,6 +118,9 @@ def cmd_add(path, domains):
     write_whitelist(path, lines)
     final, _ = read_entries(path)
     print(f"Added {len(added)} domain(s): {' '.join(added) if added else '(none new)'}")
+    if rejected:
+        print(f"Rejected {len(rejected)} invalid domain(s): "
+              f"{' '.join(rejected)}", file=sys.stderr)
     print(f"Whitelist now has {len(final)} domains")
     return 0
 

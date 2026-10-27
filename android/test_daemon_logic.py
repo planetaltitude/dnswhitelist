@@ -344,12 +344,34 @@ class WhitelistReloadTests(unittest.TestCase):
             self.assertEqual(d.whitelist_domains, {"google.com"})
             # rewrite with a new domain, bump mtime
             with open(whitelist_path, "w") as f:
-                f.write("google.com\ne example.org\n# comment\n")
+                f.write("google.com\nexample.org\n# comment\n")
             future = os.path.getmtime(whitelist_path) + 10
             os.utime(whitelist_path, (future, future))
             d.maybe_reload_whitelist()
-            self.assertEqual(d.whitelist_domains, {"google.com", "e example.org"} | set())
-            self.assertIn("e example.org", d.whitelist_domains)
+            self.assertEqual(d.whitelist_domains, {"google.com", "example.org"})
+            self.assertIn("example.org", d.whitelist_domains)
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir)
+
+    def test_invalid_entries_skipped_and_logged(self):
+        """The whitelist file is a trust boundary: entries gate rule
+        insertion. Malformed lines (spaces, path components, overlong
+        labels) are skipped and logged — never silently trusted."""
+        tmpdir = tempfile.mkdtemp()
+        try:
+            whitelist_path = os.path.join(tmpdir, "whitelist.txt")
+            with open(whitelist_path, "w") as f:
+                f.write("google.com\nfoo bar\nevil;com\nexample.org\n"
+                        "-bad-.com\n" + "a" * 64 + ".com\n")
+            cfg = make_cfg(WHITELIST_FILE=whitelist_path)
+            d = daemon.Daemon(cfg, check_only=True)
+            d.log = mock.Mock()
+            d.maybe_reload_whitelist()
+            self.assertEqual(d.whitelist_domains, {"google.com", "example.org"})
+            warnings = [c.args[0] for c in d.log.call_args_list
+                        if "invalid whitelist entry" in c.args[0]]
+            self.assertEqual(len(warnings), 4)
         finally:
             import shutil
             shutil.rmtree(tmpdir)

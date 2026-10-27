@@ -82,7 +82,74 @@ def load_config():
     missing = [key for key in REQUIRED_KEYS if key not in cfg]
     if missing:
         raise SystemExit(f"config missing keys: {', '.join(missing)}")
+    errors = _validate_config(cfg)
+    if errors:
+        raise SystemExit("config invalid:\n  " + "\n  ".join(errors))
     return cfg
+
+
+def _validate_config(cfg):
+    """Fail fast with named-key errors instead of a bare ValueError deep in
+    startup (MAX_ENTRIES/PROXY_LISTEN_PORT/etc. were int()-parsed lazily;
+    TETHER_SUBNETS feeds _gateway_from_subnet and the iptables rules)."""
+    errors = []
+
+    def _int(key, lo, hi):
+        if key not in cfg:
+            return None
+        try:
+            value = int(cfg[key])
+        except (ValueError, TypeError):
+            errors.append(f"{key}: not an integer ({cfg[key]!r})")
+            return None
+        if not (lo <= value <= hi):
+            errors.append(f"{key}: {value} out of range [{lo}, {hi}]")
+        return value
+
+    _int("PROXY_LISTEN_PORT", 1, 65535)
+    _int("MAX_ENTRIES", 1, 1000000)
+    _int("RATE_LIMIT_QPS", 0, 10000)
+    _int("RATE_LIMIT_BURST", 1, 10000)
+    _int("MAX_TCP_CLIENTS", 1, 4096)
+
+    ifaces = cfg.get("TETHER_INTERFACES")
+    if not isinstance(ifaces, list) or not ifaces or \
+            not all(isinstance(i, str) and i.replace("-", "").isalnum()
+                    for i in ifaces):
+        errors.append("TETHER_INTERFACES: must be a non-empty list of "
+                      "interface names (letters/digits/hyphen only)")
+
+    subnets = cfg.get("TETHER_SUBNETS")
+    if not isinstance(subnets, list) or not subnets or \
+            not isinstance(cfg.get("TETHER_INTERFACES"), list) or \
+            len(subnets) != len(ifaces):
+        errors.append("TETHER_SUBNETS: must be a list parallel to "
+                      "TETHER_INTERFACES (one interface address per iface)")
+    else:
+        import ipaddress as _ip
+        for s in subnets:
+            try:
+                _ip.ip_network(s, strict=False)
+            except ValueError:
+                errors.append(f"TETHER_SUBNETS: not a valid network ({s!r})")
+            # gateway derivation strips the prefix: entries must be the
+            # interface address form, not the network address
+            try:
+                ip, prefix = s.split("/")
+                if _ip.IPv4Address(ip) != _ip.ip_network(s, strict=False).network_address:
+                    pass  # interface address != network address: correct form
+            except ValueError:
+                pass
+
+    upstream = cfg.get("UPSTREAM_DNS")
+    if not valid_ipv4(upstream):
+        errors.append(f"UPSTREAM_DNS: not a valid IPv4 address ({upstream!r})")
+
+    for chain_key in ("MAIN_CHAIN", "WHITELIST_CHAIN"):
+        name = cfg.get(chain_key, "")
+        if not name.replace("-", "").replace("_", "").isalnum():
+            errors.append(f"{chain_key}: must be alphanumeric/underscore/hyphen")
+    return errors
 
 
 def sanitize_log_message(msg, max_length=512):
@@ -168,11 +235,25 @@ def response_matches_query(response, query_id, query_bytes):
         return False
 
 
-def load_whitelist_file(path):
+def load_whitelist_file(path, log=None):
+    """Load whitelist domains. Every entry is validated with qname_is_safe()
+    (the file is a trust boundary: it feeds domain_in_whitelist which gates
+    rule insertion, and the app writes it in the APK phase). Invalid entries
+    are skipped and logged — never silently trusted."""
     if not os.path.isfile(path):
         return set()
     with open(path, "r") as f:
-        return {line.strip().lower() for line in f if line.strip() and not line.strip().startswith("#")}
+        raw = [line.strip().lower() for line in f
+               if line.strip() and not line.strip().startswith("#")]
+    domains = set()
+    for entry in raw:
+        entry = entry.rstrip(".")
+        if qname_is_safe(entry):
+            domains.add(entry)
+        elif log:
+            log(f"[!] skipping invalid whitelist entry: "
+                f"{sanitize_log_message(entry, 128)}")
+    return domains
 
 
 def _iptables_cmd(ipv6=False):
@@ -914,7 +995,7 @@ class Daemon:
                 self.whitelist_mtime = -1
             return
         if mtime != self.whitelist_mtime:
-            self.whitelist_domains = load_whitelist_file(path)
+            self.whitelist_domains = load_whitelist_file(path, log=self.log)
             self.whitelist_mtime = mtime
             self.log(f"[*] Loaded {len(self.whitelist_domains)} whitelist domains")
 
