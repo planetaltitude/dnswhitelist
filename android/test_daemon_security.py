@@ -507,6 +507,76 @@ class IptablesLogNoiseTests(unittest.TestCase):
         self.assertTrue(check_failed)  # watchdog must see the rule as missing
 
 
+class RawTableDropTests(unittest.TestCase):
+    """Non-gateway :53 queries (ChromeOS parallel resolvers — observed via
+    conntrack) are dropped in the RAW table, BEFORE conntrack: a dropped
+    packet never creates a conntrack entry, so REDIRECT-transformed entries
+    can't collide on reply tuples."""
+
+    def test_gateway_from_subnet(self):
+        self.assertEqual(daemon._gateway_from_subnet("10.231.221.198/24"),
+                         "10.231.221.198")
+        self.assertEqual(daemon._gateway_from_subnet("192.168.43.0/24"),
+                         "192.168.43.0")
+        self.assertEqual(daemon._gateway_from_subnet("10.0.0.1"), "10.0.0.1")
+
+    def test_drop_rules_generated(self):
+        cfg = make_cfg()  # ifaces [wlan1, eth0], subnets [192.168.43.0/24, 192.168.42.0/24]
+        cmds = [" ".join(c) for _, c in daemon.build_resolver_destination_rules(cfg)]
+        pairs = [("wlan1", "192.168.43.0"), ("eth0", "192.168.42.0")]
+        for iface, gw in pairs:
+            for proto in ("udp", "tcp"):
+                self.assertIn(
+                    f"-t raw -I PREROUTING 1 -i {iface} -p {proto} --dport 53 "
+                    f"! -d {gw} -j DROP", cmds)
+                self.assertIn(
+                    f"-t raw -I PREROUTING 1 -i {iface} -p {proto} --dport 53 "
+                    f"! -d {gw} -m limit --limit 5/min --limit-burst 5 "
+                    f"-j NFLOG --nflog-size 512 --nflog-group 1", cmds)
+                # -C gated for watchdog idempotence
+                self.assertIn(
+                    f"-t raw -C PREROUTING -i {iface} -p {proto} --dport 53 "
+                    f"! -d {gw} -j DROP", cmds)
+        self.assertEqual(len(cmds), 16)  # 2 ifaces x 2 protos x (NFLOG C/I + DROP C/I)
+
+    def test_raw_rules_emitted(self):
+        """Raw-table drop rules present in the full setup output. (Position
+        in the emitted list is irrelevant across tables — the kernel always
+        traverses raw before conntrack before nat.)"""
+        tagged = daemon.build_iptables_commands(make_cfg())
+        raw_cmds = [" ".join(c) for f, c in tagged if "-t" in c and "raw" in c]
+        self.assertTrue(any("--dport 53" in c and "-j DROP" in c for c in raw_cmds))
+        self.assertEqual(len(raw_cmds), 16)  # 2 ifaces x 2 protos x (NFLOG C/I + DROP C/I)
+
+    def test_teardown_removes_raw_drops(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
+        self.assertIn("-t raw -D PREROUTING -i wlan1 -p udp --dport 53 "
+                      "! -d 192.168.43.0 -j DROP", cmds)
+        self.assertIn("-t raw -D PREROUTING -i wlan1 -p udp --dport 53 "
+                      "! -d 192.168.43.0 -m limit --limit 5/min --limit-burst 5 "
+                      "-j NFLOG --nflog-size 512 --nflog-group 1", cmds)
+        self.assertIn("-t raw -D PREROUTING -i eth0 -p tcp --dport 53 "
+                      "! -d 192.168.42.0 -j DROP", cmds)
+
+    def test_purge_covers_raw_duplicates(self):
+        cfg = make_cfg()
+        raw_snapshot = "\n".join([
+            "-A PREROUTING -i eth0 -p udp --dport 53 ! -d 192.168.43.0 -j DROP",
+            "-A PREROUTING -i eth0 -p udp --dport 53 ! -d 192.168.43.0 -j DROP",
+            "-A PREROUTING -i eth0 -p udp --dport 123 ! -d 192.168.43.0 -j DROP",  # foreign: not :53
+            "-A PREROUTING -m limit --limit 5/min -j NFLOG --nflog-group 7",        # foreign: other tool
+        ])
+        cmds = [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(
+            cfg, snapshot_raw=raw_snapshot)]
+        self.assertEqual(cmds.count("-t raw -D PREROUTING -i eth0 -p udp --dport 53 ! -d 192.168.43.0 -j DROP"), 1)
+        self.assertFalse(any("dport 123" in c for c in cmds))
+        self.assertFalse(any("nflog-group 7" in c for c in cmds))
+        # no raw snapshot -> no raw purge commands
+        self.assertEqual(
+            [" ".join(c) for _, c in daemon.build_duplicate_purge_commands(cfg)], [])
+
+
 class PreroutingPositionTests(unittest.TestCase):
     """vpnhotspot's DNAT must never sit above our REDIRECT: the first
     port-53 rule per tether iface decides whether we see real client IPs."""
@@ -717,6 +787,29 @@ class FirewallGateTests(unittest.TestCase):
             self.assertFalse(d._apply_reply_mark(failing))
             self.assertEqual(d.log.call_count, 1)
             self.assertIn("SO_MARK", d.log.call_args[0][0])
+
+    def test_make_udp_listener_options(self):
+        """The listener factory applies REUSEADDR, IP_RECVORIGDSTADDR, fwmark
+        and binds the configured port — single definition of the listener
+        shape."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            d.log = mock.Mock()
+            with mock.patch.object(daemon.socket, "socket") as sock_cls:
+                inst = sock_cls.return_value
+                inst.bind = mock.Mock()
+                inst.setsockopt = mock.Mock()
+                s = d._make_udp_listener()
+            self.assertIs(s, inst)
+            opts = [(c.args[0], c.args[1]) for c in inst.setsockopt.call_args_list]
+            self.assertIn((socket.SOL_SOCKET, socket.SO_REUSEADDR), opts)
+            self.assertIn((socket.IPPROTO_IP, socket.IP_RECVORIGDSTADDR), opts)
+            mark_calls = [c for c in inst.setsockopt.call_args_list
+                          if c.args[1] == daemon.socket.SO_MARK]
+            self.assertEqual(len(mark_calls), 1)
+            self.assertEqual(mark_calls[0].args[2], daemon.DEFAULT_REPLY_FWMARK)
+            inst.bind.assert_called_once_with(
+                ("0.0.0.0", int(make_cfg()["PROXY_LISTEN_PORT"])))
 
     def test_reply_mark_disabled_by_zero_config(self):
         with tempfile.TemporaryDirectory() as tmpdir:
