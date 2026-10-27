@@ -1,4 +1,3 @@
-use dns_whitelist_daemon::iptables;
 use std::process::ExitCode;
 
 mod cli;
