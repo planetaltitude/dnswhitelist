@@ -638,37 +638,44 @@ class PreroutingPositionTests(unittest.TestCase):
         ]
         self.assertTrue(daemon._prerouting_dns_owner(rules, 5353))
 
-    def test_reassert_is_c_gated_no_dupe_pump(self):
-        """Re-assert inserts must each carry a -C check: a transient
-        displaced-detection (xtables lock contention) must NEVER pump
-        duplicate REDIRECTs (the 432-dupe incident)."""
+    def test_reassert_moves_misplaced_rule(self):
+        """Regression (live 2026-10-26): the -C-gated version skipped the
+        insert whenever the REDIRECT existed ANYWHERE in the chain — a
+        displaced-but-present rule stayed below vpnhotspot's DNAT, which
+        captured 113 queries in one window (all clients timed out). The
+        fix moves the rule: -D the mis-placed copy, -I at position 1.
+        Idempotence comes from the owner check short-circuiting, not from
+        -C gating."""
         with tempfile.TemporaryDirectory() as tmpdir:
             wl = os.path.join(tmpdir, "whitelist.txt")
             with open(wl, "w") as f:
                 f.write("google.com\n")
             d = daemon.Daemon(make_cfg(WHITELIST_FILE=wl), check_only=True)
             d.log = mock.Mock()
-            # -S says displaced (vpnhotspot DNAT above ours); -C says every
-            # rule already exists anywhere in the chain -> no inserts at all
+            # -S: displaced (vpnhotspot DNAT first for eth0; ours below)
+            snapshot = ("\n".join([
+                "-A PREROUTING -d 10.231.221.198/32 -i eth0 -p udp -m udp --dport 53 "
+                "-j DNAT --to-destination 127.0.0.1:38944",
+                "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+                "-A PREROUTING -i wlan1 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353",
+            ]) + "\n")
             with mock.patch.object(daemon.subprocess, "run",
-                                   return_value=mock.Mock(returncode=0, stdout=(
-                                       "-A PREROUTING -i wlan1 -p udp --dport 53 "
-                                       "-j DNAT --to-destination 127.0.0.1:38220\n"))), \
+                                   return_value=mock.Mock(returncode=0, stdout=snapshot)), \
                  mock.patch.object(d.ipt, "run", return_value=True) as run_mock:
                 d._reassert_prerouting_position()
-            inserted = [c for c in run_mock.call_args_list
-                        if c.args[0][1][0:2] == ["-I", "PREROUTING"]
-                        or (len(c.args[0][1]) > 3 and c.args[0][1][3:5] == ["-I", "PREROUTING"])]
-            self.assertEqual(inserted, [])
-            # -C checks were issued (gating happened)
-            checked = [c for c in run_mock.call_args_list
-                       if "-C" in c.args[0][1]]
-            self.assertTrue(checked)
-            # displaced warning still logged (visibility kept)
+            deletes = [c for c in run_mock.call_args_list
+                       if c.args[0][1][:2] == ["-D", "PREROUTING"]
+                       or (len(c.args[0][1]) > 2 and c.args[0][1][2:4] == ["-D", "PREROUTING"])]
+            inserts = [c for c in run_mock.call_args_list
+                       if len(c.args[0][1]) > 3 and "-I" in c.args[0][1]
+                       and "PREROUTING" in c.args[0][1]]
+            self.assertEqual(len(inserts), 4)   # 2 ifaces x 2 protos re-inserted at 1
+            self.assertEqual(len(deletes), 4)   # mis-placed copies removed first
+            # displaced warning logged
             self.assertTrue(any("Re-asserting" in c.args[0] for c in d.log.call_args_list))
 
-    def test_reassert_inserts_when_actually_missing(self):
-        """Genuine displacement (rule absent): -C fails -> insert happens."""
+    def test_reassert_handles_absent_rule(self):
+        """Rule absent entirely: -D fails harmlessly, -I inserts."""
         with tempfile.TemporaryDirectory() as tmpdir:
             wl = os.path.join(tmpdir, "whitelist.txt")
             with open(wl, "w") as f:
