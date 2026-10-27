@@ -134,7 +134,7 @@ above the `afwall-input` jump (deterministic regardless of AFWall drift):
 ```
 v4: DROP   all on the iface            (protocol-agnostic, no conntrack)
     ACCEPT udp --sport 68 --dport 67  (DHCP hole for vpnhotspot's dnsmasq)
-    ACCEPT tether subnets :53       (resolver port, build_input_rules)
+    ACCEPT tether subnets :5353       (resolver port, build_input_rules)
 v6: DROP   all on the iface            (unconditional — AAAA stripped, v6
                                         transit already REJECTed in FORWARD)
 ```

@@ -24,7 +24,7 @@ def make_cfg(**overrides):
     cfg = {
         "TETHER_INTERFACES": ["wlan1", "eth0"],
         "TETHER_SUBNETS": ["192.168.43.0/24", "192.168.42.0/24"],
-        "PROXY_LISTEN_PORT": 53,
+        "PROXY_LISTEN_PORT": 5353,
         "UPSTREAM_DNS": "10.64.0.1",
         "WHITELIST_FILE": os.path.join(HERE, "whitelist.txt"),
         "MAIN_CHAIN": "FORWARD",
@@ -113,7 +113,7 @@ class IptablesCommandTests(unittest.TestCase):
             for proto in ("udp", "tcp"):
                 self.assertIn(
                     f"-t nat -I PREROUTING 1 -i {iface} -p {proto} --dport 53 "
-                    f"-j REDIRECT --to-ports 53", joined)
+                    f"-j REDIRECT --to-ports 5353", joined)
         # forward jump inserted at position 1
         self.assertIn("-I FORWARD 1 -j WHITELIST", joined)
         # DoT rejected
@@ -207,7 +207,7 @@ class IptablesCommandTests(unittest.TestCase):
         cmds = daemon.build_teardown_commands(cfg)
         joined = [" ".join(c) for _, c in cmds]
         self.assertIn("-t nat -D PREROUTING -i wlan1 -p udp --dport 53 "
-                      "-j REDIRECT --to-ports 53", joined)
+                      "-j REDIRECT --to-ports 5353", joined)
         self.assertIn("-D FORWARD -j WHITELIST", joined)
 
     def test_afwall_return_rules_emitted_when_configured(self):
