@@ -13,16 +13,7 @@ fn v(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
-#[derive(Clone, Debug)]
-pub struct Config {
-    pub tether_interfaces: Vec<String>,
-    pub tether_subnets: Vec<String>,
-    pub proxy_listen_port: String,
-    pub upstream_dns: String,
-    pub whitelist_chain: String,
-    pub main_chain: String,
-    pub afwall_return_chains: Vec<String>,
-}
+pub use crate::config::Config;
 
 /// IPv6 is not supported for tethered clients: REJECT DNS/DoT egress
 /// (kills hardcoded-v6 resolvers fast) and REJECT all forwarded v6 from
@@ -109,7 +100,7 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
 /// Exact inverses of build_inbound_baseline_commands (+ legacy shapes).
 pub fn build_inbound_baseline_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
-    let port = cfg.proxy_listen_port.clone();
+    let port = cfg.proxy_listen_port.to_string();
     for iface in &cfg.tether_interfaces {
         for family in ["v4", "v6"] {
             cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));
@@ -140,7 +131,7 @@ pub fn build_inbound_baseline_teardown_commands(cfg: &Config) -> Vec<FamilyArgv>
 /// the DELIVERY PATH for REDIRECTed traffic. Parity: build_input_rules.
 pub fn build_input_rules(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
-    let port = cfg.proxy_listen_port.clone();
+    let port = cfg.proxy_listen_port.to_string();
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
             cmds.push((
@@ -300,7 +291,7 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
 
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
-            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port);
+            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());
             cmds.push(("v4", {
                 let mut c = vec!["-t".to_string(), "nat".into(), "-C".to_string(), "PREROUTING".into()];
                 c.extend(spec.clone());
@@ -385,7 +376,7 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
     for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
         for proto in ["udp", "tcp"] {
-            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port);
+            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());
             cmds.push(("v4", {
                 let mut c = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
                 c.extend(spec);
@@ -431,7 +422,7 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
         ));
     }
     // INPUT baseline teardown (+ legacy shapes)
-    let port = cfg.proxy_listen_port.clone();
+    let port = cfg.proxy_listen_port.to_string();
     for iface in &cfg.tether_interfaces {
         for family in ["v4", "v6"] {
             cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));

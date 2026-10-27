@@ -4,14 +4,23 @@
 use dns_whitelist_daemon::iptables::*;
 
 fn make_cfg() -> Config {
+    use std::str::FromStr;
     Config {
         tether_interfaces: vec!["wlan1".into(), "eth0".into()],
         tether_subnets: vec!["192.168.43.0/24".into(), "192.168.42.0/24".into()],
-        proxy_listen_port: "5353".into(),
-        upstream_dns: "10.64.0.1".into(),
+        proxy_listen_port: 5353,
+        upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
         whitelist_chain: "WHITELIST".into(),
         main_chain: "FORWARD".into(),
         afwall_return_chains: vec![],
+        handoff_dir: String::new(),
+        state_dir: String::new(),
+        max_entries: 100,
+        rate_limit_qps: 25,
+        rate_limit_burst: 10,
+        max_tcp_clients: 32,
+        reply_fwmark: 0x20000,
+        resource_limits: false,
     }
 }
 

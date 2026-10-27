@@ -1,0 +1,285 @@
+//! iptables executor — the -C-gated add pattern, snapshot capture, and the
+//! reassert/owner-check logic. Root runs `iptables -w 5 <argv>` directly
+//! (v2 has no helper). Failure memoization matches the python Iptables
+//! class (log once per signature; -C absence and idempotent -N are
+//! non-errors).
+
+use crate::iptables::{cmd_op, FamilyArgv};
+use std::collections::HashSet;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+
+pub fn binary_for(family: &str) -> &'static str {
+    if family == "v6" {
+        "ip6tables"
+    } else {
+        "iptables"
+    }
+}
+
+pub struct Iptables {
+    pub log: Box<dyn Fn(String) + Send + Sync>,
+    failed_once: Mutex<HashSet<(String, Vec<String>)>>,
+    pub available: Mutex<bool>,
+}
+
+/// One run result, parsed into the gating vocabulary.
+pub struct RunResult {
+    pub rc: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl Iptables {
+    pub fn new(log: Box<dyn Fn(String) + Send + Sync>) -> Self {
+        Iptables {
+            log,
+            failed_once: Mutex::new(HashSet::new()),
+            available: Mutex::new(true),
+        }
+    }
+
+    /// Run one iptables command. Returns Ok(result) or Err when the binary
+    /// is absent/unavailable (the daemon keeps running so the watchdog can
+    /// retry; resolver-only degradation).
+    pub fn run(&self, family_args: &FamilyArgv) -> Result<RunResult, std::io::Error> {
+        let (family, args) = family_args;
+        let mut cmd = Command::new(binary_for(family));
+        cmd.arg("-w").arg("5").args(args);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        match cmd.output() {
+            Ok(out) => {
+                *self.available.lock().unwrap() = true;
+                Ok(RunResult {
+                    rc: out.status.code().unwrap_or(-1),
+                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                })
+            }
+            Err(e) => {
+                *self.available.lock().unwrap() = false;
+                Err(e)
+            }
+        }
+    }
+
+    /// The gating contract: -C failure is the EXPECTED signal (rule absent)
+    /// and never logged; other failures log once per signature.
+    pub fn run_gated(&self, family_args: &FamilyArgv) -> bool {
+        let (family, args) = family_args;
+        match self.run(family_args) {
+            Err(_) => {
+                (self.log)("[!] iptables unavailable (no root?); rules not applied".to_string());
+                false
+            }
+            Ok(r) => {
+                if r.rc == 0 {
+                    self.failed_once.lock().unwrap().remove(&(family.to_string(), args.clone()));
+                    return true;
+                }
+                let stderr_last = r
+                    .stderr
+                    .lines()
+                    .last()
+                    .unwrap_or("rc=?")
+                    .trim()
+                    .to_string();
+                if stderr_last.contains("Chain already exists") {
+                    return true; // idempotent -N on restart
+                }
+                let op = cmd_op(args);
+                if op == "-C" {
+                    return false; // rule absent: expected gating signal
+                }
+                if op == "-D" && stderr_last.contains("No chain/target/match") {
+                    return true; // purge of a rule that doesn't exist: fine
+                }
+                let signature = (family.to_string(), args.clone());
+                if self.failed_once.lock().unwrap().insert(signature) {
+                    (self.log)(format!(
+                        "[!] iptables failed: {} [cmd: {}]",
+                        crate::grammar::sanitize_log_message(&stderr_last, 512),
+                        crate::grammar::sanitize_log_message(&args.join(" "), 512),
+                    ));
+                }
+                false
+            }
+        }
+    }
+
+    /// Run a query command and capture stdout (-S snapshots). Ok("") on rc!=0.
+    pub fn run_capture(&self, family_args: &FamilyArgv) -> String {
+        match self.run(family_args) {
+            Ok(r) if r.rc == 0 => r.stdout,
+            _ => String::new(),
+        }
+    }
+}
+
+/// Given `iptables -t nat -S PREROUTING` lines, True when the FIRST
+/// port-53 rule for EVERY tether interface is our REDIRECT. Per-iface
+/// semantics are load-bearing (a displaced eth0 is invisible whenever
+/// wlan1 is owned — observed live). Parity: _prerouting_dns_owner.
+pub fn prerouting_dns_owner(list_rules: &[&str], ifaces: &[&str], proxy_port: &str) -> bool {
+    let mut first_rule: std::collections::HashMap<&str, &str> = Default::default();
+    for line in list_rules {
+        if !line.contains("--dport 53") {
+            continue;
+        }
+        for iface in ifaces {
+            if !first_rule.contains_key(iface) && line.contains(&format!("-i {} ", iface)) {
+                first_rule.insert(iface, line);
+            }
+        }
+        if first_rule.len() == ifaces.len() {
+            break;
+        }
+    }
+    if first_rule.is_empty() {
+        return true; // no dns rules at all: nothing displaced
+    }
+    for iface in ifaces {
+        match first_rule.get(iface) {
+            None => return true, // iface has no dns rules: nothing to displace
+            Some(rule) => {
+                if !rule.contains("REDIRECT") || !rule.contains(&format!("--to-ports {} ", proxy_port))
+                    && !rule.contains(&format!("--to-ports {}", proxy_port))
+                {
+                    return false; // something else (vpnhotspot DNAT) sits above ours
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Watchdog pass: re-assert managed rules (only missing ones get added via
+/// the -C gating), detect baseline loss, re-assert REDIRECT position, and
+/// report firewall readiness. Returns (baseline_repaired_transition,
+/// firewall_ready).
+pub struct Supervisor<'a> {
+    pub ipt: &'a Iptables,
+    pub cfg: &'a crate::config::Config,
+    pub baseline_repaired: bool,
+}
+
+impl<'a> Supervisor<'a> {
+    pub fn new(ipt: &'a Iptables, cfg: &'a crate::config::Config) -> Self {
+        Supervisor {
+            ipt,
+            cfg,
+            baseline_repaired: false,
+        }
+    }
+
+    /// One watchdog cycle. Parity: Daemon.watchdog.
+    pub fn watchdog_cycle(&mut self) -> bool {
+        let mut check_failed = false;
+        let mut baseline_missing = false;
+        for (family, cmd) in crate::iptables::build_iptables_commands(self.cfg) {
+            let op = cmd_op(&cmd);
+            if op == "-N" || op == "-F" {
+                continue;
+            }
+            if op == "-C" {
+                check_failed = !self.ipt.run_gated(&(family, cmd.clone()));
+                if check_failed && cmd.len() >= 6 && cmd[1] == "INPUT" && cmd[2] == "-i"
+                    && cmd[cmd.len() - 1] == "DROP" && !cmd.join(" ").contains("--dport")
+                {
+                    // baseline DROP tail (-C INPUT -i <iface> -j DROP);
+                    // protocol-agnostic (no --dport) excludes legacy drops
+                    baseline_missing = true;
+                }
+            } else if check_failed {
+                self.ipt.run_gated(&(family, cmd));
+                check_failed = false;
+            }
+        }
+        // state-change logging (dedup: no per-cycle spam)
+        let transition = if baseline_missing && !self.baseline_repaired {
+            (self.ipt.log)("[!] Inbound baseline missing; re-asserting".to_string());
+            self.baseline_repaired = true;
+            true
+        } else if !baseline_missing && self.baseline_repaired {
+            (self.ipt.log)("[*] Inbound baseline restored".to_string());
+            self.baseline_repaired = false;
+            true
+        } else {
+            false
+        };
+        self.reassert_prerouting_position();
+        let _ = transition;
+        self.firewall_ready()
+    }
+
+    /// D+I position fix when displaced. Parity: _reassert_prerouting_position.
+    fn reassert_prerouting_position(&mut self) {
+        let out = self.ipt.run_capture(&(
+            "v4",
+            vec!["-t".into(), "nat".into(), "-S".into(), "PREROUTING".into()],
+        ));
+        if out.is_empty() {
+            return; // capture failed: skip this cycle
+        }
+        let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+        let iface_refs: Vec<&str> = self.cfg.tether_interfaces.iter().map(|s| s.as_str()).collect();
+        let port_str = self.cfg.proxy_listen_port.to_string();
+        if prerouting_dns_owner(&rules, &iface_refs, &port_str) {
+            return; // we own position 1 for every tether iface
+        }
+        (self.ipt.log)("[*] Re-asserting DNS redirect above vpnhotspot DNAT".to_string());
+        for iface in &self.cfg.tether_interfaces {
+            for proto in ["udp", "tcp"] {
+                let spec = crate::iptables::redirect_spec(iface, proto, &self.cfg.proxy_listen_port.to_string());
+                let mut d_cmd = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
+                d_cmd.extend(spec.clone());
+                let mut i_cmd = vec!["-t".to_string(), "nat".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+                i_cmd.extend(spec);
+                self.ipt.run_gated(&("v4", d_cmd));
+                self.ipt.run_gated(&("v4", i_cmd));
+            }
+        }
+    }
+
+    /// Listeners serve nothing until the FORWARD jump, one REDIRECT, and
+    /// the tether-INPUT baseline are confirmed (fail-closed startup).
+    /// Parity: _firewall_ready.
+    pub fn firewall_ready(&self) -> bool {
+        let ok = self.ipt.run_gated(&(
+            "v4",
+            vec![
+                "-C".to_string(),
+                self.cfg.main_chain.clone(),
+                "-j".to_string(),
+                self.cfg.whitelist_chain.clone(),
+            ],
+        ));
+        if !ok {
+            return false;
+        }
+        for iface in &self.cfg.tether_interfaces {
+            let mut cmd = vec!["-t".to_string(), "nat".into(), "-C".to_string(), "PREROUTING".into()];
+            cmd.extend(crate::iptables::redirect_spec(iface, "udp", &self.cfg.proxy_listen_port.to_string()));
+            if !self.ipt.run_gated(&("v4", cmd)) {
+                return false;
+            }
+        }
+        self.inbound_baseline_ready()
+    }
+
+    /// Baseline DROPs present (v4 + v6). Parity: _inbound_baseline_ready.
+    fn inbound_baseline_ready(&self) -> bool {
+        for iface in &self.cfg.tether_interfaces {
+            for family in ["v4", "v6"] {
+                let ok = self.ipt.run_gated(&(
+                    family,
+                    vec!["-C".to_string(), "INPUT".into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()],
+                ));
+                if !ok {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
