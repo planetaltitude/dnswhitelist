@@ -229,7 +229,7 @@ def _cmd_op(cmd):
 def build_inbound_baseline_commands(cfg):
     """Tether-INPUT baseline. All rules insert at INPUT 1, so the LAST
     emitted rule for an iface ends up topmost: emit DROP tails first, then
-    the DHCP hole (build_input_rules' :5353 ACCEPTs are emitted after these
+    the DHCP hole (build_input_rules' :53 ACCEPTs are emitted after these
     and stack above the hole). Protocol-agnostic rules — no conntrack (DNS
     replies egress via OUTPUT; nothing legitimate runs on the phone for
     tether clients to hold connections to):
@@ -267,7 +267,7 @@ def build_inbound_baseline_commands(cfg):
 
 def build_inbound_baseline_teardown_commands(cfg):
     """Exact inverses of build_inbound_baseline_commands, plus the per-subnet
-    :5353 ACCEPTs (whose inserts live in build_input_rules)."""
+    :53 ACCEPTs (whose inserts live in build_input_rules)."""
     cmds = []
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
@@ -326,7 +326,7 @@ def build_iptables_commands(cfg):
 
     tagged = [("v4", c) for c in cmds]
 
-    # Tether-INPUT baseline: inserted BEFORE the :5353 ACCEPTs so that
+    # Tether-INPUT baseline: inserted BEFORE the :53 ACCEPTs so that
     # ACCEPTs (later -I INPUT 1) stack above the baseline DROP tail.
     # These builders return pre-tagged (family, argv) tuples.
     tagged.extend(build_inbound_baseline_commands(cfg))
@@ -491,8 +491,8 @@ def build_teardown_commands(cfg):
     # specs and cannot match this bare form).
     for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
         cmds.append(("v4", ["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
-    # INPUT baseline teardown: DROPs + their NFLOGs, DHCP hole, :5353
-    # ACCEPTs, and the legacy per-proto :5353 DROP tails from older runs
+    # INPUT baseline teardown: DROPs + their NFLOGs, DHCP hole, :53
+    # ACCEPTs, and the legacy per-proto :53 DROP tails from older runs
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
         for family in ("v4", "v6"):
@@ -641,7 +641,7 @@ def _orig_dst_from_msg(msghdr):
     (IP_RECVORIGDSTADDR). Returns (ip, port) or None.
 
     Without this, replies to REDIRECTed/DNATed queries egress from
-    127.0.0.1:5353 — the kernel cannot reverse-NAT them and tethered
+    127.0.0.1:53 — the kernel cannot reverse-NAT them and tethered
     clients drop the martian packet (observed: DNS answered, page dead)."""
     try:
         for cmsg_level, cmsg_type, cmsg_data in msghdr:
@@ -965,7 +965,7 @@ class Daemon:
                                 and "--dport" not in cmd):
                             # baseline DROP tail (-C INPUT -i <iface> -j DROP);
                             # protocol-agnostic (no --dport) excludes the
-                            # legacy per-proto :5353 drops. cmd[0] is "-C",
+                            # legacy per-proto :53 drops. cmd[0] is "-C",
                             # other chains (FORWARD etc.) lack cmd[1]=="INPUT"
                             # so the membership guard never triggers there.
                             baseline_missing = True
@@ -1240,13 +1240,13 @@ class Daemon:
             response = self.handle_query(data, addr[0])
             if response:
                 # Always reply from the listener. Under REDIRECT the kernel
-                # reports orig_dst = (tether-ip, 5353) — the POST-redirect
+                # reports orig_dst = (tether-ip, 53) — the POST-redirect
                 # tuple, identical to the listener's own address. Binding a
-                # reply socket there shadows the 0.0.0.0:5353 listener
+                # reply socket there shadows the 0.0.0.0:53 listener
                 # (kernel delivers REDIRECTed packets to the most-specific
                 # socket) and wedges the resolver after its first reply.
                 # A listener-sourced reply already carries the translated
-                # tuple (src = tether-ip:5353 via the egress route), which
+                # tuple (src = tether-ip:53 via the egress route), which
                 # conntrack reverse-NATs to :53 for the client. The mark
                 # (set at bind time) keeps it out of the VPN tunnel.
                 try:
@@ -1333,7 +1333,7 @@ class Daemon:
         def _serve(server_fn):
             """Run a listener thread; capture EADDRINUSE so run() can exit
             with a clear message instead of a per-thread traceback (another
-            daemon instance still holding :5353 is the usual cause)."""
+            daemon instance still holding :53 is the usual cause)."""
             try:
                 server_fn()
             except OSError as e:
@@ -1387,7 +1387,7 @@ class Daemon:
         finally:
             self.teardown_firewall()
             # Join briefly; if a listener is wedged in a blocking call, exit
-            # hard so no zombie process holds :5353.
+            # hard so no zombie process holds :53.
             for t in threads:
                 t.join(timeout=3.0)
             if any(t.is_alive() for t in threads):
