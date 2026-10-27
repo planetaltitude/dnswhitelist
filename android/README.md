@@ -17,6 +17,12 @@ Local resolver :5353 (stdlib only — no scapy, no tcpdump)
         └─ response relayed to client
 ```
 
+Client setup: tether clients need no configuration — DHCP hands them the
+tether gateway and all `:53` traffic is REDIRECTed. **`:5353` is not
+directly reachable**: the single-path design (REDIRECT-only, no direct
+INPUT ACCEPTs) exists because a coexisting direct path caused consistent
+reply failures via dual conntrack/NAT tuple conflicts.
+
 ## How it differs from the Linux daemon
 
 - **No scapy** — scapy packet capture doesn't work on Android. The daemon is
@@ -169,8 +175,8 @@ attacks:
 |---|---|
 | **Log poisoning → firewall bypass** — DNS labels may contain arbitrary bytes; a crafted qname could make a `Matched` log line embed attacker-chosen IPs, which `extract_ip_whitelist.py` would harvest into permanent firewall allows | `qname_is_safe()`: RFC-1123 hostname grammar only (letters/digits/`-_.`, label ≤63, name ≤253); malformed qnames are rejected and logged `[!] Rejected malformed qname`, never matched or blocked |
 | **Upstream response spoofing** — unconnected UDP sockets accept forged replies from any source (e.g. on-phone malware spoofing `10.64.0.1`) | Upstream socket is `connect()`ed (kernel filters to the one peer) and every response must echo the query ID and question section verbatim (`response_matches_query`); mismatches are ignored |
-| **Unauthorized resolver use / DNS reflection** — anything that can reach :5353 (other LAN hosts, phone's own apps) could use or reflect off it | INPUT chain scoped: `:5353` ACCEPTed only from `TETHER_SUBNETS` on tether interfaces; torn down on exit |
-| **Open tether INPUT** — AFWall's `afwall-input` RETURNs tether interfaces unfiltered, so tether clients could reach any phone service | Tether-INPUT baseline owned by the daemon: protocol-agnostic `DROP` on each tether iface (v4 + v6), each DROP preceded by a rate-limited NFLOG — phone-directed traffic (pings, port scans, service probes) never reaches FORWARD and is logged as `[-] Raw block:`; `:5353` subnet ACCEPTs and a DHCP hole stacked above; no conntrack (replies egress via OUTPUT); watchdog re-asserts after drift with `[!] Inbound baseline missing` / `[*] restored` logging; fail-closed — listeners serve nothing unless the baseline is confirmed present |
+| **Unauthorized resolver use / DNS reflection** — anything that can reach the resolver (other LAN hosts, phone's own apps) could use or reflect off it | Resolver is REDIRECT-only: tether `:53` traffic is rewritten to the listener in nat PREROUTING; **no direct `:5353` INPUT ACCEPTs exist** (deliberate: a coexisting direct path caused consistent reply failures via dual conntrack/NAT tuple conflicts, and broadens the reflection surface); the tether-INPUT baseline DROPs everything else on tether ifaces |
+| **Open tether INPUT** — AFWall's `afwall-input` RETURNs tether interfaces unfiltered, so tether clients could reach any phone service | Tether-INPUT baseline owned by the daemon: protocol-agnostic `DROP` on each tether iface (v4 + v6), each DROP preceded by a rate-limited NFLOG — phone-directed traffic (pings, port scans, service probes) never reaches FORWARD and is logged as `[-] Raw block:`; DHCP hole stacked above; no conntrack (replies egress via OUTPUT); watchdog re-asserts after drift with `[!] Inbound baseline missing` / `[*] restored` logging; fail-closed — listeners serve nothing unless the baseline is confirmed present |
 | **DoS: rule spam** — cycling subdomains of whitelisted CDNs inserts 6 iptables rules per pair (MAX_ENTRIES cap bounds it) | `MAX_ENTRIES` cap + `(client, ip)` dedup (inherited from hardened) |
 | **DoS: query flood** — per-query upstream socket work | Per-client token bucket (`RATE_LIMIT_QPS`, burst 10); excess dropped as `[-] Rate limited:`; stale buckets pruned by the watchdog |
 | **DoS: TCP connection flood** — thread-per-connection | `MAX_TCP_CLIENTS` semaphore cap; excess connections closed immediately |
@@ -223,7 +229,7 @@ implemented here.
 - [ ] Tethered client cannot resolve via DoT (`:853` rejected); plain
       non-whitelisted browsing blocked
 - [ ] `whitelist.py add/remove` while daemon runs → next query reflects it
-- [ ] `iptables -L INPUT -n` shows :5353 ACCEPTs for tether subnets + DROP tail
+- [ ] `iptables -S INPUT` shows **no** `:5353` ACCEPTs (resolver is REDIRECT-only) and the tether-INPUT baseline DROPs present
 - [ ] Tether-INPUT baseline: `iptables -S INPUT` shows one `-i <tether-iface> -j DROP` per tether interface with the `-p udp --sport 68 --dport 67 -j ACCEPT` DHCP hole above it (watchdog re-asserts; `[!] Inbound baseline missing` logged only on drift)
 - [ ] `ip6tables -S INPUT` shows `-i <tether-iface> -j DROP` per tether interface (v6 fully dead on tether INPUT)
 - [ ] Tether client gets a DHCP lease (hole works) and resolves whitelisted domains; non-whitelisted blocked
