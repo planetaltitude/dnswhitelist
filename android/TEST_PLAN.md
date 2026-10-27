@@ -50,7 +50,7 @@ Cases:
    - Blocked lines prefixed `[-] Blocked:`; upstream errors `[!]`; never mixed.
    - `sanitize_log_message` collapses newlines (log-injection safety).
 4. iptables command construction (dry run): REDIRECT rules for every tether
-   interface (udp+tcp 53 -> 5353), DoT 853 REJECT, FORWARD jump, multiport
+   interface (udp+tcp 53 -> 53, identity REDIRECT kept for the prerouting watchdog), DoT 853 REJECT, FORWARD jump, multiport
    tcp/udp pairs, ICMP pairs, chain tail (LOG, REJECT).
 5. `MAX_ENTRIES` cap: inserts beyond cap refused and logged.
 6. Tether-INPUT baseline (`build_inbound_baseline_commands`): per iface one
@@ -58,7 +58,7 @@ Cases:
    `-j DROP`; no conntrack; emission order puts DROPs first so `-I 1`
    inserts leave ACCEPTs above the DROP tail; `-C`-gated (idempotent);
    symmetric `-D` teardown; duplicate purge covers baseline + legacy
-   per-proto `:5353 DROP`s.
+   per-proto `:53 DROP`s.
 7. Fail-closed gate: `_firewall_ready()` requires the v4+v6 baseline DROPs
    in addition to FORWARD jump and REDIRECTs; watchdog logs
    `[!] Inbound baseline missing; re-asserting` / `[*] Inbound baseline
