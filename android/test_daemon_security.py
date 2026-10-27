@@ -168,24 +168,43 @@ class RateLimiterTests(unittest.TestCase):
 
 
 class InputScopingTests(unittest.TestCase):
-    def test_input_rules_empty_single_path(self):
-        """Resolver is REDIRECT-only: no per-port INPUT ACCEPTs. A direct
-        :listen-port path used to coexist and caused consistent reply
-        failures (dual conntrack/NAT tuple conflicts on the de-REDIRECT
-        path) — the single-path decision is regression-guarded here."""
+    def test_input_rules_ctstate_dnat(self):
+        """Delivery ACCEPTs for REDIRECTed traffic are scoped by
+        --ctstate DNAT: REDIRECT rewrites client :53 to
+        <tether-ip>:listen-port, and the rewritten packet traverses INPUT
+        where the baseline DROP would eat it (observed live: removing the
+        ACCEPTs broke all :53 resolution). Scoping by conntrack state —
+        NOT source subnet — makes a direct :listen-port query (plain NEW,
+        no NAT) match nothing: it is dropped + logged by the baseline."""
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_input_rules(cfg)]
-        self.assertEqual(cmds, [])
+        for iface in ("wlan1", "eth0"):
+            for proto in ("udp", "tcp"):
+                self.assertIn(f"-C INPUT -i {iface} -m conntrack --ctstate DNAT "
+                              f"-p {proto} --dport 5353 -j ACCEPT", cmds)
+                self.assertIn(f"-I INPUT 1 -i {iface} -m conntrack --ctstate DNAT "
+                              f"-p {proto} --dport 5353 -j ACCEPT", cmds)
+        # no subnet terms anywhere: delivery survives vpnhotspot re-subnetting
+        self.assertFalse(any("192.168.43.0/24" in c or "10.0.0.0/8" in c for c in cmds))
 
-    def test_setup_emits_no_5353_accepts(self):
+    def test_no_direct_listen_path(self):
+        """Negative regression: no ACCEPT for the listen port WITHOUT the
+        ctstate DNAT qualifier — a direct tether query to :5353 must match
+        nothing (dropped + logged by the baseline)."""
         cmds = [" ".join(c) for _, c in daemon.build_iptables_commands(make_cfg())]
-        self.assertFalse(any("INPUT" in c and "--dport 5353" in c and "ACCEPT" in c
-                             for c in cmds))
+        plain = [c for c in cmds if "INPUT" in c and "--dport 5353" in c
+                 and "ACCEPT" in c and "--ctstate DNAT" not in c]
+        self.assertEqual(plain, [])
 
     def test_teardown_removes_input_rules(self):
-        # teardown still cleans legacy :5353 ACCEPTs from older runs
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
+        # current shape: ctstate-DNAT delivery ACCEPTs
+        for iface in ("wlan1", "eth0"):
+            for proto in ("udp", "tcp"):
+                self.assertIn(f"-D INPUT -i {iface} -m conntrack --ctstate DNAT "
+                              f"-p {proto} --dport 5353 -j ACCEPT", cmds)
+        # legacy residue from older runs still cleaned
         self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
 
 
@@ -269,22 +288,23 @@ class InboundBaselineTests(unittest.TestCase):
         # no snapshots -> empty (happy path purges nothing)
         self.assertEqual(daemon.build_duplicate_purge_commands(cfg), [])
 
-    def test_baseline_stacks_above_dhcp_hole(self):
-        """With :5353 ACCEPTs gone (REDIRECT-only resolver), final INPUT
-        order per iface is DHCP hole < DROP tail."""
+    def test_baseline_stacks_below_dnat_accept(self):
+        """Final INPUT order per iface: DNAT ACCEPT > DHCP hole > DROP tail
+        (emission order is DROP, NFLOG, DHCP — with build_input_rules'
+        ctstate-DNAT ACCEPTs emitted last, so they stack topmost via -I 1).
+        The REDIRECT delivery path must sit above the baseline DROP."""
         cfg = make_cfg()
         tagged = daemon.build_iptables_commands(cfg)
-        # insertion order via -I INPUT 1: later inserts end up higher, so
-        # the DHCP hole must appear AFTER the DROP in the emitted -I sequence
         inserts = [" ".join(c) for _, c in tagged
                    if c[0] == "-I" and c[1] == "INPUT"]
         iface = "wlan1"
         idx = {}
-        for k in ("--dport 67", "-j DROP"):
+        for k in ("--dport 67", "-j DROP", "--ctstate DNAT"):
             matches = [i for i, s in enumerate(inserts) if iface in s and k in s]
             self.assertTrue(matches, f"no insert for {k} on {iface}: {inserts}")
             idx[k] = min(matches)
         self.assertLess(idx["-j DROP"], idx["--dport 67"])
+        self.assertLess(idx["--dport 67"], idx["--ctstate DNAT"])
 
     def test_teardown_removes_baseline(self):
         cfg = make_cfg()
