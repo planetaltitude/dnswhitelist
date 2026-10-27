@@ -12,6 +12,7 @@
     "MAX_ENTRIES": 10000,
     "RESOURCE_LIMITS": false,
     "RATE_LIMIT_QPS": 25,
+    "RATE_LIMIT_BURST": 64,
     "MAX_TCP_CLIENTS": 32,
     "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
     "REPLY_FWMARK": 131072

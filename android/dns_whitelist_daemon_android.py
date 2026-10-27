@@ -894,7 +894,8 @@ class Daemon:
         self.entry_count = 0
         self.entry_lock = threading.Lock()
         self.ipt = Iptables(self.log, check_only=check_only)
-        self.rate_limiter = RateLimiter(cfg.get("RATE_LIMIT_QPS", 25))
+        self.rate_limiter = RateLimiter(cfg.get("RATE_LIMIT_QPS", 25),
+                                        cfg.get("RATE_LIMIT_BURST", 10))
         self.tcp_semaphore = threading.BoundedSemaphore(cfg.get("MAX_TCP_CLIENTS", 32))
         self.firewall_ready = bool(check_only)  # --check doesn't enforce
         self.baseline_repaired = False  # last watchdog cycle found baseline missing

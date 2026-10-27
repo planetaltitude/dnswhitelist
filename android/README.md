@@ -120,6 +120,10 @@ re-subnetting (no subnet terms in the rule).
      session — update after each re-tether, or resolution silently fails
      (the old subnet's ACCEPTs/DROPs stop matching).
    - `UPSTREAM_DNS` — Mullvad's in-tunnel resolver (`10.64.0.1`).
+   - `RATE_LIMIT_QPS` / `RATE_LIMIT_BURST` — per-client token bucket
+     (50/s refill, burst 64). The burst exists for ChromeOS-style
+     parallel-resolver bursts; burst-dropping them is the failure chain
+     that broke Chromebook resolution (see threat-model row).
 5. Dry run: `python dns_whitelist_daemon_android.py --check`
 6. Run as root — **verify it actually holds root**:
    ```
@@ -185,10 +189,10 @@ attacks:
 | **Unauthorized resolver use / DNS reflection** — anything that can reach the resolver (other LAN hosts, phone's own apps) could use or reflect off it | Resolver is REDIRECT-only: tether `:53` traffic is rewritten to the listener in nat PREROUTING; the delivery ACCEPT is scoped by `--ctstate DNAT` (packets that went through our REDIRECT), so **direct `:5353` queries match nothing** — dropped and logged as raw blocks; the tether-INPUT baseline DROPs everything else on tether ifaces |
 | **Open tether INPUT** — AFWall's `afwall-input` RETURNs tether interfaces unfiltered, so tether clients could reach any phone service | Tether-INPUT baseline owned by the daemon: protocol-agnostic `DROP` on each tether iface (v4 + v6), each DROP preceded by a rate-limited NFLOG — phone-directed traffic (pings, port scans, service probes) never reaches FORWARD and is logged as `[-] Raw block:`; DHCP hole stacked above; no conntrack (replies egress via OUTPUT); watchdog re-asserts after drift with `[!] Inbound baseline missing` / `[*] restored` logging; fail-closed — listeners serve nothing unless the baseline is confirmed present |
 | **DoS: rule spam** — cycling subdomains of whitelisted CDNs inserts 6 iptables rules per pair (MAX_ENTRIES cap bounds it) | `MAX_ENTRIES` cap + `(client, ip)` dedup (inherited from hardened) |
-| **DoS: query flood** — per-query upstream socket work | Per-client token bucket (`RATE_LIMIT_QPS`, burst 10); excess dropped as `[-] Rate limited:`; stale buckets pruned by the watchdog |
+| **DoS: query flood** — per-query upstream socket work | Per-client token bucket (`RATE_LIMIT_QPS` 50/s refill, `RATE_LIMIT_BURST` 64); excess dropped as `[-] Rate limited:`; stale buckets pruned by the watchdog. Burst must accommodate ChromeOS-style parallel-resolver bursts — burst-dropping them makes the client mark the resolver bad, fail over to its hardcoded resolvers, and hit the raw-table drop: total resolution failure (observed live: Chromebook timed out while an Android client on the same tether worked) |
 | **DoS: TCP connection flood** — thread-per-connection | `MAX_TCP_CLIENTS` semaphore cap; excess connections closed immediately |
 | **iptables argv injection** — resolved IPs flow into iptables commands | `valid_ipv4()` strict dotted-quad check on every IP entering `allow_pair` |
-| **DoT bypass** — clients with hardcoded DoT resolvers | `:853` REJECTed from tether subnets, each REJECT preceded by a rate-limited NFLOG so the attempt is logged as `[-] Raw block:` (the chain tail's NFLOG is below the REJECT and would never see it); DoH unreachable by construction (no non-learned IPs pass FORWARD) |
+| **DoT bypass** — clients with hardcoded DoT resolvers | `:853` REJECTed from tether subnets, each REJECT preceded by a rate-limited NFLOG so the attempt is logged as `[-] Raw block:` (the chain tail's NFLOG is below the REJECT and would never see it); DoH unreachable by construction (no non-learned IPs pass FORWARD). `:853` is also **excluded from whitelisted-pair ports by construction** — `ALLOWED_PORTS` never includes it (regression-guarded by test) |
 | **Hardcoded-DNS resolvers / parallel-resolver reply conflicts** — ChromeOS-style clients race several resolvers in parallel (gateway + 8.8.8.8/8.8.4.4, observed via conntrack); every leg was REDIRECT-transformed into conntrack, and the entries' reply tuples collided → consistent client timeouts | Non-gateway `:53` queries (udp+tcp) are dropped in the **raw table** — which precedes conntrack in the kernel pipeline — so the dropped packet never creates a conntrack entry; one conntrack namespace per query. Dropped queries logged as `[-] Raw block: <client> -> <resolver-ip>` (rate-limited). Non-gateway DNS is a subset of IP blocking |
 | **IPv6 leak** | AAAA answers stripped from all relayed responses; **all** tether-originated IPv6 REJECTed via ip6tables (DNS/DoT egress on udp/tcp 53+853, forwarded udp/tcp/icmp/ipv6-icmp/sctp) |
 
