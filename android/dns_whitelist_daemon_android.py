@@ -1017,10 +1017,17 @@ class Daemon:
 
     def _reassert_prerouting_position(self):
         """vpnhotspot re-inserts its DNAT above our REDIRECT when it (re)starts,
-        which hides tether DNS from us (no per-client attribution). Re-insert
-        ours at position 1 when displaced. Every insert is -C-gated so a
-        transient displaced-detection (xtables lock contention making -S
-        reads fail or race a purge) cannot pump duplicates."""
+        which hides tether DNS from us (no per-client attribution). When
+        displaced, MOVE our REDIRECT back to position 1: delete the
+        mis-placed copy (-D exact spec) and re-insert (-I 1).
+
+        History: this was once unconditional (-I 1 every cycle) and pumped
+        duplicates; the -C-gated rewrite then over-corrected — -C checks
+        EXISTENCE, not POSITION, so a displaced-but-present REDIRECT was
+        skipped and vpnhotspot's DNAT captured 113 queries in one live
+        window (all clients timed out). The D+I pair fixes position while
+        staying idempotent: once we own position 1, the owner check
+        short-circuits and nothing runs."""
         try:
             result = subprocess.run(_iptables_cmd() + ["-t", "nat", "-S", "PREROUTING"],
                                     capture_output=True, text=True, timeout=10)
@@ -1035,8 +1042,12 @@ class Daemon:
                     spec = ["-i", iface, "-p", proto, "--dport", "53",
                             "-j", "REDIRECT",
                             "--to-ports", str(self.cfg["PROXY_LISTEN_PORT"])]
-                    if self.ipt.run(("v4", ["-t", "nat", "-C", "PREROUTING"] + spec)):
-                        continue  # already present anywhere in the chain
+                    # POSITION fix, not existence fix: the rule may already
+                    # exist BELOW vpnhotspot's DNAT (-C would match and skip,
+                    # leaving the displacement unresolved — observed live:
+                    # DNAT counters grew for hours while our REDIRECTs sat
+                    # below). Delete the mis-placed copy and re-insert at 1.
+                    self.ipt.run(("v4", ["-t", "nat", "-D", "PREROUTING"] + spec))
                     self.ipt.run(("v4", ["-t", "nat", "-I", "PREROUTING", "1"] + spec))
         except Exception as e:
             self.log(f"[!] PREROUTING position check failed: {e}")
