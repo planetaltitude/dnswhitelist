@@ -9,3 +9,4 @@ pub mod rate_limiter;
 pub mod upstream;
 pub mod signed_files;
 pub mod listeners;
+pub mod nflog_consumer;
