@@ -229,9 +229,9 @@ def _cmd_op(cmd):
 def build_inbound_baseline_commands(cfg):
     """Tether-INPUT baseline. All rules insert at INPUT 1, so the LAST
     emitted rule for an iface ends up topmost: emit DROP tails first, then
-    the DHCP hole (emitted after these, stacks above the hole — the only
-    hole; the resolver is REDIRECT-only, no per-port INPUT rules).
-    Protocol-agnostic rules — no conntrack (DNS
+    the DHCP hole (emitted after these, stacks above the hole; the
+    ctstate-DNAT resolver-delivery ACCEPTs from build_input_rules stack
+    above the hole too). Protocol-agnostic rules — no conntrack (DNS
     replies egress via OUTPUT; nothing legitimate runs on the phone for
     tether clients to hold connections to):
       v4: DROP everything on the iface (NFLOG'd: pings, port scans and
@@ -267,9 +267,8 @@ def build_inbound_baseline_commands(cfg):
 
 
 def build_inbound_baseline_teardown_commands(cfg):
-    """Exact inverses of build_inbound_baseline_commands, plus the per-subnet
-    :listen-port ACCEPTs (legacy cleanup: setup no longer inserts them —
-    resolver is REDIRECT-only — but runs before this change left them)."""
+    """Exact inverses of build_inbound_baseline_commands. Legacy per-subnet
+    :listen-port ACCEPTs and per-proto DROPs are also deleted (older runs)."""
     cmds = []
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
@@ -288,14 +287,30 @@ def build_inbound_baseline_teardown_commands(cfg):
 
 
 def build_input_rules(cfg):
-    """No per-port INPUT rules: the resolver is reachable ONLY via the nat
-    REDIRECT (tether :53 -> listen port). Single conntrack path — a direct
-    :listen-port ACCEPT path used to coexist and caused consistent reply
-    failures (dual conntrack/NAT tuple conflicts on the de-REDIRECT path).
+    """Conntrack-scoped ACCEPTs for the resolver port on tether interfaces —
+    the DELIVERY PATH for REDIRECTed traffic: nat REDIRECT rewrites client
+    :53 to <tether-ip>:listen-port, and the rewritten packet then traverses
+    INPUT, where the tether-INPUT baseline DROP would eat it without an
+    exception (observed live 2026-10-26: removing the ACCEPTs broke all :53
+    resolution — 'Raw block: client -> tether-ip' in the journal).
 
-    Deliberately emits NO commands. Kept as a named function so the call
-    site in build_iptables_commands stays explicit about the decision."""
-    return []
+    Scoping by --ctstate DNAT instead of source subnet: only packets whose
+    conntrack entry carries the DNAT transformation (i.e. packets that went
+    through our REDIRECT) are accepted. A tether client querying the listen
+    port directly is plain NEW (no NAT) — matches nothing here, gets dropped
+    by the baseline DROP and logged as a raw block. No subnet terms, so the
+    delivery path survives vpnhotspot re-subnetting (TETHER_SUBNETS drift)."""
+    cmds = []
+    port = str(cfg["PROXY_LISTEN_PORT"])
+    for iface in cfg["TETHER_INTERFACES"]:
+        for proto in ("udp", "tcp"):
+            cmds.append(("v4", ["-C", "INPUT", "-i", iface,
+                                "-m", "conntrack", "--ctstate", "DNAT",
+                                "-p", proto, "--dport", port, "-j", "ACCEPT"]))
+            cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface,
+                                "-m", "conntrack", "--ctstate", "DNAT",
+                                "-p", proto, "--dport", port, "-j", "ACCEPT"]))
+    return cmds
 
 
 def build_iptables_commands(cfg):
@@ -456,9 +471,16 @@ def build_duplicate_purge_commands(cfg, snapshot_forward="", snapshot_input="",
     red_pred = lambda l: "REDIRECT" in l and "--to-ports" in l and l.startswith("-A ")
     for line in _dup_lines(snapshot_prerouting, red_pred):
         cmds.append(("v4", ["-t", "nat", "-D"] + line.split()[1:]))
-    # INPUT duplicates (v4+v6): daemon-unique bare DROPs/NFLOGs on tether ifaces
+    # INPUT duplicates (v4+v6): daemon-unique bare DROPs/NFLOGs and the
+    # ctstate-DNAT delivery ACCEPTs on tether ifaces (the conntrack match +
+    # listen port make the ACCEPT shape daemon-unique; foreign subnets or
+    # other ports never match)
     for family, snap in (("v4", snapshot_input), ("v6", snapshot_v6_input)):
         for line in _dup_lines(snap, lambda l: "-j DROP" in l and "-i " in l):
+            cmds.append((family, ["-D"] + line.split()[1:]))
+        port = str(cfg["PROXY_LISTEN_PORT"])
+        for line in _dup_lines(snap, lambda l: "--ctstate DNAT" in l
+                               and f"--dport {port}" in l and "-j ACCEPT" in l):
             cmds.append((family, ["-D"] + line.split()[1:]))
     return cmds
 
@@ -487,8 +509,9 @@ def build_teardown_commands(cfg):
     # specs and cannot match this bare form).
     for afwall_chain in cfg.get("AFWALL_RETURN_CHAINS", []):
         cmds.append(("v4", ["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]))
-    # INPUT baseline teardown: DROPs + their NFLOGs, DHCP hole, :5353
-    # ACCEPTs, and the legacy per-proto :5353 DROP tails from older runs
+    # INPUT baseline teardown: DROPs + their NFLOGs, DHCP hole, ctstate-DNAT
+    # delivery ACCEPTs, legacy per-subnet ACCEPTs, and the legacy per-proto
+    # :5353 DROP tails from older runs
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
         for family in ("v4", "v6"):
@@ -498,7 +521,12 @@ def build_teardown_commands(cfg):
                                   "-j", "NFLOG", "--nflog-size", str(NFLOG_SNAPLEN), "--nflog-group", "1"]))
         cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-p", "udp",
                             "--sport", "68", "--dport", "67", "-j", "ACCEPT"]))
+        # ctstate-DNAT delivery ACCEPTs (current shape) + legacy per-subnet
+        # ACCEPTs and per-proto DROPs from older runs
         for proto in ("udp", "tcp"):
+            cmds.append(("v4", ["-D", "INPUT", "-i", iface,
+                                "-m", "conntrack", "--ctstate", "DNAT",
+                                "-p", proto, "--dport", port, "-j", "ACCEPT"]))
             for subnet in cfg["TETHER_SUBNETS"]:
                 cmds.append(("v4", ["-D", "INPUT", "-i", iface, "-s", subnet,
                                     "-p", proto, "--dport", port, "-j", "ACCEPT"]))
