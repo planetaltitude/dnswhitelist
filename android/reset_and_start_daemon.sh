@@ -69,7 +69,7 @@ READY=""
 i=0
 while [ $i -lt 180 ]; do
   [ ! -d /proc/$DAEMON_PID ] && break  # daemon died before ready
-  N=$($IPTV -S FORWARD 2>/dev/null | grep -c WHITELIST)
+  N=$($IPTV -w 10 -S FORWARD 2>/dev/null | grep -c WHITELIST)
   if [ "$N" -ge 1 ]; then READY=1; break; fi
   sleep 1
   i=$((i + 1))
@@ -83,16 +83,16 @@ if [ -z "$READY" ]; then
 fi
 echo "[OK] daemon pid $DAEMON_PID ready (uid $(grep '^Uid' /proc/$DAEMON_PID/status | awk '{print $2}'))"
 
-echo "    FORWARD jumps:   $($IPTV -S FORWARD | grep -c WHITELIST)  (expect 1)"
-echo "    nat REDIRECTs:   $($IPTV -t nat -S PREROUTING | grep -c REDIRECT)  (expect 4)"
-echo "    INPUT drops:     $($IPTV -S INPUT | grep -c 'INPUT -i .* -j DROP')  (expect 2)"
-echo "    INPUT NFLOGs:    $($IPTV -S INPUT | grep -c NFLOG)  (expect 2)"
-echo "    853 NFLOGs:      $($IPTV -S WHITELIST | grep -c 'dport 853.*NFLOG')  (expect 4)"
-echo "    WHITELIST rules: $($IPTV -S WHITELIST | wc -l)"
+echo "    FORWARD jumps:   $($IPTV -w 10 -S FORWARD | grep -c WHITELIST)  (expect 1)"
+echo "    nat REDIRECTs:   $($IPTV -w 10 -t nat -S PREROUTING | grep -c REDIRECT)  (expect 4)"
+echo "    INPUT drops:     $($IPTV -w 10 -S INPUT | grep -c 'INPUT -i .* -j DROP')  (expect 2)"
+echo "    INPUT NFLOGs:    $($IPTV -w 10 -S INPUT | grep -c NFLOG)  (expect 2)"
+echo "    853 NFLOGs:      $($IPTV -w 10 -S WHITELIST | grep -c 'dport 853.*NFLOG')  (expect 4)"
+echo "    WHITELIST rules: $($IPTV -w 10 -S WHITELIST | wc -l)"
 
 echo "[*] Watchdog check in 2 cycles (~20s) — jumps must stay at 1:"
 sleep 20
-echo "    FORWARD jumps:   $($IPTV -S FORWARD | grep -c WHITELIST)  (expect 1)"
+echo "    FORWARD jumps:   $($IPTV -w 10 -S FORWARD | grep -c WHITELIST)  (expect 1)"
 
 echo "[*] Done. Logs: $BASE/dns_whitelist_daemon_android.log"
 echo "    stdout: /data/data/com.termux/files/home/.cache/daemon_stdout.log"
