@@ -14,6 +14,7 @@ import argparse
 import datetime
 import errno
 import ipaddress
+import json
 import os
 import socket
 import struct
@@ -116,6 +117,10 @@ def _validate_config(cfg):
     _int("RATE_LIMIT_QPS", 0, 10000)
     _int("RATE_LIMIT_BURST", 1, 10000)
     _int("MAX_TCP_CLIENTS", 1, 4096)
+
+    if cfg.get("HELPER_MODE") and not cfg.get("HELPER_SOCKET"):
+        errors.append("HELPER_MODE: HELPER_SOCKET required (unix socket "
+                      "path of the root helper)")
 
     ifaces = cfg.get("TETHER_INTERFACES")
     if not isinstance(ifaces, list) or not ifaces or \
@@ -300,6 +305,152 @@ def _iptables_cmd(ipv6=False):
     if ipv6:
         return ["ip6tables", "-w", "5"]
     return ["iptables", "-w", "5"]
+
+
+# === HELPER_MODE: privileged ops delegated to a root helper (APK_SCOPE 2.1)
+#
+# The helper channel is a unix stream socket at HELPER_SOCKET; framing and
+# the argv grammar live in helper_protocol.py (shared with the helper —
+# the APK's Kotlin helper implements the same protocol). The daemon
+# self-checks every outgoing iptables argv before sending (builder-bug
+# backstop); the helper re-validates and refuses anything outside the
+# grammar (raw argv is never executed blindly).
+
+def _helper_selfcheck(argv, family):
+    """Daemon-side grammar check before sending (cheap backstop)."""
+    try:
+        import helper_protocol
+    except ImportError:
+        return True  # protocol module absent: helper refuses invalid anyway
+    return helper_protocol.validate_iptables_argv(argv, family)[0]
+
+
+class HelperClient:
+    """Client for the root helper. Requests are serialized (one at a time —
+    iptables ordering matters and the channel is one stream); concurrent
+    callers block on the lock. Retries connect once: the helper may be
+    restarting."""
+
+    def __init__(self, sock_path, log):
+        self.path = sock_path
+        self.log = log
+        self.lock = threading.Lock()
+        self._conn = None
+        self._id = 0
+
+    def _connect(self):
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(30.0)
+        conn.connect(self.path)
+        self._conn = conn
+        return conn
+
+    def _request(self, payload, fds=()):
+        with self.lock:
+            try:
+                if self._conn is None:
+                    self._connect()
+                return self._request_once(payload, fds)
+            except (OSError, socket.timeout):
+                # stale channel: reconnect once
+                self._close()
+                try:
+                    self._connect()
+                    return self._request_once(payload, fds)
+                except (OSError, socket.timeout) as e:
+                    self._close()
+                    raise ConnectionError(f"helper unreachable: {e}")
+
+    def _request_once(self, payload, fds):
+        import helper_protocol as hp
+        self._id += 1
+        payload["id"] = self._id
+        frame = hp.encode_frame(payload)
+        if fds:
+            socket.send_fds(self._conn, [frame], fds)
+        else:
+            self._conn.sendall(frame)
+        # recvmsg: fd-passing replies ride SCM_RIGHTS ancillary data
+        data, ancdata, _flags, _addr = self._conn.recvmsg(4096, 4096)
+        buf = data
+        inherited = []
+        for level, ctype, cmsg_data in ancdata:
+            if level == socket.SOL_SOCKET and ctype == socket.SCM_RIGHTS:
+                fds_n = len(cmsg_data) // 4
+                inherited = list(struct.unpack(f"{fds_n}i", cmsg_data))
+        obj, consumed = hp.decode_frame(buf)
+        if obj is None:
+            raise ConnectionError("short helper reply")
+        if obj.get("id") != self._id:
+            raise ConnectionError("helper reply id mismatch")
+        if inherited:
+            obj["_fds"] = inherited
+        if "error" in obj:
+            raise ConnectionError(f"helper error: {obj['error']}")
+        return obj
+
+    def _close(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+
+    def ipt(self, family, argv, capture=False):
+        """One iptables mutation/query. Returns rc; stdout on capture."""
+        if not _helper_selfcheck(argv, family):
+            self.log(f"[!] Refusing to send malformed argv to helper: {argv!r}")
+            return 1
+        try:
+            r = self._request({"op": "ipt", "family": family, "argv": argv,
+                               "capture": capture})
+        except ConnectionError as e:
+            self.log(f"[!] helper ipt failed: {e}")
+            return 1
+        if capture and "stdout" in r:
+            return r
+        return r.get("rc", 1)
+
+    def make_udp_listener(self, port, mark):
+        """Ask the helper to create+bind+mark the UDP listener; adopt the
+        returned fd. Returns a socket or None."""
+        try:
+            r = self._request({"op": "mksock_udp", "port": port,
+                               "mark": mark})
+        except (ConnectionError, OSError) as e:
+            self.log(f"[!] helper mksock_udp failed: {e}")
+            return None
+        fds = r.get("_fds") or []
+        if not fds:
+            return None
+        return socket.socket(fileno=fds[0])
+
+    def nflog_socket(self, group):
+        """Adopt the helper's NFLOG netlink socket. Returns a socket or None."""
+        try:
+            r = self._request({"op": "nflogfd", "group": group})
+        except (ConnectionError, OSError) as e:
+            self.log(f"[!] helper nflogfd failed: {e}")
+            return None
+        fds = r.get("_fds") or []
+        if not fds:
+            return None
+        return socket.socket(fileno=fds[0])
+
+    def mark_socket(self, sock, mark):
+        """Pass an existing socket's fd to the helper for SO_MARK."""
+        try:
+            r = self._request({"op": "markfd", "mark": mark},
+                              fds=[sock.fileno()])
+        except (ConnectionError, OSError) as e:
+            self.log(f"[!] helper markfd failed: {e}")
+            return False
+        return bool(r.get("ok"))
+
+    def close(self):
+        with self.lock:
+            self._close()
 
 
 def build_ipv6_block_commands(cfg):
@@ -811,9 +962,10 @@ class Iptables:
         "Test",                          # placeholder removed below
     )
 
-    def __init__(self, log, check_only=False):
+    def __init__(self, log, check_only=False, helper=None):
         self.log = log
         self.check_only = check_only
+        self.helper = helper  # HelperClient when HELPER_MODE, else None
         self._use_su = None  # None = unknown
         self._failed_once = set()
 
@@ -822,9 +974,40 @@ class Iptables:
             return ["su", "-c"]
         return []
 
+    def _run_via_helper(self, family, args):
+        """HELPER_MODE path: the helper validates + runs the argv."""
+        r = self.helper.ipt(family, args, capture=False)
+        if r == 0:
+            self._failed_once.discard((family, tuple(args)))
+            return True
+        if isinstance(r, dict):
+            stderr_excerpt = (r.get("stderr") or "").strip().splitlines()
+            stderr_excerpt = stderr_excerpt[-1] if stderr_excerpt else "rc=1"
+        else:
+            stderr_excerpt = f"helper rc={r}"
+        if "Chain already exists" in stderr_excerpt:
+            return True  # idempotent -N on restart
+        if args and args[0] == "-C":
+            return False  # rule absent: expected gating signal, never logged
+        if args and args[0] == "-D" and "No chain/target/match" in stderr_excerpt:
+            return True  # purge of a rule that doesn't exist: fine
+        op = _cmd_op(args)
+        signature = (family, tuple(args))
+        if signature not in self._failed_once:
+            self._failed_once.add(signature)
+            self.log(f"[!] iptables failed via helper: "
+                     f"{sanitize_log_message(stderr_excerpt)} "
+                     f"[cmd: {' '.join(sanitize_log_message(a) for a in args)}]")
+        return False
+
     def run(self, family_args):
         """family_args: (family, argv) tuple. family "v6" uses ip6tables."""
         family, args = family_args
+        if self.helper is not None:
+            if self.check_only:
+                print(" ".join(_iptables_cmd(family == "v6") + args))
+                return True
+            return self._run_via_helper(family, args)
         argv = self._base() + _iptables_cmd(family == "v6") + args
         if self.check_only:
             print(" ".join(argv))
@@ -1035,7 +1218,15 @@ class Daemon:
         self.dns_seen_v4 = set()
         self.entry_count = 0
         self.entry_lock = threading.Lock()
-        self.ipt = Iptables(self.log, check_only=check_only)
+        self.helper = None
+        if cfg.get("HELPER_MODE"):
+            helper_path = cfg.get("HELPER_SOCKET")
+            if not helper_path:
+                self.log("[!] HELPER_MODE set but HELPER_SOCKET missing; "
+                         "falling back to direct execution")
+            else:
+                self.helper = HelperClient(helper_path, self.log)
+        self.ipt = Iptables(self.log, check_only=check_only, helper=self.helper)
         self.rate_limiter = RateLimiter(cfg.get("RATE_LIMIT_QPS", 25),
                                         cfg.get("RATE_LIMIT_BURST", 10))
         self.tcp_semaphore = threading.BoundedSemaphore(cfg.get("MAX_TCP_CLIENTS", 32))
@@ -1142,6 +1333,11 @@ class Daemon:
         """Snapshot shared chains and build -D commands for duplicated
         managed rules (crash residue). Empty list on the happy path."""
         def _snap(args):
+            if self.ipt.helper is not None:
+                r = self.ipt.helper.ipt("v4", args, capture=True)
+                if isinstance(r, dict) and r.get("rc", 1) == 0:
+                    return r.get("stdout", "")
+                return ""
             r = subprocess.run(_iptables_cmd() + args,
                                capture_output=True, text=True, timeout=10)
             return r.stdout if r.returncode == 0 else ""
@@ -1189,9 +1385,14 @@ class Daemon:
         # anything we didn't generate, skip the flush and fall back to
         # exact per-rule deletes of only our own shapes.
         chain = self.cfg["WHITELIST_CHAIN"]
-        listing = subprocess.run(_iptables_cmd() + ["-S", chain],
-                                 capture_output=True, text=True, timeout=10)
-        lines = listing.stdout.splitlines() if listing.returncode == 0 else []
+        if self.ipt.helper is not None:
+            r = self.ipt.helper.ipt("v4", ["-S", chain], capture=True)
+            lines = (r.get("stdout", "").splitlines()
+                     if isinstance(r, dict) and r.get("rc", 1) == 0 else [])
+        else:
+            listing = subprocess.run(_iptables_cmd() + ["-S", chain],
+                                     capture_output=True, text=True, timeout=10)
+            lines = listing.stdout.splitlines() if listing.returncode == 0 else []
         foreign = [l for l in lines
                    if not _whitelisted_chain_rule(l, self.cfg)]
         if foreign:
@@ -1219,11 +1420,19 @@ class Daemon:
         staying idempotent: once we own position 1, the owner check
         short-circuits and nothing runs."""
         try:
-            result = subprocess.run(_iptables_cmd() + ["-t", "nat", "-S", "PREROUTING"],
-                                    capture_output=True, text=True, timeout=10)
-            if result.returncode != 0:
-                return
-            rules = [l for l in result.stdout.splitlines() if l.startswith("-A ")]
+            if self.ipt.helper is not None:
+                r = self.ipt.helper.ipt("v4", ["-t", "nat", "-S", "PREROUTING"],
+                                        capture=True)
+                if not (isinstance(r, dict) and r.get("rc", 1) == 0):
+                    return
+                out = r.get("stdout", "")
+            else:
+                result = subprocess.run(_iptables_cmd() + ["-t", "nat", "-S", "PREROUTING"],
+                                        capture_output=True, text=True, timeout=10)
+                if result.returncode != 0:
+                    return
+                out = result.stdout
+            rules = [l for l in out.splitlines() if l.startswith("-A ")]
             if _prerouting_dns_owner(rules, self.cfg["PROXY_LISTEN_PORT"]):
                 return  # we own position 1 for every tether iface
             self.log("[*] Re-asserting DNS redirect above vpnhotspot DNAT")
@@ -1426,14 +1635,25 @@ class Daemon:
         journald, so without this consumer connection-level blocks (hardcoded
         IPs that never touch DNS) are invisible. The kernel-side limit
         (5/min) already bounds volume; dedup here guards against bursts."""
-        try:
-            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
-            # bind to the NFLOG group; pid 0 lets the kernel assign it
-            sock.bind((0, 1 << (NFLOG_GROUP - 1)))
+        if self.helper is not None:
+            # HELPER_MODE: the root helper binds the netlink group (an
+            # unprivileged socket gets EPERM) and passes the fd; parsing
+            # stays here, unprivileged.
+            sock = self.helper.nflog_socket(NFLOG_GROUP)
+            if sock is None:
+                self.log("[!] NFLOG consumer unavailable (helper); raw "
+                         "blocks not logged")
+                return
             sock.settimeout(1.0)
-        except OSError as e:
-            self.log(f"[!] NFLOG consumer unavailable ({e}); raw blocks not logged")
-            return
+        else:
+            try:
+                sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_NETFILTER)
+                # bind to the NFLOG group; pid 0 lets the kernel assign it
+                sock.bind((0, 1 << (NFLOG_GROUP - 1)))
+                sock.settimeout(1.0)
+            except OSError as e:
+                self.log(f"[!] NFLOG consumer unavailable ({e}); raw blocks not logged")
+                return
         # Single-consumer invariant: the kernel multicasts group-1 events to
         # EVERY bound socket, so a stale consumer (e.g. a leftover test
         # script) does not block us — it DUPLICATES consumers while each
@@ -1493,20 +1713,41 @@ class Daemon:
         mark = int(self.cfg.get("REPLY_FWMARK", DEFAULT_REPLY_FWMARK))
         if not mark:
             return True
+        if self.helper is not None:
+            # HELPER_MODE: borrow the fd to the root helper for SO_MARK.
+            # The daemon keeps ownership; the helper only sets the option.
+            try:
+                return self.helper.mark_socket(sock, mark)
+            except OSError as e:
+                self._log_mark_failure(mark, e)
+                return False
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, mark)
             return True
         except OSError as e:
-            if not getattr(self, "_mark_warned", False):
-                self._mark_warned = True
-                self.log(f"[!] SO_MARK {hex(mark)} unavailable ({e}); "
-                         f"tether replies may be dropped (needs root)")
+            self._log_mark_failure(mark, e)
             return False
+
+    def _log_mark_failure(self, mark, e):
+        if not getattr(self, "_mark_warned", False):
+            self._mark_warned = True
+            self.log(f"[!] SO_MARK {hex(mark)} unavailable ({e}); "
+                     f"tether replies may be dropped (needs root)")
 
     def _make_udp_listener(self):
         """Create+bind the UDP listener socket with all its options (REUSEADDR,
         IP_RECVORIGDSTADDR, reply fwmark). Shared factory so the listener
-        shape lives in one place."""
+        shape lives in one place.
+
+        HELPER_MODE ordering: bind UNPRIVILEGED, then borrow the fd to the
+        helper for SO_MARK. Rationale (measured on-device 2026-10-27):
+        SCM_RIGHTS is stripped on the root->app direction across SELinux
+        domains (Termux debug helper runs as u:r:magisk:s0; the app-side
+        receiver gets no ancillary data, silently). app->root fd passing
+        works (markfd), so bind locally + helper-marks is the robust flow
+        for both Termux debug mode AND the APK (libsu app_process helper
+        runs in the app's own SELinux domain, where both directions work;
+        bind-then-mark is valid there too)."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # Learn the packet's original destination (client-facing :53) so
@@ -1580,6 +1821,13 @@ class Daemon:
         server.bind((listen_ip, int(self.cfg["PROXY_LISTEN_PORT"])))
         server.listen(16)
         server.settimeout(1.0)
+        # TCP server sockets are unprivileged-bindable (no SO_MARK at bind:
+        # the mark matters on the reply path, applied per-conn below)
+        if self.helper is not None:
+            mark = int(self.cfg.get("REPLY_FWMARK", DEFAULT_REPLY_FWMARK))
+            if mark and not self.helper.mark_socket(server, mark):
+                self.log("[!] helper could not mark TCP listener; "
+                         "tether TCP replies may be dropped")
         self.tcp_sock = server
         self.log(f"[*] TCP resolver listening on :{self.cfg['PROXY_LISTEN_PORT']}")
         while not self._stop.is_set():
@@ -1727,14 +1975,18 @@ def main():
     cfg = load_config()
     if args.check:
         cfg["LOG_FILE"] = os.devnull
-    if not args.check and not args.no_root_guard:
+    if not args.check and not args.no_root_guard and not cfg.get("HELPER_MODE"):
+        # HELPER_MODE runs unprivileged by design: privileged ops are
+        # delegated to the root helper over the unix channel.
         if os.geteuid() != 0:
             raise SystemExit(
                 "[!] This daemon must run as root (iptables + binding the "
                 "reply socket to the client-facing address). Start it with: "
                 "sudo sh reset_and_start_daemon.sh\n"
                 "    (or pass --no-root-guard for a test run that will log "
-                "iptables failures and cannot enforce filtering)")
+                "iptables failures and cannot enforce filtering)\n"
+                "    (or set HELPER_MODE + HELPER_SOCKET in config to run "
+                "unprivileged through a root helper)")
     daemon = Daemon(cfg, check_only=args.check)
     if args.check:
         missing = [key for key in REQUIRED_KEYS if key not in cfg]
