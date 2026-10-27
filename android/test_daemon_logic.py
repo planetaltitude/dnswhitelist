@@ -202,6 +202,14 @@ class IptablesCommandTests(unittest.TestCase):
         joined = [" ".join(c) for c in daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")]
         self.assertTrue(any("--dports 22," in c for c in joined), joined)
 
+    def test_853_never_in_pair_rules(self):
+        """:853 (DoT) must stay out of whitelisted-pair ports — it is
+        REJECTed at subnet level with NFLOG logging. ALLOWED_PORTS never
+        includes it; a future port-list edit must not add it."""
+        cfg = make_cfg()
+        joined = [" ".join(c) for c in daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")]
+        self.assertFalse(any("853" in c for c in joined), joined)
+
     def test_teardown_removes_redirect_and_jump(self):
         cfg = make_cfg()
         cmds = daemon.build_teardown_commands(cfg)

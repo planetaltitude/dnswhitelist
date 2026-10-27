@@ -148,6 +148,24 @@ class RateLimiterTests(unittest.TestCase):
         self.assertNotIn("stale", rl.buckets)
         self.assertIn("fresh", rl.buckets)
 
+    def test_burst_64_capacity(self):
+        """RATE_LIMIT_BURST=64 accommodation: ChromeOS parallel-resolver
+        bursts (~15 queries in 200ms) must be served, not dropped — the
+        burst-drop chain (client marks resolver bad -> fails over to
+        raw-dropped 8.8.8.8 -> dead) is why :53 resolution died for the
+        Chromebook while the Android client worked."""
+        rl = daemon.RateLimiter(qps=25, burst=64)
+        results = [rl.allow("chromeos", now=0.0) for _ in range(64)]
+        self.assertTrue(all(results))
+        self.assertFalse(rl.allow("chromeos", now=0.0))  # 65th dropped
+
+    def test_default_burst_is_10(self):
+        """One-arg construction keeps the legacy default (fallback guard)."""
+        rl = daemon.RateLimiter(qps=25)
+        results = [rl.allow("c", now=0.0) for _ in range(10)]
+        self.assertTrue(all(results))
+        self.assertFalse(rl.allow("c", now=0.0))
+
     def test_handle_query_rate_limited(self):
         # Enforcement lives in serve_udp/serve_tcp (limiter is consulted
         # before handle_query); a server-level rejection means handle_query
@@ -165,6 +183,26 @@ class RateLimiterTests(unittest.TestCase):
             self.assertFalse(d.rate_limiter.allow("192.168.43.50", now=0.0))
             # a different client is unaffected
             self.assertTrue(d.rate_limiter.allow("192.168.43.51", now=0.0))
+
+    def test_rate_limit_burst_from_config(self):
+        """RATE_LIMIT_BURST flows from config into the limiter (ChromeOS
+        parallel-burst accommodation); default stays 10 when absent."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=wl, RATE_LIMIT_QPS=25, RATE_LIMIT_BURST=64)
+            d = daemon.Daemon(cfg, check_only=True)
+            self.assertEqual(d.rate_limiter.burst, 64)
+            self.assertEqual(d.rate_limiter.qps, 25.0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wl = os.path.join(tmpdir, "whitelist.txt")
+            with open(wl, "w") as f:
+                f.write("google.com\n")
+            cfg = make_cfg(WHITELIST_FILE=wl)  # keys absent -> defaults
+            d = daemon.Daemon(cfg, check_only=True)
+            self.assertEqual(d.rate_limiter.burst, 10)
+            self.assertEqual(d.rate_limiter.qps, 25.0)
 
 
 class InputScopingTests(unittest.TestCase):
