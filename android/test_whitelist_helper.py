@@ -143,6 +143,48 @@ class CliTests(unittest.TestCase):
             f.write("alpha.com\n")
         self.assertEqual(self.run_cli("remove", "nope.com"), 1)
 
+    def test_add_ip_default_both_protos(self):
+        self.assertEqual(self.run_cli("add-ip", "192.0.2.10"), 0)
+        for name in ("ips_tcp.txt", "ips_udp.txt"):
+            path = os.path.join(self.tmpdir, name)
+            with open(path) as f:
+                self.assertIn("192.0.2.10/32", f.read())
+        # dedupe across calls
+        self.assertEqual(self.run_cli("add-ip", "192.0.2.10"), 0)
+        with open(os.path.join(self.tmpdir, "ips_tcp.txt")) as f:
+            self.assertEqual(f.read().count("192.0.2.10"), 1)
+
+    def test_add_ip_proto_selection(self):
+        """-p tcp writes only the tcp file (linux organization: independent
+        per-proto lists — a tcp entry never creates udp rules)."""
+        self.assertEqual(self.run_cli("add-ip", "-p", "tcp", "198.51.100.0/24"), 0)
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "ips_udp.txt")))
+        with open(os.path.join(self.tmpdir, "ips_tcp.txt")) as f:
+            self.assertIn("198.51.100.0/24", f.read())
+
+    def test_add_ip_rejects_invalid(self):
+        rc = self.run_cli("add-ip", "not-an-ip")
+        self.assertEqual(rc, 0)  # valid entries still processed; rejection is a report
+        for name in ("ips_tcp.txt", "ips_udp.txt"):
+            path = os.path.join(self.tmpdir, name)
+            with open(path) as f:
+                self.assertNotIn("not-an-ip", f.read())
+
+    def test_list_and_count_ips(self):
+        self.run_cli("add-ip", "-p", "udp", "192.0.2.0/24")
+        self.run_cli("add-ip", "-p", "tcp", "198.51.100.7")
+        self.assertEqual(self.run_cli("count-ips"), 0)
+        self.assertEqual(self.run_cli("list-ips"), 0)
+
+    def test_remove_ip(self):
+        self.run_cli("add-ip", "192.0.2.10")
+        self.assertEqual(self.run_cli("remove-ip", "192.0.2.10"), 0)
+        self.assertEqual(self.run_cli("remove-ip", "192.0.2.10"), 1)
+
+    def test_add_ip_requires_entry(self):
+        self.assertEqual(self.run_cli("add-ip"), 2)
+        self.assertEqual(self.run_cli("add-ip", "-p", "bogus", "1.2.3.4"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

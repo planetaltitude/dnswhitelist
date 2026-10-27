@@ -162,18 +162,218 @@ def cmd_count(path):
     return 0
 
 
+# === IP whitelist (per-proto files, linux organization) ===
+# Linux keeps udp/whitelist_cidrs + tcp/whitelist_cidrs as independent
+# lists; android mirrors that with ips_tcp.txt / ips_udp.txt (flat, since
+# the android daemon reads paths from config). -p selects the proto file;
+# no -p = both files (an entry allowed for both protocols).
+
+_IP_NET_NAMES = {"tcp": "ips_tcp.txt", "udp": "ips_udp.txt"}
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def read_ip_list(path):
+    """Read IP whitelist file. Returns (networks, lines) — networks is a
+    normalized set, lines preserves the original file for comment keeping."""
+    if not os.path.isfile(path):
+        return set(), []
+    with open(path, "r") as f:
+        lines = f.readlines()
+    import ipaddress
+    nets = set()
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            nets.add(str(ipaddress.ip_network(stripped, strict=False)))
+        except ValueError:
+            pass
+    return nets, lines
+
+
+def write_ip_list(path, lines):
+    """Atomically write IP-list lines (temp file + os.replace)."""
+    directory = os.path.dirname(path) or "."
+    fd, temp_path = tempfile.mkstemp(dir=directory, prefix=".ips-", text=True)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.writelines(lines)
+        os.replace(temp_path, path)
+    except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
+
+
+def normalize_ip_lines(lines):
+    """Render lines: drop blanks, normalize CIDRs, keep comments, dedupe,
+    sort networks (comments stay in place)."""
+    import ipaddress
+    seen = set()
+    result = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            result.append(stripped + "\n")
+        else:
+            try:
+                net = str(ipaddress.ip_network(stripped, strict=False))
+            except ValueError:
+                result.append(stripped + "\n")  # preserve unparseable junk verbatim
+                continue
+            if net not in seen:
+                seen.add(net)
+                result.append(net + "\n")
+    return result
+
+
+def _ip_files(proto, base_dir):
+    """Files to operate on for a -p selection. base_dir is the profile/
+    whitelist folder (default: the helper's own directory)."""
+    names = ([_IP_NET_NAMES[proto]] if proto in _IP_NET_NAMES
+             else list(_IP_NET_NAMES.values()))
+    return [os.path.join(base_dir, n) for n in names]
+
+
+def cmd_add_ip(paths, entries):
+    if not entries:
+        print("Usage: whitelist.py add-ip [-p udp|tcp] <ip-or-cidr> ...",
+              file=sys.stderr)
+        return 2
+    added_total = []
+    rejected_total = []
+    import ipaddress
+    for path in paths:
+        current, lines = read_ip_list(path)
+        if lines and not all(l.endswith("\n") for l in lines):
+            lines = [l.rstrip("\n") + "\n" for l in lines]
+        if not lines or lines[-1].strip():
+            lines.append("\n")
+        added = []
+        rejected = []
+        for entry in entries:
+            entry = entry.strip()
+            if not entry or entry.startswith("#"):
+                continue
+            # The IP list gates firewall rule insertion — reject anything
+            # that is not an IP or CIDR (same trust-boundary posture as the
+            # domain whitelist).
+            try:
+                net = str(ipaddress.ip_network(entry, strict=False))
+            except ValueError:
+                rejected.append(entry)
+                continue
+            if net not in current:
+                lines.append(net + "\n")
+                added.append(net)
+        write_ip_list(path, lines)
+        added_total.extend(added)
+        rejected_total.extend(rejected)
+    print(f"Added {len(added_total)} network(s): "
+          f"{' '.join(added_total) if added_total else '(none new)'}")
+    if rejected_total:
+        print(f"Rejected {len(rejected_total)} invalid entry(ies): "
+              f"{' '.join(rejected_total)}", file=sys.stderr)
+    return 0
+
+
+def cmd_remove_ip(paths, entries):
+    removed_total = []
+    for path in paths:
+        current, lines = read_ip_list(path)
+        if not current:
+            continue
+        removed = []
+        new_lines = []
+        import ipaddress
+        doomed = set()
+        for entry in entries:
+            try:
+                doomed.add(str(ipaddress.ip_network(entry, strict=False)))
+            except ValueError:
+                doomed.add(entry.strip())
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                new_lines.append(line)
+                continue
+            try:
+                net = str(ipaddress.ip_network(stripped, strict=False))
+            except ValueError:
+                net = stripped
+            if net in doomed:
+                removed.append(net)
+            else:
+                new_lines.append(line)
+        if removed:
+            write_ip_list(path, new_lines)
+            removed_total.extend(removed)
+    if not removed_total:
+        print("None of the requested networks were present", file=sys.stderr)
+        return 1
+    print(f"Removed {len(removed_total)} network(s): "
+          f"{' '.join(sorted(set(removed_total)))}")
+    return 0
+
+
+def cmd_list_ips(paths):
+    import ipaddress
+    all_nets = set()
+    for path in paths:
+        nets, _ = read_ip_list(path)
+        all_nets.update(nets)
+    for net in sorted(all_nets, key=lambda n: ipaddress.ip_network(n)):
+        print(net)
+    return 0
+
+
+def cmd_count_ips(paths):
+    import ipaddress
+    all_nets = set()
+    for path in paths:
+        nets, _ = read_ip_list(path)
+        all_nets.update(nets)
+    print(f"{len(all_nets)} networks")
+    return 0
+
+
 def main(argv):
     if not argv:
         print(__doc__)
         return 2
-    action, domains = argv[0], argv[1:]
-    if action in ("add", "remove") and not domains:
+    action = argv[0]
+    args = argv[1:]
+    if action in ("add", "remove") and not args:
         print(f"Usage: whitelist.py {action} <domain> [domain ...]", file=sys.stderr)
         return 2
+    if action in ("add-ip", "remove-ip"):
+        # -p udp|tcp selects the proto file; no -p = both files
+        proto = None
+        if args and args[0] == "-p":
+            if len(args) < 2 or args[1] not in _IP_NET_NAMES:
+                print("Usage: whitelist.py add-ip [-p udp|tcp] <ip-or-cidr> ...",
+                      file=sys.stderr)
+                return 2
+            proto, args = args[1], args[2:]
+        if not args:
+            print(f"Usage: whitelist.py {action} [-p udp|tcp] <ip-or-cidr> ...",
+                  file=sys.stderr)
+            return 2
+        paths = _ip_files(proto, os.path.dirname(DEFAULT_WHITELIST) or ".")
+        if action == "add-ip":
+            return cmd_add_ip(paths, args)
+        return cmd_remove_ip(paths, args)
+    if action == "list-ips":
+        return cmd_list_ips(_ip_files(None, os.path.dirname(DEFAULT_WHITELIST) or "."))
+    if action == "count-ips":
+        return cmd_count_ips(_ip_files(None, os.path.dirname(DEFAULT_WHITELIST) or "."))
     if action == "add":
-        return cmd_add(DEFAULT_WHITELIST, domains)
+        return cmd_add(DEFAULT_WHITELIST, args)
     if action == "remove":
-        return cmd_remove(DEFAULT_WHITELIST, domains)
+        return cmd_remove(DEFAULT_WHITELIST, args)
     if action == "list":
         return cmd_list(DEFAULT_WHITELIST)
     if action == "count":

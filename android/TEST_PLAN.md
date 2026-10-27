@@ -109,6 +109,24 @@ Gate -> commit `Add Android README`.
 
 Gate: suite green -> commit `Whitelist/config input hardening`.
 
+## Stage 6 — udp/tcp split + per-proto IP whitelists (linux organization)
+
+1. Per-proto port lists: `ALLOWED_PORTS_TCP` (includes 22/SSH) vs
+   `ALLOWED_PORTS_UDP` (no SSH over udp). Pair builder emits tcp specs with
+   the tcp list, udp specs with the udp list; flush-guard matches either.
+2. Per-proto IP whitelist files: `IP_WHITELIST_TCP_FILE` /
+   `IP_WHITELIST_UDP_FILE` (optional keys). Entries are IPs or CIDRs
+   (`ipaddress.ip_network`), validated at load (invalid skipped + logged),
+   `MAX_ENTRIES`-counted. Insertion is proto-scoped (a tcp-file entry never
+   creates udp rules — same organization as the linux daemon's
+   `udp|tcp/whitelist_cidrs`). Reload swaps atomically under the entry
+   lock (−old/+new).
+3. `whitelist.py add-ip [-p udp|tcp] / remove-ip / list-ips / count-ips`:
+   writes `ips_tcp.txt` / `ips_udp.txt` next to the whitelist; no `-p`
+   writes both files; invalid entries rejected + reported.
+
+Gate: suite green -> commit `udp/tcp split + per-proto IP whitelists`.
+
 ## Post-implementation
 
 - Full unittest run across `android/`.
