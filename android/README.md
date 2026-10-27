@@ -154,7 +154,12 @@ python whitelist.py count
 ```
 
 Writes are atomic (temp file + `os.replace`), so an edit can never be
-observed half-applied by the daemon's reload. A future admin app only needs
+observed half-applied by the daemon's reload. **Input hardening**: the
+whitelist is a trust boundary (it gates firewall rule insertion), so
+entries are validated at both ends — `whitelist.py add` rejects
+non-RFC-1123 hostnames at write time, and the daemon re-validates every
+entry on load (malformed lines are skipped + logged, never trusted).
+A future admin app only needs
 write access to that one file (or to invoke `whitelist.py`) — e.g. via
 Termux:Widget / `termux-job-scheduler` as an interim "button".
 

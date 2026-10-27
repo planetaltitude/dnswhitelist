@@ -92,6 +92,23 @@ AFWall restart survival, tether-INPUT baseline present + drift re-assert).
 
 Gate -> commit `Add Android README`.
 
+## Stage 5 — hardening (input sanitization at trust boundaries)
+
+1. Whitelist file is a trust boundary (gates rule insertion): every entry
+   validated with `qname_is_safe()` at daemon load — malformed lines
+   skipped + logged `[!] skipping invalid whitelist entry`, never trusted.
+2. `whitelist.py add` rejects non-RFC-1123 entries at write time
+   (`domain_is_safe()`, same grammar, kept inline so the helper stays
+   stdlib-only) with a stderr report; valid entries still added.
+3. `load_config()` validates numerics (port range, MAX_ENTRIES,
+   RATE_LIMIT_*), interface-name charset, chain-name charset, upstream
+   IPv4, and `TETHER_SUBNETS` (valid networks, count parallel to
+   `TETHER_INTERFACES` — the entries feed `_gateway_from_subnet`).
+   Failures raise SystemExit naming each offending key.
+4. Duplicate `add` remains a clean no-op ("(none new)", exit 0).
+
+Gate: suite green -> commit `Whitelist/config input hardening`.
+
 ## Post-implementation
 
 - Full unittest run across `android/`.
