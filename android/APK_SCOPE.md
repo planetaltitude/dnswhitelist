@@ -176,11 +176,29 @@ Chaquopy.
 
 | Risk | Mitigation |
 |---|---|
-| Relocatable CPython on bionic (highest unknown) | Spike A first; fallback is copying Termux's python prefix tree. |
-| W^X `exec()` restrictions (Android 10+) | Exec-allowed install paths / `nativeLibraryDir` workaround; verify in Spike A. |
+| Relocatable CPython on bionic (highest unknown) | **Spike A PASSED (2026-10-27, Android 17, targetSdk 28)**: Termux's relocatable aarch64 CPython 3.14.8 runs in the app sandbox — full daemon import set + stdlib loads (`IMPORTS-OK`). Findings below (§7.1). |
+| W^X `exec()` restrictions (Android 10+) | **Measured**: exec from `filesDir` denied (errno 13, dontaudit'd, NOT targetSdk-scoped on this ROM) — but **exec from `nativeLibraryDir` works**. Ship the interpreter as `jniLibs/libpyexec.so` + `useLegacyPackaging`; `dlopen` from filesDir is equally denied, so lib-dynload modules also ship in `jniLibs` under original names, found via `PYTHONPATH=<nativeLibraryDir>`. Child needs `LD_LIBRARY_PATH=<nativeLibraryDir>` (execve does not search it). Details in `~/spike-cpython/FINDINGS.md`. |
 | SELinux denial of app-spawned `su` on the target ROM | Spike B; libsu handles most ROMs. |
 | AFWall script drift (inbound baseline lost after edits) | Watchdog verify logging (§5); fail-closed visibility. |
-| Helper FD-passing subtlety (reply-socket correctness) | Spike B proves the mechanism before daemon integration. |
+| Helper FD-passing subtlety (reply-socket correctness) | **Partially proven (HELPER_MODE, 2026-10-27)**: app→root SCM_RIGHTS works (markfd live-verified); root→app SCM_RIGHTS is silently stripped cross-SELinux-domains (Termux debug helper runs `u:r:magisk:s0` — the receiver gets no ancillary data). The daemon therefore binds listeners unprivileged and borrows fds TO the helper for SO_MARK (bind-then-mark). In the APK the libsu helper runs in the app's own domain where both directions work; the same bind-then-mark flow stays valid. |
+
+### 7.1 Spike A results (measured, 2026-10-27)
+
+- Relocation: `PYTHONHOME=<filesDir>/python` with POSIX layout
+  (`bin/python3.14` + `lib/python3.14/…`); 28 MB pruned stdlib.
+- Exec path: interpreter as `jniLibs/arm64-v8a/libpyexec.so`, deps
+  `libpython3.14.so` + `libandroid-support.so` (exact DT_NEEDED names,
+  hyphen/dot kept) alongside in `jniLibs`; `useLegacyPackaging = true`.
+- Env for the child: `PYTHONHOME=<filesDir>/python`,
+  `PYTHONPATH=<nativeLibraryDir>` (lib-dynload), `LD_LIBRARY_PATH=<nativeLibraryDir>`.
+- filesDir exec AND filesDir dlopen (PROT_EXEC mapping) are both denied
+  silently on this ROM — data files only in filesDir, all mapped/executable
+  objects in `nativeLibraryDir`.
+- Spike app network egress blocked by the device VPN/firewall uid policy
+  (EPERM on UDP connect) — the daemon's tunnel path (UPSTREAM_DNS via
+  marked sockets) is unaffected; not a python limitation.
+- Build toolchain on-device: aarch64 aapt2 via Termux pkg + libc++ 30
+  side-load (see `TOOLCHAIN_INSTALLED.md`).
 
 ## 8. Out of scope (v1)
 
