@@ -77,11 +77,20 @@ re-subnetting (no subnet terms in the rule).
   jump and REDIRECTs verify present (`-C` checks); the firewall is set up
   *before* any DNS is answered, and mid-run rule loss re-gates the
   listeners via the watchdog.
-- **Pair rules** — per whitelisted pair, TCP+UDP multiport
-  `22,80,123,443,1025:65535` both directions plus ICMP (22/SSH included for
-  tether-client SSH to whitelisted hosts; the hardened/Linux daemon's list
-  stays `80,123,443,1025:65535`), inserted into `WHITELIST`, deduplicated,
-  capped at `MAX_ENTRIES`.
+- **Pair rules** — per whitelisted pair, per-proto multiport port lists
+  (linux organization: tcp and udp lists may diverge): tcp
+  `22,80,123,443,1025:65535` (22/SSH included for tether-client SSH to
+  whitelisted hosts), udp `123,443,1025:65535` (no SSH over udp; QUIC/HTTP3
+  covered by 443); both directions plus ICMP; inserted into `WHITELIST`,
+  deduplicated, capped at `MAX_ENTRIES`.
+- **Per-proto IP whitelists** — independent `IP_WHITELIST_TCP_FILE` /
+  `IP_WHITELIST_UDP_FILE` (optional; mirrors the linux daemon's
+  `udp|tcp/whitelist_cidrs` organization: an entry in the tcp file never
+  creates udp rules). One IP-or-CIDR per line, validated with
+  `ipaddress.ip_network`, `MAX_ENTRIES`-counted; manage with
+  `whitelist.py add-ip [-p udp|tcp] / remove-ip / list-ips / count-ips`.
+  Entries become permanent pair-shaped rules (same per-proto port lists),
+  hot-swapped on file change (−old/+new under the entry lock).
 
 ## Files
 
@@ -120,6 +129,9 @@ re-subnetting (no subnet terms in the rule).
      session — update after each re-tether, or resolution silently fails
      (the old subnet's ACCEPTs/DROPs stop matching).
    - `UPSTREAM_DNS` — Mullvad's in-tunnel resolver (`10.64.0.1`).
+   - `IP_WHITELIST_TCP_FILE` / `IP_WHITELIST_UDP_FILE` — optional per-proto
+     IP/CIDR whitelists (linux `whitelist_cidrs` organization). Absent keys
+     = feature off. Files hot-reload like the domain whitelist.
    - `RATE_LIMIT_QPS` / `RATE_LIMIT_BURST` — per-client token bucket
      (50/s refill, burst 64). The burst exists for ChromeOS-style
      parallel-resolver bursts; burst-dropping them is the failure chain

@@ -36,7 +36,12 @@ from dns_parser_utils import (
 
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 
-ALLOWED_PORTS = "22,80,123,443,1025:65535"
+# Per-proto allowed-port lists for whitelisted pairs (linux organization:
+# tcp and udp lists may diverge — the linux daemon's history shows tcp
+# 80,443,123,2000:65535 vs udp 443,2000:65535). Android: SSH (22) is
+# tcp-only, so the udp list omits it.
+ALLOWED_PORTS_TCP = "22,80,123,443,1025:65535"
+ALLOWED_PORTS_UDP = "123,443,1025:65535"
 UPSTREAM_TIMEOUT = 5.0
 UPSTREAM_RETRIES = 2
 WATCHDOG_INTERVAL = 10
@@ -206,6 +211,38 @@ def valid_ipv4(value):
         return str(ipaddress.IPv4Address(value)) == str(value)
     except (ipaddress.AddressValueError, ValueError):
         return False
+
+
+def valid_ipv4_or_cidr(value):
+    """Single IP or CIDR network (the linux IP-list files are named
+    whitelist_cidrs — CIDR entries expected). Normalizes to the exact
+    string iptables expects (iptables accepts both host and CIDR forms)."""
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except (ipaddress.AddressValueError, ValueError):
+        return False
+
+
+def load_ip_list_file(path, log=None):
+    """Load a per-proto IP whitelist file (linux organization: udp/ and
+    tcp/ whitelist_cidrs; android: flat per-proto files). Every entry is
+    validated as an IP or CIDR — the file gates firewall rule insertion.
+    Invalid entries are skipped and logged. Returns a set of normalized
+    networks."""
+    if not os.path.isfile(path):
+        return set()
+    with open(path, "r") as f:
+        raw = [line.strip() for line in f
+               if line.strip() and not line.strip().startswith("#")]
+    nets = set()
+    for entry in raw:
+        normalized = valid_ipv4_or_cidr(entry)
+        if normalized:
+            nets.add(normalized)
+        elif log:
+            log(f"[!] skipping invalid IP whitelist entry: "
+                f"{sanitize_log_message(entry, 128)}")
+    return nets
 
 
 def response_matches_query(response, query_id, query_bytes):
@@ -477,16 +514,34 @@ def build_iptables_commands(cfg):
 
 
 def build_pair_commands(cfg, client_ip, resolved_ip):
-    """allow_pair rule set, identical to dns_whitelist_daemon_hardened."""
+    """allow_pair rule set. Per-proto port lists (linux organization):
+    tcp specs use ALLOWED_PORTS_TCP, udp specs use ALLOWED_PORTS_UDP."""
     chain = cfg["WHITELIST_CHAIN"]
     cmds = []
     for spec in (
-        ("-s", client_ip, "-d", resolved_ip, "-p", "tcp", "-m", "multiport", "--dports", ALLOWED_PORTS, "-j", "ACCEPT"),
-        ("-s", resolved_ip, "-d", client_ip, "-p", "tcp", "-m", "multiport", "--sports", ALLOWED_PORTS, "-j", "ACCEPT"),
-        ("-s", client_ip, "-d", resolved_ip, "-p", "udp", "-m", "multiport", "--dports", ALLOWED_PORTS, "-j", "ACCEPT"),
-        ("-s", resolved_ip, "-d", client_ip, "-p", "udp", "-m", "multiport", "--sports", ALLOWED_PORTS, "-j", "ACCEPT"),
+        ("-s", client_ip, "-d", resolved_ip, "-p", "tcp", "-m", "multiport", "--dports", ALLOWED_PORTS_TCP, "-j", "ACCEPT"),
+        ("-s", resolved_ip, "-d", client_ip, "-p", "tcp", "-m", "multiport", "--sports", ALLOWED_PORTS_TCP, "-j", "ACCEPT"),
+        ("-s", client_ip, "-d", resolved_ip, "-p", "udp", "-m", "multiport", "--dports", ALLOWED_PORTS_UDP, "-j", "ACCEPT"),
+        ("-s", resolved_ip, "-d", client_ip, "-p", "udp", "-m", "multiport", "--sports", ALLOWED_PORTS_UDP, "-j", "ACCEPT"),
         ("-s", client_ip, "-d", resolved_ip, "-p", "icmp", "-j", "ACCEPT"),
         ("-s", resolved_ip, "-d", client_ip, "-p", "icmp", "-j", "ACCEPT"),
+    ):
+        cmds.append(["-I", chain] + list(spec))
+    return cmds
+
+
+def build_ipset_commands(cfg, network, proto):
+    """Permanent IP-whitelist rules for one network, scoped to one protocol
+    (linux organization: udp/ and tcp/ whitelist_cidrs are independent
+    lists — an entry in the tcp file never creates udp rules). Mirrors the
+    pair rule shape (same per-proto port lists + icmp-less: ICMP is pair-
+    learned only; an IP-set entry is a deliberate access grant)."""
+    chain = cfg["WHITELIST_CHAIN"]
+    ports = ALLOWED_PORTS_TCP if proto == "tcp" else ALLOWED_PORTS_UDP
+    cmds = []
+    for spec in (
+        ("-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", "ACCEPT"),
+        ("-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", "ACCEPT"),
     ):
         cmds.append(["-I", chain] + list(spec))
     return cmds
@@ -735,9 +790,10 @@ def _whitelisted_chain_rule(line, cfg):
                                   or body.endswith("-j NFLOG --nflog-group 1")
                                   or body.endswith("-j NFLOG --nflog-size 512 --nflog-group 1")):
         return True
-    # per-pair ACCEPTs: multiport with ALLOWED_PORTS, or icmp
+    # per-pair ACCEPTs: multiport with a per-proto port list, or icmp
     if body.endswith("-j ACCEPT"):
-        if "-m multiport" in body and ALLOWED_PORTS in body:
+        if "-m multiport" in body and (ALLOWED_PORTS_TCP in body
+                                       or ALLOWED_PORTS_UDP in body):
             return True
         if "-p icmp" in body and "-s" in body and "-d" in body:
             return True
@@ -971,6 +1027,11 @@ class Daemon:
         self.log = make_logger(cfg["LOG_FILE"])
         self.whitelist_domains = set()
         self.whitelist_mtime = None
+        # per-proto IP whitelist sets (linux organization: independent
+        # udp/tcp lists); state = {proto: {normalized_network, ...}},
+        # mtimes tracked per file for hot-reload
+        self.ipsets = {"tcp": set(), "udp": set()}
+        self.ipset_mtimes = {"tcp": None, "udp": None}
         self.dns_seen_v4 = set()
         self.entry_count = 0
         self.entry_lock = threading.Lock()
@@ -998,6 +1059,53 @@ class Daemon:
             self.whitelist_domains = load_whitelist_file(path, log=self.log)
             self.whitelist_mtime = mtime
             self.log(f"[*] Loaded {len(self.whitelist_domains)} whitelist domains")
+
+    # === per-proto IP whitelist sets (linux organization) ===
+    IPSET_FILES = {"tcp": "IP_WHITELIST_TCP_FILE", "udp": "IP_WHITELIST_UDP_FILE"}
+
+    def maybe_reload_ipsets(self, insert=True):
+        """Load + hot-reload the per-proto IP whitelist files. On change,
+        atomically swap the firewall state under entry_lock: -D the previous
+        set's rules, -I the new set's. Files are optional (feature-gated:
+        absent keys = empty sets). Swap requires firewall readiness for the
+        insert half; loads happen regardless so the state is current."""
+        with self.entry_lock:
+            for proto, key in self.IPSET_FILES.items():
+                path = self.cfg.get(key)
+                if not path:
+                    continue
+                try:
+                    mtime = os.path.getmtime(path)
+                except OSError:
+                    if self.ipset_mtimes[proto] is None:
+                        self.log(f"[!] IP whitelist file not found: {path}")
+                        self.ipset_mtimes[proto] = -1
+                    continue
+                if mtime == self.ipset_mtimes[proto]:
+                    continue
+                new_nets = load_ip_list_file(path, log=self.log)
+                old_nets = self.ipsets[proto]
+                removed, added = 0, 0
+                if not self.check_only:
+                    for net in sorted(old_nets - new_nets):
+                        for cmd in build_ipset_commands(self.cfg, net, proto):
+                            # -D form: swap -I for -D in the same spec
+                            dcmd = ["-D", cmd[1]] + cmd[2:]
+                            self.ipt.run(("v4", dcmd))
+                            removed += 1
+                    for net in sorted(new_nets - old_nets):
+                        for cmd in build_ipset_commands(self.cfg, net, proto):
+                            self.ipt.run(("v4", cmd))
+                            added += 1
+                self.ipsets[proto] = new_nets
+                self.ipset_mtimes[proto] = mtime
+                if removed or added:
+                    self.log(f"[*] IP whitelist ({proto}) swapped: "
+                             f"-{removed}/+{added} rules; "
+                             f"{len(new_nets)} network(s) now allowed")
+                else:
+                    self.log(f"[*] Loaded {len(new_nets)} IP whitelist ({proto}) "
+                             f"network(s)")
 
     # === firewall ===
     def init_firewall(self):
@@ -1276,6 +1384,7 @@ class Daemon:
             self.log(f"[!] Rejected query from invalid source: {client_ip}")
             return None
         self.maybe_reload_whitelist()
+        self.maybe_reload_ipsets(insert=True)
 
         if not qname_is_safe(qname):
             self.log(f"[!] Rejected malformed qname from {client_ip}")
@@ -1535,6 +1644,8 @@ class Daemon:
         self.set_limits()
         self.maybe_reload_whitelist()
         self.init_firewall()
+        # IP whitelist sets: load state + insert rules (firewall is up now)
+        self.maybe_reload_ipsets(insert=True)
         bind_err = None
 
         def _serve(server_fn):

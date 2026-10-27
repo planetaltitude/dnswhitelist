@@ -178,8 +178,9 @@ class IptablesCommandTests(unittest.TestCase):
             self.assertEqual(warns, [])
 
     def test_pair_commands(self):
-        """Pair rule shape; allowed ports intentionally differ from hardened
-        (Android adds 22/SSH for whitelisted pairs)."""
+        """Pair rule shape; per-proto port lists (linux organization) —
+        SSH (22) is tcp-only, udp omits it; allowed ports intentionally
+        differ from hardened (Android adds 22 for whitelisted pairs)."""
         cfg = make_cfg()
         cmds = daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")
         joined = [" ".join(c) for c in cmds]
@@ -188,19 +189,27 @@ class IptablesCommandTests(unittest.TestCase):
         self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport "
                       "--sports 22,80,123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport "
-                      "--dports 22,80,123,443,1025:65535 -j ACCEPT", joined)
+                      "--dports 123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport "
-                      "--sports 22,80,123,443,1025:65535 -j ACCEPT", joined)
+                      "--sports 123,443,1025:65535 -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT", joined)
         self.assertIn("-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT", joined)
         self.assertEqual(len(cmds), 6)
 
     def test_ssh_port_in_pair_rules(self):
-        """22/SSH must stay in ALLOWED_PORTS for whitelisted pairs — a
+        """22/SSH must stay in the TCP pair list for whitelisted pairs — a
         refactor dropping it would silently break tether-client SSH."""
         cfg = make_cfg()
         joined = [" ".join(c) for c in daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")]
-        self.assertTrue(any("--dports 22," in c for c in joined), joined)
+        self.assertTrue(any("--dports 22," in c and "-p tcp" in c for c in joined), joined)
+
+    def test_no_ssh_in_udp_pair_rules(self):
+        """Per-proto split: udp pair specs carry no port-22 spec."""
+        cfg = make_cfg()
+        joined = [" ".join(c) for c in daemon.build_pair_commands(cfg, "192.168.43.50", "1.2.3.4")]
+        udp_specs = [c for c in joined if "-p udp" in c]
+        self.assertTrue(udp_specs)
+        self.assertFalse(any("22," in c for c in udp_specs), udp_specs)
 
     def test_853_never_in_pair_rules(self):
         """:853 (DoT) must stay out of whitelisted-pair ports — it is
@@ -467,6 +476,89 @@ class NflogHardeningTests(NflogParserTests):
                 daemon._parse_nfulnl_packet(raw)
             except Exception as e:  # pragma: no cover
                 self.fail(f"parser raised on {raw!r}: {e}")
+
+
+class IpSetTests(unittest.TestCase):
+    """Per-proto IP whitelist files (linux organization: independent udp/tcp
+    lists). Entries gate firewall rule insertion."""
+
+    def test_load_ip_list_validates(self):
+        tmpdir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmpdir, "ips_tcp.txt")
+            with open(path, "w") as f:
+                f.write("192.0.2.10\n# comment\n198.51.100.0/24\ngarbage line\n")
+            d = daemon.Daemon(make_cfg(), check_only=True)
+            d.log = mock.Mock()
+            nets = daemon.load_ip_list_file(path, log=d.log)
+            self.assertEqual(nets, {"192.0.2.10/32", "198.51.100.0/24"})
+            warnings = [c.args[0] for c in d.log.call_args_list
+                        if "invalid IP whitelist entry" in c.args[0]]
+            self.assertEqual(len(warnings), 1)
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir)
+
+    def test_load_missing_file_empty(self):
+        self.assertEqual(daemon.load_ip_list_file("/nonexistent/ips.txt"), set())
+
+    def test_ipset_commands_proto_scoped(self):
+        """A tcp-file entry never creates udp rules (linux organization:
+        independent per-proto lists)."""
+        cfg = make_cfg()
+        tcp_cmds = [" ".join(c) for c in daemon.build_ipset_commands(cfg, "192.0.2.0/24", "tcp")]
+        udp_cmds = [" ".join(c) for c in daemon.build_ipset_commands(cfg, "192.0.2.0/24", "udp")]
+        self.assertTrue(any("-p tcp" in c and "22,80,123,443,1025:65535" in c for c in tcp_cmds))
+        self.assertTrue(any("-p udp" in c and "123,443,1025:65535" in c for c in udp_cmds))
+        self.assertFalse(any("-p udp" in c for c in tcp_cmds))
+        self.assertFalse(any("-p tcp" in c for c in udp_cmds))
+
+    def test_ipset_commands_cidr(self):
+        cfg = make_cfg()
+        cmds = [" ".join(c) for c in daemon.build_ipset_commands(cfg, "198.51.100.0/24", "tcp")]
+        self.assertTrue(any("-s 198.51.100.0/24" in c for c in cmds))
+        self.assertTrue(any("-d 198.51.100.0/24" in c for c in cmds))
+
+    def test_ipset_reload_swap(self):
+        """mtime change swaps firewall state atomically under entry_lock:
+        -D the previous set's rules, -I the new set's."""
+        tmpdir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmpdir, "ips_tcp.txt")
+            with open(path, "w") as f:
+                f.write("192.0.2.10\n")
+            cfg = make_cfg(IP_WHITELIST_TCP_FILE=path)
+            d = daemon.Daemon(cfg, check_only=False)
+            d.log = mock.Mock()
+            inserted = []
+            with mock.patch.object(d.ipt, "run", side_effect=lambda fa: inserted.append(" ".join(fa[1]))) as run_mock:
+                d.maybe_reload_ipsets()
+            # initial load: 1 network x 2 rules inserted
+            self.assertEqual(len([i for i in inserted if "-I WHITELIST" in i]), 2)
+            # rewrite file: swap 192.0.2.10 out, 198.51.100.0/24 in
+            with open(path, "w") as f:
+                f.write("198.51.100.0/24\n")
+            future = os.path.getmtime(path) + 10
+            os.utime(path, (future, future))
+            inserted.clear()
+            with mock.patch.object(d.ipt, "run", side_effect=lambda fa: inserted.append(" ".join(fa[1]))) as run_mock:
+                d.maybe_reload_ipsets()
+            self.assertEqual(len([i for i in inserted if "-D WHITELIST" in i]), 2)
+            self.assertEqual(len([i for i in inserted if "-I WHITELIST" in i]), 2)
+            self.assertEqual(d.ipsets["tcp"], {"198.51.100.0/24"})
+            # no-change reload is a no-op
+            inserted.clear()
+            d.maybe_reload_ipsets()
+            self.assertEqual(inserted, [])
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir)
+
+    def test_ipset_absent_config_is_noop(self):
+        cfg = make_cfg()  # no IP_WHITELIST_* keys
+        d = daemon.Daemon(cfg, check_only=True)
+        d.maybe_reload_ipsets()
+        self.assertEqual(d.ipsets, {"tcp": set(), "udp": set()})
 
 
 if __name__ == "__main__":
