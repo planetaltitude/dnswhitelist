@@ -229,8 +229,9 @@ def _cmd_op(cmd):
 def build_inbound_baseline_commands(cfg):
     """Tether-INPUT baseline. All rules insert at INPUT 1, so the LAST
     emitted rule for an iface ends up topmost: emit DROP tails first, then
-    the DHCP hole (build_input_rules' :5353 ACCEPTs are emitted after these
-    and stack above the hole). Protocol-agnostic rules — no conntrack (DNS
+    the DHCP hole (emitted after these, stacks above the hole — the only
+    hole; the resolver is REDIRECT-only, no per-port INPUT rules).
+    Protocol-agnostic rules — no conntrack (DNS
     replies egress via OUTPUT; nothing legitimate runs on the phone for
     tether clients to hold connections to):
       v4: DROP everything on the iface (NFLOG'd: pings, port scans and
@@ -267,7 +268,8 @@ def build_inbound_baseline_commands(cfg):
 
 def build_inbound_baseline_teardown_commands(cfg):
     """Exact inverses of build_inbound_baseline_commands, plus the per-subnet
-    :5353 ACCEPTs (whose inserts live in build_input_rules)."""
+    :listen-port ACCEPTs (legacy cleanup: setup no longer inserts them —
+    resolver is REDIRECT-only — but runs before this change left them)."""
     cmds = []
     port = str(cfg["PROXY_LISTEN_PORT"])
     for iface in cfg["TETHER_INTERFACES"]:
@@ -286,20 +288,14 @@ def build_inbound_baseline_teardown_commands(cfg):
 
 
 def build_input_rules(cfg):
-    """Per-subnet ACCEPTs for the resolver port on tether interfaces. The
-    general tether-INPUT default-deny lives in
-    build_inbound_baseline_commands; these ACCEPTs must stack above its
-    DROP tail (they are inserted after the baseline at INPUT 1)."""
-    cmds = []
-    port = str(cfg["PROXY_LISTEN_PORT"])
-    for iface in cfg["TETHER_INTERFACES"]:
-        for proto in ("udp", "tcp"):
-            for subnet in cfg["TETHER_SUBNETS"]:
-                cmds.append(("v4", ["-C", "INPUT", "-i", iface, "-s", subnet,
-                                    "-p", proto, "--dport", port, "-j", "ACCEPT"]))
-                cmds.append(("v4", ["-I", "INPUT", "1", "-i", iface, "-s", subnet,
-                                    "-p", proto, "--dport", port, "-j", "ACCEPT"]))
-    return cmds
+    """No per-port INPUT rules: the resolver is reachable ONLY via the nat
+    REDIRECT (tether :53 -> listen port). Single conntrack path — a direct
+    :listen-port ACCEPT path used to coexist and caused consistent reply
+    failures (dual conntrack/NAT tuple conflicts on the de-REDIRECT path).
+
+    Deliberately emits NO commands. Kept as a named function so the call
+    site in build_iptables_commands stays explicit about the decision."""
+    return []
 
 
 def build_iptables_commands(cfg):

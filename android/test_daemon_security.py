@@ -168,18 +168,22 @@ class RateLimiterTests(unittest.TestCase):
 
 
 class InputScopingTests(unittest.TestCase):
-    def test_input_rules_generated(self):
+    def test_input_rules_empty_single_path(self):
+        """Resolver is REDIRECT-only: no per-port INPUT ACCEPTs. A direct
+        :listen-port path used to coexist and caused consistent reply
+        failures (dual conntrack/NAT tuple conflicts on the de-REDIRECT
+        path) — the single-path decision is regression-guarded here."""
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_input_rules(cfg)]
-        self.assertIn("-I INPUT 1 -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
-        # per-proto DROP tails are gone: the baseline DROP covers them
-        self.assertFalse(any("--dport 5353 -j DROP" in c for c in cmds))
+        self.assertEqual(cmds, [])
 
-    def test_setup_includes_input_rules(self):
+    def test_setup_emits_no_5353_accepts(self):
         cmds = [" ".join(c) for _, c in daemon.build_iptables_commands(make_cfg())]
-        self.assertTrue(any("-I INPUT 1" in c and "--dport 5353" in c for c in cmds))
+        self.assertFalse(any("INPUT" in c and "--dport 5353" in c and "ACCEPT" in c
+                             for c in cmds))
 
     def test_teardown_removes_input_rules(self):
+        # teardown still cleans legacy :5353 ACCEPTs from older runs
         cfg = make_cfg()
         cmds = [" ".join(c) for _, c in daemon.build_teardown_commands(cfg)]
         self.assertIn("-D INPUT -i wlan1 -s 192.168.43.0/24 -p udp --dport 5353 -j ACCEPT", cmds)
@@ -265,24 +269,22 @@ class InboundBaselineTests(unittest.TestCase):
         # no snapshots -> empty (happy path purges nothing)
         self.assertEqual(daemon.build_duplicate_purge_commands(cfg), [])
 
-    def test_baseline_stacks_above_5353_accepts(self):
-        """The :5353 ACCEPTs are inserted after the baseline DROP, so final
-        INPUT order per iface is ACCEPT DHCP < ACCEPT 5353 < DROP tail."""
+    def test_baseline_stacks_above_dhcp_hole(self):
+        """With :5353 ACCEPTs gone (REDIRECT-only resolver), final INPUT
+        order per iface is DHCP hole < DROP tail."""
         cfg = make_cfg()
         tagged = daemon.build_iptables_commands(cfg)
         # insertion order via -I INPUT 1: later inserts end up higher, so
-        # the DHCP hole and :5353 ACCEPTs must appear AFTER the DROP in the
-        # emitted -I sequence
+        # the DHCP hole must appear AFTER the DROP in the emitted -I sequence
         inserts = [" ".join(c) for _, c in tagged
                    if c[0] == "-I" and c[1] == "INPUT"]
         iface = "wlan1"
         idx = {}
-        for k in ("--dport 67", "--dport 5353", "-j DROP"):
+        for k in ("--dport 67", "-j DROP"):
             matches = [i for i, s in enumerate(inserts) if iface in s and k in s]
             self.assertTrue(matches, f"no insert for {k} on {iface}: {inserts}")
             idx[k] = min(matches)
         self.assertLess(idx["-j DROP"], idx["--dport 67"])
-        self.assertLess(idx["-j DROP"], idx["--dport 5353"])
 
     def test_teardown_removes_baseline(self):
         cfg = make_cfg()
