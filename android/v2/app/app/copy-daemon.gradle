@@ -1,0 +1,8 @@
+// Sync the Rust daemon binary into jniLibs (build once in ../daemon, the
+// app build picks it up). Run: ./gradlew -PdaemonOnly copyDaemon
+tasks.register('copyDaemon', Copy) {
+    from rootProject.file('../daemon/target/aarch64-linux-android/release/dns_whitelist_daemon')
+    into file('src/main/jniLibs/arm64-v8a')
+    rename { 'libdnsdaemon.so' }
+}
+preBuild.dependsOn 'copyDaemon'

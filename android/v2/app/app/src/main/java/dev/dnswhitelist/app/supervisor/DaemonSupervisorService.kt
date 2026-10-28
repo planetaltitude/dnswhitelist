@@ -26,14 +26,7 @@ class DaemonSupervisorService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        // libsu: root shell via Magisk su; daemonized shell so the root
-        // process outlives individual shell invocations
-        Shell.enableVerboseLogging = false
-        Shell.setDefaultBuilder(
-            Shell.Builder.create()
-                .setFlags(Shell.FLAG_MOUNT_MASTER or Shell.FLAG_REDIRECT_STDERR)
-                .setTimeout(10)
-        )
+        initLibsu()
         startForeground(NOTIF_ID, buildNotification("Starting daemon…"))
     }
 
@@ -133,5 +126,25 @@ class DaemonSupervisorService : Service() {
         const val CHANNEL_ID = "daemon"
         const val NOTIF_ID = 1
         const val ACTION_STOP = "dev.dnswhitelist.app.STOP_DAEMON"
+
+        @Volatile private var libsuInitialized = false
+
+        /**
+         * libsu's setDefaultBuilder throws "main shell was already created"
+         * when a previous service instance already built the shell — call
+         * it exactly once per process, before any shell use (the crash the
+         * user observed on service restart).
+         */
+        @Synchronized
+        fun initLibsu() {
+            if (libsuInitialized) return
+            Shell.enableVerboseLogging = false
+            Shell.setDefaultBuilder(
+                Shell.Builder.create()
+                    .setFlags(Shell.FLAG_MOUNT_MASTER or Shell.FLAG_REDIRECT_STDERR)
+                    .setTimeout(10)
+            )
+            libsuInitialized = true
+        }
     }
 }

@@ -6,7 +6,7 @@ use dns_whitelist_daemon::iptables;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: dns_whitelist_daemon --check <config.json>");
+    eprintln!("usage: dns_whitelist_daemon [--check] <config.json>");
     ExitCode::FAILURE
 }
 
@@ -19,10 +19,28 @@ pub fn run(args: &[String]) -> Result<(), ExitCode> {
             _ => config_path = Some(a),
         }
     }
-    if !check || config_path.is_none() {
-        return Err(usage());
+    let config_path = match config_path {
+        Some(p) => p,
+        None => return Err(usage()),
+    };
+    if !check {
+        // full daemon mode (FLOWS F1): block until stop + fail-closed teardown
+        let cfg = match dns_whitelist_daemon::config::load(config_path) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("{}", e);
+                return Err(ExitCode::FAILURE);
+            }
+        };
+        let log: std::sync::Arc<dyn Fn(String) + Send + Sync> =
+            std::sync::Arc::new(|msg: String| {
+                println!("{}", msg);
+                // stdout is captured by the supervisor into daemon.log
+            });
+        dns_whitelist_daemon::daemon_loop::run(cfg, log);
+        return Ok(());
     }
-    let cfg = match config::load(config_path.unwrap()) {
+    let cfg = match config::load(config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{}", e);
