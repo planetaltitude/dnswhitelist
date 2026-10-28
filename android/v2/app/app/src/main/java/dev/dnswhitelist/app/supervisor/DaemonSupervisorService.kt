@@ -101,7 +101,11 @@ class DaemonSupervisorService : Service() {
      *  page reads that file; supervisor-side failures must be visible
      *  there too, not just in the notification). */
     private fun logToDaemonLog(line: String) {
-        Shell.cmd("echo '$line' >> /data/adb/dnswhitelist/daemon.log").exec()
+        // timestamp prefix matching the daemon's format (local wall
+        // time + ±HHMM offset) so supervisor lines blend into the tail
+        val ts = java.text.SimpleDateFormat("MMM dd HH:mm:ss Z", java.util.Locale.US)
+            .format(java.util.Date())
+        Shell.cmd("echo '${ts} $line' >> /data/adb/dnswhitelist/daemon.log").exec()
     }
 
     /**

@@ -1,0 +1,82 @@
+//! Timestamp formatting tests (Stage 5): pure-std local time with
+//! explicit offset — python daemon parity prefix + the operator's
+//! ±HHMM. The math is a pure function (format_epoch_local) so all the
+//! interesting cases are testable without a clock or subprocess.
+
+use dns_whitelist_daemon::daemon_loop::{format_epoch_local, parse_offset};
+
+#[test]
+fn epoch_zero_utc_is_jan_1() {
+    assert_eq!(format_epoch_local(0, 0), "Jan 01 00:00:00 +0000");
+}
+
+#[test]
+fn negative_offset_rolls_date_back() {
+    // -7h offset: midnight UTC = 17:00 Dec 31 local (UTC is 7h ahead)
+    assert_eq!(format_epoch_local(0, -25200), "Dec 31 17:00:00 -0700");
+}
+
+#[test]
+fn known_epoch_fixture_pst() {
+    // 2023-11-14T22:13:20Z with -0700 → 15:13:20 Nov 14
+    // (22:13:20 UTC - 7h = 15:13:20, same day)
+    assert_eq!(format_epoch_local(1_700_000_000, -25200), "Nov 14 15:13:20 -0700");
+}
+
+#[test]
+fn positive_offset_rolls_date_forward() {
+    // +5:30 (India): midnight UTC → 05:30 same day
+    assert_eq!(format_epoch_local(0, 19800), "Jan 01 05:30:00 +0530");
+}
+
+#[test]
+fn leap_year_date_formats() {
+    // 2024-02-29T12:00:00Z, +0000
+    // epoch: 2024-03-01T00:00:00Z minus 12h → 1709208000
+    assert_eq!(format_epoch_local(1_709_208_000, 0), "Feb 29 12:00:00 +0000");
+}
+
+#[test]
+fn year_end_boundary() {
+    // 2023-12-31T23:59:59Z
+    assert_eq!(format_epoch_local(1_704_067_199, 0), "Dec 31 23:59:59 +0000");
+}
+
+#[test]
+fn parse_offset_utc() {
+    assert_eq!(parse_offset("+0000"), Some(0));
+    assert_eq!(parse_offset("-0700"), Some(-25200));
+    assert_eq!(parse_offset("+0530"), Some(19800));
+}
+
+#[test]
+fn parse_offset_garbage_is_none() {
+    assert_eq!(parse_offset(""), None);
+    assert_eq!(parse_offset("xx"), None);
+    assert_eq!(parse_offset("-2430"), None); // hh > 23
+    assert_eq!(parse_offset("+0060"), None); // mm > 59
+    assert_eq!(parse_offset("-07:00"), None); // wrong shape
+    assert_eq!(parse_offset("0700"), None); // missing sign
+}
+
+#[test]
+fn offset_string_roundtrip() {
+    // parse then format: the offset digits reappear in the prefix
+    let off = parse_offset("-0700").unwrap();
+    assert_eq!(format_epoch_local(0, off), "Dec 31 17:00:00 -0700");
+}
+
+#[test]
+fn shape_matches_python_parity_plus_offset() {
+    // components: 3-letter month, space, 2-digit day, HH:MM:SS, ±HHMM
+    let s = format_epoch_local(1_700_000_000, -25200);
+    let parts: Vec<&str> = s.split(' ').collect();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0].len(), 3);
+    assert!(parts[0].chars().all(|c| c.is_alphabetic()));
+    assert_eq!(parts[1].len(), 2);
+    assert!(parts[2].split(':').all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit())));
+    let off = parts[3];
+    assert!(off.starts_with('-') || off.starts_with('+'));
+    assert_eq!(off.len(), 5);
+}
