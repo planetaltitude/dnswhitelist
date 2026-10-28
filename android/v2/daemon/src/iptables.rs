@@ -291,6 +291,33 @@ pub fn restore_op_line(argv: &[String]) -> Option<String> {
     Some(line)
 }
 
+/// v6 bring-up stream: the per-call builders emit (v6, argv) tuples for
+/// the INPUT baseline DROPs and the v6 REJECT block; the setup restore
+/// stream is v4-only, so v6 needs its own ip6tables-restore pass (same
+/// --noflush atomicity). Ops: -A only (preconditions stay per-call).
+pub fn build_setup_stream_v6(cfg: &Config) -> String {
+    let mut filter_ops: Vec<String> = Vec::new();
+    for (family, cmd) in build_inbound_baseline_commands(cfg) {
+        if family != "v6" { continue; }
+        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if let Some(line) = restore_op_line(&stripped) {
+            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            a[0] = "-A".to_string();
+            filter_ops.push(a.join(" "));
+        }
+    }
+    for (family, cmd) in build_ipv6_block_commands(cfg) {
+        if family != "v6" { continue; }
+        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if let Some(line) = restore_op_line(&stripped) {
+            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            a[0] = "-A".to_string();
+            filter_ops.push(a.join(" "));
+        }
+    }
+    restore_block("filter", &filter_ops)
+}
+
 /// Bring-up stream (v4): everything the per-call build_iptables_commands
 /// would add, grouped by table for one atomic commit each. Precondition
 /// (handled per-call by the caller): -N/-F of the whitelist chain.

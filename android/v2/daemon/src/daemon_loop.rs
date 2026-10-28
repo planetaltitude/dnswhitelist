@@ -135,7 +135,7 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
             .collect();
         if foreign.is_empty() {
             // atomic: flush the chain in one kernel commit
-            ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg));
+            ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg), false);
         } else {
             (ipt.log)(format!(
                 "[!] {} foreign rule(s) in {}; deleting known rules individually",
@@ -185,12 +185,26 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
     ipt.run_gated(&("v4", vec!["-N".into(), cfg.whitelist_chain.clone()]));
     ipt.run_gated(&("v4", vec!["-F".into(), cfg.whitelist_chain.clone()]));
     let stream = crate::iptables::build_setup_stream(cfg);
-    if ipt.run_restore(&stream) {
+    if ipt.run_restore(&stream, false) {
         (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
     } else {
         (ipt.log)("[!] restore failed; falling back to per-call setup".to_string());
         for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
             ipt.run_gated(&(family, cmd));
+        }
+    }
+    // v6 baseline + REJECTs ride their own restore pass (the v4 stream
+    // drops (v6, ...) builders; missing v6 INPUT DROPs stalled the
+    // firewall-ready gate forever — Stage 5)
+    let stream6 = crate::iptables::build_setup_stream_v6(cfg);
+    if ipt.run_restore(&stream6, true) {
+        (ipt.log)("[*] v6 rules applied atomically (ip6tables-restore)".to_string());
+    } else {
+        (ipt.log)("[!] v6 restore failed; falling back to per-call v6".to_string());
+        for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
+            if family == "v6" {
+                ipt.run_gated(&(family, cmd));
+            }
         }
     }
     dedup_existing(ipt, cfg);

@@ -140,10 +140,12 @@ impl Iptables {
     /// Apply a multi-table restore stream atomically per table
     /// (`iptables-restore --noflush` — foreign rules preserved; probed
     /// live: -A/-D supported, -X NOT supported inside streams).
-    pub fn run_restore(&self, stream: &str) -> bool {
+    /// [v6] switches to ip6tables-restore for the v6 stream.
+    pub fn run_restore(&self, stream: &str, v6: bool) -> bool {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let mut child = match Command::new("iptables-restore")
+        let binary = if v6 { "ip6tables-restore" } else { "iptables-restore" };
+        let mut child = match Command::new(binary)
             .arg("--noflush")
             // -w: wait for the xtables lock like every other iptables
             // call (Stage 5 thrash: without it, restore fails instantly

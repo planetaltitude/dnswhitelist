@@ -59,6 +59,7 @@ class DaemonSupervisorService : Service() {
     private fun spawnDaemon() {
         if (daemonPid != null) return
         stopping = false
+        killStaleDaemons()
         val dir = logDir()
         val bin = File(applicationInfo.nativeLibraryDir, "libdnsdaemon.so")
         val cfg = File(filesDir, "daemon_config.json")
@@ -101,6 +102,47 @@ class DaemonSupervisorService : Service() {
      *  there too, not just in the notification). */
     private fun logToDaemonLog(line: String) {
         Shell.cmd("echo '$line' >> /data/adb/dnswhitelist/daemon.log").exec()
+    }
+
+    /**
+     * Stateless start (Stage 5): every prior daemon dies before a new
+     * one spawns. Enumeration is /proc/<pid>/exe-verified (pgrep -f
+     * alone matches the probing shell); TERM first so each victim runs
+     * its own bounded rule teardown, KILL stragglers after the grace
+     * window; the new daemon's dedup-after-add sweep is the backstop
+     * for any residue. Data IPC stays filesystem-only — these signals
+     * are lifecycle management, not a channel.
+     */
+    private fun killStaleDaemons() {
+        val marker = "libdnsdaemon.so"
+        val pgrep = Shell.cmd("pgrep -f $marker").exec().out
+        val known = daemonPid
+        val victims = StaleDaemonPlan.victims(pgrep, exeFor = { pid ->
+            Shell.cmd("readlink /proc/$pid/exe").exec().out.firstOrNull()?.trim() ?: ""
+        }, marker = marker, keepAlive = known)
+        if (victims.isEmpty()) {
+            logToDaemonLog("[*] no stale daemons")
+            return
+        }
+        for (pid in victims) {
+            var killed = false
+            for ((signal, waitMs) in StaleDaemonPlan.killSteps(graceMs = 3000)) {
+                Shell.cmd("kill -$signal $pid 2>/dev/null").exec()
+                val deadline = System.currentTimeMillis() + waitMs
+                while (System.currentTimeMillis() < deadline) {
+                    val alive = Shell.cmd("kill -0 $pid 2>/dev/null && echo alive || echo gone")
+                        .exec().out.lastOrNull()?.trim() == "alive"
+                    if (!alive) { killed = true; break }
+                    Thread.sleep(250)
+                }
+                if (killed) break
+            }
+            if (killed) {
+                logToDaemonLog("[*] killed stale daemon $pid")
+            } else {
+                logToDaemonLog("[!] stale daemon $pid survived SIGKILL")
+            }
+        }
     }
 
     /**
