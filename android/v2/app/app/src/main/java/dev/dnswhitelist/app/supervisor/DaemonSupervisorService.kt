@@ -66,7 +66,7 @@ class DaemonSupervisorService : Service() {
         // handoff/state dirs live under the app's filesDir (root can read;
         // the app writes signed files there)
         val handoff = File(filesDir, "handoff").apply { mkdirs() }
-        val cfgText = buildConfig(handoff.absolutePath)
+        val cfgText = buildConfig(handoff.absolutePath, settings())
         cfg.writeText(cfgText)
         // port-clear guard (Stage 5 incident: respawn raced the old
         // process's exit → bind failure → silent dead daemon). Warn into
@@ -205,7 +205,14 @@ class DaemonSupervisorService : Service() {
         }.apply { isDaemon = true; start() }
     }
 
-    private fun buildConfig(handoffPath: String): String = """
+    /** User settings (Settings page prefs) folded into the daemon config. */
+    private fun settings(): String {
+        val prefs = getSharedPreferences("settings", 0)
+        val persist = prefs.getBoolean("persist_fail_closed", false)
+        return "\"PERSIST_FAIL_CLOSED\": $persist,"
+    }
+
+    private fun buildConfig(handoffPath: String, settingsJson: String): String = """
     {
       "dns_whitelist_daemon": {
         "TETHER_INTERFACES": ["wlan1", "eth0"],
@@ -215,6 +222,7 @@ class DaemonSupervisorService : Service() {
         "WHITELIST_CHAIN": "WHITELIST",
         "MAIN_CHAIN": "FORWARD",
         "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+        $settingsJson
         "HANDOFF_DIR": "$handoffPath",
         "STATE_DIR": "/data/adb/dnswhitelist/state"
       }

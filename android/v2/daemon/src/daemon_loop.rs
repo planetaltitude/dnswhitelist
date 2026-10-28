@@ -225,10 +225,17 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
         }
     }
 
-    // 2. Flush all four chains (atomic filter commit + nat/raw passes)
+    // 2. Flush all four chains (atomic filter commit + nat/raw passes).
+    //    PERSIST_FAIL_CLOSED toggle: skip the raw flush — the :53
+    //    fail-closed drops survive app teardown so tether clients get a
+    //    DNS blackhole while the app is closed (user-facing setting).
+    //    The raw jump is STILL deleted (the chain is left populated,
+    //    unreachable from PREROUTING).
     ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg), false);
     ipt.run_restore(&crate::iptables::build_teardown_flush_stream_nat(cfg), false);
-    ipt.run_restore(&crate::iptables::build_teardown_flush_stream_raw(cfg), false);
+    if !cfg.persist_fail_closed {
+        ipt.run_restore(&crate::iptables::build_teardown_flush_stream_raw(cfg), false);
+    }
 
     // 3. Delete the chains (per-call; restore cannot -X). Tables matter:
     // WHITELIST_IN is filter; WHITELIST_NAT/RAW live in their tables.

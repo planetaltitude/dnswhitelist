@@ -32,6 +32,11 @@ pub struct Config {
     pub max_tcp_clients: usize,
     pub reply_fwmark: u32,
     pub resource_limits: bool,
+    /// Keep the raw :53 fail-closed drops AFTER app teardown (4-chain
+    /// architecture): tether clients keep a DNS blackhole while the app
+    /// is closed. Default false — with stateless start the drops are
+    /// re-added within ~1s of relaunch, so persisting is optional.
+    pub persist_fail_closed: bool,
 }
 
 fn jstr(v: &crate::minijson::Json) -> Option<String> {
@@ -100,6 +105,7 @@ pub fn load(path: &str) -> Result<Config, String> {
         max_tcp_clients: get("MAX_TCP_CLIENTS").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(32),
         reply_fwmark: get("REPLY_FWMARK").and_then(|v| jstr(&v)).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0x20000),
         resource_limits: get("RESOURCE_LIMITS").map(|v| matches!(v, crate::minijson::Json::Bool(true))).unwrap_or(false),
+        persist_fail_closed: get("PERSIST_FAIL_CLOSED").map(|v| matches!(v, crate::minijson::Json::Bool(true))).unwrap_or(false),
     })
 }
 
@@ -319,5 +325,6 @@ pub fn test_cfg() -> Config {
         max_tcp_clients: 32,
         reply_fwmark: 0x20000,
         resource_limits: false,
+        persist_fail_closed: false,
     }
 }

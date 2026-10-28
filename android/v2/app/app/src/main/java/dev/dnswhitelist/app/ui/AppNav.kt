@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Settings
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -61,6 +62,7 @@ fun AppNav() {
         Triple("domains", "Domains", Icons.Filled.Dns),
         Triple("ips", "IPs", Icons.Filled.Block),
         Triple("logs", "Logs", Icons.Filled.Description),
+        Triple("settings", "Settings", Icons.Filled.Settings),
     )
     val backStack by nav.currentBackStackEntryAsState()
     val current = backStack?.destination?.route ?: "domains"
@@ -82,6 +84,7 @@ fun AppNav() {
             composable("domains") { DomainsPage(handoff, state) }
             composable("ips") { IpsPage(handoff, state) }
             composable("logs") { LogsPage(handoff, state) }
+            composable("settings") { SettingsPage() }
         }
     }
 }

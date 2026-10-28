@@ -134,11 +134,12 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
-                        TextButton(onClick = { expanded = !expanded }) { Text("PTR") }
-                    }
-                    if (expanded) {
-                        Row {
-                            Button(onClick = {
+                        TextButton(onClick = {
+                            expanded = !expanded
+                            // auto-lookup on expand: skip when a result is
+                            // already cached (incl. Failed — user can't
+                            // accidentally re-fire a slow timeout)
+                            if (expanded && ptrCache[obs.dst] == null) {
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
                                         PtrResolver.classify(obs.dst) { ip ->
@@ -147,8 +148,11 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                                     }
                                     ptrCache = ptrCache + (obs.dst to result)
                                 }
-                            }) { Text("lookup") }
-                            Spacer(Modifier.width(8.dp))
+                            }
+                        }) { Text("PTR") }
+                    }
+                    if (expanded) {
+                        Row {
                             Button(onClick = {
                                 if (activity == null) return@Button
                                 Gatekeeper.authenticate(
