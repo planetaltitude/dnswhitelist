@@ -46,6 +46,32 @@ object LogParser {
 }
 
 /**
+ * PTR result classification (pure, unit-testable). Android's
+ * InetAddress.getByName(ip).hostName returns THE IP ITSELF when no PTR
+ * record exists — the Stage 5 bug where that echo displayed as a
+ * "resolved name" in the destination slot.
+ */
+object PtrResolver {
+    sealed class Result {
+        data class Name(val hostname: String) : Result()
+        object NoPtr : Result()
+        object Failed : Result()
+    }
+
+    /** Classify a lookup outcome; [lookup] returns null on exception. */
+    fun classify(ip: String, lookup: (String) -> String?): Result =
+        try {
+            when (val name = lookup(ip)) {
+                null -> Result.Failed
+                ip -> Result.NoPtr // Android echoes the IP when no PTR
+                else -> if (name.isBlank()) Result.Failed else Result.Name(name)
+            }
+        } catch (_: Exception) {
+            Result.Failed
+        }
+}
+
+/**
  * IPs page (FLOWS F3): raw-block sources from daemon.log; tap → PTR
  * lookup by the app itself (INTERNET permission, explicit user action);
  * one-tap gated add (tcp/udp/both).
@@ -57,7 +83,7 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     val scope = rememberCoroutineScope()
 
     var observed by remember { mutableStateOf<List<ObservedIp>>(emptyList()) }
-    var ptrCache by remember { mutableStateOf(mapOf<String, String>()) }
+    var ptrCache by remember { mutableStateOf(mapOf<String, PtrResolver.Result>()) }
     var message by remember { mutableStateOf<String?>(null) }
     var chosenProto by remember { mutableStateOf("both") }
 
@@ -99,7 +125,12 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                         Column(Modifier.weight(1f)) {
                             Text(obs.src, style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                ptrCache[obs.src] ?: "→ ${obs.dst}",
+                                when (val r = ptrCache[obs.dst]) {
+                                    is PtrResolver.Result.Name -> r.hostname + " → " + obs.dst
+                                    PtrResolver.Result.NoPtr -> "no PTR record (→ " + obs.dst + ")"
+                                    PtrResolver.Result.Failed -> "lookup failed (→ " + obs.dst + ")"
+                                    null -> "→ " + obs.dst
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -109,12 +140,12 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                         Row {
                             Button(onClick = {
                                 scope.launch {
-                                    val name = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            java.net.InetAddress.getByName(obs.src).hostName
-                                        }.getOrNull()
+                                    val result = withContext(Dispatchers.IO) {
+                                        PtrResolver.classify(obs.dst) { ip ->
+                                            java.net.InetAddress.getByName(ip).hostName
+                                        }
                                     }
-                                    ptrCache = ptrCache + (obs.src to (name ?: "no PTR"))
+                                    ptrCache = ptrCache + (obs.dst to result)
                                 }
                             }) { Text("lookup") }
                             Spacer(Modifier.width(8.dp))
