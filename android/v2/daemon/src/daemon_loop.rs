@@ -154,7 +154,22 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
 /// Load the signed handoff files (whitelist + ipsets) at startup. Unpaired
 /// or invalid => EMPTY state (fail-closed); the poller keeps retrying on
 /// the watchdog cadence so late handoff writes are picked up.
-pub fn load_signed_state(poller: &Poller, pipeline: &mut Pipeline, log: &Arc<dyn Fn(String) + Send + Sync>) {
+pub fn load_signed_state(
+    poller: &Poller,
+    pipeline: &mut Pipeline,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    load_signed_state_once(poller, pipeline, log, &UNPAIRED_LOGGED)
+}
+
+static UNPAIRED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn load_signed_state_once(
+    poller: &Poller,
+    pipeline: &mut Pipeline,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+    logged_unpaired: &std::sync::atomic::AtomicBool,
+) {
     let mut wl_state = None;
     let floor = poller.persisted_version("whitelist");
     let (_, loaded) = poller.poll("whitelist", &mut wl_state, &domain_grammar);
@@ -168,7 +183,7 @@ pub fn load_signed_state(poller: &Poller, pipeline: &mut Pipeline, log: &Arc<dyn
             "[+] whitelist v{} loaded ({} domains)",
             version, pipeline.whitelist.len()
         ));
-    } else {
+    } else if !logged_unpaired.swap(true, std::sync::atomic::Ordering::Relaxed) {
         (log)("[*] whitelist not loaded (unpaired or rejected); serving empty".to_string());
     }
     for proto_base in ["ips_tcp", "ips_udp"] {
@@ -282,7 +297,12 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                 if shared.stop.wait(WATCHDOG_INTERVAL) {
                     return;
                 }
-                let _ = poller;
+                // signed handoff hot-reload on the watchdog cadence (the
+                // app writes after a gated change; daemon picks it up here)
+                {
+                    let mut pipeline = shared.pipeline.lock().unwrap();
+                    load_signed_state(&poller, &mut pipeline, &shared.log);
+                }
                 let ready = supervisor.watchdog_cycle();
                 shared
                     .firewall_ready
