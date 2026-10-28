@@ -23,6 +23,8 @@ class DaemonSupervisorService : Service() {
 
     private var daemonPid: Int? = null
     private var restarts = 0
+    private var monitorThread: Thread? = null
+    @Volatile private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
@@ -52,6 +54,7 @@ class DaemonSupervisorService : Service() {
 
     private fun spawnDaemon() {
         if (daemonPid != null) return
+        stopping = false
         val dir = logDir()
         val bin = File(applicationInfo.nativeLibraryDir, "libdnsdaemon.so")
         val cfg = File(filesDir, "daemon_config.json")
@@ -65,6 +68,48 @@ class DaemonSupervisorService : Service() {
         val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
         daemonPid = pid
         updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
+        if (pid != null) startMonitor(pid)
+    }
+
+    /**
+     * Liveness monitor: if the daemon dies without a stop request, restart
+     * with backoff (3 attempts: 1s, 4s, 9s), then surface the failure in
+     * the notification (F6 failure path). The daemon's own idempotent -C
+     * gating makes a restart safe mid-run.
+     */
+    private fun startMonitor(pid: Int) {
+        monitorThread?.interrupt()
+        monitorThread = Thread {
+            var attempt = 0
+            while (!stopping) {
+                // poll liveness every 2s (via the root shell — the pid
+                // belongs to root, kill -0 from the app uid is denied)
+                try {
+                    Thread.sleep(2000)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                val alive = Shell.cmd("kill -0 $pid 2>/dev/null && echo alive || echo gone")
+                    .exec().out.lastOrNull()?.trim() == "alive"
+                if (alive || stopping) return@Thread
+                attempt += 1
+                if (attempt > 3) {
+                    updateNotif("Daemon keeps exiting; open the app to retry")
+                    return@Thread
+                }
+                val backoffMs = attempt * attempt * 1000L
+                updateNotif("Daemon exited; restarting (attempt $attempt/3)")
+                try {
+                    Thread.sleep(backoffMs)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (stopping) return@Thread
+                daemonPid = null
+                spawnDaemon()
+                return@Thread
+            }
+        }.apply { isDaemon = true; start() }
     }
 
     private fun buildConfig(handoffPath: String): String = """
@@ -84,6 +129,8 @@ class DaemonSupervisorService : Service() {
     """.trimIndent()
 
     private fun stopDaemon() {
+        stopping = true
+        monitorThread?.interrupt()
         val pid = daemonPid ?: return
         // SIGTERM, wait, verify teardown in the log, escalate to SIGKILL
         Shell.cmd("kill -TERM $pid").exec()
