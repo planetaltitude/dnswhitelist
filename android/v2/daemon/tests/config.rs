@@ -243,3 +243,47 @@ fn test_validate_allows_empty_subnets_for_autodetect() {
         errors
     );
 }
+
+#[test]
+fn subnet_change_empty_to_appeared() {
+    // live bug: daemon started tether-down (empty set), tether came up
+    // empty→appeared via the PURE core (live `ip` needs root):
+    // daemon started tether-down (empty set), tether came up
+    assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
+        &[("eth0".to_string(), "10.75.238.144/24".to_string())],
+        &[],
+        &[],
+    ));
+}
+
+#[test]
+fn subnet_change_same_set_is_false() {
+    // same set (order-insensitive) via the PURE core
+    assert!(!dns_whitelist_daemon::config::iface_subnet_sets_differ(
+        &[
+            ("wlan1".to_string(), "10.30.241.33/24".to_string()),
+            ("eth0".to_string(), "10.75.238.144/24".to_string()),
+        ],
+        &["eth0".to_string(), "wlan1".to_string()],
+        &["10.75.238.144/24".to_string(), "10.30.241.33/24".to_string()],
+    ));
+    // renumber detected
+    assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
+        &[("eth0".to_string(), "10.9.0.1/24".to_string())],
+        &["eth0".to_string()],
+        &["10.75.238.144/24".to_string()],
+    ));
+    // iface dropped detected
+    assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
+        &[("wlan1".to_string(), "10.30.241.33/24".to_string())],
+        &["wlan1".to_string(), "eth0".to_string()],
+        &["10.30.241.33/24".to_string(), "10.75.238.144/24".to_string()],
+    ));
+    // explicit mode never changes regardless of inputs
+    let mut explicit = test_cfg();
+    explicit.tether_subnets = vec!["10.0.0.1/24".into()];
+    assert!(!dns_whitelist_daemon::config::subnet_set_changed(
+        &explicit, &[], &[]
+    ));
+}
+

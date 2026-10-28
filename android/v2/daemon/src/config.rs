@@ -331,3 +331,38 @@ pub fn test_cfg() -> Config {
         persist_fail_closed: true,
     }
 }
+
+/// Watchdog change detection (Stage 5): in auto-detect mode (empty
+/// configured subnets), re-resolve the interface/subnet set and report
+/// whether it DIFFERS from the running daemon's set — empty→appeared,
+/// renumbering, interface drop. Explicit-config mode never changes.
+pub fn subnet_set_changed(cfg: &Config, current_ifaces: &[String], current_subnets: &[String]) -> bool {
+    if !cfg.tether_subnets.is_empty() {
+        return false; // explicit config: operator's choice, no detection
+    }
+    let mut now: Vec<(String, String)> = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        if let Some(sub) = detect_iface_subnet(iface) {
+            now.push((iface.clone(), sub));
+        }
+    }
+    iface_subnet_sets_differ(&now, current_ifaces, current_subnets)
+}
+
+/// The pure comparison core (unit-testable without `ip`): sets are
+/// equal iff same (iface, subnet) pairs in any order.
+pub fn iface_subnet_sets_differ(
+    now: &[(String, String)],
+    current_ifaces: &[String],
+    current_subnets: &[String],
+) -> bool {
+    let mut old: Vec<(String, String)> = current_ifaces
+        .iter()
+        .cloned()
+        .zip(current_subnets.iter().cloned())
+        .collect();
+    let mut now = now.to_vec();
+    now.sort();
+    old.sort();
+    now != old
+}

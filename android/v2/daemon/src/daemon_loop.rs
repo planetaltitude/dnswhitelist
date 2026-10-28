@@ -289,6 +289,10 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
     // MUST be created in their own tables (a plain -N lands in filter,
     // where the nat/raw restore streams can't see it — the Stage 5
     // "line 2 failed" bug)
+    // WHITELIST_IN exists in BOTH families (v4 iptables + v6 ip6tables);
+    // the nat/raw chains are v4-only
+    ipt.run_gated(&("v6", vec!["-N".into(), in_chain.into()]));
+    ipt.run_gated(&("v6", vec!["-F".into(), in_chain.into()]));
     for (table, c) in [("filter", in_chain), ("nat", nat_chain), ("raw", raw_chain)] {
         let args: Vec<String> = if table == "filter" {
             vec!["-N".into(), c.into()]
@@ -619,6 +623,24 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                     // DST-safe: refresh the timezone offset each cycle
                     // (one `date` spawn per 10s)
                     refresh_utc_offset(&|m: String| (shared.log)(m));
+                    // Subnet change detection (auto-detect mode): the
+                    // tether can come up / renumber MID-RUN — the
+                    // startup detection is blind to it (Stage 5: client
+                    // DNS died silently for hours). A change → clean
+                    // restart for a fresh full setup (stateless, same
+                    // path as restart-on-whitelist-change).
+                    if crate::config::subnet_set_changed(
+                        &shared.cfg,
+                        &shared.cfg.tether_interfaces,
+                        &shared.cfg.tether_subnets,
+                    ) {
+                        (shared.log)(
+                            "[*] tether subnets appeared/changed; restarting for fresh rules"
+                                .to_string(),
+                        );
+                        shared.stop.set();
+                        return;
+                    }
                     let ready = supervisor.watchdog_cycle();
                     shared
                         .firewall_ready

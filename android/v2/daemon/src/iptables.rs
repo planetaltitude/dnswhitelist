@@ -306,12 +306,17 @@ pub fn restore_op_line(argv: &[String]) -> Option<String> {
 /// --noflush atomicity). Ops: -A only (preconditions stay per-call).
 pub fn build_setup_stream_v6(cfg: &Config) -> String {
     let mut filter_ops: Vec<String> = Vec::new();
+    let (in_chain, _, _) = chain_names();
+    // v6 baseline rules live in the v6 WHITELIST_IN chain (same 4-chain
+    // layout); the jump from INPUT comes first (position 1 = topmost)
+    filter_ops.push(format!("-I INPUT 1 -j {}", in_chain));
     for (family, cmd) in build_inbound_baseline_commands(cfg) {
         if family != "v6" { continue; }
         let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
         if let Some(line) = restore_op_line(&stripped) {
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
             a[0] = "-A".to_string();
+            a[1] = in_chain.to_string();
             filter_ops.push(a.join(" "));
         }
     }
@@ -321,6 +326,8 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
         if let Some(line) = restore_op_line(&stripped) {
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
             a[0] = "-A".to_string();
+            // v6 REJECTs stay inline in FORWARD (they guard against
+            // hardcoded-v6 resolvers escaping via FORWARD, not INPUT)
             filter_ops.push(a.join(" "));
         }
     }
@@ -346,6 +353,11 @@ pub fn build_setup_stream(cfg: &Config) -> String {
             nat_ops.push(restore_op_line(&a).unwrap());
         }
     }
+    if !nat_ops.is_empty() {
+        // the jump lives in the SAME table as the chain it targets:
+        // nat PREROUTING → WHITELIST_NAT (position 1, above vpnhotspot)
+        nat_ops.push(format!("-I PREROUTING 1 -j {}", nat_chain));
+    }
     filter_ops.push(format!("-I {} 1 -j {}", cfg.main_chain, chain));
 
     for (family, cmd) in build_resolver_destination_rules(cfg) {
@@ -360,30 +372,40 @@ pub fn build_setup_stream(cfg: &Config) -> String {
             raw_ops.push(a.join(" "));
         }
     }
+    if !raw_ops.is_empty() {
+        // raw PREROUTING → WHITELIST_RAW (position 1, pre-conntrack)
+        raw_ops.push(format!("-I PREROUTING 1 -j {}", raw_chain));
+    }
 
-    // INPUT-baseline ordering (Stage 5 regression): rules now live in
-    // the WHITELIST_IN chain (jumped from INPUT) — append in final
-    // layout order per iface: DROP first (bottom), NFLOG, DHCP, DNATs.
+    // INPUT-baseline rules live in the WHITELIST_IN chain. Append order
+    // = final layout order: DNAT accepts FIRST (topmost — the delivery
+    // path for redirected :5353), then DHCP accept, then NFLOG, DROP
+    // last (bottom). (Getting this backwards = 166 packets dropped at
+    // position 1 while the accepts below starve — Stage 5.)
     for iface in &cfg.tether_interfaces {
         let mut ops: Vec<String> = Vec::new();
-        let mut drop = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()];
-        ops.push(restore_op_line(&drop).unwrap());
-        let mut nflog = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
-        nflog.extend(nflog_tail_args());
-        nflog.push(NFLOG_SNAPLEN.to_string());
-        nflog.push("--nflog-group".into());
-        nflog.push(NFLOG_GROUP.to_string());
-        ops.push(restore_op_line(&nflog).unwrap());
-        ops.push(format!(
-            "-A {} -i {} -p udp --sport 68 --dport 67 -j ACCEPT",
-            in_chain, iface
-        ));
+        // :5353 DNAT delivery accepts (tcp, udp) — topmost
         for proto in ["tcp", "udp"] {
             ops.push(format!(
                 "-A {} -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT",
                 in_chain, iface, proto, port
             ));
         }
+        // DHCP accept
+        ops.push(format!(
+            "-A {} -i {} -p udp --sport 68 --dport 67 -j ACCEPT",
+            in_chain, iface
+        ));
+        // NFLOG tap
+        let mut nflog = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
+        nflog.extend(nflog_tail_args());
+        nflog.push(NFLOG_SNAPLEN.to_string());
+        nflog.push("--nflog-group".into());
+        nflog.push(NFLOG_GROUP.to_string());
+        ops.push(restore_op_line(&nflog).unwrap());
+        // DROP last (bottom)
+        let mut drop = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()];
+        ops.push(restore_op_line(&drop).unwrap());
         filter_ops.extend(ops);
     }
     // INPUT jump (top of INPUT, above AFWall/foreign rules)

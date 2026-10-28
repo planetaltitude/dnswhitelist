@@ -317,7 +317,7 @@ fn test_setup_stream_tables_and_contents() {
     let drop_i = find(&|l: &&str| l.contains("-j DROP"));
     let dhcp_i = find(&|l: &&str| l.contains("--sport 68"));
     let dnat_i = find(&|l: &&str| l.contains("DNAT"));
-    assert!(drop_i < dhcp_i && dhcp_i < dnat_i);
+    assert!(dnat_i < dhcp_i && dhcp_i < drop_i);
     // raw block: :53 DROP fail-closed shapes target WHITELIST_RAW
     assert!(stream.contains("-A WHITELIST_RAW -i wlan1 -p udp --dport 53 ! -d 192.168.43.0 -j DROP"));
     // no -N/-X lines in a restore stream (unsupported)
@@ -422,9 +422,10 @@ fn test_stream_input_ordering_matches_stacked_layout() {
     //   e0-tcp-DNAT, e0-udp-DNAT, w1-tcp-DNAT, w1-udp-DNAT,
     //   e0-DHCP, w1-DHCP, e0-NFLOG, w1-NFLOG, e0-DROP, w1-DROP
     // The -A stream must reproduce that via reversed-emission append.
-    // Per-iface invariant: in APPEND order (top of stream first),
-    // DROP < DHCP < DNAT — i.e. everything functional ends up ABOVE
-    // the per-iface DROP.
+    // Per-iface invariant: append order = final layout order —
+    // DNAT < DHCP < NFLOG < DROP (delivery accepts TOPMOST, DROP last).
+    // Getting this backwards = packets dropped at position 1 while the
+    // accepts below starve (Stage 5).
     for iface in ["wlan1", "eth0"] {
         let lines: Vec<usize> = filter
             .iter()
@@ -443,9 +444,9 @@ fn test_stream_input_ordering_matches_stacked_layout() {
         let dhcp_i = find(&|l: &&str| l.contains("--sport 68"));
         let dnat_i = find(&|l: &&str| l.contains("--ctstate DNAT"));
         assert!(
-            drop_i < dhcp_i && dhcp_i < dnat_i,
-            "iface {} append order: drop {} dhcp {} dnat {}",
-            iface, drop_i, dhcp_i, dnat_i
+            dnat_i < dhcp_i && dhcp_i < drop_i,
+            "iface {} append order: dnat {} dhcp {} drop {}",
+            iface, dnat_i, dhcp_i, drop_i
         );
     }
     // FORWARD jump exists exactly once (iface DROPs in FORWARD are
