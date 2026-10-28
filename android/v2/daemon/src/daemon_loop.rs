@@ -6,7 +6,7 @@
 use crate::config::Config;
 use crate::executor::{Iptables, Supervisor};
 use crate::listeners::{StopFlag, TcpServer, UdpServer};
-use crate::pipeline::{Pipeline, QueryOutcome};
+use crate::pipeline::Pipeline;
 use crate::rate_limiter::RateLimiter;
 use crate::signed_files::{domain_grammar, ip_grammar, Poller};
 use std::collections::HashSet;
@@ -338,24 +338,56 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             shared.log(format!("[-] Rate limited: {}", src.ip()));
             continue;
         }
-        let mut pipeline = shared.pipeline.lock().unwrap();
-        let upstream = cfg.upstream_dns;
         let log = shared.log.clone();
         let mut sink = RuleInsertSink { shared: shared.clone() };
-        let response = pipeline.handle_query(&data, &src.ip().to_string(), &mut |q| {
-            crate::upstream::query_upstream(upstream, q)
-        }, &mut sink);
-        match response {
-            QueryOutcome::Forwarded(r) | QueryOutcome::Blocked(r) | QueryOutcome::Servfail(r) => {
-                if server.sock.send_to(&r, src).is_err() {
-                    server.stats.reply_errors.fetch_add(1, Ordering::Relaxed);
-                    // full tuple + errno logging for the EPERM diagnosis
-                    log(format!("[!] reply send failed: {} -> {}", src, r.len()));
-                }
+        if let Some(r) = run_query_split(shared, &data, &src.ip().to_string(), cfg.upstream_dns, &mut sink) {
+            if server.sock.send_to(&r, src).is_err() {
+                server.stats.reply_errors.fetch_add(1, Ordering::Relaxed);
+                // full tuple + errno logging for the EPERM diagnosis
+                log(format!("[!] reply send failed: {} -> {}", src, r.len()));
             }
-            QueryOutcome::Drop => {}
         }
         let _ = log;
+    }
+}
+
+/// Split-phase query execution for listener threads: validate under lock,
+/// fetch upstream UNLOCKED (the 5s x2 retry window must never block other
+/// clients' queries), pair-learn under lock, return the reply bytes.
+fn run_query_split(
+    shared: &Arc<Shared>,
+    query: &[u8],
+    client_ip: &str,
+    upstream: std::net::SocketAddr,
+    sink: &mut dyn crate::pipeline::PairSink,
+) -> Option<Vec<u8>> {
+    let decision = {
+        let mut pipeline = shared.pipeline.lock().unwrap();
+        pipeline.begin_query(query, client_ip)
+    };
+    match decision {
+        crate::pipeline::QueryDecision::Drop => None,
+        crate::pipeline::QueryDecision::Blocked(id, qname, qtype) => {
+            crate::dns_wire::build_blocked_response(id, &qname, qtype)
+        }
+        crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {
+            match crate::upstream::query_upstream(upstream, query) {
+                Some(up) => {
+                    let stripped = crate::dns_wire::strip_aaaa_answers(&up);
+                    if qtype == crate::dns_wire::TYPE_A
+                        && client_ip != "127.0.0.1"
+                        && client_ip != "::1"
+                    {
+                        let mut pipeline = shared.pipeline.lock().unwrap();
+                        for resolved_ip in crate::dns_wire::extract_valid_ips_from_wire(&stripped) {
+                            let _ = pipeline.allow_pair(sink, client_ip, &resolved_ip);
+                        }
+                    }
+                    Some(stripped)
+                }
+                None => crate::dns_wire::build_servfail(id, &qname, qtype),
+            }
+        }
     }
 }
 
@@ -406,23 +438,18 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 let shared = shared.clone();
                 std::thread::spawn(move || {
                     let upstream = shared.cfg.upstream_dns;
-                    let pipeline_guard = shared.pipeline.lock().unwrap();
-                    let mut pipeline_snapshot = Pipeline::new(
-                        pipeline_guard.whitelist.clone(),
-                        pipeline_guard.max_entries,
-                    );
-                    pipeline_snapshot.dns_seen_v4 = pipeline_guard.dns_seen_v4.clone();
-                    drop(pipeline_guard);
+                    // The TCP connection may outlive a whitelist swap (a
+                    // pipelined client can sit on one connection). Re-read
+                    // the shared pipeline per query instead of snapshotting
+                    // at accept time: the whitelist must reflect the
+                    // daemon's CURRENT state, not a stale accept-time copy.
+                    // dns_seen_v4 dedup stays in the shared pipeline so a
+                    // pair learned on TCP isn't re-inserted by UDP (and
+                    // vice versa) — matching the python single-Daemon
+                    // semantics.
                     let mut sink = RuleInsertSink { shared: shared.clone() };
                     TcpServer::serve_client(&mut stream, &mut |q| {
-                        match pipeline_snapshot.handle_query(q, &addr.ip().to_string(), &mut |query| {
-                            crate::upstream::query_upstream(upstream, query)
-                        }, &mut sink) {
-                            QueryOutcome::Forwarded(r)
-                            | QueryOutcome::Blocked(r)
-                            | QueryOutcome::Servfail(r) => Some(r),
-                            QueryOutcome::Drop => None,
-                        }
+                        run_query_split(&shared, q, &addr.ip().to_string(), upstream, &mut sink)
                     });
                 });
             }

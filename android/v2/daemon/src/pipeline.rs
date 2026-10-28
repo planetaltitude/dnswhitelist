@@ -13,6 +13,14 @@ pub trait PairSink {
 }
 
 #[derive(Debug, PartialEq)]
+/// Split-phase decision from begin_query (no I/O under the caller's lock
+/// past this point; the upstream fetch happens unlocked).
+pub enum QueryDecision {
+    Drop,
+    Blocked(u16, String, u16),
+    Forward { id: u16, qname: String, qtype: u16 },
+}
+
 pub enum QueryOutcome {
     /// Blocked-domain reply bytes (A 0.0.0.0)
     Blocked(Vec<u8>),
@@ -84,56 +92,72 @@ impl Pipeline {
         upstream_fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
         sink: &mut dyn PairSink,
     ) -> QueryOutcome {
+        // Phase 1: validation + whitelist decision (no I/O)
+        let decision = self.begin_query(query_bytes, client_ip);
+        match decision {
+            QueryDecision::Drop => return QueryOutcome::Drop,
+            QueryDecision::Blocked(id, qname, qtype) => {
+                return match build_blocked_response(id, &qname, qtype) {
+                    Some(r) => QueryOutcome::Blocked(r),
+                    None => QueryOutcome::Drop,
+                };
+            }
+            QueryDecision::Forward { id, qname, qtype } => {
+                // Phase 2: upstream fetch happens OUTSIDE any lock (the
+                // caller splits phases so the 5s x2 retry window never
+                // blocks other clients)
+                let upstream_response = match upstream_fetch(query_bytes) {
+                    Some(r) => r,
+                    None => {
+                        return QueryOutcome::Servfail(
+                            build_servfail(id, &qname, qtype).unwrap_or_default(),
+                        )
+                    }
+                };
+                let response = strip_aaaa_answers(&upstream_response);
+                // Phase 3: pair learning under the caller's lock
+                if qtype == TYPE_A && client_ip != "127.0.0.1" && client_ip != "::1" {
+                    for resolved_ip in extract_valid_ips_from_wire(&response) {
+                        let _ = self.allow_pair(sink, client_ip, &resolved_ip);
+                    }
+                }
+                QueryOutcome::Forwarded(response)
+            }
+        }
+    }
+
+    /// Split-phase API (used under a short lock): validate + decide.
+    pub fn begin_query(&mut self, query_bytes: &[u8], client_ip: &str) -> QueryDecision {
+        self._begin_query(query_bytes, client_ip)
+    }
+
+    fn _begin_query(
+        &mut self,
+        query_bytes: &[u8],
+        client_ip: &str,
+    ) -> QueryDecision {
         if !self.firewall_ready {
-            return QueryOutcome::Drop;
+            return QueryDecision::Drop;
         }
         let parsed = match parse_query(query_bytes) {
             Some(p) => p,
-            None => return QueryOutcome::Drop,
+            None => return QueryDecision::Drop,
         };
         if !valid_ipv4(client_ip) {
-            return QueryOutcome::Drop;
+            return QueryDecision::Drop;
         }
         // whitelist/ipset reload is mtime-driven at the caller (I/O layer)
         if !qname_is_safe(&parsed.qname) {
-            return QueryOutcome::Drop;
+            return QueryDecision::Drop;
         }
-        // loopback queries: relay but never learn pairs (the true client is
-        // unknowable behind vpnhotspot's forwarder)
-        let is_loopback = client_ip == "127.0.0.1" || client_ip == "::1";
-
+        let id = u16::from_be_bytes([query_bytes[0], query_bytes[1]]);
         if !domain_in_whitelist(&parsed.qname, &self.whitelist) {
-            let response = build_blocked_response(
-                u16::from_be_bytes([query_bytes[0], query_bytes[1]]),
-                &parsed.qname,
-                parsed.qtype,
-            );
-            return match response {
-                Some(r) => QueryOutcome::Blocked(r),
-                None => QueryOutcome::Drop,
-            };
+            return QueryDecision::Blocked(id, parsed.qname, parsed.qtype);
         }
-        let upstream_response = match upstream_fetch(query_bytes) {
-            Some(r) => r,
-            None => {
-                let response = build_servfail(
-                    u16::from_be_bytes([query_bytes[0], query_bytes[1]]),
-                    &parsed.qname,
-                    parsed.qtype,
-                );
-                return QueryOutcome::Servfail(response.unwrap_or_default());
-            }
-        };
-        let response = strip_aaaa_answers(&upstream_response);
-        if parsed.qtype == TYPE_A {
-            for resolved_ip in extract_valid_ips_from_wire(&response) {
-                if is_loopback {
-                    // logged upstream by the caller (log layer); no pair
-                    continue;
-                }
-                let _ = self.allow_pair(sink, client_ip, &resolved_ip);
-            }
+        QueryDecision::Forward {
+            id,
+            qname: parsed.qname,
+            qtype: parsed.qtype,
         }
-        QueryOutcome::Forwarded(response)
     }
 }
