@@ -383,6 +383,115 @@ pub fn delete_argv(spec: &[String]) -> Vec<String> {
     d
 }
 
+/// A rule shape owned by (table, chain) — the atomic-sweep unit. The
+/// chain is explicit: a bare "-j WHITELIST" spec is meaningless without
+/// knowing WHICH chain holds it (the Stage 5 thrash bug: -D emitted
+/// without a chain = syntax error, sweep became a no-op that spammed).
+#[derive(Clone)]
+pub struct RuleSpec {
+    pub table: &'static str,
+    pub chain: String,
+    pub spec: Vec<String>,
+}
+
+impl RuleSpec {
+    /// `iptables -t <table> -D <chain> <spec…>` — the exact inverse of
+    /// the -I shape that added it (chain name first, then match/target).
+    pub fn delete_argv(&self) -> Vec<String> {
+        let mut d: Vec<String> = if self.table == "filter" {
+            vec!["-D".into(), self.chain.clone()]
+        } else {
+            vec!["-t".into(), self.table.into(), "-D".into(), self.chain.clone()]
+        };
+        d.extend(self.spec.iter().cloned());
+        d
+    }
+
+    /// True when an `-S <chain>` line contains every spec token
+    /// (normalized whitespace; -S lines start with "-A <chain> ").
+    pub fn matches(&self, line: &str) -> bool {
+        let norm: Vec<&str> = line.split_whitespace().collect();
+        // chain guard: -S lines start with "-A <chain>"; a line from
+        // another chain must never match (belt-and-braces — the caller
+        // now snapshots per-chain, this keeps matches() safe standalone)
+        if norm.len() < 2 || norm[0] != "-A" || norm[1] != self.chain {
+            return false;
+        }
+        self.spec.iter().all(|tok| {
+            // kernel normalization (observed live, raw table): host
+            // address '-d 1.2.3.4' is listed as '-d 1.2.3.4/32' — strip
+            // the /32 suffix from -S tokens before comparing
+            let tok = tok.strip_suffix("/32").unwrap_or(tok);
+            norm.iter().any(|n| n.strip_suffix("/32").unwrap_or(n) == tok)
+        })
+    }
+}
+
+/// All OUR rule shapes (the dedup/teardown sweep source of truth).
+/// Every shape the setup stream adds appears exactly once here.
+pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
+    let port = cfg.proxy_listen_port.to_string();
+    let mut out = Vec::new();
+    // nat: REDIRECTs
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            out.push(RuleSpec {
+                table: "nat",
+                chain: "PREROUTING".into(),
+                spec: redirect_spec(iface, proto, &port),
+            });
+        }
+    }
+    // raw: :53 NFLOG+DROP fail-closed shapes
+    for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
+        let gw = gateway_from_subnet(&cfg.tether_subnets[idx]);
+        for proto in ["udp", "tcp"] {
+            let mut nflog = vec![
+                "-i".into(), iface.clone(),
+                "-p".into(), proto.into(),
+                "--dport".into(), "53".into(),
+                "!".into(), "-d".into(), gw.clone(),
+            ];
+            nflog.extend(nflog_tail_args());
+            nflog.push(NFLOG_SNAPLEN.to_string());
+            nflog.push("--nflog-group".into());
+            nflog.push(NFLOG_GROUP.to_string());
+            // the live -S line drops --limit-burst (kernel normalization,
+            // same class whitelisted_chain_rule tolerates) — matches()
+            // only needs spec⊆line, so drop it from the spec too
+            if let Some(pos) = nflog.iter().position(|t| t == "--limit-burst") {
+                nflog.drain(pos..=pos + 1);
+            }
+            out.push(RuleSpec { table: "raw", chain: "PREROUTING".into(), spec: nflog });
+            out.push(RuleSpec {
+                table: "raw",
+                chain: "PREROUTING".into(),
+                spec: vec![
+                    "-i".into(), iface.clone(),
+                    "-p".into(), proto.into(),
+                    "--dport".into(), "53".into(),
+                    "!".into(), "-d".into(), gw.clone(),
+                    "-j".into(), "DROP".into(),
+                ],
+            });
+        }
+    }
+    // filter: FORWARD jump + interface DROP baselines
+    out.push(RuleSpec {
+        table: "filter",
+        chain: cfg.main_chain.clone(),
+        spec: vec!["-j".into(), cfg.whitelist_chain.clone()],
+    });
+    for iface in &cfg.tether_interfaces {
+        out.push(RuleSpec {
+            table: "filter",
+            chain: cfg.main_chain.clone(),
+            spec: vec!["-i".into(), iface.clone(), "-j".into(), "DROP".into()],
+        });
+    }
+    out
+}
+
 fn subnet_dns_rules(subnet: &str) -> Vec<Vec<String>> {
     vec![
         v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),

@@ -72,13 +72,16 @@ pub struct UdpServer {
 }
 
 impl UdpServer {
-    /// Create+bind the UDP listener with REUSEADDR, IP_RECVORIGDSTADDR
-    /// (best-effort) and the reply fwmark. Parity: _make_udp_listener.
+    /// Create+bind the UDP listener with IP_RECVORIGDSTADDR (best-effort)
+    /// and the reply fwmark. Parity: _make_udp_listener.
+    ///
+    /// NO SO_REUSEADDR (Stage 5 thrash incident): with it, a second
+    /// daemon silently CO-binds the same UDP port (both "listen", clients
+    /// get split answers) instead of failing loudly. The supervisor's
+    /// port-clear guard + this bind failure are the correct pairing.
     pub fn bind(port: u16, fwmark: u32) -> std::io::Result<UdpServer> {
         let sock = UdpSocket::bind(("0.0.0.0", port))?;
         sock.set_nonblocking(false)?;
-        // SO_REUSEADDR is default-off in std; set it via nix-free raw call
-        set_reuseaddr(&sock)?;
         let _ = sock.set_broadcast(false);
         // IP_RECVORIGDSTADDR best-effort (failure => recvfrom fallback)
         set_ip_recvorigdstaddr(&sock);
@@ -99,25 +102,8 @@ impl UdpServer {
     }
 }
 
-fn set_reuseaddr(sock: &UdpSocket) -> std::io::Result<()> {
-    // SO_REUSEADDR (level SOL_SOCKET=1, opt=2) via libc-free raw syscall
-    // through std's socket fd
-    use std::os::fd::AsRawFd;
-    let one: i32 = 1;
-    let rc = unsafe {
-        libc_setsockopt(
-            sock.as_raw_fd(),
-            SOL_SOCKET,
-            2, // SO_REUSEADDR
-            &one as *const i32 as *const core::ffi::c_void,
-            4,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
+// set_reuseaddr removed (Stage 5): see UdpServer::bind — a second
+// daemon must FAIL to bind, not silently co-own the port.
 
 fn set_ip_recvorigdstaddr(sock: &UdpSocket) {
     use std::os::fd::AsRawFd;

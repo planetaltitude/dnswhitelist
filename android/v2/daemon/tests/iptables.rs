@@ -314,3 +314,68 @@ fn test_delete_argv_shape() {
     let spec = vec!["-j".to_string(), "WHITELIST".to_string()];
     assert_eq!(delete_argv(&spec), vec!["-D".to_string(), "-j".to_string(), "WHITELIST".to_string()]);
 }
+
+// === RuleSpec sweep tests (Stage 5 thrash fixes) ===
+
+#[test]
+fn test_delete_argv_carries_table_and_chain() {
+    let cfg = make_cfg();
+    let specs = owned_rule_specs(&cfg);
+    // nat REDIRECT: -t nat -D PREROUTING <spec>
+    let nat = specs.iter().find(|s| s.table == "nat").unwrap();
+    let d = nat.delete_argv();
+    assert_eq!(d[..4], ["-t".to_string(), "nat".to_string(), "-D".to_string(), "PREROUTING".to_string()]);
+    assert!(d.contains(&"--dport".to_string()) && d.contains(&"53".to_string()));
+    // filter FORWARD jump: -D FORWARD -j WHITELIST (no -t for filter)
+    let jump = specs
+        .iter()
+        .find(|s| s.table == "filter" && s.spec == vec!["-j".to_string(), "WHITELIST".to_string()])
+        .unwrap();
+    assert_eq!(jump.delete_argv(), vec!["-D".to_string(), "FORWARD".to_string(), "-j".to_string(), "WHITELIST".to_string()]);
+}
+
+#[test]
+fn test_owned_specs_cover_all_shapes() {
+    let cfg = make_cfg();
+    let specs = owned_rule_specs(&cfg);
+    // 2 ifaces × 2 protos = 4 nat REDIRECTs
+    assert_eq!(specs.iter().filter(|s| s.table == "nat").count(), 4);
+    // 2 ifaces × 2 protos × (NFLOG + DROP) = 8 raw shapes
+    assert_eq!(specs.iter().filter(|s| s.table == "raw").count(), 8);
+    // 1 FORWARD jump + 2 iface DROPs = 3 filter FORWARD shapes
+    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 3);
+    // chain always present (the thrash bug: chainless -D)
+    for s in &specs {
+        assert!(!s.chain.is_empty(), "{}", s.chain);
+        assert_eq!(s.delete_argv()[if s.table == "filter" { 1 } else { 3 }], s.chain);
+    }
+}
+
+#[test]
+fn test_spec_matches_normalized_line() {
+    let cfg = make_cfg();
+    let jump = owned_rule_specs(&cfg)
+        .into_iter()
+        .find(|s| s.table == "filter")
+        .unwrap();
+    // real -S output shape (extra kernel normalization tolerated)
+    assert!(jump.matches("-A FORWARD -j WHITELIST"));
+    assert!(jump.matches("-A FORWARD  -j WHITELIST  extra"));
+    assert!(!jump.matches("-A FORWARD -j vpnhotspot_fwd"));
+    assert!(!jump.matches("-A INPUT -j WHITELIST")); // wrong chain content
+}
+
+#[test]
+fn test_raw_drop_spec_matches_live_shape() {
+    let cfg = make_cfg();
+    let raw_drop = owned_rule_specs(&cfg)
+        .into_iter()
+        .find(|s| {
+            s.table == "raw" && s.spec.ends_with(&["-j".to_string(), "DROP".to_string()])
+        })
+        .unwrap();
+    // the LIVE on-device -S shape: kernel normalizes host addresses with
+    // a /32 suffix (observed live) — matches() must tolerate it
+    let live = "-A PREROUTING ! -d 192.168.43.0/32 -i wlan1 -p udp -m udp --dport 53 -j DROP";
+    assert!(raw_drop.matches(live));
+}

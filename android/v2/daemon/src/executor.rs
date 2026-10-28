@@ -115,19 +115,25 @@ impl Iptables {
         }
     }
 
-    /// Count rules in a chain of a table matching a spec (normalized
-    /// token comparison on `-t <table> -S` output). Used by the
-    /// dedup sweep; 0 on any capture failure.
-    pub fn list_count(&self, table: &str, spec: &[String]) -> u32 {
-        // Snapshot the table's full -S output and count -A lines
-        // containing every token of the spec.
-        let out = self.run_capture(&("v4", vec!["-t".into(), table.into(), "-S".into()]));
+    /// Count `-A` rules in ONE chain (spec.table/spec.chain) matching a
+    /// RuleSpec (normalized whitespace token match). Per-chain `-S` —
+    /// the whole-table snapshot matched unrelated chains' rules and
+    /// inflated residue counts (Stage 5 thrash, teardown reporting
+    /// "1374 rules remain" that were never ours).
+    pub fn list_count(&self, spec: &crate::iptables::RuleSpec) -> u32 {
+        let args: Vec<String> = vec![
+            "-t".into(),
+            spec.table.into(),
+            "-S".into(),
+            spec.chain.clone(),
+        ];
+        let out = self.run_capture(&("v4", args));
         if out.is_empty() {
             return 0;
         }
         out.lines()
             .filter(|l| l.starts_with("-A "))
-            .filter(|l| spec.iter().all(|tok| l.contains(tok.as_str())))
+            .filter(|l| spec.matches(l))
             .count() as u32
     }
 
@@ -139,6 +145,11 @@ impl Iptables {
         use std::process::{Command, Stdio};
         let mut child = match Command::new("iptables-restore")
             .arg("--noflush")
+            // -w: wait for the xtables lock like every other iptables
+            // call (Stage 5 thrash: without it, restore fails instantly
+            // whenever another process holds the lock → fallback churn)
+            .arg("-w")
+            .arg("5")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

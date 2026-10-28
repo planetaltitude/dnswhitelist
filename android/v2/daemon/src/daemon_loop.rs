@@ -83,41 +83,30 @@ pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync
 /// relaunch starts from exactly one generation.
 pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
     (ipt.log)("[*] Tearing down iptables rules...".to_string());
-    const CAP: u32 = 8;
+    // delete-all-per-shape bound (see dedup_existing rationale); the
+    // goal state is zero of every swept shape
+    const CAP: u32 = 4096;
 
-    // 1. Sweep FORWARD: our jumps AND interface DROP baselines
-    for spec in std::iter::once(vec!["-j".to_string(), cfg.whitelist_chain.clone()])
-        .chain(cfg.tether_interfaces.iter().map(|i| {
-            vec!["-i".to_string(), i.clone(), "-j".to_string(), "DROP".to_string()]
-        }))
-    {
-        let count = ipt.list_count("filter", &spec);
+    // 1. Sweep filter-table FORWARD shapes (jumps + iface DROPs) and
+    //    nat REDIRECTs via owned_rule_specs (well-formed -D per shape).
+    for spec in crate::iptables::owned_rule_specs(cfg) {
+        // raw :53 shapes are intentionally NOT removed (fail-closed
+        // persist while the app is closed — Stage 5 decision)
+        if spec.table == "raw" {
+            continue;
+        }
+        let count = ipt.list_count(&spec);
         for _ in 0..count.min(CAP) {
-            let mut d: Vec<String> = vec!["-D".into()];
-            d.extend(spec.iter().cloned());
-            ipt.run_gated(&("v4", d));
+            ipt.run_gated(&("v4", spec.delete_argv()));
         }
     }
 
-    // 2. nat: REDIRECT specs
-    for iface in &cfg.tether_interfaces {
-        for proto in ["udp", "tcp"] {
-            let spec = crate::iptables::redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());
-            let count = ipt.list_count("nat", &spec);
-            for _ in 0..count.min(CAP) {
-                let mut d: Vec<String> = vec!["-t".into(), "nat".into(), "-D".into()];
-                d.extend(spec.iter().cloned());
-                ipt.run_gated(&("v4", d));
-            }
-        }
-    }
-
-    // 3. INPUT baseline teardown (per-call: shapes vary, existing builder)
+    // 2. INPUT baseline teardown (per-call: shapes vary, existing builder)
     for (family, cmd) in crate::iptables::build_inbound_baseline_teardown_commands(cfg) {
         ipt.run_gated(&(family, cmd));
     }
 
-    // 4. AFWall RETURN cleanup
+    // 3. AFWall RETURN cleanup
     for afwall_chain in &cfg.afwall_return_chains {
         ipt.run_gated(&(
             "v4",
@@ -134,7 +123,7 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
         ));
     }
 
-    // 5. WHITELIST chain: atomic flush via restore, then -X per-call
+    // 4. WHITELIST chain: atomic flush via restore, then -X per-call
     //    (restore cannot -X; probed live). Foreign-rule guard retained.
     let chain = cfg.whitelist_chain.clone();
     let listing = ipt.run_capture(&("v4", vec!["-S".into(), chain.clone()]));
@@ -164,22 +153,13 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
     }
     ipt.run_gated(&("v4", vec!["-X".to_string(), chain]));
 
-    // 6. Verification: swept shapes must be gone; log residue loudly.
+    // 5. Verification: swept shapes must be gone; log residue loudly.
     let mut residue = 0u32;
-    for spec in std::iter::once(vec!["-j".to_string(), cfg.whitelist_chain.clone()])
-        .chain(cfg.tether_interfaces.iter().map(|i| {
-            vec!["-i".to_string(), i.clone(), "-j".to_string(), "DROP".to_string()]
-        }))
-    {
-        residue += ipt.list_count("filter", &spec);
-    }
-    for iface in &cfg.tether_interfaces {
-        for proto in ["udp", "tcp"] {
-            residue += ipt.list_count(
-                "nat",
-                &crate::iptables::redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string()),
-            );
+    for spec in crate::iptables::owned_rule_specs(cfg) {
+        if spec.table == "raw" {
+            continue;
         }
+        residue += ipt.list_count(&spec);
     }
     if residue == 0 {
         (ipt.log)("[*] teardown verified clean".to_string());
@@ -197,7 +177,10 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
 /// to the legacy per-call path when restore fails.
 pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
     (ipt.log)("[*] Setting up iptables chains...".to_string());
-    dedup_existing(ipt, cfg);
+    // Dedup runs AFTER the restore add: the restore stream has no -C
+    // gating (always adds), so dedup-before-add converges to 2/shape
+    // (delete extra → add one back). Dedup-after-add deletes down to
+    // exactly ONE of every shape — the true steady state.
     // precondition: chain exists (restore streams cannot -N), fresh
     ipt.run_gated(&("v4", vec!["-N".into(), cfg.whitelist_chain.clone()]));
     ipt.run_gated(&("v4", vec!["-F".into(), cfg.whitelist_chain.clone()]));
@@ -210,6 +193,7 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
             ipt.run_gated(&(family, cmd));
         }
     }
+    dedup_existing(ipt, cfg);
     let jump_ok = ipt.run_gated(&(
         "v4",
         vec![
@@ -228,40 +212,20 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
 }
 
 /// Sweep accumulated duplicates of OUR shapes down to at most one
-/// generation each. Bounded (cap 8/shape). The raw :53 shapes persist
-/// across shutdowns by design (fail-closed), so they accumulate — this
-/// is what stops the ×8 rule fog.
+/// generation each. Bounded (cap 8/shape). Uses owned_rule_specs —
+/// every shape carries its table+chain so the -D is well-formed
+/// (Stage 5 thrash: chain-less -D specs were syntax errors, the sweep
+/// became pure log spam).
 fn dedup_existing(ipt: &Iptables, cfg: &Config) {
-    const CAP: u32 = 8;
-    // collect delete specs grouped by table
-    let mut work: Vec<(String, Vec<Vec<String>>)> = Vec::new();
-
-    // nat: REDIRECT specs
-    let mut nat_specs: Vec<Vec<String>> = Vec::new();
-    for iface in &cfg.tether_interfaces {
-        for proto in ["udp", "tcp"] {
-            nat_specs.push(crate::iptables::redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string()));
-        }
-    }
-    work.push(("nat".into(), nat_specs));
-
-    // filter: FORWARD jumps + interface DROP baselines + INPUT shapes
-    let mut filter_specs: Vec<Vec<String>> = Vec::new();
-    filter_specs.push(vec!["-j".into(), cfg.whitelist_chain.clone()]);
-    for iface in &cfg.tether_interfaces {
-        filter_specs.push(vec!["-i".into(), iface.clone(), "-j".into(), "DROP".into()]);
-    }
-    work.push(("filter".into(), filter_specs));
-
-    for (table, specs) in work {
-        for spec in specs {
-            // count matches via -S, delete all but one
-            let count = ipt.list_count(&table, &spec);
-            for _ in 1..count.min(CAP) {
-                let mut d: Vec<String> = vec!["-t".into(), table.clone(), "-D".into()];
-                d.extend(spec.iter().cloned());
-                ipt.run_gated(&("v4", d));
-            }
+    // delete ALL duplicates down to one (count-1 per shape). The safety
+    // cap is high (256) only to bound a pathological -S mismatch; the
+    // observed fog was ~300 generations/shape — cap 8 deleted 7 per
+    // startup and never converged (Stage 5 thrash lesson).
+    const CAP: u32 = 4096;
+    for spec in crate::iptables::owned_rule_specs(cfg) {
+        let count = ipt.list_count(&spec);
+        for _ in 1..count.min(CAP) {
+            ipt.run_gated(&("v4", spec.delete_argv()));
         }
     }
 }
