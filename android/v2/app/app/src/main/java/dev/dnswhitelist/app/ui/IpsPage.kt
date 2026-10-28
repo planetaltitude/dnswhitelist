@@ -12,6 +12,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import dev.dnswhitelist.app.security.Gatekeeper
 import dev.dnswhitelist.app.store.HandoffStore
+import dev.dnswhitelist.app.store.WhitelistSigner
 import dev.dnswhitelist.app.store.WhitelistState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -50,11 +51,9 @@ object LogParser {
  * one-tap gated add (tcp/udp/both).
  */
 @Composable
-fun IpsPage() {
+fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
-    val handoff = remember { HandoffStore(context) }
-    val state = remember { WhitelistState(handoff) }
     val scope = rememberCoroutineScope()
 
     var observed by remember { mutableStateOf<List<ObservedIp>>(emptyList()) }
@@ -128,7 +127,7 @@ fun IpsPage() {
                                     onSuccess = {
                                         state.addIp(
                                             obs.src, chosenProto,
-                                        ) { v, c -> WhitelistState.signWithKeystore(v, c) }
+                                        ) { v, c -> WhitelistSigner.sign(v, c) }
                                         message = "added ${obs.src} ($chosenProto)"
                                     },
                                     onError = { message = "add failed: $it" },

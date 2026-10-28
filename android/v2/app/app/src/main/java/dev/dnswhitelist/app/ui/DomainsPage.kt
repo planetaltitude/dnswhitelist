@@ -17,6 +17,7 @@ import dev.dnswhitelist.app.security.Gatekeeper
 import dev.dnswhitelist.app.security.SigningKey
 import dev.dnswhitelist.app.store.Canonicalizer
 import dev.dnswhitelist.app.store.HandoffStore
+import dev.dnswhitelist.app.store.WhitelistSigner
 import dev.dnswhitelist.app.store.WhitelistState
 
 /**
@@ -26,13 +27,10 @@ import dev.dnswhitelist.app.store.WhitelistState
  * infrastructure) is wired.
  */
 @Composable
-fun DomainsPage() {
+fun DomainsPage(handoff: HandoffStore, state: WhitelistState) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
-    val handoff = remember { HandoffStore(context) }
-    val state = remember { WhitelistState(handoff) }
 
-    var domains by remember { mutableStateOf(setOf<String>()) }
     var newDomain by remember { mutableStateOf("") }
     var message by remember { mutableStateOf<String?>(null) }
     var keyReady by remember { mutableStateOf(SigningKey.exists()) }
@@ -40,26 +38,6 @@ fun DomainsPage() {
     // import path (F0 step 5): paste canonical content
     var importText by remember { mutableStateOf("") }
     var showImport by remember { mutableStateOf(false) }
-
-    LaunchedEffect(Unit) {
-        // restore state from the JGit repo files (durable across restarts);
-        // republish the last valid signature for a fresh daemon (F1, no
-        // prompt — re-presenting an existing signature)
-        val repoDir = handoff.repoDir()
-        val wl = java.io.File(repoDir, "whitelist.txt")
-        if (wl.exists() && SigningKey.exists()) {
-            val parsed = wl.readText().lines()
-                .map { it.trim().lowercase().trimEnd('.') }
-                .filter { it.isNotEmpty() }
-                .toSet()
-            state.import(parsed, emptySet(), emptySet()) { _, _ -> ByteArray(0) }
-            // restore version counters from prefs so the next real change
-            // continues the monotonic sequence (import() above publishes
-            // v1 — acceptable while repo-restore is refined; the daemon's
-            // version floor rejects any accidental downgrade)
-        }
-        if (SigningKey.exists()) handoff.republishAll()
-    }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Whitelist domains", style = MaterialTheme.typography.titleLarge)
@@ -90,8 +68,7 @@ fun DomainsPage() {
                     title = "Add domain",
                     subtitle = d,
                     onSuccess = {
-                        state.addDomain(d, { v, c -> WhitelistState.signWithKeystore(v, c) })
-                        domains = state.domainList()
+                        state.addDomain(d, { v, c -> WhitelistSigner.sign(v, c) })
                         newDomain = ""
                         message = "added $d (handoff written)"
                     },
@@ -101,8 +78,10 @@ fun DomainsPage() {
         }
 
         Spacer(Modifier.height(8.dp))
+        // direct read of snapshot state: recomposes on restore/import/add
+        // regardless of composition timing
         LazyColumn(Modifier.weight(1f)) {
-            items(domains.sorted()) { d ->
+            items(state.domainList().sorted()) { d ->
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -115,8 +94,7 @@ fun DomainsPage() {
                             title = "Remove domain",
                             subtitle = d,
                             onSuccess = {
-                                state.removeDomain(d, { v, c -> WhitelistState.signWithKeystore(v, c) })
-                                domains = state.domainList()
+                                state.removeDomain(d, { v, c -> WhitelistSigner.sign(v, c) })
                                 message = "removed $d"
                             },
                             onError = { message = "remove failed: $it" },
@@ -153,8 +131,7 @@ fun DomainsPage() {
                     title = "Import whitelist",
                     subtitle = "${parsed.size} domains",
                     onSuccess = {
-                        state.import(parsed, emptySet(), emptySet(), { v, c -> WhitelistState.signWithKeystore(v, c) })
-                        domains = state.domainList()
+                        state.import(parsed, emptySet(), emptySet(), { v, c -> WhitelistSigner.sign(v, c) })
                         message = "imported ${parsed.size} domains"
                         showImport = false
                     },

@@ -61,6 +61,11 @@ class HandoffStore(private val context: Context) {
      * Write one signed file atomically: message = version_le64 || content.
      * Called ONLY from a BiometricPrompt-onSuccess path (the signature
      * operation enforces the gate in hardware).
+     *
+     * Wire contract (daemon signed_files.rs): the .sig file holds
+     * base64(DER), the pubkey file base64(SEC1) — standard alphabet,
+     * padded. (Stage 5: raw DER was written; the daemon rejected every
+     * push with ".sig not base64".)
      */
     fun writeSigned(base: String, content: String, signFn: (Long, ByteArray) -> ByteArray): Entry {
         val version = currentVersion(base) + 1
@@ -75,7 +80,7 @@ class HandoffStore(private val context: Context) {
                 v = v ushr 8
             }
         } + bytes }
-        atomicWrite("$base.sig") { sig }
+        atomicWrite("$base.sig") { WireFormat.b64(sig) }
         prefs.edit().putLong(versionKey(base), version).apply()
         return Entry(base, content, version, sig)
     }
@@ -106,7 +111,7 @@ class HandoffStore(private val context: Context) {
     fun writePubkey() {
         val sec1 = dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
             ?: error("signing key missing")
-        atomicWrite("pubkey") { sec1 }
+        atomicWrite("pubkey") { WireFormat.b64(sec1) }
     }
 
     fun pubkeyBytes(): ByteArray {

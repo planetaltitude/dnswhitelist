@@ -42,7 +42,11 @@ class DaemonSupervisorService : Service() {
             }
             else -> spawnDaemon()
         }
-        return START_STICKY
+        // NOT_STICKY: a crashed/killed app must not come back as a
+        // headless daemon supervisor (app lifecycle == daemon lifecycle,
+        // FLOWS F1/F4). The system restarting the service after a crash
+        // respawned the root daemon orphaned — Stage 5 finding.
+        return START_NOT_STICKY
     }
 
     private fun logDir(): File {
@@ -63,51 +67,94 @@ class DaemonSupervisorService : Service() {
         val handoff = File(filesDir, "handoff").apply { mkdirs() }
         val cfgText = buildConfig(handoff.absolutePath)
         cfg.writeText(cfgText)
+        // port-clear guard (Stage 5 incident: respawn raced the old
+        // process's exit → bind failure → silent dead daemon). Warn into
+        // daemon.log, wait up to 3s in 500ms steps; proceed anyway after
+        // (the daemon's own bind failure is loud and the monitor retries).
+        val deadline = System.currentTimeMillis() + 3000
+        while (System.currentTimeMillis() < deadline) {
+            val held = Shell.cmd("ss -uln | grep -q ':$PORT'", "echo $?",).exec()
+                .out.lastOrNull()?.trim()
+            if (held == "1") break // grep exit 1 = no match = port free
+            if (System.currentTimeMillis() + 500 >= deadline) {
+                logToDaemonLog("[!] port $PORT still held; spawning anyway")
+                break
+            }
+            if (System.currentTimeMillis() <= deadline - 3000) {
+                logToDaemonLog("[!] port $PORT not clear; waiting")
+            }
+            try { Thread.sleep(500) } catch (_: InterruptedException) { return }
+        }
         val cmd = "setsid $bin $cfg >> ${dir.absolutePath}/daemon.log 2>&1 & echo \$!"
         val result = Shell.cmd(cmd).exec()
         val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
         daemonPid = pid
+        if (pid == null) {
+            logToDaemonLog("[!] daemon spawn failed (supervisor)")
+        }
         updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
         if (pid != null) startMonitor(pid)
     }
 
+    /** Append a supervisor line to the root-owned daemon.log (the Logs
+     *  page reads that file; supervisor-side failures must be visible
+     *  there too, not just in the notification). */
+    private fun logToDaemonLog(line: String) {
+        Shell.cmd("echo '$line' >> /data/adb/dnswhitelist/daemon.log").exec()
+    }
+
     /**
-     * Liveness monitor: if the daemon dies without a stop request, restart
-     * with backoff (3 attempts: 1s, 4s, 9s), then surface the failure in
-     * the notification (F6 failure path). The daemon's own idempotent -C
-     * gating makes a restart safe mid-run.
+     * Liveness monitor (Stage 5 rework): ONE persistent loop watching
+     * whichever pid is current. On death: wait 3s, respawn, keep
+     * watching — up to 2 consecutive restarts, then surface failure in
+     * the notification (F6). The counter resets after a spawn that stays
+     * alive ≥30s (long-lived daemon ≠ fast-fail loop). The daemon's
+     * self-restart (whitelist change → clean stop) lands here too:
+     * stopping is only set on ACTION_STOP, so clean exits restart.
      */
     private fun startMonitor(pid: Int) {
         monitorThread?.interrupt()
         monitorThread = Thread {
             var attempt = 0
+            var watchPid = pid
+            var spawnTime = System.currentTimeMillis()
             while (!stopping) {
-                // poll liveness every 2s (via the root shell — the pid
-                // belongs to root, kill -0 from the app uid is denied)
                 try {
                     Thread.sleep(2000)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
-                val alive = Shell.cmd("kill -0 $pid 2>/dev/null && echo alive || echo gone")
+                val alive = Shell.cmd("kill -0 $watchPid 2>/dev/null && echo alive || echo gone")
                     .exec().out.lastOrNull()?.trim() == "alive"
-                if (alive || stopping) return@Thread
+                if (stopping) return@Thread
+                if (alive) {
+                    // sustained health resets the fast-fail counter
+                    if (attempt > 0 && System.currentTimeMillis() - spawnTime > 30_000) {
+                        attempt = 0
+                    }
+                    continue
+                }
                 attempt += 1
-                if (attempt > 3) {
+                if (attempt > 2) {
                     updateNotif("Daemon keeps exiting; open the app to retry")
                     return@Thread
                 }
-                val backoffMs = attempt * attempt * 1000L
-                updateNotif("Daemon exited; restarting (attempt $attempt/3)")
+                updateNotif("Daemon exited; restarting (attempt $attempt/2)")
                 try {
-                    Thread.sleep(backoffMs)
+                    Thread.sleep(3000)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
                 if (stopping) return@Thread
                 daemonPid = null
                 spawnDaemon()
-                return@Thread
+                val newPid = daemonPid
+                if (newPid == null || newPid == watchPid) {
+                    // spawn failed: loop back around and retry after 3s
+                    continue
+                }
+                watchPid = newPid
+                spawnTime = System.currentTimeMillis()
             }
         }.apply { isDaemon = true; start() }
     }
@@ -173,6 +220,9 @@ class DaemonSupervisorService : Service() {
         const val CHANNEL_ID = "daemon"
         const val NOTIF_ID = 1
         const val ACTION_STOP = "dev.dnswhitelist.app.STOP_DAEMON"
+        /** The daemon's UDP/TCP proxy port (matches buildConfig's
+         *  PROXY_LISTEN_PORT); the port-clear guard checks this. */
+        const val PORT = 5353
 
         @Volatile private var libsuInitialized = false
 
