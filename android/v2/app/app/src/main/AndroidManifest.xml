@@ -13,7 +13,7 @@
     <application
         android:label="DNS Whitelist"
         android:icon="@mipmap/ic_launcher"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:theme="@style/Theme.AppCompat.DayNight.NoActionBar"
         android:allowBackup="false">
 
         <activity
