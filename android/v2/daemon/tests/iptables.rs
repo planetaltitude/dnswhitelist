@@ -288,13 +288,37 @@ fn test_setup_stream_tables_and_contents() {
     assert!(stream.contains("*nat\n"));
     assert!(stream.contains("*filter\n"));
     assert_eq!(stream.matches("COMMIT").count(), 3);
-    // nat block holds the REDIRECTs
-    assert!(stream.contains("-A PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
-    // filter block holds the FORWARD jump and the chain tail REJECT
+    // nat block: REDIRECTs target WHITELIST_NAT (the dedicated chain)
+    assert!(stream.contains("-A WHITELIST_NAT -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+    // filter block: both jumps (FORWARD→WHITELIST, INPUT→WHITELIST_IN)
     assert!(stream.contains("-I FORWARD 1 -j WHITELIST"));
+    assert!(stream.contains("-I INPUT 1 -j WHITELIST_IN"));
+    // chain tail REJECT stays in the whitelist chain
     assert!(stream.contains("-A WHITELIST -j REJECT"));
-    // raw block holds the :53 DROP fail-closed shapes
-    assert!(stream.contains("-A PREROUTING -i wlan1 -p udp --dport 53 ! -d 192.168.43.0 -j DROP"));
+    // INPUT-baseline rules live in WHITELIST_IN with the fixed ordering
+    assert!(stream.contains("-A WHITELIST_IN -i wlan1 -j DROP"));
+    assert!(stream.contains("-A WHITELIST_IN -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT"));
+    assert!(stream.contains("-A WHITELIST_IN -i wlan1 -m conntrack --ctstate DNAT -p tcp --dport 5353 -j ACCEPT"));
+    // ordering invariant inside WHITELIST_IN: DROP < DHCP < DNAT (append
+    // order = final layout order)
+    let in_lines: Vec<usize> = stream
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with("-A WHITELIST_IN -i eth0"))
+        .map(|(i, _)| i)
+        .collect();
+    let find = |pred: &dyn Fn(&&str) -> bool| {
+        in_lines
+            .iter()
+            .position(|i| pred(&stream.lines().nth(*i).unwrap()))
+            .unwrap()
+    };
+    let drop_i = find(&|l: &&str| l.contains("-j DROP"));
+    let dhcp_i = find(&|l: &&str| l.contains("--sport 68"));
+    let dnat_i = find(&|l: &&str| l.contains("DNAT"));
+    assert!(drop_i < dhcp_i && dhcp_i < dnat_i);
+    // raw block: :53 DROP fail-closed shapes target WHITELIST_RAW
+    assert!(stream.contains("-A WHITELIST_RAW -i wlan1 -p udp --dport 53 ! -d 192.168.43.0 -j DROP"));
     // no -N/-X lines in a restore stream (unsupported)
     assert!(!stream.contains("-N "));
     assert!(!stream.contains("-X "));
@@ -306,7 +330,8 @@ fn test_setup_stream_tables_and_contents() {
 fn test_teardown_flush_stream() {
     let cfg = make_cfg();
     let s = build_teardown_flush_stream(&cfg);
-    assert_eq!(s, "*filter\n-F WHITELIST\nCOMMIT\n");
+    // filter commit flushes BOTH filter chains atomically
+    assert_eq!(s, "*filter\n-F WHITELIST\n-F WHITELIST_IN\nCOMMIT\n");
 }
 
 #[test]

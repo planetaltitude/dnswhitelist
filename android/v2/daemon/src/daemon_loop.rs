@@ -171,100 +171,96 @@ pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync
     }
 }
 
-/// Full firewall teardown. Fail-closed semantics per Stage 5 decision:
-/// the raw :53 NFLOG+DROP shapes PERSIST across shutdown (hard
-/// fail-closed DNS while the app is closed); everything else — pair
-/// rules (atomic chain flush), FORWARD jumps + interface DROPs, INPUT
-/// baseline, nat REDIRECTs, AFWall RETURNs — is swept (bounded) so
-/// relaunch starts from exactly one generation.
+/// Full firewall teardown (4-chain architecture): shape-free. Delete
+/// the 4 jumps, flush the chains (atomic restore), delete the chains.
+/// Fail-closed semantics per Stage 5 decision: WHITELIST_RAW is flushed
+/// here TOO — with the 4-chain design, "-X fails if referenced" is the
+/// only concern; the raw :53 drops no longer persist across shutdown
+/// (the app re-adds them within ~1s of relaunch, and the stateless
+/// stale-daemon kill closes the orphan window; leaving them was needed
+/// only under per-shape teardown where a dead app left no daemon).
+/// If that policy changes, it's a one-line -F toggle here.
 pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
     (ipt.log)("[*] Tearing down iptables rules...".to_string());
-    // delete-all-per-shape bound (see dedup_existing rationale); the
-    // goal state is zero of every swept shape
-    const CAP: u32 = 4096;
+    let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
+    const CAP: u32 = 8; // jumps: 1 per chain + legacy duplicates
 
-    // 1. Sweep filter-table FORWARD jump + nat REDIRECTs via
-    //    owned_rule_specs (well-formed -D per shape). FORWARD iface
-    //    DROPs are NOT ours (vpnhotspot/AFWall own them) — excluded
-    //    from owned_rule_specs.
-    for spec in crate::iptables::owned_rule_specs(cfg) {
-        // raw :53 shapes are intentionally NOT removed (fail-closed
-        // persist while the app is closed — Stage 5 decision)
-        if spec.table == "raw" {
-            continue;
-        }
-        let count = ipt.list_count(&spec);
-        for _ in 0..count.min(CAP) {
-            ipt.run_gated(&("v4", spec.delete_argv()));
-        }
-    }
-
-    // 2. INPUT baseline teardown (per-call: shapes vary, existing builder)
-    for (family, cmd) in crate::iptables::build_inbound_baseline_teardown_commands(cfg) {
-        ipt.run_gated(&(family, cmd));
-    }
-
-    // 3. AFWall RETURN cleanup
-    for afwall_chain in &cfg.afwall_return_chains {
-        ipt.run_gated(&(
-            "v4",
-            vec![
-                "-D".to_string(),
-                afwall_chain.clone(),
-                "-m".to_string(),
-                "owner".to_string(),
-                "--uid-owner".to_string(),
-                "0".to_string(),
-                "-j".to_string(),
-                "RETURN".to_string(),
-            ],
-        ));
-    }
-
-    // 4. WHITELIST chain: atomic flush via restore, then -X per-call
-    //    (restore cannot -X; probed live). Foreign-rule guard retained.
-    let chain = cfg.whitelist_chain.clone();
-    let listing = ipt.run_capture(&("v4", vec!["-S".into(), chain.clone()]));
-    if !listing.is_empty() {
-        let foreign: Vec<String> = listing
-            .lines()
-            .filter(|l| !crate::iptables::whitelisted_chain_rule(l, cfg))
-            .map(|l| l.to_string())
-            .collect();
-        if foreign.is_empty() {
-            // atomic: flush the chain in one kernel commit
-            ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg), false);
+    // 1. Delete the 4 jumps (bounded sweep collapses legacy dupes)
+    let jumps: Vec<Vec<String>> = vec![
+        vec!["-j".into(), cfg.whitelist_chain.clone()], // FORWARD
+        vec!["-j".into(), in_chain.into()],             // INPUT
+        vec!["-j".into(), nat_chain.into()],            // nat PREROUTING
+        vec!["-j".into(), raw_chain.into()],            // raw PREROUTING
+    ];
+    let jump_targets: [(&str, &str, &str); 4] = [
+        ("filter", &cfg.main_chain, &cfg.whitelist_chain),
+        ("filter", "INPUT", in_chain),
+        ("nat", "PREROUTING", nat_chain),
+        ("raw", "PREROUTING", raw_chain),
+    ];
+    for (table, from_chain, to_chain) in jump_targets {
+        let snapshot_args: Vec<String> = if table == "filter" {
+            vec!["-S".into(), from_chain.into()]
         } else {
-            (ipt.log)(format!(
-                "[!] {} foreign rule(s) in {}; deleting known rules individually",
-                foreign.len(),
-                chain
-            ));
-            for line in listing.lines() {
-                if crate::iptables::whitelisted_chain_rule(line, cfg) && line.starts_with("-A") {
-                    let mut d = vec!["-D".to_string()];
-                    d.extend(line.split_whitespace().skip(1).map(|s| s.to_string()));
-                    ipt.run_gated(&("v4", d));
-                }
+            vec!["-t".into(), table.into(), "-S".into(), from_chain.into()]
+        };
+        let listing = ipt.run_capture(&("v4", snapshot_args));
+        let mut count = listing
+            .lines()
+            .filter(|l| l.starts_with("-A ") && l.contains(&format!("-j {}", to_chain)))
+            .count() as u32;
+        count = count.min(CAP);
+        while count > 0 {
+            let mut d: Vec<String> = if table == "filter" {
+                vec!["-D".into(), from_chain.into()]
+            } else {
+                vec!["-t".into(), table.into(), "-D".into(), from_chain.into()]
+            };
+            d.push("-j".into());
+            d.push(to_chain.into());
+            if !ipt.run_gated(&("v4", d)) {
+                break;
             }
+            count -= 1;
         }
     }
-    ipt.run_gated(&("v4", vec!["-X".to_string(), chain]));
 
-    // 5. Verification: swept shapes must be gone; log residue loudly.
+    // 2. Flush all four chains (atomic filter commit + nat/raw passes)
+    ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg), false);
+    ipt.run_restore(&crate::iptables::build_teardown_flush_stream_nat(cfg), false);
+    ipt.run_restore(&crate::iptables::build_teardown_flush_stream_raw(cfg), false);
+
+    // 3. Delete the chains (per-call; restore cannot -X). Tables matter:
+    // WHITELIST_IN is filter; WHITELIST_NAT/RAW live in their tables.
+    ipt.run_gated(&("v4", vec!["-X".into(), cfg.whitelist_chain.clone()]));
+    ipt.run_gated(&("v4", vec!["-X".into(), in_chain.into()]));
+    ipt.run_gated(&("v4", vec!["-t".into(), "nat".into(), "-X".into(), nat_chain.into()]));
+    ipt.run_gated(&("v4", vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()]));
+
+    // 4. Verify: zero rules remain in any of the four chains, chains gone.
     let mut residue = 0u32;
-    for spec in crate::iptables::owned_rule_specs(cfg) {
-        if spec.table == "raw" {
-            continue;
+    for (table, chain) in [
+        ("filter", cfg.whitelist_chain.as_str()),
+        ("filter", in_chain),
+        ("nat", nat_chain),
+        ("raw", raw_chain),
+    ] {
+        let args: Vec<String> = if table == "filter" {
+            vec!["-S".into(), chain.into()]
+        } else {
+            vec!["-t".into(), table.into(), "-S".into(), chain.into()]
+        };
+        let out = ipt.run_capture(&("v4", args));
+        if out.is_empty() {
+            continue; // chain gone entirely: clean
         }
-        residue += ipt.list_count(&spec);
+        residue += out.lines().filter(|l| l.starts_with("-A ")).count() as u32;
     }
     if residue == 0 {
         (ipt.log)("[*] teardown verified clean".to_string());
     } else {
         (ipt.log)(format!("[-] teardown residue: {} rule(s) remain", residue));
     }
-    // NOTE: raw :53 drops intentionally NOT removed (fail-closed persist).
 }
 
 /// Initialize the firewall at startup. Atomic bring-up (Stage 5): the
@@ -275,13 +271,31 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
 /// to the legacy per-call path when restore fails.
 pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
     (ipt.log)("[*] Setting up iptables chains...".to_string());
-    // Dedup runs AFTER the restore add: the restore stream has no -C
-    // gating (always adds), so dedup-before-add converges to 2/shape
-    // (delete extra → add one back). Dedup-after-add deletes down to
-    // exactly ONE of every shape — the true steady state.
-    // precondition: chain exists (restore streams cannot -N), fresh
+    // Four dedicated chains (Stage 5 architecture): every rule we own
+    // lives in one of WHITELIST / WHITELIST_IN / WHITELIST_NAT /
+    // WHITELIST_RAW — teardown is jumps + flush + -X, no shape matching.
+    // Precondition: chains exist (restore streams cannot -N), fresh.
+    let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
     ipt.run_gated(&("v4", vec!["-N".into(), cfg.whitelist_chain.clone()]));
     ipt.run_gated(&("v4", vec!["-F".into(), cfg.whitelist_chain.clone()]));
+    // WHITELIST_IN lives in filter (v4 default); WHITELIST_NAT / RAW
+    // MUST be created in their own tables (a plain -N lands in filter,
+    // where the nat/raw restore streams can't see it — the Stage 5
+    // "line 2 failed" bug)
+    for (table, c) in [("filter", in_chain), ("nat", nat_chain), ("raw", raw_chain)] {
+        let args: Vec<String> = if table == "filter" {
+            vec!["-N".into(), c.into()]
+        } else {
+            vec!["-t".into(), table.into(), "-N".into(), c.into()]
+        };
+        ipt.run_gated(&("v4", args));
+        let flush: Vec<String> = if table == "filter" {
+            vec!["-F".into(), c.into()]
+        } else {
+            vec!["-t".into(), table.into(), "-F".into(), c.into()]
+        };
+        ipt.run_gated(&("v4", flush));
+    }
     let stream = crate::iptables::build_setup_stream(cfg);
     if ipt.run_restore(&stream, false) {
         (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
@@ -305,6 +319,10 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
             }
         }
     }
+    // legacy inline-shape cleanup (one-time per old generation): rules
+    // from BEFORE the 4-chain architecture live inline in INPUT/nat/raw.
+    // owned_rule_specs still covers those shapes; after this run they
+    // are gone for good and the sweep is a cheap no-op.
     dedup_existing(ipt, cfg);
     let jump_ok = ipt.run_gated(&(
         "v4",
@@ -339,66 +357,6 @@ fn dedup_existing(ipt: &Iptables, cfg: &Config) {
         for _ in 1..count.min(CAP) {
             ipt.run_gated(&("v4", spec.delete_argv()));
         }
-    }
-    sweep_stale_gateway_shapes(ipt, cfg);
-}
-
-/// Sweep raw :53 shapes carrying a gateway that is NO LONGER an address
-/// of any tether interface (auto-detect mode: vpnhotspot renumbers the
-/// tether network between runs). The fail-closed-persist decision
-/// assumed a stable gateway; stale-gateway drops blackhole client DNS
-/// at a position ABOVE the current-generation rules (observed live:
-/// 180 packets dropped, REDIRECT counter stuck at 0).
-///
-/// Stateful alternative rejected (state file of last subnets): the
-/// current-generation rule set already encodes the LIVE gateways — any
-/// :53 raw shape whose ! -d gateway is not a live tether address is by
-/// definition stale, no memory needed.
-fn sweep_stale_gateway_shapes(ipt: &Iptables, cfg: &Config) {
-    const CAP: u32 = 256;
-    // live gateway addresses (with /32 normalization stripped)
-    let live_gws: Vec<String> = cfg
-        .tether_subnets
-        .iter()
-        .map(|s| crate::grammar::gateway_from_subnet(s))
-        .collect();
-    let out = ipt.run_capture(&(
-        "v4",
-        vec!["-t".into(), "raw".into(), "-S".into(), "PREROUTING".into()],
-    ));
-    for line in out.lines() {
-        if !line.starts_with("-A ") || !line.contains("--dport 53") {
-            continue;
-        }
-        // extract the ! -d <addr> gateway token
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        let gw = tokens
-            .iter()
-            .position(|t| *t == "-d")
-            .and_then(|i| {
-                if i > 0 && tokens[i - 1] == "!" {
-                    tokens.get(i + 1).map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
-            .map(|a| a.trim_end_matches("/32").to_string());
-        let Some(gw) = gw else { continue };
-        if live_gws.iter().any(|l| *l == gw) {
-            continue; // current gateway: keep
-        }
-        // stale: delete repeatedly (bounded)
-        for _ in 0..CAP {
-            let mut d: Vec<String> = vec!["-t".into(), "raw".into(), "-D".into()];
-            d.extend(tokens.iter().skip(1).map(|s| s.to_string()));
-            if !ipt.run_gated(&("v4", d)) {
-                break;
-            }
-        }
-        (ipt.log)(format!(
-            "[*] swept stale-gateway raw :53 shapes (gw {} no longer a tether address)",
-            gw
-        ));
     }
 }
 

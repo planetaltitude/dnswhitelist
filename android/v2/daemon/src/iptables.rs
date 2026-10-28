@@ -7,6 +7,15 @@ pub const ALLOWED_PORTS_UDP: &str = "123,443,1025:65535";
 pub const NFLOG_SNAPLEN: u32 = 512;
 pub const NFLOG_GROUP: u16 = 1;
 
+/// Dedicated per-table chains (Stage 5 architecture): every rule we own
+/// lives in ONE of these four, so teardown = delete 4 jumps + flush +
+/// delete the chains. No shape matching anywhere.
+pub fn chain_names() -> (&'static str, &'static str, &'static str) {
+    // (INPUT-chain, NAT-chain, RAW-chain); the filter chain is the
+    // configured WHITELIST chain itself
+    ("WHITELIST_IN", "WHITELIST_NAT", "WHITELIST_RAW")
+}
+
 pub type FamilyArgv = (&'static str, Vec<String>);
 
 fn v(args: &[&str]) -> Vec<String> {
@@ -326,12 +335,13 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
     let chain = &cfg.whitelist_chain;
+    let (in_chain, nat_chain, raw_chain) = chain_names();
     let port = cfg.proxy_listen_port.to_string();
 
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
             let spec = redirect_spec(iface, proto, &port);
-            let mut a = vec!["-A".to_string(), "PREROUTING".into()];
+            let mut a = vec!["-A".to_string(), nat_chain.into()];
             a.extend(spec);
             nat_ops.push(restore_op_line(&a).unwrap());
         }
@@ -340,49 +350,44 @@ pub fn build_setup_stream(cfg: &Config) -> String {
 
     for (family, cmd) in build_resolver_destination_rules(cfg) {
         if family != "v4" { continue; }
-        // strip the leading "-t raw" pair
+        // strip the leading "-t raw" pair; target the RAW chain
         let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
         if let Some(line) = restore_op_line(&stripped) {
             // force -A (the builder emits -C checks and -I 1 pairs)
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
             a[0] = "-A".to_string();
+            a[1] = raw_chain.to_string();
             raw_ops.push(a.join(" "));
         }
     }
 
-    // INPUT-baseline ordering (Stage 5 regression): the per-call path
-    // stacks with -I 1 so the LAST inserted rule per iface ends up
-    // TOPMOST: DNAT udp, DNAT tcp (delivery), DHCP accept, NFLOG, DROP.
-    // A plain -A stream must APPEND in exactly that top-to-bottom order
-    // per iface. Builder emission is interleaved (DROP,NFLOG per iface;
-    // then DHCP; then DNATs) so naive append or a flat reverse both get
-    // it wrong — build each iface's op list explicitly instead.
+    // INPUT-baseline ordering (Stage 5 regression): rules now live in
+    // the WHITELIST_IN chain (jumped from INPUT) — append in final
+    // layout order per iface: DROP first (bottom), NFLOG, DHCP, DNATs.
     for iface in &cfg.tether_interfaces {
         let mut ops: Vec<String> = Vec::new();
-        // DROP first (bottom of the final layout)
-        let mut drop = vec!["-A".to_string(), "INPUT".into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()];
+        let mut drop = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()];
         ops.push(restore_op_line(&drop).unwrap());
-        // NFLOG tail (raw NFLOG tap for inbound baseline loss logging)
-        let mut nflog = vec!["-A".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
+        let mut nflog = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
         nflog.extend(nflog_tail_args());
         nflog.push(NFLOG_SNAPLEN.to_string());
         nflog.push("--nflog-group".into());
         nflog.push(NFLOG_GROUP.to_string());
         ops.push(restore_op_line(&nflog).unwrap());
-        // DHCP accept
         ops.push(format!(
-            "-A INPUT -i {} -p udp --sport 68 --dport 67 -j ACCEPT",
-            iface
+            "-A {} -i {} -p udp --sport 68 --dport 67 -j ACCEPT",
+            in_chain, iface
         ));
-        // :5353 DNAT delivery accepts (tcp, udp) — topmost
         for proto in ["tcp", "udp"] {
             ops.push(format!(
-                "-A INPUT -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT",
-                iface, proto, port
+                "-A {} -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT",
+                in_chain, iface, proto, port
             ));
         }
         filter_ops.extend(ops);
     }
+    // INPUT jump (top of INPUT, above AFWall/foreign rules)
+    filter_ops.push(format!("-I INPUT 1 -j {}", in_chain));
     for afwall_chain in &cfg.afwall_return_chains {
         filter_ops.push(format!("-I {} 1 -m owner --uid-owner 0 -j RETURN", afwall_chain));
     }
@@ -411,10 +416,28 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     out
 }
 
-/// Teardown stream (v4): flush the whitelist chain inside the filter
-/// commit (pair rules die atomically with the baseline reload).
+/// Teardown stream: flush ALL four owned chains in one filter commit
+/// (pair rules die atomically with the baseline reload). The nat/raw
+/// chains are flushed by their own restore passes at teardown.
 pub fn build_teardown_flush_stream(cfg: &Config) -> String {
-    restore_block("filter", &[format!("-F {}", cfg.whitelist_chain)])
+    let (in_chain, _nat, _raw) = chain_names();
+    restore_block(
+        "filter",
+        &[
+            format!("-F {}", cfg.whitelist_chain),
+            format!("-F {}", in_chain),
+        ],
+    )
+}
+
+pub fn build_teardown_flush_stream_nat(cfg: &Config) -> String {
+    let (_, nat_chain, _) = chain_names();
+    restore_block("nat", &[format!("-F {}", nat_chain)])
+}
+
+pub fn build_teardown_flush_stream_raw(cfg: &Config) -> String {
+    let (_, _, raw_chain) = chain_names();
+    restore_block("raw", &[format!("-F {}", raw_chain)])
 }
 
 /// Delete-all-matching sweep: turn one spec into N exact -D commands,
@@ -802,6 +825,10 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
         "-m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1",
         "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
         "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
+        // kernel prints NFLOG options group-first regardless of
+        // insertion order (the -X "Directory not empty" misfire)
+        "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1 --nflog-size 512",
+        "-m limit --limit 5/min -j NFLOG --nflog-group 1 --nflog-size 512",
     ]
     .contains(&body.as_str())
     {

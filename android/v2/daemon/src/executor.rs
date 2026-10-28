@@ -296,42 +296,61 @@ impl<'a> Supervisor<'a> {
     /// reassert_prerouting_position — delete ALL our jumps (collapses
     /// stale duplicates), re-insert at position 1, no-op when owned.
     fn reassert_forward_jump(&mut self) {
-        let out = self.ipt.run_capture(&(
-            "v4",
-            vec!["-S".into(), self.cfg.main_chain.clone()],
-        ));
-        if out.is_empty() {
-            return; // capture failed: skip this cycle
-        }
-        let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
-        if forward_jump_owner(&rules, &self.cfg.whitelist_chain) {
-            return; // we own position 1
-        }
-        (self.ipt.log)("[*] Re-asserting FORWARD whitelist jump (displaced)".to_string());
-        // bounded sweep: every existing jump (also collapses duplicates)
-        for _ in 0..4 {
-            if !self.ipt.run_gated(&(
-                "v4",
-                vec![
-                    "-D".to_string(),
-                    self.cfg.main_chain.clone(),
-                    "-j".to_string(),
-                    self.cfg.whitelist_chain.clone(),
-                ],
-            )) {
-                break; // no more jumps to delete
+        // 4-chain architecture: every owned chain gets a jump from its
+        // table's entry chain; vpnhotspot can displace any of them.
+        // NAT/RAW jumps are only meaningful when the tether is up —
+        // re-adding them with the chains gone yields "Couldn't find
+        // target" noise (Stage 5).
+        let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
+        let tether_up = !self.cfg.tether_interfaces.is_empty();
+        let targets: [(String, &str, &str, bool); 4] = [
+            (self.cfg.main_chain.clone(), "filter", &self.cfg.whitelist_chain.clone(), true),
+            ("INPUT".into(), "filter", in_chain, true),
+            ("PREROUTING".into(), "nat", nat_chain, tether_up),
+            ("PREROUTING".into(), "raw", raw_chain, tether_up),
+        ];
+        for (from_chain, table, to_chain, required) in targets {
+            if !required {
+                continue;
             }
+            let snapshot_args: Vec<String> = if table == "filter" {
+                vec!["-S".into(), from_chain.clone()]
+            } else {
+                vec!["-t".into(), table.into(), "-S".into(), from_chain.clone()]
+            };
+            let out = self.ipt.run_capture(&("v4", snapshot_args));
+            if out.is_empty() {
+                continue; // capture failed: skip this chain this cycle
+            }
+            let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+            if forward_jump_owner(&rules, to_chain) {
+                continue; // we own position 1
+            }
+            (self.ipt.log)(format!(
+                "[*] Re-asserting {} jump (displaced)",
+                to_chain
+            ));
+            for _ in 0..4 {
+                let mut d: Vec<String> = if table == "filter" {
+                    vec!["-D".into(), from_chain.clone()]
+                } else {
+                    vec!["-t".into(), table.into(), "-D".into(), from_chain.clone()]
+                };
+                d.push("-j".into());
+                d.push(to_chain.into());
+                if !self.ipt.run_gated(&("v4", d)) {
+                    break;
+                }
+            }
+            let mut i_cmd: Vec<String> = if table == "filter" {
+                vec!["-I".into(), from_chain.clone(), "1".into()]
+            } else {
+                vec!["-t".into(), table.into(), "-I".into(), from_chain.clone(), "1".into()]
+            };
+            i_cmd.push("-j".into());
+            i_cmd.push(to_chain.into());
+            self.ipt.run_gated(&("v4", i_cmd));
         }
-        self.ipt.run_gated(&(
-            "v4",
-            vec![
-                "-I".to_string(),
-                self.cfg.main_chain.clone(),
-                "1".to_string(),
-                "-j".to_string(),
-                self.cfg.whitelist_chain.clone(),
-            ],
-        ));
     }
 
     /// D+I position fix when displaced. Parity: _reassert_prerouting_position.
@@ -367,35 +386,52 @@ impl<'a> Supervisor<'a> {
     /// the tether-INPUT baseline are confirmed (fail-closed startup).
     /// Parity: _firewall_ready.
     pub fn firewall_ready(&self) -> bool {
-        let ok = self.ipt.run_gated(&(
-            "v4",
-            vec![
-                "-C".to_string(),
-                self.cfg.main_chain.clone(),
-                "-j".to_string(),
-                self.cfg.whitelist_chain.clone(),
-            ],
-        ));
-        if !ok {
-            return false;
-        }
-        for iface in &self.cfg.tether_interfaces {
-            let mut cmd = vec!["-t".to_string(), "nat".into(), "-C".to_string(), "PREROUTING".into()];
-            cmd.extend(crate::iptables::redirect_spec(iface, "udp", &self.cfg.proxy_listen_port.to_string()));
-            if !self.ipt.run_gated(&("v4", cmd)) {
+        let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
+        // all four jumps present (FORWARD→WHITELIST, INPUT→WHITELIST_IN,
+        // nat PREROUTING→WHITELIST_NAT, raw PREROUTING→WHITELIST_RAW).
+        // NAT/RAW jumps are only REQUIRED when the tether is up: with
+        // zero interfaces the setup stream legitimately adds no rules
+        // there (Stage 5: tether-down stall — the old per-iface REDIRECT
+        // check vacuously passed; keep that semantic).
+        let jump_checks: [(String, &str, &str, bool); 4] = [
+            (self.cfg.main_chain.clone(), "filter", &self.cfg.whitelist_chain.clone(), true),
+            ("INPUT".into(), "filter", in_chain, true),
+            ("PREROUTING".into(), "nat", nat_chain, !self.cfg.tether_interfaces.is_empty()),
+            ("PREROUTING".into(), "raw", raw_chain, !self.cfg.tether_interfaces.is_empty()),
+        ];
+        for (from_chain, table, to_chain, required) in jump_checks {
+            let mut cmd: Vec<String> = if table == "filter" {
+                vec!["-C".into(), from_chain.clone()]
+            } else {
+                vec!["-t".into(), table.into(), "-C".into(), from_chain.clone()]
+            };
+            cmd.push("-j".into());
+            cmd.push(to_chain.into());
+            let present = self.ipt.run_gated(&("v4", cmd));
+            if required && !present {
                 return false;
             }
         }
         self.inbound_baseline_ready()
     }
 
-    /// Baseline DROPs present (v4 + v6). Parity: _inbound_baseline_ready.
+    /// Baseline DROPs present (v4 + v6). Since the 4-chain architecture,
+    /// the baseline lives in WHITELIST_IN (jumped from INPUT) — check
+    /// there. Parity: _inbound_baseline_ready.
     fn inbound_baseline_ready(&self) -> bool {
+        let (in_chain, _, _) = crate::iptables::chain_names();
         for iface in &self.cfg.tether_interfaces {
             for family in ["v4", "v6"] {
                 let ok = self.ipt.run_gated(&(
                     family,
-                    vec!["-C".to_string(), "INPUT".into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()],
+                    vec![
+                        "-C".to_string(),
+                        in_chain.into(),
+                        "-i".into(),
+                        iface.clone(),
+                        "-j".into(),
+                        "DROP".into(),
+                    ],
                 ));
                 if !ok {
                     return false;
