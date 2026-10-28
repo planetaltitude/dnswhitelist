@@ -105,7 +105,10 @@ pub fn load(path: &str) -> Result<Config, String> {
         max_tcp_clients: get("MAX_TCP_CLIENTS").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(32),
         reply_fwmark: get("REPLY_FWMARK").and_then(|v| jstr(&v)).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0x20000),
         resource_limits: get("RESOURCE_LIMITS").map(|v| matches!(v, crate::minijson::Json::Bool(true))).unwrap_or(false),
-        persist_fail_closed: get("PERSIST_FAIL_CLOSED").map(|v| matches!(v, crate::minijson::Json::Bool(true))).unwrap_or(false),
+        // default TRUE: fail-closed DNS while the app is closed is the
+        // safer posture (tether clients get a blackhole, not open
+        // tethering) — the Settings toggle can relax it
+        persist_fail_closed: get("PERSIST_FAIL_CLOSED").map(|v| matches!(v, crate::minijson::Json::Bool(false))).unwrap_or(true),
     })
 }
 
@@ -325,6 +328,6 @@ pub fn test_cfg() -> Config {
         max_tcp_clients: 32,
         reply_fwmark: 0x20000,
         resource_limits: false,
-        persist_fail_closed: false,
+        persist_fail_closed: true,
     }
 }

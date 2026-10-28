@@ -20,9 +20,9 @@ fun SettingsPage() {
 
     // PERSIST_FAIL_CLOSED: keep the raw :53 fail-closed drops after app
     // teardown — tether clients keep a DNS blackhole while the app is
-    // closed (default off: drops return within ~1s of reopening).
+    // closed (default ON: fail-closed posture; the toggle relaxes it).
     var persistFailClosed by remember {
-        mutableStateOf(prefs.getBoolean("persist_fail_closed", false))
+        mutableStateOf(prefs.getBoolean("persist_fail_closed", true))
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {

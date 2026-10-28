@@ -208,7 +208,8 @@ class DaemonSupervisorService : Service() {
     /** User settings (Settings page prefs) folded into the daemon config. */
     private fun settings(): String {
         val prefs = getSharedPreferences("settings", 0)
-        val persist = prefs.getBoolean("persist_fail_closed", false)
+        // default true — matches the daemon-side default (fail-closed)
+        val persist = prefs.getBoolean("persist_fail_closed", true)
         return "\"PERSIST_FAIL_CLOSED\": $persist,"
     }
 
