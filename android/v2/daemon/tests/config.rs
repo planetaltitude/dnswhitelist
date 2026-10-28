@@ -150,3 +150,96 @@ fn test_minijson_roundtrip() {
         _ => panic!(),
     }
 }
+
+// === Tether subnet auto-detect (Stage 5: vpnhotspot renumbering) ===
+
+use dns_whitelist_daemon::config::{parse_ip_addr_output, resolve_tether_subnets, test_cfg};
+
+#[test]
+fn test_parse_ip_addr_output_extracts_v4() {
+    let lines = vec![
+        "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500",
+        "    link/ether 4c:ea:41:6a:d4:cb brd ff:ff:ff:ff:ff:ff",
+        "    inet 10.27.41.66/24 brd 10.27.41.255 scope global eth0",
+        "       valid_lft forever preferred_lft forever",
+        "    inet6 fe80::1/64 scope link",
+    ];
+    assert_eq!(parse_ip_addr_output(&lines), vec!["10.27.41.66/24"]);
+}
+
+#[test]
+fn test_parse_skips_loopback_and_lists_all_global() {
+    let lines = vec![
+        "1: lo: <LOOPBACK,UP,LOWER_UP>",
+        "    inet 127.0.0.1/8 scope host lo",
+        "3: eth0: <UP>",
+        "    inet 172.16.0.9/24 scope global eth0",
+        "    inet 10.9.8.7/24 secondary label eth0:1",
+    ];
+    // all global v4 addrs in order; loopback excluded; the caller takes
+    // the first (detect_iface_subnet)
+    assert_eq!(
+        parse_ip_addr_output(&lines),
+        vec!["172.16.0.9/24", "10.9.8.7/24"]
+    );
+}
+
+#[test]
+fn test_parse_no_address_yields_empty() {
+    let lines = vec!["3: wlan1: <BROADCAST,MULTICAST> mtu 1500"];
+    assert!(parse_ip_addr_output(&lines).is_empty());
+}
+
+#[test]
+fn test_resolve_keeps_explicit_subnets() {
+    let mut cfg = test_cfg();
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+    let c2 = calls.clone();
+    resolve_tether_subnets(&mut cfg, &move |_m: String| {
+        *c2.borrow_mut() += 1;
+    });
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24", "192.168.42.1/24"]);
+    assert_eq!(*calls.borrow(), 0, "no detection when config provides subnets");
+}
+
+#[test]
+fn test_resolve_drops_unaddressed_ifaces() {
+    let mut cfg = test_cfg();
+    cfg.tether_subnets = vec![]; // auto mode
+    resolve_tether_subnets(&mut cfg, &|_m: String| {});
+    // iface/subnet lists stay parallel and every subnet is addr-form
+    assert_eq!(cfg.tether_interfaces.len(), cfg.tether_subnets.len());
+    for s in &cfg.tether_subnets {
+        assert!(s.contains('/'));
+    }
+}
+
+#[test]
+fn test_validate_allows_empty_subnets_for_autodetect() {
+    use dns_whitelist_daemon::minijson::{parse, Json};
+    let raw = r#"{"dns_whitelist_daemon": {
+        "TETHER_INTERFACES": ["eth0"],
+        "TETHER_SUBNETS": [],
+        "PROXY_LISTEN_PORT": 5353,
+        "UPSTREAM_DNS": "10.64.0.1",
+        "WHITELIST_CHAIN": "WHITELIST",
+        "MAIN_CHAIN": "FORWARD"
+    }}"#;
+    let inner = match parse(raw).unwrap() {
+        Json::Obj(pairs) => pairs
+            .into_iter()
+            .find(|(k, _)| k == "dns_whitelist_daemon")
+            .map(|(_, v)| match v {
+                Json::Obj(p) => p,
+                _ => panic!(),
+            })
+            .unwrap(),
+        _ => panic!(),
+    };
+    let errors = dns_whitelist_daemon::config::validate(&inner);
+    assert!(
+        !errors.iter().any(|e| e.contains("TETHER_SUBNETS")),
+        "{:?}",
+        errors
+    );
+}

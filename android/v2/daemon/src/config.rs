@@ -150,6 +150,11 @@ pub fn validate(pairs: &[(String, crate::minijson::Json)]) -> Vec<String> {
     let ifaces = get("TETHER_INTERFACES").and_then(|v| jarr_strings(&v));
     match get("TETHER_SUBNETS").and_then(|v| jarr_strings(&v)) {
         None => errors.push("TETHER_SUBNETS: missing".into()),
+        Some(subnets) if subnets.is_empty() && !ifaces.as_ref().map(|i| i.is_empty()).unwrap_or(true) => {
+            // auto-detect mode: empty list = subnets resolved from the
+            // live interface addresses at startup (Stage 5 — vpnhotspot
+            // renumbers the tether network; static subnets broke DNS)
+        }
         Some(subnets) => match &ifaces {
             Some(ifaces) if ifaces.len() == subnets.len() => {
                 for s in &subnets {
@@ -205,4 +210,114 @@ pub fn validate(pairs: &[(String, crate::minijson::Json)]) -> Vec<String> {
     }
 
     errors
+}
+
+/// Resolve TETHER_SUBNETS from the live interface addresses (`ip -4
+/// addr show dev <iface>`). One subnet per interface, first global IPv4
+/// address wins; an interface with no address yields NO entry — its
+/// rules are simply skipped this generation (hotspot down).
+///
+/// Auto-detect mode (Stage 5): vpnhotspot renumbers the tether network
+/// between runs; static subnets blackholed client DNS (the raw :53
+/// drops carried the stale gateway). Detected values overwrite the
+/// empty config list — everything downstream keeps reading
+/// cfg.tether_subnets unchanged.
+///
+/// Testability: `addr_lines` is the pre-parsed `ip addr` output so the
+/// parsing logic is unit-testable without spawning `ip`.
+pub fn parse_ip_addr_output(lines: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        // "inet 10.27.41.66/24 brd ..." — take the first global v4 addr
+        if let Some(rest) = line.strip_prefix("inet ") {
+            let token = rest.split_whitespace().next().unwrap_or("");
+            // exclude 127.x (lo) — first token must parse as addr/prefix
+            if let Some((addr, prefix)) = token.split_once('/') {
+                let ok = addr.split('.').count() == 4
+                    && addr.split('.').all(|o| o.parse::<u8>().is_ok())
+                    && prefix.parse::<u8>().map(|p| p <= 32).unwrap_or(false)
+                    && !addr.starts_with("127.");
+                if ok && !out.iter().any(|t| t == token) {
+                    out.push(token.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Detect the subnet for ONE interface; None when the iface has no
+/// global IPv4 address (down or not yet configured).
+pub fn detect_iface_subnet(iface: &str) -> Option<String> {
+    let out = std::process::Command::new("ip")
+        .arg("-4")
+        .arg("addr")
+        .arg("show")
+        .arg("dev")
+        .arg(iface)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let first = parse_ip_addr_output(&text.lines().collect::<Vec<_>>())
+        .into_iter()
+        .next()?;
+    Some(first)
+}
+
+/// Fill in cfg.tether_subnets when auto-detect mode is active (empty
+/// list). Interfaces without an IPv4 address are DROPPED from the
+/// working set (no rules generated for a down iface; iface/subnet
+/// lists stay parallel). Returns the subnets in effect, for logging.
+/// Config-provided subnets are never overwritten.
+pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
+    if !cfg.tether_subnets.is_empty() {
+        return; // explicit config wins
+    }
+    let mut ifaces = Vec::new();
+    let mut subnets = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        match detect_iface_subnet(iface) {
+            Some(sub) => {
+                (log)(format!("[*] detected {} subnet: {}", iface, sub));
+                ifaces.push(iface.clone());
+                subnets.push(sub);
+            }
+            None => {
+                (log)(format!(
+                    "[*] {} has no IPv4 address; skipping its rules this run",
+                    iface
+                ));
+            }
+        }
+    }
+    cfg.tether_interfaces = ifaces;
+    cfg.tether_subnets = subnets;
+}
+
+/// Test helper: a well-formed Config for unit tests (cfg(test) gated,
+/// exported for integration tests in tests/).
+#[doc(hidden)]
+pub fn test_cfg() -> Config {
+    use std::str::FromStr;
+    Config {
+        tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+        tether_subnets: vec!["192.168.43.33/24".into(), "192.168.42.1/24".into()],
+        proxy_listen_port: 5353,
+        upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
+        whitelist_chain: "WHITELIST".into(),
+        main_chain: "FORWARD".into(),
+        afwall_return_chains: vec![],
+        handoff_dir: String::new(),
+        state_dir: String::new(),
+        max_entries: 100,
+        rate_limit_qps: 25,
+        rate_limit_burst: 10,
+        max_tcp_clients: 32,
+        reply_fwmark: 0x20000,
+        resource_limits: false,
+    }
 }

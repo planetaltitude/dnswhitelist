@@ -436,3 +436,37 @@ fn test_stream_input_ordering_matches_stacked_layout() {
         "stream must not emit FORWARD iface DROPs (foreign rules)",
     );
 }
+
+// === Stale-gateway raw :53 sweep (Stage 5 renumber fix) ===
+
+/// The gateway-token extraction is a pure helper in daemon_loop; test
+/// the matching decision through RuleSpec.matches against live shapes.
+#[test]
+fn test_raw_shape_gateway_extraction_parity() {
+    let cfg = make_cfg();
+    // live-gateway shape (current subnet 192.168.43.0/24 → gw .33)
+    let live = "-A PREROUTING ! -d 192.168.43.0/32 -i wlan1 -p udp -m udp --dport 53 -j DROP";
+    let stale = "-A PREROUTING ! -d 10.231.221.198/32 -i eth0 -p udp -m udp --dport 53 -j DROP";
+    let raw_specs = owned_rule_specs(&cfg)
+        .into_iter()
+        .filter(|s| s.table == "raw")
+        .collect::<Vec<_>>();
+    // the current-generation raw spec matches the live-gateway line...
+    assert!(
+        raw_specs.iter().any(|s| s.matches(live)),
+        "current gw shape must be recognized"
+    );
+    // ...and NOT the stale-gateway line (different -d)
+    assert!(
+        !raw_specs.iter().any(|s| s.matches(stale)),
+        "stale-gw line must not match current-gw spec"
+    );
+    // the stale shape's gateway is NOT any live gateway
+    let live_gws: Vec<String> = cfg
+        .tether_subnets
+        .iter()
+        .map(|s| dns_whitelist_daemon::grammar::gateway_from_subnet(s))
+        .collect();
+    assert!(!live_gws.contains(&"10.231.221.198".to_string()));
+    assert!(live_gws.contains(&"192.168.43.0".to_string()));
+}

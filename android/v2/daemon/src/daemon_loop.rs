@@ -237,12 +237,72 @@ fn dedup_existing(ipt: &Iptables, cfg: &Config) {
     // cap is high (256) only to bound a pathological -S mismatch; the
     // observed fog was ~300 generations/shape — cap 8 deleted 7 per
     // startup and never converged (Stage 5 thrash lesson).
-    const CAP: u32 = 4096;
+    const CAP: u32 = 256;
     for spec in crate::iptables::owned_rule_specs(cfg) {
         let count = ipt.list_count(&spec);
         for _ in 1..count.min(CAP) {
             ipt.run_gated(&("v4", spec.delete_argv()));
         }
+    }
+    sweep_stale_gateway_shapes(ipt, cfg);
+}
+
+/// Sweep raw :53 shapes carrying a gateway that is NO LONGER an address
+/// of any tether interface (auto-detect mode: vpnhotspot renumbers the
+/// tether network between runs). The fail-closed-persist decision
+/// assumed a stable gateway; stale-gateway drops blackhole client DNS
+/// at a position ABOVE the current-generation rules (observed live:
+/// 180 packets dropped, REDIRECT counter stuck at 0).
+///
+/// Stateful alternative rejected (state file of last subnets): the
+/// current-generation rule set already encodes the LIVE gateways — any
+/// :53 raw shape whose ! -d gateway is not a live tether address is by
+/// definition stale, no memory needed.
+fn sweep_stale_gateway_shapes(ipt: &Iptables, cfg: &Config) {
+    const CAP: u32 = 256;
+    // live gateway addresses (with /32 normalization stripped)
+    let live_gws: Vec<String> = cfg
+        .tether_subnets
+        .iter()
+        .map(|s| crate::grammar::gateway_from_subnet(s))
+        .collect();
+    let out = ipt.run_capture(&(
+        "v4",
+        vec!["-t".into(), "raw".into(), "-S".into(), "PREROUTING".into()],
+    ));
+    for line in out.lines() {
+        if !line.starts_with("-A ") || !line.contains("--dport 53") {
+            continue;
+        }
+        // extract the ! -d <addr> gateway token
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let gw = tokens
+            .iter()
+            .position(|t| *t == "-d")
+            .and_then(|i| {
+                if i > 0 && tokens[i - 1] == "!" {
+                    tokens.get(i + 1).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .map(|a| a.trim_end_matches("/32").to_string());
+        let Some(gw) = gw else { continue };
+        if live_gws.iter().any(|l| *l == gw) {
+            continue; // current gateway: keep
+        }
+        // stale: delete repeatedly (bounded)
+        for _ in 0..CAP {
+            let mut d: Vec<String> = vec!["-t".into(), "raw".into(), "-D".into()];
+            d.extend(tokens.iter().skip(1).map(|s| s.to_string()));
+            if !ipt.run_gated(&("v4", d)) {
+                break;
+            }
+        }
+        (ipt.log)(format!(
+            "[*] swept stale-gateway raw :53 shapes (gw {} no longer a tether address)",
+            gw
+        ));
     }
 }
 
@@ -361,9 +421,14 @@ pub fn load_signed_state_once(
 }
 
 /// The full daemon main loop. Returns after stop + teardown.
-pub fn run(cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
+pub fn run(mut cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
     let ipt = Iptables::new(log.clone());
     let stop = StopFlag::new();
+
+    // auto-detect mode (Stage 5): empty TETHER_SUBNETS = resolve from
+    // the live interface addresses; vpnhotspot renumbers the tether
+    // network between runs and static subnets blackholed client DNS.
+    crate::config::resolve_tether_subnets(&mut cfg, log.as_ref());
 
     init_firewall(&ipt, &cfg);
 
