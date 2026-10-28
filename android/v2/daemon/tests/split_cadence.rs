@@ -87,10 +87,28 @@ fn change_rearms_the_reload() {
 
 #[test]
 fn tick_schedule_runs_watchdog_every_tenth() {
-    // decision helper extracted from the watchdog loop: reload on
-    // (tick % 10 == 1) OR mtime change; watchdog on (tick % 10 == 1)
-    let reload_or_watchdog = |tick: u64| tick % 10 == 1;
+    // decision extracted from the watchdog loop: the iptables watchdog
+    // cycle still runs every 10th tick; the RELOAD decision is purely
+    // mtime-gated (see the other tests) and no longer tied to the tick
+    let watchdog = |tick: u64| tick % 10 == 1;
     for tick in 1..=30u64 {
-        assert_eq!(tick == 1 || tick == 11 || tick == 21, reload_or_watchdog(tick));
+        assert_eq!(tick == 1 || tick == 11 || tick == 21, watchdog(tick));
     }
+}
+
+#[test]
+fn reload_never_fires_without_mtime_change_regardless_of_tick() {
+    // the old periodic branch re-loaded every 10th tick (verify lines
+    // every 10s, 2988 logged); the reload decision is now mtime-only
+    let dir = unique_dir("wl-notick");
+    touch_slow(&dir, "whitelist");
+    let (poller, calls) = setup(&dir);
+    assert!(poller.any_mtime_changed());
+    poller.note_mtimes_seen();
+    // simulate 100 ticks (100s) with no file change: never arms
+    for _ in 0..100 {
+        assert!(!poller.any_mtime_changed());
+    }
+    assert_eq!(0, calls.load(Ordering::SeqCst), "no verify lines in 100 ticks");
+    let _ = std::fs::remove_dir_all(&dir);
 }

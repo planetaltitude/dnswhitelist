@@ -408,6 +408,9 @@ pub fn run(cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
         // startup load: no restart possible (fresh process, fresh state)
         load_signed_state(&poller, &mut pipeline, &log, &|| {});
     }
+    // baseline the mtimes so the watchdog's fast-path doesn't re-load
+    // (and re-verify) the unchanged files on its first tick
+    poller.note_mtimes_seen();
 
     // threads: UDP, TCP, watchdog, NFLOG, parent-death
     let threads = spawn_all(cfg.clone(), shared.clone(), poller.clone());
@@ -456,11 +459,11 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                     return;
                 }
                 tick += 1;
-                // split cadence (Stage 5): every tick (1s) stat the handoff
-                // mtimes — full verify+load ONLY on a real change, so
-                // unchanged files produce zero log lines; the full iptables
-                // watchdog cycle stays on its 10s cadence (tick multiple).
-                if tick % 10 == 1 || poller.any_mtime_changed() {
+                // split cadence (Stage 5): the reload pass fires ONLY on a
+                // real mtime change — unchanged files produce zero verify
+                // lines and zero crypto work. The 10s tick runs solely the
+                // iptables watchdog cycle (reasserts, readiness).
+                if poller.any_mtime_changed() {
                     {
                         let mut pipeline = shared.pipeline.lock().unwrap();
                         // whitelist change → own clean stop → supervisor
