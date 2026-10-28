@@ -81,7 +81,7 @@ fun AppNav() {
         NavHost(nav, startDestination = "domains", Modifier.padding(padding)) {
             composable("domains") { DomainsPage(handoff, state) }
             composable("ips") { IpsPage(handoff, state) }
-            composable("logs") { LogsPage() }
+            composable("logs") { LogsPage(handoff, state) }
         }
     }
 }
