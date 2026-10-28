@@ -87,8 +87,10 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
     // goal state is zero of every swept shape
     const CAP: u32 = 4096;
 
-    // 1. Sweep filter-table FORWARD shapes (jumps + iface DROPs) and
-    //    nat REDIRECTs via owned_rule_specs (well-formed -D per shape).
+    // 1. Sweep filter-table FORWARD jump + nat REDIRECTs via
+    //    owned_rule_specs (well-formed -D per shape). FORWARD iface
+    //    DROPs are NOT ours (vpnhotspot/AFWall own them) — excluded
+    //    from owned_rule_specs.
     for spec in crate::iptables::owned_rule_specs(cfg) {
         // raw :53 shapes are intentionally NOT removed (fail-closed
         // persist while the app is closed — Stage 5 decision)

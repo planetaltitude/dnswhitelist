@@ -349,23 +349,39 @@ pub fn build_setup_stream(cfg: &Config) -> String {
             raw_ops.push(a.join(" "));
         }
     }
-    for (family, cmd) in build_inbound_baseline_commands(cfg) {
-        if family != "v4" { continue; }
-        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
-        if let Some(line) = restore_op_line(&stripped) {
-            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
-            a[0] = "-A".to_string();
-            filter_ops.push(a.join(" "));
+
+    // INPUT-baseline ordering (Stage 5 regression): the per-call path
+    // stacks with -I 1 so the LAST inserted rule per iface ends up
+    // TOPMOST: DNAT udp, DNAT tcp (delivery), DHCP accept, NFLOG, DROP.
+    // A plain -A stream must APPEND in exactly that top-to-bottom order
+    // per iface. Builder emission is interleaved (DROP,NFLOG per iface;
+    // then DHCP; then DNATs) so naive append or a flat reverse both get
+    // it wrong — build each iface's op list explicitly instead.
+    for iface in &cfg.tether_interfaces {
+        let mut ops: Vec<String> = Vec::new();
+        // DROP first (bottom of the final layout)
+        let mut drop = vec!["-A".to_string(), "INPUT".into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()];
+        ops.push(restore_op_line(&drop).unwrap());
+        // NFLOG tail (raw NFLOG tap for inbound baseline loss logging)
+        let mut nflog = vec!["-A".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
+        nflog.extend(nflog_tail_args());
+        nflog.push(NFLOG_SNAPLEN.to_string());
+        nflog.push("--nflog-group".into());
+        nflog.push(NFLOG_GROUP.to_string());
+        ops.push(restore_op_line(&nflog).unwrap());
+        // DHCP accept
+        ops.push(format!(
+            "-A INPUT -i {} -p udp --sport 68 --dport 67 -j ACCEPT",
+            iface
+        ));
+        // :5353 DNAT delivery accepts (tcp, udp) — topmost
+        for proto in ["tcp", "udp"] {
+            ops.push(format!(
+                "-A INPUT -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT",
+                iface, proto, port
+            ));
         }
-    }
-    for (family, cmd) in build_input_rules(cfg) {
-        if family != "v4" { continue; }
-        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
-        if let Some(line) = restore_op_line(&stripped) {
-            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
-            a[0] = "-A".to_string();
-            filter_ops.push(a.join(" "));
-        }
+        filter_ops.extend(ops);
     }
     for afwall_chain in &cfg.afwall_return_chains {
         filter_ops.push(format!("-I {} 1 -m owner --uid-owner 0 -j RETURN", afwall_chain));
@@ -503,19 +519,15 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
             });
         }
     }
-    // filter: FORWARD jump + interface DROP baselines
+    // filter: FORWARD jump only. The FORWARD -i <iface> -j DROP rules
+    // belong to vpnhotspot/AFWall (NOT ours — live -S shows 5x dupes we
+    // never inserted); claiming them made our dedup/teardown delete
+    // THEIR fail-close rules. INPUT iface DROPs ARE ours (below).
     out.push(RuleSpec {
         table: "filter",
         chain: cfg.main_chain.clone(),
         spec: vec!["-j".into(), cfg.whitelist_chain.clone()],
     });
-    for iface in &cfg.tether_interfaces {
-        out.push(RuleSpec {
-            table: "filter",
-            chain: cfg.main_chain.clone(),
-            spec: vec!["-i".into(), iface.clone(), "-j".into(), "DROP".into()],
-        });
-    }
     out
 }
 

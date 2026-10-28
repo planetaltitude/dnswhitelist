@@ -342,8 +342,8 @@ fn test_owned_specs_cover_all_shapes() {
     assert_eq!(specs.iter().filter(|s| s.table == "nat").count(), 4);
     // 2 ifaces × 2 protos × (NFLOG + DROP) = 8 raw shapes
     assert_eq!(specs.iter().filter(|s| s.table == "raw").count(), 8);
-    // 1 FORWARD jump + 2 iface DROPs = 3 filter FORWARD shapes
-    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 3);
+    // FORWARD jump only (iface DROPs are vpnhotspot/AFWall's, NOT ours)
+    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 1);
     // chain always present (the thrash bug: chainless -D)
     for s in &specs {
         assert!(!s.chain.is_empty(), "{}", s.chain);
@@ -378,4 +378,61 @@ fn test_raw_drop_spec_matches_live_shape() {
     // a /32 suffix (observed live) — matches() must tolerate it
     let live = "-A PREROUTING ! -d 192.168.43.0/32 -i wlan1 -p udp -m udp --dport 53 -j DROP";
     assert!(raw_drop.matches(live));
+}
+
+// === INPUT-baseline ordering invariant (Stage 5 tether regression) ===
+
+#[test]
+fn test_stream_input_ordering_matches_stacked_layout() {
+    let cfg = make_cfg();
+    let stream = build_setup_stream(&cfg);
+    let filter: Vec<&str> = stream
+        .lines()
+        .skip_while(|l| *l != "*filter")
+        .skip(1)
+        .take_while(|l| *l != "COMMIT")
+        .collect();
+    // Per-call -I-1 stacking ends with, top→bottom globally:
+    //   e0-tcp-DNAT, e0-udp-DNAT, w1-tcp-DNAT, w1-udp-DNAT,
+    //   e0-DHCP, w1-DHCP, e0-NFLOG, w1-NFLOG, e0-DROP, w1-DROP
+    // The -A stream must reproduce that via reversed-emission append.
+    // Per-iface invariant: in APPEND order (top of stream first),
+    // DROP < DHCP < DNAT — i.e. everything functional ends up ABOVE
+    // the per-iface DROP.
+    for iface in ["wlan1", "eth0"] {
+        let lines: Vec<usize> = filter
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains(&format!("-i {} ", iface)))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(lines.len() >= 4, "iface {} lines: {:?}", iface, lines.len());
+        let find = |pred: &dyn Fn(&&str) -> bool| {
+            lines
+                .iter()
+                .position(|i| pred(&filter[*i]))
+                .unwrap_or_else(|| panic!("iface {} missing rule", iface))
+        };
+        let drop_i = find(&|l: &&str| l.contains("-j DROP"));
+        let dhcp_i = find(&|l: &&str| l.contains("--sport 68"));
+        let dnat_i = find(&|l: &&str| l.contains("--ctstate DNAT"));
+        assert!(
+            drop_i < dhcp_i && dhcp_i < dnat_i,
+            "iface {} append order: drop {} dhcp {} dnat {}",
+            iface, drop_i, dhcp_i, dnat_i
+        );
+    }
+    // FORWARD jump exists exactly once (iface DROPs in FORWARD are
+    // vpnhotspot/AFWall's — not in our stream)
+    assert_eq!(
+        filter
+            .iter()
+            .filter(|l| l.contains("-I FORWARD 1 -j WHITELIST"))
+            .count(),
+        1,
+    );
+    assert!(
+        !filter.iter().any(|l| l.contains("-A FORWARD -i ") && l.contains("-j DROP")),
+        "stream must not emit FORWARD iface DROPs (foreign rules)",
+    );
 }
