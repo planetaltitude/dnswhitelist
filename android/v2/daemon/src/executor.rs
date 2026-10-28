@@ -7,7 +7,7 @@
 use crate::iptables::{cmd_op, FamilyArgv};
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub fn binary_for(family: &str) -> &'static str {
     if family == "v6" {
@@ -18,7 +18,7 @@ pub fn binary_for(family: &str) -> &'static str {
 }
 
 pub struct Iptables {
-    pub log: Box<dyn Fn(String) + Send + Sync>,
+    pub log: Arc<dyn Fn(String) + Send + Sync>,
     failed_once: Mutex<HashSet<(String, Vec<String>)>>,
     pub available: Mutex<bool>,
 }
@@ -31,7 +31,7 @@ pub struct RunResult {
 }
 
 impl Iptables {
-    pub fn new(log: Box<dyn Fn(String) + Send + Sync>) -> Self {
+    pub fn new(log: Arc<dyn Fn(String) + Send + Sync>) -> Self {
         Iptables {
             log,
             failed_once: Mutex::new(HashSet::new()),

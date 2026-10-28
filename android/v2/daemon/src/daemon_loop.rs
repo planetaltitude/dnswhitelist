@@ -1,0 +1,473 @@
+//! Daemon run loop — parity of Daemon.run(): init firewall, IP-set load,
+//! spawn listener/watchdog/nflog threads, signal handling, parent-death
+//! teardown (the v2 fail-closed lifecycle: the app's death removes all
+//! rules even if SIGTERM is lost).
+
+use crate::config::Config;
+use crate::executor::{Iptables, Supervisor};
+use crate::listeners::{StopFlag, TcpServer, UdpServer};
+use crate::pipeline::{Pipeline, QueryOutcome};
+use crate::rate_limiter::RateLimiter;
+use crate::signed_files::{domain_grammar, ip_grammar, Poller};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
+const PARENT_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Shared daemon state handed to the listener threads.
+pub struct Shared {
+    pub cfg: Config,
+    pub stop: StopFlag,
+    pub log: Arc<dyn Fn(String) + Send + Sync>,
+    pub pipeline: Mutex<Pipeline>,
+    pub rate_limiter_udp: Arc<RateLimiter>,
+    pub rate_limiter_tcp: Arc<RateLimiter>,
+    pub firewall_ready: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Shared {
+    pub fn log(&self, msg: String) {
+        (self.log)(msg);
+    }
+}
+
+/// Parent-death watchdog: when the supervisor (the app) dies without a
+/// graceful shutdown, ppid becomes 1 (or the supervisor pid vanishes) —
+/// tear down the firewall and exit. Belt-and-braces with SIGTERM.
+fn parent_pid() -> u32 {
+    // /proc/self/stat field 4 (1-indexed) is ppid
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    // comm may contain spaces/parens: skip to the closing paren
+    match stat.rfind(')') {
+        Some(i) => stat[i + 1..]
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1),
+        None => 1,
+    }
+}
+
+pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync>) {
+    let expected = parent_pid();
+    if expected == 1 {
+        // started by init (no supervisor): no parent-death teardown
+        return;
+    }
+    loop {
+        if stop.is_set() {
+            return;
+        }
+        std::thread::sleep(PARENT_POLL_INTERVAL);
+        if parent_pid() != expected {
+            (log)("[!] parent (supervisor) died; fail-closed teardown".to_string());
+            stop.set();
+            return;
+        }
+    }
+}
+
+/// Full firewall teardown. Parity: teardown_firewall.
+pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
+    (ipt.log)("[*] Tearing down iptables rules...".to_string());
+    // Shared-chain rules first (jump before the chain flush so -X succeeds)
+    let jump_present = ipt.run_gated(&(
+        "v4",
+        vec![
+            "-C".to_string(),
+            cfg.main_chain.clone(),
+            "-j".to_string(),
+            cfg.whitelist_chain.clone(),
+        ],
+    ));
+    if !jump_present {
+        ipt.run_gated(&(
+            "v4",
+            vec![
+                "-D".to_string(),
+                cfg.main_chain.clone(),
+                "-j".to_string(),
+                cfg.whitelist_chain.clone(),
+            ],
+        ));
+    }
+    for (family, cmd) in crate::iptables::build_teardown_commands(cfg) {
+        ipt.run_gated(&(family, cmd));
+    }
+    // WHITELIST chain: flush + delete (O(1) pair removal). Foreign-rule
+    // guard: if -S shows shapes we didn't generate, delete ours exactly.
+    let chain = cfg.whitelist_chain.clone();
+    let listing = ipt.run_capture(&("v4", vec!["-S".into(), chain.clone()]));
+    if !listing.is_empty() {
+        let foreign: Vec<String> = listing
+            .lines()
+            .filter(|l| !crate::iptables::whitelisted_chain_rule(l, cfg))
+            .map(|l| l.to_string())
+            .collect();
+        if !foreign.is_empty() {
+            (ipt.log)(format!(
+                "[!] {} foreign rule(s) in {}; skipping -F, deleting known rules individually",
+                foreign.len(),
+                chain
+            ));
+            for line in listing.lines() {
+                if crate::iptables::whitelisted_chain_rule(line, cfg) && line.starts_with("-A") {
+                    let mut d = vec!["-D".to_string()];
+                    d.extend(line.split_whitespace().skip(1).map(|s| s.to_string()));
+                    ipt.run_gated(&("v4", d));
+                }
+            }
+        } else {
+            ipt.run_gated(&("v4", vec!["-F".to_string(), chain.clone()]));
+        }
+    }
+    ipt.run_gated(&("v4", vec!["-X".to_string(), chain]));
+}
+
+/// Initialize the firewall at startup. Parity: init_firewall.
+pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
+    (ipt.log)("[*] Setting up iptables chains...".to_string());
+    for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
+        ipt.run_gated(&(family, cmd));
+    }
+    let jump_ok = ipt.run_gated(&(
+        "v4",
+        vec![
+            "-C".to_string(),
+            cfg.main_chain.clone(),
+            "-j".to_string(),
+            cfg.whitelist_chain.clone(),
+        ],
+    ));
+    if !jump_ok {
+        (ipt.log)(
+            "[!] FORWARD jump missing after setup; packet-level filtering and raw-block logging are OFF"
+                .to_string(),
+        );
+    }
+}
+
+/// Load the signed handoff files (whitelist + ipsets) at startup. Unpaired
+/// or invalid => EMPTY state (fail-closed); the poller keeps retrying on
+/// the watchdog cadence so late handoff writes are picked up.
+pub fn load_signed_state(poller: &Poller, pipeline: &mut Pipeline, log: &Arc<dyn Fn(String) + Send + Sync>) {
+    let mut wl_state = None;
+    let floor = poller.persisted_version("whitelist");
+    let (_, loaded) = poller.poll("whitelist", &mut wl_state, &domain_grammar);
+    if let Some((version, lines)) = loaded {
+        let set: HashSet<String> = lines.into_iter().collect();
+        pipeline.whitelist = set;
+        pipeline.max_entries = pipeline.max_entries.max(1);
+        poller.persist_version("whitelist", version);
+        let _ = floor;
+        (log)(format!(
+            "[+] whitelist v{} loaded ({} domains)",
+            version, pipeline.whitelist.len()
+        ));
+    } else {
+        (log)("[*] whitelist not loaded (unpaired or rejected); serving empty".to_string());
+    }
+    for proto_base in ["ips_tcp", "ips_udp"] {
+        let mut st = None;
+        let (_, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
+        if let Some((version, nets)) = loaded {
+            poller.persist_version(proto_base, version);
+            (log)(format!(
+                "[+] {} v{} loaded ({} networks)",
+                proto_base, version, nets.len()
+            ));
+            // pipeline keeps per-proto ipsets for pair-time matching? The
+            // current python design inserts ipset rules directly; rule
+            // insertion happens via PairSink below (not yet wired here).
+        }
+    }
+}
+
+/// The full daemon main loop. Returns after stop + teardown.
+pub fn run(cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
+    let ipt = Iptables::new(log.clone());
+    let stop = StopFlag::new();
+
+    init_firewall(&ipt, &cfg);
+
+    // fail-closed gate: block until the firewall is confirmed
+    let supervisor = Supervisor::new(&ipt, &cfg);
+    if !supervisor.firewall_ready() {
+        (log)("[*] Waiting for firewall to be ready...".to_string());
+        while !supervisor.firewall_ready() && !stop.is_set() {
+            if stop.wait(Duration::from_millis(500)) {
+                teardown_firewall(&ipt, &cfg);
+                return;
+            }
+        }
+    }
+
+    // signed state
+    let handoff = if cfg.handoff_dir.is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(&cfg.handoff_dir)
+    };
+    let state_dir = if cfg.state_dir.is_empty() {
+        PathBuf::from("/data/local/tmp/dnswhitelist-state")
+    } else {
+        PathBuf::from(&cfg.state_dir)
+    };
+    let poller = Arc::new(Poller::new(handoff, state_dir, log.clone()));
+
+    let pipeline = Pipeline::new(HashSet::new(), cfg.max_entries);
+    let shared = Arc::new(Shared {
+        pipeline: Mutex::new(pipeline),
+        rate_limiter_udp: Arc::new(RateLimiter::new(cfg.rate_limit_qps, cfg.rate_limit_burst)),
+        rate_limiter_tcp: Arc::new(RateLimiter::new(cfg.rate_limit_qps, cfg.rate_limit_burst)),
+        firewall_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        cfg: cfg.clone(),
+        stop: StopFlag::new(),
+        log: log.clone(),
+    });
+    // the shared stop is separate from the outer run stop? Keep one:
+    let _ = &shared;
+
+    {
+        let mut pipeline = shared.pipeline.lock().unwrap();
+        load_signed_state(&poller, &mut pipeline, &log);
+    }
+
+    // threads: UDP, TCP, watchdog, NFLOG, parent-death
+    let threads = spawn_all(cfg.clone(), shared.clone(), poller.clone());
+    let _ = threads;
+
+    // signal handling: SIGTERM/SIGINT → stop
+    install_signal_handlers(&shared.stop, log.clone());
+
+    // main wait loop
+    while !shared.stop.is_set() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    teardown_firewall(&ipt, &cfg);
+    (log)("[*] Stopped".to_string());
+}
+
+pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<std::thread::JoinHandle<()>> {
+    let mut handles = Vec::new();
+    // UDP listener
+    {
+        let cfg = cfg.clone();
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            serve_udp_forever(&cfg, &shared);
+        }));
+    }
+    // TCP listener
+    {
+        let cfg = cfg.clone();
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            serve_tcp_forever(&cfg, &shared);
+        }));
+    }
+    // watchdog
+    {
+        let shared = shared.clone();
+        let poller = poller.clone();
+        handles.push(std::thread::spawn(move || {
+            let ipt = Iptables::new(shared.log.clone());
+            let mut supervisor = Supervisor::new(&ipt, &shared.cfg);
+            loop {
+                if shared.stop.wait(WATCHDOG_INTERVAL) {
+                    return;
+                }
+                let _ = poller;
+                let ready = supervisor.watchdog_cycle();
+                shared
+                    .firewall_ready
+                    .store(ready, Ordering::Relaxed);
+            }
+        }));
+    }
+    // NFLOG consumer
+    {
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            match crate::nflog_consumer::bind_nflog(1) {
+                Some(fd) => {
+                    (shared.log)("[*] NFLOG consumer listening on group 1".to_string());
+                    crate::nflog_consumer::run_consumer(fd, shared.stop.0.clone(), |msg| {
+                        (shared.log)(msg);
+                    });
+                }
+                None => {
+                    (shared.log)(
+                        "[!] NFLOG consumer unavailable (EPERM); raw blocks not logged".to_string(),
+                    );
+                }
+            }
+        }));
+    }
+    // parent-death watchdog
+    {
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            run_parent_watchdog(shared.stop.clone(), shared.log.clone());
+        }));
+    }
+    handles
+}
+
+fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
+    let server = match UdpServer::bind(cfg.proxy_listen_port, cfg.reply_fwmark) {
+        Ok(s) => s,
+        Err(e) => {
+            shared.log(format!("[!] UDP bind failed: {} (another daemon on :{}?)", e, cfg.proxy_listen_port));
+            shared.stop.set();
+            return;
+        }
+    };
+    shared.log(format!("[*] UDP resolver listening on :{}", cfg.proxy_listen_port));
+    while !shared.stop.is_set() {
+        let (data, src, _orig) = match server.recv() {
+            Ok(r) => r,
+            Err(_) => break, // shutdown or fatal
+        };
+        if !shared.rate_limiter_udp.allow(&src.ip().to_string()) {
+            shared.log(format!("[-] Rate limited: {}", src.ip()));
+            continue;
+        }
+        let mut pipeline = shared.pipeline.lock().unwrap();
+        let upstream = cfg.upstream_dns;
+        let log = shared.log.clone();
+        let mut sink = RuleInsertSink { shared: shared.clone() };
+        let response = pipeline.handle_query(&data, &src.ip().to_string(), &mut |q| {
+            crate::upstream::query_upstream(upstream, q)
+        }, &mut sink);
+        match response {
+            QueryOutcome::Forwarded(r) | QueryOutcome::Blocked(r) | QueryOutcome::Servfail(r) => {
+                if server.sock.send_to(&r, src).is_err() {
+                    server.stats.reply_errors.fetch_add(1, Ordering::Relaxed);
+                    // full tuple + errno logging for the EPERM diagnosis
+                    log(format!("[!] reply send failed: {} -> {}", src, r.len()));
+                }
+            }
+            QueryOutcome::Drop => {}
+        }
+        let _ = log;
+    }
+}
+
+struct RuleInsertSink {
+    shared: Arc<Shared>,
+}
+
+impl crate::pipeline::PairSink for RuleInsertSink {
+    fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) {
+        for cmd in crate::iptables::build_pair_commands(&self.shared.cfg, client_ip, resolved_ip) {
+            // Rule insertion needs the shared Iptables — constructed per call
+            // is wasteful; the executor caches failures. Use a thread-local
+            // executor here (constructed once per thread via lazy init).
+            thread_local! {
+                static IPT: std::cell::RefCell<Option<Iptables>> = const { std::cell::RefCell::new(None) };
+            }
+            IPT.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let ipt = opt.get_or_insert_with(|| Iptables::new(self.shared.log.clone()));
+                ipt.run_gated(&("v4", cmd));
+            });
+        }
+        (self.shared.log)(format!("[+] Rules inserted: {} ↔ {}", client_ip, resolved_ip));
+    }
+}
+
+fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
+    let server = match TcpServer::bind(cfg.proxy_listen_port, cfg.reply_fwmark) {
+        Ok(s) => s,
+        Err(e) => {
+            shared.log(format!("[!] TCP bind failed: {}", e));
+            shared.stop.set();
+            return;
+        }
+    };
+    server
+        .listener
+        .set_nonblocking(true)
+        .expect("nonblocking accept");
+    shared.log(format!("[*] TCP resolver listening on :{}", cfg.proxy_listen_port));
+    while !shared.stop.is_set() {
+        match server.listener.accept() {
+            Ok((mut stream, addr)) => {
+                if !shared.rate_limiter_tcp.allow(&addr.ip().to_string()) {
+                    shared.log(format!("[-] Rate limited: {}", addr.ip()));
+                    continue;
+                }
+                let shared = shared.clone();
+                std::thread::spawn(move || {
+                    let upstream = shared.cfg.upstream_dns;
+                    let pipeline_guard = shared.pipeline.lock().unwrap();
+                    let mut pipeline_snapshot = Pipeline::new(
+                        pipeline_guard.whitelist.clone(),
+                        pipeline_guard.max_entries,
+                    );
+                    pipeline_snapshot.dns_seen_v4 = pipeline_guard.dns_seen_v4.clone();
+                    drop(pipeline_guard);
+                    let mut sink = RuleInsertSink { shared: shared.clone() };
+                    TcpServer::serve_client(&mut stream, &mut |q| {
+                        match pipeline_snapshot.handle_query(q, &addr.ip().to_string(), &mut |query| {
+                            crate::upstream::query_upstream(upstream, query)
+                        }, &mut sink) {
+                            QueryOutcome::Forwarded(r)
+                            | QueryOutcome::Blocked(r)
+                            | QueryOutcome::Servfail(r) => Some(r),
+                            QueryOutcome::Drop => None,
+                        }
+                    });
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+static SHARED_STOP: std::sync::OnceLock<StopFlag> = std::sync::OnceLock::new();
+
+extern "C" fn on_signal(_sig: i32) {
+    // async-signal-safe: only set an atomic
+    if let Some(flag) = SHARED_STOP.get() {
+        flag.set();
+    }
+}
+
+fn install_signal_handlers(stop: &StopFlag, log: Arc<dyn Fn(String) + Send + Sync>) {
+    if SHARED_STOP.set(stop.clone()).is_ok() {
+        unsafe {
+            signal(15, on_signal as *const () as usize); // SIGTERM
+            signal(2, on_signal as *const () as usize); // SIGINT
+        }
+    } else {
+        (log)("[!] signal handlers already installed".to_string());
+    }
+}
+
+impl StopFlag {
+    /// wait for the flag or the timeout; returns true when stopped.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.is_set() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+}

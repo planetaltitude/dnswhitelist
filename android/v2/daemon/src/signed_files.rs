@@ -17,7 +17,7 @@
 use crate::grammar;
 use p256::ecdsa::{Signature, VerifyingKey};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub struct SignedFileState {
@@ -30,7 +30,7 @@ pub struct Poller {
     pub handoff_dir: PathBuf,
     pub state_dir: PathBuf,
     pub pinned_key: Mutex<Option<VerifyingKey>>,
-    pub log: Box<dyn Fn(String) + Send + Sync>,
+    pub log: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 #[derive(Debug)]
@@ -102,7 +102,7 @@ pub fn b64_encode(data: &[u8]) -> String {
 }
 
 impl Poller {
-    pub fn new(handoff_dir: PathBuf, state_dir: PathBuf, log: Box<dyn Fn(String) + Send + Sync>) -> Self {
+    pub fn new(handoff_dir: PathBuf, state_dir: PathBuf, log: Arc<dyn Fn(String) + Send + Sync>) -> Self {
         let poller = Poller {
             handoff_dir,
             state_dir,

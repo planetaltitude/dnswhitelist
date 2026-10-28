@@ -16,10 +16,10 @@ fn tempdir(name: &str) -> PathBuf {
     d
 }
 
-fn make_logger() -> (Box<dyn Fn(String) + Send + Sync>, Arc<Mutex<Vec<String>>>) {
+fn make_logger() -> (Arc<dyn Fn(String) + Send + Sync>, Arc<Mutex<Vec<String>>>) {
     let v = Arc::new(Mutex::new(Vec::new()));
     let v2 = v.clone();
-    (Box::new(move |msg: String| v2.lock().unwrap().push(msg)), v)
+    (std::sync::Arc::new(move |msg: String| v2.lock().unwrap().push(msg)), v)
 }
 
 /// Test signer: mirrors what the AndroidKeyStore app will do — sign
@@ -76,7 +76,7 @@ fn test_tofu_pin_and_load() {
     let dir = tempdir("tofu");
     let state_dir = tempdir("tofu_state");
     let (logger, _log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger));
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     write_handoff_signed(&dir, &signer, "whitelist", 1, b"google.com\nexample.org\n");
     let mut state = None;
@@ -96,7 +96,7 @@ fn test_wrong_key_rejected() {
     let dir = tempdir("wrongkey");
     let state_dir = tempdir("wrongkey_state");
     let (logger, log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger));
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     // pin the real key
     write_handoff_signed(&dir, &signer, "whitelist", 1, b"google.com\n");
@@ -129,7 +129,7 @@ fn test_rollback_rejected() {
     let dir = tempdir("rollback");
     let state_dir = tempdir("rollback_state");
     let (logger, _log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger));
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     write_handoff_signed(&dir, &signer, "whitelist", 5, b"google.com\n");
     let mut state = None;
@@ -150,7 +150,7 @@ fn test_grammar_gate_after_signature() {
     let dir = tempdir("grammar");
     let state_dir = tempdir("grammar_state");
     let (logger, _log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger));
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     // validly signed but grammar-invalid content
     write_handoff_signed(&dir, &signer, "whitelist", 1, b"bad domain with spaces.com\n");
@@ -167,7 +167,7 @@ fn test_version_persisted_across_restart() {
     let dir = tempdir("persist");
     let state_dir = tempdir("persist_state");
     let (logger, _log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger));
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     write_handoff_signed(&dir, &signer, "whitelist", 7, b"google.com\n");
     let mut state = None;
@@ -175,7 +175,7 @@ fn test_version_persisted_across_restart() {
     poller.persist_version("whitelist", 7);
     // new poller (daemon restart): persisted version read back
     let (logger2, _log2) = make_logger();
-    let poller2 = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger2));
+    let poller2 = Poller::new(dir.clone(), state_dir.clone(), logger2);
     assert_eq!(poller2.persisted_version("whitelist"), 7);
     // a v6 file (even correctly signed) must be rejected against the
     // persisted counter
@@ -193,7 +193,7 @@ fn test_unpair_clears_pin() {
     let dir = tempdir("unpair");
     let state_dir = tempdir("unpair_state");
     let (logger, log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), Box::new(logger));
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     write_handoff_signed(&dir, &signer, "whitelist", 1, b"google.com\n");
     let mut state = None;

@@ -483,3 +483,82 @@ pub fn cmd_op(cmd: &[String]) -> &'static str {
 fn gateway_from_subnet(subnet: &str) -> String {
     subnet.split('/').next().unwrap_or("").to_string()
 }
+
+/// True when an `iptables -S WHITELIST` line matches a rule shape we
+/// generate. Tolerates kernel normalizations observed on-device:
+/// reject-with suffix, --limit-burst 5 dropped, -m udp/tcp suffix,
+/// conntrack state reorder. Foreign targets/modules rejected outright.
+/// Parity: _whitelisted_chain_rule.
+pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
+    let s: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.starts_with("-P ") || s.starts_with("-N ") {
+        return true;
+    }
+    if !(s.starts_with("-A ") || s.starts_with("-I ")) {
+        return false;
+    }
+    let body = s.splitn(3, ' ').nth(2).unwrap_or("").to_string();
+    for foreign in [
+        "-j LOG", "--log-prefix", "-j DNAT", "-j SNAT", "-j MARK", "-m mark", "-j RETURN",
+    ] {
+        if body.contains(foreign) {
+            return false;
+        }
+    }
+    let body = body
+        .replace(" --reject-with icmp-port-unreachable", "")
+        .replace("--ctstate RELATED,ESTABLISHED", "--ctstate ESTABLISHED,RELATED");
+    if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" {
+        return true;
+    }
+    if [
+        "-m limit --limit 5/min -j NFLOG --nflog-group 1",
+        "-m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1",
+        "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
+        "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
+    ]
+    .contains(&body.as_str())
+    {
+        return true;
+    }
+    if body == "-j REJECT" {
+        return true;
+    }
+    // intra-subnet DNS ACCEPT / DNS reply ACCEPT (-m udp suffix tolerated)
+    if body.contains("-p udp")
+        && body.contains("--dport 53")
+        && body.ends_with("-j ACCEPT")
+        && !body.contains("-m multiport")
+    {
+        return true;
+    }
+    if body.contains("-p udp")
+        && body.contains("--sport 53")
+        && body.ends_with("-j ACCEPT")
+        && !body.contains("-m multiport")
+    {
+        return true;
+    }
+    // DoT REJECTs (+ their NFLOGs) per subnet/proto
+    if body.contains("--dport 853")
+        && (body.ends_with("-j REJECT")
+            || (body.contains("-j NFLOG") && body.contains("-m limit")))
+    {
+        return true;
+    }
+    // pair rules / ipset rules: multiport port lists in either direction
+    if body.contains("-m multiport")
+        && (body.contains(&format!("--dports {}", ALLOWED_PORTS_TCP))
+            || body.contains(&format!("--dports {}", ALLOWED_PORTS_UDP))
+            || body.contains(&format!("--sports {}", ALLOWED_PORTS_TCP))
+            || body.contains(&format!("--sports {}", ALLOWED_PORTS_UDP)))
+        && body.ends_with("-j ACCEPT")
+    {
+        return true;
+    }
+    // icmp pair rules
+    if body.contains("-p icmp") && body.ends_with("-j ACCEPT") && !body.contains("-m") {
+        return true;
+    }
+    false
+}

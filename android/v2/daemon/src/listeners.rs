@@ -292,6 +292,7 @@ fn read_exact_or_drop(stream: &mut TcpStream, buf: &mut [u8]) -> bool {
 }
 
 /// Stop flag shared across listener threads (parity: Daemon._stop).
+#[derive(Clone)]
 pub struct StopFlag(pub Arc<AtomicBool>);
 impl StopFlag {
     pub fn new() -> Self {
