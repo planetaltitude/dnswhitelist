@@ -8,7 +8,7 @@ use crate::executor::{Iptables, Supervisor};
 use crate::listeners::{StopFlag, TcpServer, UdpServer};
 use crate::pipeline::Pipeline;
 use crate::rate_limiter::RateLimiter;
-use crate::signed_files::{domain_grammar, ip_grammar, Poller};
+use crate::signed_files::{domain_grammar, ip_grammar, LoadOutcome, Poller};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -16,6 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Handoff mtime fast-path poll cadence: every tick stats the three
+/// handoff files (cheap); the full verify+load runs only on a change.
+pub const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const PARENT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Shared daemon state handed to the listener threads.
@@ -154,25 +158,61 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
 /// Load the signed handoff files (whitelist + ipsets) at startup. Unpaired
 /// or invalid => EMPTY state (fail-closed); the poller keeps retrying on
 /// the watchdog cadence so late handoff writes are picked up.
+/// [request_restart] fires when the whitelist VERSION changed since the
+/// last load (fresh pair-state invariant: learned pair rules must not
+/// outlive the domain set that justified them). Startup passes a no-op.
+static UNPAIRED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Version of the last successfully loaded whitelist (0 = none yet).
+/// Process-lifetime static: a restart IS a new process, so the fresh
+/// baseline comes free.
+static LAST_LOADED_WHITELIST: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Restart decision: first load (prev 0) and same-version reloads never
+/// restart; a version change does. Pure + unit-testable.
+pub fn should_restart(prev: u64, new: u64) -> bool {
+    prev != 0 && prev != new
+}
+
 pub fn load_signed_state(
     poller: &Poller,
     pipeline: &mut Pipeline,
     log: &Arc<dyn Fn(String) + Send + Sync>,
+    request_restart: &dyn Fn(),
 ) {
-    load_signed_state_once(poller, pipeline, log, &UNPAIRED_LOGGED)
+    load_signed_state_once(
+        poller,
+        pipeline,
+        log,
+        &UNPAIRED_LOGGED,
+        &LAST_LOADED_WHITELIST,
+        request_restart,
+    )
 }
 
-static UNPAIRED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Distinct whitelist rejection reasons already logged (dedup — the poll
+/// runs every watchdog cycle; one line per reason keeps the log readable).
+static REJECT_REASONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::OnceLock::new();
+
+fn log_reject_once(reason: &str) -> bool {
+    let m = REJECT_REASONS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut set = m.lock().unwrap();
+    set.insert(reason.to_string())
+}
 
 pub fn load_signed_state_once(
     poller: &Poller,
     pipeline: &mut Pipeline,
     log: &Arc<dyn Fn(String) + Send + Sync>,
     logged_unpaired: &std::sync::atomic::AtomicBool,
+    last_loaded: &std::sync::atomic::AtomicU64,
+    request_restart: &dyn Fn(),
 ) {
     let mut wl_state = None;
     let floor = poller.persisted_version("whitelist");
-    let (_, loaded) = poller.poll("whitelist", &mut wl_state, &domain_grammar);
+    let (outcome, loaded) = poller.poll("whitelist", &mut wl_state, &domain_grammar);
     if let Some((version, lines)) = loaded {
         let set: HashSet<String> = lines.into_iter().collect();
         pipeline.whitelist = set;
@@ -183,8 +223,35 @@ pub fn load_signed_state_once(
             "[+] whitelist v{} loaded ({} domains)",
             version, pipeline.whitelist.len()
         ));
-    } else if !logged_unpaired.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        (log)("[*] whitelist not loaded (unpaired or rejected); serving empty".to_string());
+        // Learned pair rules live in WHITELIST and dns_seen_v4 — both
+        // reset on daemon start. A whitelist change (add OR remove)
+        // invalidates the domain→IP justification, so restart for fresh
+        // pair state. Rejected pushes never reach this swap (F5: state
+        // stays at last-valid). Injectable counter (not a static) keeps
+        // the function testable; production passes LAST_LOADED.
+        let prev = last_loaded.swap(version, Ordering::SeqCst);
+        if should_restart(prev, version) {
+            (log)(format!(
+                "[*] whitelist changed v{} → v{}; restarting for fresh pair state",
+                prev, version
+            ));
+            request_restart();
+        }
+    } else {
+        // Log the specific reason (bad signature, not base64, rollback…)
+        // once per distinct reason — the generic "unpaired" line hides
+        // actionable rejects (Stage 5: ".sig not base64" was invisible).
+        // The reject line fires once per (reason, version) pair so a NEW
+        // rejected version is not silently swallowed by the dedup.
+        if let LoadOutcome::Rejected(reason) = outcome {
+            let key = format!("{}|{}", reason, poller.mtime_of_base("whitelist").map(|t| format!("{:?}", t)).unwrap_or_default());
+            if log_reject_once(&key) {
+                (log)(format!("[-] whitelist rejected: {}", reason));
+            }
+        }
+        if !logged_unpaired.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            (log)("[*] whitelist not loaded (unpaired or rejected); serving empty".to_string());
+        }
     }
     for proto_base in ["ips_tcp", "ips_udp"] {
         let mut st = None;
@@ -249,7 +316,8 @@ pub fn run(cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
 
     {
         let mut pipeline = shared.pipeline.lock().unwrap();
-        load_signed_state(&poller, &mut pipeline, &log);
+        // startup load: no restart possible (fresh process, fresh state)
+        load_signed_state(&poller, &mut pipeline, &log, &|| {});
     }
 
     // threads: UDP, TCP, watchdog, NFLOG, parent-death
@@ -293,20 +361,33 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
         handles.push(std::thread::spawn(move || {
             let ipt = Iptables::new(shared.log.clone());
             let mut supervisor = Supervisor::new(&ipt, &shared.cfg);
+            let mut tick = 0u64;
             loop {
-                if shared.stop.wait(WATCHDOG_INTERVAL) {
+                if shared.stop.wait(RELOAD_POLL_INTERVAL) {
                     return;
                 }
-                // signed handoff hot-reload on the watchdog cadence (the
-                // app writes after a gated change; daemon picks it up here)
-                {
-                    let mut pipeline = shared.pipeline.lock().unwrap();
-                    load_signed_state(&poller, &mut pipeline, &shared.log);
+                tick += 1;
+                // split cadence (Stage 5): every tick (1s) stat the handoff
+                // mtimes — full verify+load ONLY on a real change, so
+                // unchanged files produce zero log lines; the full iptables
+                // watchdog cycle stays on its 10s cadence (tick multiple).
+                if tick % 10 == 1 || poller.any_mtime_changed() {
+                    {
+                        let mut pipeline = shared.pipeline.lock().unwrap();
+                        // whitelist change → own clean stop → supervisor
+                        // respawns (fresh pair state; existing backoff)
+                        load_signed_state(&poller, &mut pipeline, &shared.log, &|| {
+                            shared.stop.set()
+                        });
+                    }
+                    poller.note_mtimes_seen();
                 }
-                let ready = supervisor.watchdog_cycle();
-                shared
-                    .firewall_ready
-                    .store(ready, Ordering::Relaxed);
+                if tick % 10 == 1 {
+                    let ready = supervisor.watchdog_cycle();
+                    shared
+                        .firewall_ready
+                        .store(ready, Ordering::Relaxed);
+                }
             }
         }));
     }
@@ -400,12 +481,19 @@ fn run_query_split(
                     {
                         let mut pipeline = shared.pipeline.lock().unwrap();
                         for resolved_ip in crate::dns_wire::extract_valid_ips_from_wire(&stripped) {
+                            // Matched log line parity (python daemon line
+                            // 243): the IPs page's LogParser consumes this
+                            // exact format — the machine interface.
+                            (shared.log)(format!(
+                                "[.] Matched {}: {} ↔ {}",
+                                qname, client_ip, resolved_ip
+                            ));
                             let _ = pipeline.allow_pair(sink, client_ip, &resolved_ip);
                         }
                     }
                     Some(stripped)
                 }
-                None => crate::dns_wire::build_servfail(id, &qname, qtype),
+                None => crate::dns_wire::build_servfail(id, qname.as_str(), qtype),
             }
         }
     }

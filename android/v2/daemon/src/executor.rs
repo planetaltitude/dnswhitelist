@@ -117,10 +117,10 @@ impl Iptables {
 }
 
 /// Given `iptables -t nat -S PREROUTING` lines, True when the FIRST
-/// port-53 rule for EVERY tether interface is our REDIRECT. Per-iface
-/// semantics are load-bearing (a displaced eth0 is invisible whenever
-/// wlan1 is owned — observed live). Parity: _prerouting_dns_owner.
 pub fn prerouting_dns_owner(list_rules: &[&str], ifaces: &[&str], proxy_port: &str) -> bool {
+    // port-53 rule for EVERY tether interface is our REDIRECT. Per-iface
+    // semantics are load-bearing (a displaced eth0 is invisible whenever
+    // wlan1 is owned — observed live). Parity: _prerouting_dns_owner.
     let mut first_rule: std::collections::HashMap<&str, &str> = Default::default();
     for line in list_rules {
         if !line.contains("--dport 53") {
@@ -151,6 +151,21 @@ pub fn prerouting_dns_owner(list_rules: &[&str], ifaces: &[&str], proxy_port: &s
         }
     }
     true
+}
+
+/// True when the FIRST rule of the main chain (FORWARD) is our
+/// whitelist jump — anything accepted before it bypasses filtering
+/// entirely (vpnhotspot_fwd ACCEPTs all tether traffic, observed live:
+/// WHITELIST counters stayed at 0 with the jump at position 4).
+/// Input lines are `-S FORWARD` output filtered to `-A ` rules.
+pub fn forward_jump_owner(rules: &[&str], whitelist_chain: &str) -> bool {
+    match rules.first() {
+        // `-A FORWARD -j WHITELIST` (suffix may carry counters in -L form;
+        // -S form ends with the chain name)
+        Some(first) => first.contains(&format!("-j {} ", whitelist_chain))
+            || first.ends_with(&format!("-j {}", whitelist_chain)),
+        None => true, // empty chain: nothing to displace (setup will add)
+    }
 }
 
 /// Watchdog pass: re-assert managed rules (only missing ones get added via
@@ -208,8 +223,53 @@ impl<'a> Supervisor<'a> {
             false
         };
         self.reassert_prerouting_position();
+        self.reassert_forward_jump();
         let _ = transition;
         self.firewall_ready()
+    }
+
+    /// FORWARD jump reassert: vpnhotspot re-inserts its own jump at
+    /// position 1 (observed live: WHITELIST sat at 4-6 with 0 packets
+    /// while vpnhotspot_fwd ACCEPTed everything at 1). Pattern parity:
+    /// reassert_prerouting_position — delete ALL our jumps (collapses
+    /// stale duplicates), re-insert at position 1, no-op when owned.
+    fn reassert_forward_jump(&mut self) {
+        let out = self.ipt.run_capture(&(
+            "v4",
+            vec!["-S".into(), self.cfg.main_chain.clone()],
+        ));
+        if out.is_empty() {
+            return; // capture failed: skip this cycle
+        }
+        let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+        if forward_jump_owner(&rules, &self.cfg.whitelist_chain) {
+            return; // we own position 1
+        }
+        (self.ipt.log)("[*] Re-asserting FORWARD whitelist jump (displaced)".to_string());
+        // bounded sweep: every existing jump (also collapses duplicates)
+        for _ in 0..4 {
+            if !self.ipt.run_gated(&(
+                "v4",
+                vec![
+                    "-D".to_string(),
+                    self.cfg.main_chain.clone(),
+                    "-j".to_string(),
+                    self.cfg.whitelist_chain.clone(),
+                ],
+            )) {
+                break; // no more jumps to delete
+            }
+        }
+        self.ipt.run_gated(&(
+            "v4",
+            vec![
+                "-I".to_string(),
+                self.cfg.main_chain.clone(),
+                "1".to_string(),
+                "-j".to_string(),
+                self.cfg.whitelist_chain.clone(),
+            ],
+        ));
     }
 
     /// D+I position fix when displaced. Parity: _reassert_prerouting_position.

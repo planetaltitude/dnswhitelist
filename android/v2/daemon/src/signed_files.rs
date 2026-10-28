@@ -31,6 +31,9 @@ pub struct Poller {
     pub state_dir: PathBuf,
     pub pinned_key: Mutex<Option<VerifyingKey>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
+    /// Last-seen handoff mtimes (split-cadence fast-path baseline). The
+    /// Poller is shared across threads (Arc), so Mutex not RefCell.
+    known_mtime: Mutex<std::collections::HashMap<String, SystemTime>>,
 }
 
 #[derive(Debug)]
@@ -108,6 +111,7 @@ impl Poller {
             state_dir,
             pinned_key: Mutex::new(None),
             log,
+            known_mtime: Mutex::new(std::collections::HashMap::new()),
         };
         // TOFU: pin from the state dir's pubkey if we have one from a
         // previous run; otherwise the first pubkey file pins + persists.
@@ -131,8 +135,13 @@ impl Poller {
         if let Some(k) = self.pinned_key.lock().unwrap().clone() {
             return Ok(k);
         }
-        let raw = std::fs::read(self.pubkey_path())
+        let file = std::fs::read(self.pubkey_path())
             .map_err(|_| "no pubkey file (unpaired)".to_string())?;
+        // Wire format: base64(SEC1) (doc above + app HandoffStore). Fall
+        // back to raw SEC1 for pins persisted by older builds (Stage 5:
+        // raw-vs-base64 contract mismatch would have broken fresh pins).
+        let raw = b64_decode(&String::from_utf8_lossy(&file).trim())
+            .unwrap_or(file);
         let key = parse_pubkey(&raw).ok_or_else(|| "pubkey unparseable".to_string())?;
         let fingerprint = sha256_fingerprint(&raw);
         (self.log)(format!("[*] pinning pubkey (TOFU), sha256={}", fingerprint));
@@ -349,4 +358,44 @@ pub fn ip_grammar(body: &[u8]) -> Option<Vec<String>> {
 /// Convenience: read a handoff file's mtime without loading (poll fast-path).
 pub fn mtime_of(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
+}
+
+impl Poller {
+    /// Cheap fast-path check: true when ANY of the three handoff files
+    /// has an mtime different from the last accepted one. Split-cadence
+    /// support (Stage 5): the watchdog stat-checks every second and only
+    /// runs the full verify+load path on a real change — reload latency
+    /// ~1s without paying the iptables-cycle cost per second.
+    pub fn any_mtime_changed(&self) -> bool {
+        let bases = ["whitelist", "ips_tcp", "ips_udp"];
+        for base in bases {
+            let path = self.handoff_dir.join(base);
+            let mtime = match mtime_of(&path) {
+                Some(t) => t,
+                None => continue, // absent: nothing to pick up
+            };
+            let last = self.known_mtime.lock().unwrap();
+            if last.get(base).map(|t| *t != mtime).unwrap_or(true) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Record the current mtimes as the "seen" baseline (called after a
+    /// full load pass so the fast-path stops firing on unchanged files).
+    pub fn note_mtimes_seen(&self) {
+        let mut last = self.known_mtime.lock().unwrap();
+        last.clear();
+        for base in ["whitelist", "ips_tcp", "ips_udp"] {
+            if let Some(t) = mtime_of(&self.handoff_dir.join(base)) {
+                last.insert(base.to_string(), t);
+            }
+        }
+    }
+
+    /// Public mtime reader for a single handoff base (log-dedup keys).
+    pub fn mtime_of_base(&self, base: &str) -> Option<SystemTime> {
+        mtime_of(&self.handoff_dir.join(base))
+    }
 }
