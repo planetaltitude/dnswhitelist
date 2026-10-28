@@ -1,0 +1,83 @@
+# TEST_PLAN v2 — Rust daemon + Kotlin app
+
+The python TEST_PLAN (android/TEST_PLAN.md) remains the business-logic
+spec; this plan covers the v2 stack. Rust tests: `cd android/v2/daemon &&
+cargo test` (117). App unit tests:
+`cd android/v2/app && gradle :app:testDebugUnitTest` (7).
+
+## Stage 1 — pure logic parity (COMPLETE, 2026-10-27/28)
+
+Rust ports transcribed from the python suite, byte-for-byte semantics:
+
+1. dns_wire (26 tests): wire codec, CNAME answer selection, AAAA strip,
+   blocked/servfail builders, response matching.
+2. grammar (14): qname hygiene, dotted-quad, CIDR normalize, loaders,
+   sanitizer, canonical form, gateway derivation.
+3. nflog (9): on-device netlink parser + adversarial hardening (lying
+   nl_len, TLV overflow, 3000-frame fuzz).
+4. rate_limiter (7): token bucket, per-client isolation, prune, burst 64.
+5. iptables (15): all builders; 853-exclusion, SSH-tcp-only, AFWall
+   RETURN contract, baseline stack order.
+6. pipeline (12): handle_query/allow_pair state machine; loopback,
+   MAX_ENTRIES, dedup, fail-closed gate.
+7. signed_files (9): TOFU pin, wrong-key rejection, rollback (memory +
+   persisted), strict grammar gate, unpair, SPKI parse.
+8. config (12): fail-fast validation incl. the network-address-form rule.
+9. upstream (4), listeners (6), nflog_consumer (4).
+
+## Stage 2 — --check parity gate (COMPLETE, 2026-10-27)
+
+`dns_whitelist_daemon --check config.json` output is byte-identical to
+the python daemon's over the same interface/subnet config: 192 iptables
+commands across setup/pair/teardown sections. Re-verified after the
+Config unification.
+
+## Stage 3 — app unit tests (COMPLETE, 2026-10-28)
+
+- Canonicalizer: sort/dedup/lowercase/trailing-dot; empty; ip entries;
+  comments dropped (4).
+- LogParser: newest-first with per-pair dedup, garbage ignored, Matched
+  lines excluded (3).
+
+## Stage 4 — supervisor lifecycle (COMPLETE, 2026-10-28, live)
+
+- App start → FGS → daemon spawns as root (libsu), jniLibs exec.
+- Daemon killed externally → supervisor detects (2s poll) → restart with
+  1s/4s/9s backoff, 3 attempts → failure notification.
+- App close → SIGTERM → teardown verified in daemon.log → SIGKILL
+  escalation unused so far.
+- libsu setDefaultBuilder once-per-process (restart crash fixed).
+
+## Stage 5 — live end-to-end (PENDING: maintenance window)
+
+Requires the python daemon stopped (it currently owns the tether firewall
+and :5353). Sequence:
+
+1. `su -c pkill -f dns_whitelist_daemon_android` (python daemon stops,
+   tether goes down)
+2. Launch the v2 app → daemon starts (root), unpaired → serving EMPTY
+3. Domains page: create key (first run) → import canonical list (gated)
+   → handoff files written → daemon log shows `[+] whitelist v1 loaded`
+4. Tether client: DHCP works, DNS resolves for whitelisted domains,
+   blocked for others (verify with the phone as client or the Chromebook)
+5. IPs page: raw-block sources appear after a blocked attempt; PTR
+   lookup; gated add → daemon reloads within 10s (watchdog cadence)
+6. Logs page: live tail shows the same lines
+7. Close the app → daemon teardown → tether fully down (fail-closed)
+8. Restart python daemon (restore the current setup) or keep v2 running
+
+## Stage 6 — security flows (PENDING)
+
+- BiometricPrompt denies on lock screen / un-enrolled → no write.
+- Enroll a NEW fingerprint → signing key invalidated → app shows frozen
+  banner; daemon keeps serving last-valid; new pushes rejected (bad sig).
+- Re-pair (unpair + new key) → daemon drops to empty until re-import.
+- Version rollback: hand-editing a handoff file with a lower version →
+  rejected (daemon log `[-] rejected ... rollback`).
+
+## Stage 7 — persistence details (PENDING)
+
+- Reboot with the app not started: no daemon, no rules (no boot
+  persistence by design).
+- App started after reboot: full F1 flow (republish last signature,
+  zero prompts).
