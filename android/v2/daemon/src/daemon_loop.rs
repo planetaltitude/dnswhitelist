@@ -17,6 +17,102 @@ use std::time::Duration;
 
 pub const WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
+// === Timestamp support (pure std; no chrono, no libc externs) ===
+//
+// The timezone offset is captured from `date +%z` at startup and
+// refreshed each watchdog cycle (one toybox spawn per 10s — the same
+// Command-based orchestration the daemon uses for ip/iptables). Every
+// log line is prefixed "Oct 28 12:22:23 -0700" (python daemon parity
+// format + the offset the operator asked for).
+
+static UTC_OFFSET: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Parse `date +%z` output ("-0700", "+0530") to seconds east of UTC.
+pub fn parse_offset(text: &str) -> Option<i32> {
+    let t = text.trim();
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1, r),
+        None => (1, t.strip_prefix('+')?),
+    };
+    if rest.len() != 4 || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let hh: i32 = rest[..2].parse().ok()?;
+    let mm: i32 = rest[2..].parse().ok()?;
+    if hh > 23 || mm > 59 {
+        return None;
+    }
+    Some(sign * (hh * 3600 + mm * 60))
+}
+
+/// Spawn `date +%z` and store the offset. Failure keeps the previous
+/// value (startup fallback is +0000) — log lines stay correct in UTC
+/// with a +0000 marker rather than disappearing.
+pub fn refresh_utc_offset(warn: &dyn Fn(String)) {
+    let out = std::process::Command::new("date")
+        .arg("+%z")
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            match parse_offset(&text) {
+                Some(off) => {
+                    UTC_OFFSET.store(off, Ordering::SeqCst);
+                }
+                None => warn(format!(
+                    "[!] date +%z unparseable ({:?}); keeping previous offset",
+                    text.trim()
+                )),
+            }
+        }
+        _ => warn("[!] date +%z failed; keeping previous offset".to_string()),
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Format a unix epoch as local wall time given a fixed offset in
+/// seconds (pure: no clock reads, no subprocesses — unit-testable).
+pub fn format_epoch_local(epoch: i64, offset_sec: i32) -> String {
+    let local = epoch + offset_sec as i64;
+    let days = local.div_euclid(86400);
+    let secs_of_day = local.rem_euclid(86400);
+    let (h, m, s) = (secs_of_day / 3600, (secs_of_day % 3600) / 60, secs_of_day % 60);
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    format!(
+        "{} {:02} {:02}:{:02}:{:02} {}{:02}{:02}",
+        MONTHS[(month - 1) as usize],
+        d,
+        h,
+        m,
+        s,
+        if offset_sec < 0 { '-' } else { '+' },
+        offset_sec.abs() / 3600,
+        (offset_sec.abs() % 3600) / 60,
+    )
+}
+
+/// The per-line prefix: local wall time + offset.
+pub fn timestamp_prefix() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_epoch_local(now, UTC_OFFSET.load(Ordering::SeqCst))
+}
+
 /// Handoff mtime fast-path poll cadence: every tick stats the three
 /// handoff files (cheap); the full verify+load runs only on a change.
 pub const RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -353,6 +449,11 @@ fn log_reject_once(reason: &str) -> bool {
     set.insert(reason.to_string())
 }
 
+/// Unix-seconds of the last upstream-unreachable log line (rate limit:
+/// one warning per minute — a dead upstream fails EVERY query).
+static UPSTREAM_FAIL_LOGGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 pub fn load_signed_state_once(
     poller: &Poller,
     pipeline: &mut Pipeline,
@@ -422,6 +523,14 @@ pub fn load_signed_state_once(
 
 /// The full daemon main loop. Returns after stop + teardown.
 pub fn run(mut cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
+    // timestamp support: capture the timezone offset before anything
+    // logs, and wrap the sink so every line carries "Mon DD HH:MM:SS
+    // ±HHMM" (python daemon parity + the offset).
+    refresh_utc_offset(&|m: String| (log)(m));
+    let log: Arc<dyn Fn(String) + Send + Sync> = {
+        let inner = log;
+        Arc::new(move |msg: String| inner(format!("{} {}", timestamp_prefix(), msg)))
+    };
     let ipt = Iptables::new(log.clone());
     let stop = StopFlag::new();
 
@@ -542,6 +651,9 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                     poller.note_mtimes_seen();
                 }
                 if tick % 10 == 1 {
+                    // DST-safe: refresh the timezone offset each cycle
+                    // (one `date` spawn per 10s)
+                    refresh_utc_offset(&|m: String| (shared.log)(m));
                     let ready = supervisor.watchdog_cycle();
                     shared
                         .firewall_ready
@@ -655,7 +767,30 @@ fn run_query_split(
                     }
                     Some(stripped)
                 }
-                None => crate::dns_wire::build_servfail(id, qname.as_str(), qtype),
+                None => {
+                    // Upstream failure is otherwise SILENT (client gets
+                    // SERVFAIL, indistinguishable from "no connectivity")
+                    // — the Stage 5 outage (stale UPSTREAM_DNS in
+                    // vpnhotspot) cost an hour of debugging with zero log
+                    // evidence. Rate-limit: one line per minute so a
+                    // dead upstream doesn't spam every query.
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let last = UPSTREAM_FAIL_LOGGED.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= 60
+                        && UPSTREAM_FAIL_LOGGED
+                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        (shared.log)(format!(
+                            "[!] upstream {} unreachable; queries will fail (SERVFAIL) until it recovers",
+                            upstream
+                        ));
+                    }
+                    crate::dns_wire::build_servfail(id, qname.as_str(), qtype)
+                }
             }
         }
     }
