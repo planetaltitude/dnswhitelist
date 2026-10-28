@@ -114,6 +114,55 @@ impl Iptables {
             _ => String::new(),
         }
     }
+
+    /// Count rules in a chain of a table matching a spec (normalized
+    /// token comparison on `-t <table> -S` output). Used by the
+    /// dedup sweep; 0 on any capture failure.
+    pub fn list_count(&self, table: &str, spec: &[String]) -> u32 {
+        // Snapshot the table's full -S output and count -A lines
+        // containing every token of the spec.
+        let out = self.run_capture(&("v4", vec!["-t".into(), table.into(), "-S".into()]));
+        if out.is_empty() {
+            return 0;
+        }
+        out.lines()
+            .filter(|l| l.starts_with("-A "))
+            .filter(|l| spec.iter().all(|tok| l.contains(tok.as_str())))
+            .count() as u32
+    }
+
+    /// Apply a multi-table restore stream atomically per table
+    /// (`iptables-restore --noflush` — foreign rules preserved; probed
+    /// live: -A/-D supported, -X NOT supported inside streams).
+    pub fn run_restore(&self, stream: &str) -> bool {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = match Command::new("iptables-restore")
+            .arg("--noflush")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stream.as_bytes());
+        }
+        match child.wait_with_output() {
+            Ok(out) if out.status.code() == Some(0) => true,
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                (self.log)(format!(
+                    "[!] iptables-restore failed: {}",
+                    crate::grammar::sanitize_log_message(err.trim(), 512)
+                ));
+                false
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 /// Given `iptables -t nat -S PREROUTING` lines, True when the FIRST

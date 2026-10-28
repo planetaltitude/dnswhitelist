@@ -75,35 +75,67 @@ pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync
     }
 }
 
-/// Full firewall teardown. Parity: teardown_firewall.
+/// Full firewall teardown. Fail-closed semantics per Stage 5 decision:
+/// the raw :53 NFLOG+DROP shapes PERSIST across shutdown (hard
+/// fail-closed DNS while the app is closed); everything else — pair
+/// rules (atomic chain flush), FORWARD jumps + interface DROPs, INPUT
+/// baseline, nat REDIRECTs, AFWall RETURNs — is swept (bounded) so
+/// relaunch starts from exactly one generation.
 pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
     (ipt.log)("[*] Tearing down iptables rules...".to_string());
-    // Shared-chain rules first (jump before the chain flush so -X succeeds)
-    let jump_present = ipt.run_gated(&(
-        "v4",
-        vec![
-            "-C".to_string(),
-            cfg.main_chain.clone(),
-            "-j".to_string(),
-            cfg.whitelist_chain.clone(),
-        ],
-    ));
-    if !jump_present {
+    const CAP: u32 = 8;
+
+    // 1. Sweep FORWARD: our jumps AND interface DROP baselines
+    for spec in std::iter::once(vec!["-j".to_string(), cfg.whitelist_chain.clone()])
+        .chain(cfg.tether_interfaces.iter().map(|i| {
+            vec!["-i".to_string(), i.clone(), "-j".to_string(), "DROP".to_string()]
+        }))
+    {
+        let count = ipt.list_count("filter", &spec);
+        for _ in 0..count.min(CAP) {
+            let mut d: Vec<String> = vec!["-D".into()];
+            d.extend(spec.iter().cloned());
+            ipt.run_gated(&("v4", d));
+        }
+    }
+
+    // 2. nat: REDIRECT specs
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            let spec = crate::iptables::redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());
+            let count = ipt.list_count("nat", &spec);
+            for _ in 0..count.min(CAP) {
+                let mut d: Vec<String> = vec!["-t".into(), "nat".into(), "-D".into()];
+                d.extend(spec.iter().cloned());
+                ipt.run_gated(&("v4", d));
+            }
+        }
+    }
+
+    // 3. INPUT baseline teardown (per-call: shapes vary, existing builder)
+    for (family, cmd) in crate::iptables::build_inbound_baseline_teardown_commands(cfg) {
+        ipt.run_gated(&(family, cmd));
+    }
+
+    // 4. AFWall RETURN cleanup
+    for afwall_chain in &cfg.afwall_return_chains {
         ipt.run_gated(&(
             "v4",
             vec![
                 "-D".to_string(),
-                cfg.main_chain.clone(),
+                afwall_chain.clone(),
+                "-m".to_string(),
+                "owner".to_string(),
+                "--uid-owner".to_string(),
+                "0".to_string(),
                 "-j".to_string(),
-                cfg.whitelist_chain.clone(),
+                "RETURN".to_string(),
             ],
         ));
     }
-    for (family, cmd) in crate::iptables::build_teardown_commands(cfg) {
-        ipt.run_gated(&(family, cmd));
-    }
-    // WHITELIST chain: flush + delete (O(1) pair removal). Foreign-rule
-    // guard: if -S shows shapes we didn't generate, delete ours exactly.
+
+    // 5. WHITELIST chain: atomic flush via restore, then -X per-call
+    //    (restore cannot -X; probed live). Foreign-rule guard retained.
     let chain = cfg.whitelist_chain.clone();
     let listing = ipt.run_capture(&("v4", vec!["-S".into(), chain.clone()]));
     if !listing.is_empty() {
@@ -112,9 +144,12 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
             .filter(|l| !crate::iptables::whitelisted_chain_rule(l, cfg))
             .map(|l| l.to_string())
             .collect();
-        if !foreign.is_empty() {
+        if foreign.is_empty() {
+            // atomic: flush the chain in one kernel commit
+            ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg));
+        } else {
             (ipt.log)(format!(
-                "[!] {} foreign rule(s) in {}; skipping -F, deleting known rules individually",
+                "[!] {} foreign rule(s) in {}; deleting known rules individually",
                 foreign.len(),
                 chain
             ));
@@ -125,18 +160,55 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
                     ipt.run_gated(&("v4", d));
                 }
             }
-        } else {
-            ipt.run_gated(&("v4", vec!["-F".to_string(), chain.clone()]));
         }
     }
     ipt.run_gated(&("v4", vec!["-X".to_string(), chain]));
+
+    // 6. Verification: swept shapes must be gone; log residue loudly.
+    let mut residue = 0u32;
+    for spec in std::iter::once(vec!["-j".to_string(), cfg.whitelist_chain.clone()])
+        .chain(cfg.tether_interfaces.iter().map(|i| {
+            vec!["-i".to_string(), i.clone(), "-j".to_string(), "DROP".to_string()]
+        }))
+    {
+        residue += ipt.list_count("filter", &spec);
+    }
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            residue += ipt.list_count(
+                "nat",
+                &crate::iptables::redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string()),
+            );
+        }
+    }
+    if residue == 0 {
+        (ipt.log)("[*] teardown verified clean".to_string());
+    } else {
+        (ipt.log)(format!("[-] teardown residue: {} rule(s) remain", residue));
+    }
+    // NOTE: raw :53 drops intentionally NOT removed (fail-closed persist).
 }
 
-/// Initialize the firewall at startup. Parity: init_firewall.
+/// Initialize the firewall at startup. Atomic bring-up (Stage 5): the
+/// per-call -C/-I/-A pairs are replaced by (1) a dedup sweep that
+/// collapses any accumulated duplicates of our shapes, (2) the
+/// -N/-F precondition of the whitelist chain, (3) ONE iptables-restore
+/// per table (raw, nat, filter) — kernel-atomic per table. Falls back
+/// to the legacy per-call path when restore fails.
 pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
     (ipt.log)("[*] Setting up iptables chains...".to_string());
-    for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
-        ipt.run_gated(&(family, cmd));
+    dedup_existing(ipt, cfg);
+    // precondition: chain exists (restore streams cannot -N), fresh
+    ipt.run_gated(&("v4", vec!["-N".into(), cfg.whitelist_chain.clone()]));
+    ipt.run_gated(&("v4", vec!["-F".into(), cfg.whitelist_chain.clone()]));
+    let stream = crate::iptables::build_setup_stream(cfg);
+    if ipt.run_restore(&stream) {
+        (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
+    } else {
+        (ipt.log)("[!] restore failed; falling back to per-call setup".to_string());
+        for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
+            ipt.run_gated(&(family, cmd));
+        }
     }
     let jump_ok = ipt.run_gated(&(
         "v4",
@@ -152,6 +224,45 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
             "[!] FORWARD jump missing after setup; packet-level filtering and raw-block logging are OFF"
                 .to_string(),
         );
+    }
+}
+
+/// Sweep accumulated duplicates of OUR shapes down to at most one
+/// generation each. Bounded (cap 8/shape). The raw :53 shapes persist
+/// across shutdowns by design (fail-closed), so they accumulate — this
+/// is what stops the ×8 rule fog.
+fn dedup_existing(ipt: &Iptables, cfg: &Config) {
+    const CAP: u32 = 8;
+    // collect delete specs grouped by table
+    let mut work: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+
+    // nat: REDIRECT specs
+    let mut nat_specs: Vec<Vec<String>> = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            nat_specs.push(crate::iptables::redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string()));
+        }
+    }
+    work.push(("nat".into(), nat_specs));
+
+    // filter: FORWARD jumps + interface DROP baselines + INPUT shapes
+    let mut filter_specs: Vec<Vec<String>> = Vec::new();
+    filter_specs.push(vec!["-j".into(), cfg.whitelist_chain.clone()]);
+    for iface in &cfg.tether_interfaces {
+        filter_specs.push(vec!["-i".into(), iface.clone(), "-j".into(), "DROP".into()]);
+    }
+    work.push(("filter".into(), filter_specs));
+
+    for (table, specs) in work {
+        for spec in specs {
+            // count matches via -S, delete all but one
+            let count = ipt.list_count(&table, &spec);
+            for _ in 1..count.min(CAP) {
+                let mut d: Vec<String> = vec!["-t".into(), table.clone(), "-D".into()];
+                d.extend(spec.iter().cloned());
+                ipt.run_gated(&("v4", d));
+            }
+        }
     }
 }
 
@@ -469,6 +580,9 @@ fn run_query_split(
     match decision {
         crate::pipeline::QueryDecision::Drop => None,
         crate::pipeline::QueryDecision::Blocked(id, qname, qtype) => {
+            // Blocked log parity (python daemon line 1609): the Logs
+            // page's "Blocked" chip filters on this exact prefix.
+            (shared.log)(format!("[-] Blocked: {} from {}", qname, client_ip));
             crate::dns_wire::build_blocked_response(id, &qname, qtype)
         }
         crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {

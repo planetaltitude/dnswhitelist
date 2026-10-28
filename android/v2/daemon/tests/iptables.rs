@@ -253,3 +253,64 @@ fn test_ipv6_block_and_teardown_symmetric() {
         assert!(block.iter().any(|b| *b == t_norm || b.contains(&t_norm[3..])), "{}", t);
     }
 }
+
+// === Atomic restore-stream tests (Stage 5 redesign) ===
+
+#[test]
+fn test_restore_block_shape() {
+    let b = restore_block("nat", &["-A PREROUTING -i eth0".to_string()]);
+    assert_eq!(b, "*nat\n-A PREROUTING -i eth0\nCOMMIT\n");
+}
+
+#[test]
+fn test_restore_op_line_strips_table_and_position() {
+    // per-call argv: ["-t","nat","-I","PREROUTING","1","-i","eth0",...]
+    let argv: Vec<String> = ["-t", "nat", "-I", "PREROUTING", "1", "-i", "eth0", "-p", "udp"]
+        .iter().map(|s| s.to_string()).collect();
+    // restore_op_line takes the argv WITHOUT the -t pair (caller strips)
+    let stripped: Vec<String> = argv.iter().skip(2).cloned().collect();
+    let line = restore_op_line(&stripped).unwrap();
+    assert_eq!(line, "-I PREROUTING -i eth0 -p udp");
+    // a position-less -I keeps everything
+    let no_pos: Vec<String> = ["-I", "PREROUTING", "-i", "eth0"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(restore_op_line(&no_pos).unwrap(), "-I PREROUTING -i eth0");
+    // unsupported ops rejected
+    let bad: Vec<String> = ["-Z", "FOO"].iter().map(|s| s.to_string()).collect();
+    assert!(restore_op_line(&bad).is_none());
+}
+
+#[test]
+fn test_setup_stream_tables_and_contents() {
+    let cfg = make_cfg();
+    let stream = build_setup_stream(&cfg);
+    // three table blocks, each ending with COMMIT
+    assert!(stream.starts_with("*raw\n"));
+    assert!(stream.contains("*nat\n"));
+    assert!(stream.contains("*filter\n"));
+    assert_eq!(stream.matches("COMMIT").count(), 3);
+    // nat block holds the REDIRECTs
+    assert!(stream.contains("-A PREROUTING -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+    // filter block holds the FORWARD jump and the chain tail REJECT
+    assert!(stream.contains("-I FORWARD 1 -j WHITELIST"));
+    assert!(stream.contains("-A WHITELIST -j REJECT"));
+    // raw block holds the :53 DROP fail-closed shapes
+    assert!(stream.contains("-A PREROUTING -i wlan1 -p udp --dport 53 ! -d 192.168.43.0 -j DROP"));
+    // no -N/-X lines in a restore stream (unsupported)
+    assert!(!stream.contains("-N "));
+    assert!(!stream.contains("-X "));
+    // no -C gating checks leak into the stream
+    assert!(!stream.contains("-C "));
+}
+
+#[test]
+fn test_teardown_flush_stream() {
+    let cfg = make_cfg();
+    let s = build_teardown_flush_stream(&cfg);
+    assert_eq!(s, "*filter\n-F WHITELIST\nCOMMIT\n");
+}
+
+#[test]
+fn test_delete_argv_shape() {
+    let spec = vec!["-j".to_string(), "WHITELIST".to_string()];
+    assert_eq!(delete_argv(&spec), vec!["-D".to_string(), "-j".to_string(), "WHITELIST".to_string()]);
+}

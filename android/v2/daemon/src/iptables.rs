@@ -245,6 +245,144 @@ pub fn redirect_spec(iface: &str, proto: &str, port: &str) -> Vec<String> {
     ])
 }
 
+// === Atomic restore-stream support (Stage 5 redesign) ===
+//
+// iptables-restore --noflush commits a whole table in ONE kernel
+// operation (probed live: -A/-D lines commit atomically; -X is NOT
+// supported inside a stream and stays per-call). Bring-up and the
+// chain flush go through these builders so rule state transitions are
+// never observable mid-flight (no "jump present, chain empty" windows).
+
+/// One table block of a restore stream: "*<table>\n<ops>\nCOMMIT\n".
+pub fn restore_block(table: &str, ops: &[String]) -> String {
+    let mut out = format!("*{}\n", table);
+    for op in ops {
+        out.push_str(op);
+        out.push('\n');
+    }
+    out.push_str("COMMIT\n");
+    out
+}
+
+/// Extract just the operation args from an argv tuple whose first
+/// element is the op (-A/-I/-D/...) and the rest the rule match/target
+/// spec — restore streams take bare "-A CHAIN ..." lines with NO
+/// leading table flag (the *table header scopes them).
+pub fn restore_op_line(argv: &[String]) -> Option<String> {
+    if argv.is_empty() {
+        return None;
+    }
+    let mut it = argv.iter();
+    let op = it.next()?.as_str();
+    if !matches!(op, "-A" | "-I" | "-D" | "-F" | "-N" | "-X") {
+        return None;
+    }
+    let mut line = String::from(op);
+    // -I with a position number is not needed in a fresh stream; skip it
+    let mut skip_position = op == "-I";
+    for arg in it {
+        if skip_position && arg.parse::<u32>().is_ok() {
+            skip_position = false;
+            continue;
+        }
+        line.push(' ');
+        line.push_str(arg);
+    }
+    Some(line)
+}
+
+/// Bring-up stream (v4): everything the per-call build_iptables_commands
+/// would add, grouped by table for one atomic commit each. Precondition
+/// (handled per-call by the caller): -N/-F of the whitelist chain.
+pub fn build_setup_stream(cfg: &Config) -> String {
+    let mut nat_ops: Vec<String> = Vec::new();
+    let mut filter_ops: Vec<String> = Vec::new();
+    let mut raw_ops: Vec<String> = Vec::new();
+    let chain = &cfg.whitelist_chain;
+    let port = cfg.proxy_listen_port.to_string();
+
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            let spec = redirect_spec(iface, proto, &port);
+            let mut a = vec!["-A".to_string(), "PREROUTING".into()];
+            a.extend(spec);
+            nat_ops.push(restore_op_line(&a).unwrap());
+        }
+    }
+    filter_ops.push(format!("-I {} 1 -j {}", cfg.main_chain, chain));
+
+    for (family, cmd) in build_resolver_destination_rules(cfg) {
+        if family != "v4" { continue; }
+        // strip the leading "-t raw" pair
+        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if let Some(line) = restore_op_line(&stripped) {
+            // force -A (the builder emits -C checks and -I 1 pairs)
+            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            a[0] = "-A".to_string();
+            raw_ops.push(a.join(" "));
+        }
+    }
+    for (family, cmd) in build_inbound_baseline_commands(cfg) {
+        if family != "v4" { continue; }
+        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if let Some(line) = restore_op_line(&stripped) {
+            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            a[0] = "-A".to_string();
+            filter_ops.push(a.join(" "));
+        }
+    }
+    for (family, cmd) in build_input_rules(cfg) {
+        if family != "v4" { continue; }
+        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if let Some(line) = restore_op_line(&stripped) {
+            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            a[0] = "-A".to_string();
+            filter_ops.push(a.join(" "));
+        }
+    }
+    for afwall_chain in &cfg.afwall_return_chains {
+        filter_ops.push(format!("-I {} 1 -m owner --uid-owner 0 -j RETURN", afwall_chain));
+    }
+    for subnet in &cfg.tether_subnets {
+        for rule in subnet_dns_rules(subnet) {
+            let mut a = vec!["-A".to_string(), chain.clone()];
+            a.extend(rule);
+            filter_ops.push(restore_op_line(&a).unwrap());
+        }
+        for rule in dot_rules(subnet) {
+            let mut a = vec!["-A".to_string(), chain.clone()];
+            a.extend(rule);
+            filter_ops.push(restore_op_line(&a).unwrap());
+        }
+    }
+    for rule in tail_rules() {
+        let mut a = vec!["-A".to_string(), chain.clone()];
+        a.extend(rule);
+        filter_ops.push(restore_op_line(&a).unwrap());
+    }
+
+    let mut out = String::new();
+    out.push_str(&restore_block("raw", &raw_ops));
+    out.push_str(&restore_block("nat", &nat_ops));
+    out.push_str(&restore_block("filter", &filter_ops));
+    out
+}
+
+/// Teardown stream (v4): flush the whitelist chain inside the filter
+/// commit (pair rules die atomically with the baseline reload).
+pub fn build_teardown_flush_stream(cfg: &Config) -> String {
+    restore_block("filter", &[format!("-F {}", cfg.whitelist_chain)])
+}
+
+/// Delete-all-matching sweep: turn one spec into N exact -D commands,
+/// executing until absent, bounded by cap. Pure decision lives in
+/// sweep_needed (unit-testable); the caller loops.
+pub fn delete_argv(spec: &[String]) -> Vec<String> {
+    let mut d = vec!["-D".to_string()];
+    d.extend(spec.iter().cloned());
+    d
+}
+
 fn subnet_dns_rules(subnet: &str) -> Vec<Vec<String>> {
     vec![
         v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
