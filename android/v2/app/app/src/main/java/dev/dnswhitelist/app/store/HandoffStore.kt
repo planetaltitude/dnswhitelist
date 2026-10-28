@@ -1,0 +1,142 @@
+package dev.dnswhitelist.app.store
+
+import android.content.Context
+import java.io.File
+import java.security.MessageDigest
+
+/**
+ * Canonical whitelist state (FLOWS.md canonicalization contract):
+ * sorted case-insensitive, unique, LF endings, no trailing blank line.
+ * The signature covers EXACTLY the handoff bytes, so the canonical form
+ * must be stable — this is the single source of truth shared with the
+ * daemon's parser (tests/grammar.rs transcribes the same rules).
+ */
+object Canonicalizer {
+
+    fun domains(entries: Set<String>): String {
+        val sorted = entries
+            .map { it.trim().lowercase().trimEnd('.') }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sortedBy { it }
+        return if (sorted.isEmpty()) "" else sorted.joinToString("\n") + "\n"
+    }
+
+    fun ipEntries(entries: Set<String>): String {
+        val sorted = entries
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .distinct()
+            .sorted()
+        return if (sorted.isEmpty()) "" else sorted.joinToString("\n") + "\n"
+    }
+}
+
+/**
+ * The handoff store: filesDir/handoff/{whitelist.txt,whitelist.sig,...}.
+ * Atomic writes (temp + rename). The version counter is the monotonic
+ * number signed into the message; persisted in prefs so app restarts
+ * continue the sequence (the daemon ALSO persists its own floor).
+ */
+class HandoffStore(private val context: Context) {
+
+    private val dir: File = File(context.filesDir, "handoff").apply { mkdirs() }
+    private val prefs = context.getSharedPreferences("handoff", Context.MODE_PRIVATE)
+
+    private fun versionKey(base: String) = "version_$base"
+
+    fun currentVersion(base: String): Long = prefs.getLong(versionKey(base), 0L)
+
+    data class Entry(
+        val base: String,
+        val content: String,
+        val version: Long,
+        val sigDer: ByteArray,
+    ) {
+        override fun equals(other: Any?) = other is Entry && other.base == base
+        override fun hashCode() = base.hashCode()
+    }
+
+    /**
+     * Write one signed file atomically: message = version_le64 || content.
+     * Called ONLY from a BiometricPrompt-onSuccess path (the signature
+     * operation enforces the gate in hardware).
+     */
+    fun writeSigned(base: String, content: String, signFn: (Long, ByteArray) -> ByteArray): Entry {
+        val version = currentVersion(base) + 1
+        val bytes = content.toByteArray(Charsets.ISO_8859_1)
+        val sig = signFn(version, bytes)
+        // content file: version_le64 || content (the daemon parses [0..8) as
+        // version and the rest as the canonical body)
+        atomicWrite(base) { ByteArray(8).also { msg ->
+            var v = version
+            for (i in 0 until 8) {
+                msg[i] = (v and 0xFF).toByte()
+                v = v ushr 8
+            }
+        } + bytes }
+        atomicWrite("$base.sig") { sig }
+        prefs.edit().putLong(versionKey(base), version).apply()
+        return Entry(base, content, version, sig)
+    }
+
+    /**
+     * Re-present the CURRENT signed state after a daemon restart (F1):
+     * no new signature needed — we store the last message bytes + sig and
+     * rewrite them verbatim so the daemon's mtime poll sees fresh files.
+     * Returns false when nothing was signed yet (unpaired startup).
+     */
+    fun republishCurrent(base: String): Boolean {
+        val msg = peekFile(base) ?: return false
+        val sig = peekFile("$base.sig") ?: return false
+        atomicWrite(base) { msg }
+        atomicWrite("$base.sig") { sig }
+        return true
+    }
+
+    fun republishAll(): Boolean {
+        var any = false
+        for (base in listOf("whitelist", "ips_tcp", "ips_udp")) {
+            if (republishCurrent(base)) any = true
+        }
+        if (any) atomicWrite("pubkey") { pubkeyBytes() }
+        return any
+    }
+
+    fun writePubkey() {
+        val sec1 = dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
+            ?: error("signing key missing")
+        atomicWrite("pubkey") { sec1 }
+    }
+
+    fun pubkeyBytes(): ByteArray {
+        return dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
+            ?: error("signing key missing")
+    }
+
+    fun pubkeyFingerprint(): String? {
+        val sec1 = dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
+            ?: return null
+        return MessageDigest.getInstance("SHA-256").digest(sec1)
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    private fun peekFile(name: String): ByteArray? {
+        val f = File(dir, name)
+        return if (f.exists()) f.readBytes() else null
+    }
+
+    private fun atomicWrite(name: String, content: () -> ByteArray) {
+        val tmp = File(dir, "$name.tmp")
+        tmp.writeBytes(content())
+        val dst = File(dir, name)
+        if (!tmp.renameTo(dst)) {
+            // rename can fail across mount quirks; fall back to write+sync
+            dst.writeBytes(tmp.readBytes())
+            tmp.delete()
+        }
+    }
+
+    /** The local JGit repo root (unsigned audit history). */
+    fun repoDir(): File = File(context.filesDir, "whitelist-repo").apply { mkdirs() }
+}

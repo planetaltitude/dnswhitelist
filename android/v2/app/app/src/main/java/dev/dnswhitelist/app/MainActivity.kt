@@ -2,7 +2,7 @@ package dev.dnswhitelist.app
 
 import android.content.Intent
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import androidx.appcompat.app.AppCompatActivity
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -14,7 +14,7 @@ import dev.dnswhitelist.app.ui.AppNav
  * starts on app open (spawns the root daemon) and stops on app close
  * (teardown, fail-closed). No boot persistence.
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
