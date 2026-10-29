@@ -115,6 +115,14 @@ def extract_valid_ips_from_wire(data):
             if offset is None:
                 return []
         cname_targets = set()
+        qname_owner = None
+        # The QUESTION section's name is the queried owner: resolvers that
+        # append an A record AT the qname next to the CNAME (Minimal-Answers
+        # style) would otherwise have that A dropped — the client gets a
+        # working IP with no pair rule (connection blocked, nothing logged).
+        qname_read, _ = _read_name(data, 12)
+        if qname_read is not None:
+            qname_owner = qname_read.rstrip(".").lower()
         records = []
         for _ in range(ancount):
             name, offset = _read_name(data, offset)
@@ -137,7 +145,9 @@ def extract_valid_ips_from_wire(data):
             ip = ".".join(str(b) for b in rdata)
             if ip == "0.0.0.0":
                 continue
-            if cname_targets and owner not in cname_targets:
+            if cname_targets and not (
+                owner in cname_targets or owner == qname_owner
+            ):
                 continue
             ips.append(ip)
         return ips

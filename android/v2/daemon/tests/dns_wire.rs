@@ -138,6 +138,58 @@ fn test_zero_address_skipped_in_cname_chain() {
 }
 
 #[test]
+fn test_multi_hop_cname_chain_accepted() {
+    // q -> c1 -> c2 -> A: transitive CNAME targets are all collected,
+    // the A at the final target is accepted.
+    let response = response(
+        &[
+            rr("media-amazon.com.", TYPE_CNAME, &encode_name("c1.example.")),
+            rr("c1.example.", TYPE_CNAME, &encode_name("c2.example.")),
+            rr("c2.example.", TYPE_A, &a("1.2.3.4")),
+        ],
+        "media-amazon.com",
+        TYPE_A,
+    );
+    assert_eq!(extract_valid_ips_from_wire(&response), vec!["1.2.3.4"]);
+}
+
+#[test]
+fn test_a_at_qname_owner_alongside_cname_accepted() {
+    // Some resolvers append an A record AT the original qname next to
+    // the CNAME (Minimal-Answers style). Dropping it left the client
+    // with a reachable IP but NO pair rule — connection blocked, and
+    // nothing in the logs (the media-amazon.com symptom).
+    let response = response(
+        &[
+            rr("media-amazon.com.", TYPE_CNAME, &encode_name("cdn.example.")),
+            rr("media-amazon.com.", TYPE_A, &a("9.10.11.12")),
+        ],
+        "media-amazon.com",
+        TYPE_A,
+    );
+    assert_eq!(
+        extract_valid_ips_from_wire(&response),
+        vec!["9.10.11.12"]
+    );
+}
+
+#[test]
+fn test_unrelated_owner_still_rejected_under_cname() {
+    // The qname relaxation must not open the floodgates: an A record
+    // owned by an unrelated name (not the qname, not a CNAME target)
+    // is still dropped.
+    let response = response(
+        &[
+            rr("media-amazon.com.", TYPE_CNAME, &encode_name("cdn.example.")),
+            rr("unrelated.example.", TYPE_A, &a("5.6.7.8")),
+        ],
+        "media-amazon.com",
+        TYPE_A,
+    );
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
+}
+
+#[test]
 fn test_a_only_response_keeps_order() {
     let response = response(
         &[

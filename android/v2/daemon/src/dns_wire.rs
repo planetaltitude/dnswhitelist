@@ -3,8 +3,10 @@
 //! Byte-for-byte parity with the Python implementation (the 227-test
 //! python suite is the spec; parity tests live in tests/dns_wire.rs).
 //! Answer-selection semantics: CNAME targets collected, A records
-//! accepted when the owner matches a CNAME target (or no CNAMEs), 0.0.0.0
-//! skipped.
+//! accepted when the owner matches a CNAME target OR the queried name
+//! (some resolvers append an A at the original qname alongside the
+//! CNAME — dropping it left the client with a reachable IP but no
+//! pair rule), 0.0.0.0 skipped.
 
 pub const TYPE_A: u16 = 1;
 pub const TYPE_CNAME: u16 = 5;
@@ -169,6 +171,14 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
         }
     }
     let mut cname_targets: std::collections::HashSet<String> = Default::default();
+    let mut qname_owner: Option<String> = None;
+    // The QUESTION section's name is the queried owner: resolvers that
+    // append an A record AT the qname next to the CNAME (Minimal-Answers
+    // style) would otherwise have that A dropped — the client gets a
+    // working IP with no pair rule (connection blocked, nothing logged).
+    if let Some((qname, _)) = read_name(data, 12) {
+        qname_owner = Some(qname.trim_end_matches('.').to_lowercase());
+    }
     let mut records: Vec<(String, [u8; 4])> = Vec::new();
     for _ in 0..ancount {
         let (name, after_name) = match read_name(data, offset) {
@@ -203,7 +213,8 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
         if ip == "0.0.0.0" {
             continue;
         }
-        if !cname_targets.is_empty() && !cname_targets.contains(&owner) {
+        let at_qname = qname_owner.as_deref() == Some(owner.as_str());
+        if !cname_targets.is_empty() && !(cname_targets.contains(&owner) || at_qname) {
             continue;
         }
         ips.push(ip);

@@ -88,6 +88,37 @@ class ExtractValidIpsTests(unittest.TestCase):
         ])
         self.assertEqual(extract_valid_ips_from_wire(response), [])
 
+    def test_multi_hop_cname_chain_accepted(self):
+        # q -> c1 -> c2 -> A: transitive CNAME targets are all collected,
+        # the A at the final target is accepted.
+        response = _response([
+            _rr("media-amazon.com.", 5, _encode_name("c1.example.")),
+            _rr("c1.example.", 5, _encode_name("c2.example.")),
+            _rr("c2.example.", 1, _a("1.2.3.4")),
+        ], qname="media-amazon.com")
+        self.assertEqual(extract_valid_ips_from_wire(response), ["1.2.3.4"])
+
+    def test_a_at_qname_owner_alongside_cname_accepted(self):
+        # Some resolvers append an A record AT the original qname next to
+        # the CNAME (Minimal-Answers style). Dropping it left the client
+        # with a reachable IP but NO pair rule — connection blocked, and
+        # nothing in the logs (the media-amazon.com symptom).
+        response = _response([
+            _rr("media-amazon.com.", 5, _encode_name("cdn.example.")),
+            _rr("media-amazon.com.", 1, _a("9.10.11.12")),
+        ], qname="media-amazon.com")
+        self.assertEqual(extract_valid_ips_from_wire(response), ["9.10.11.12"])
+
+    def test_unrelated_owner_still_rejected_under_cname(self):
+        # The qname relaxation must not open the floodgates: an A record
+        # owned by an unrelated name (not the qname, not a CNAME target)
+        # is still dropped.
+        response = _response([
+            _rr("media-amazon.com.", 5, _encode_name("cdn.example.")),
+            _rr("unrelated.example.", 1, _a("5.6.7.8")),
+        ], qname="media-amazon.com")
+        self.assertEqual(extract_valid_ips_from_wire(response), [])
+
     def test_a_only_response_keeps_order(self):
         response = _response([
             _rr("example.com", 1, _a("9.9.9.9")),
