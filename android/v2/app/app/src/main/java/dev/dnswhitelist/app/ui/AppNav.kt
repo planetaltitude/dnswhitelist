@@ -112,6 +112,26 @@ fun AppNav() {
                         activeServer =
                             dev.dnswhitelist.app.store.DeviceStore.activeServer(context)
                         serverSwitchSignal.value++
+                        // Restart the daemon: HANDOFF_DIR is per-process
+                        // (baked into the config at spawn). A full
+                        // respawn regenerates the config pointing at
+                        // the new server folder — the daemon then loads
+                        // that server's whitelist. Without this the
+                        // running daemon keeps serving the OLD server
+                        // (Stage 5: co2 added but daemon still on
+                        // server_default → domains stayed blocked).
+                        context.stopService(
+                            android.content.Intent(
+                                context,
+                                dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                            )
+                        )
+                        context.startForegroundService(
+                            android.content.Intent(
+                                context,
+                                dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                            )
+                        )
                     },
                 )
             }
