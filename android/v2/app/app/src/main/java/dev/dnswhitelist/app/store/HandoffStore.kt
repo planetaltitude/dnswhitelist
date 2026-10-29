@@ -47,7 +47,28 @@ class HandoffStore(private val context: Context, private val serverName: String)
     // version counters keyed per-server in the shared prefs file
     private fun versionKey(base: String) = "version_${serverName}_$base"
 
-    fun currentVersion(base: String): Long = prefs.getLong(versionKey(base), 0L)
+    /**
+     * Version counter with self-seeding: when the app counter is 0 but
+     * the daemon's persisted floor file (<base>.version, same folder —
+     * STATE_DIR == HANDOFF_DIR) is higher, adopt it. Covers migration
+     * (legacy counters lost on key rename) and future repo clones: the
+     * app never republishes a version the daemon would reject as
+     * rollback (the Stage 5 live bug: app pushed v1 against floor 27 →
+     * whitelist rejected → "serving empty" → everything blocked).
+     */
+    fun currentVersion(base: String): Long {
+        val own = prefs.getLong(versionKey(base), 0L)
+        if (own > 0) return own
+        val floor = File(dir, "$base.version")
+        val daemonFloor = runCatching {
+            java.lang.Long.parseLong(floor.readText().trim())
+        }.getOrDefault(0L)
+        if (daemonFloor > 0) {
+            prefs.edit().putLong(versionKey(base), daemonFloor).apply()
+            return daemonFloor
+        }
+        return 0L
+    }
 
     data class Entry(
         val base: String,

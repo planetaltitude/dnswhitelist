@@ -134,6 +134,25 @@ object DeviceStore {
         }
         serverRoot.mkdirs()
 
+        // Migrate per-server version counters: the legacy keys were
+        // "version_<base>"; the scoped keys are "version_<server>_<base>".
+        // Skipping this left the new counter at 0 → the app republished
+        // v1 against a daemon floor of 27 → rollback-rejected, whitelist
+        // silently dropped to EMPTY ("serving empty" → all domains
+        // blocked) despite the add succeeding UI-side.
+        val legacyPrefs = context.getSharedPreferences("handoff", Context.MODE_PRIVATE)
+        val scopedPrefs = context.getSharedPreferences("handoff", Context.MODE_PRIVATE)
+        val edit = scopedPrefs.edit()
+        for (base in listOf("whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs")) {
+            val legacyKey = "version_$base"
+            val legacyVal = legacyPrefs.getLong(legacyKey, -1L)
+            if (legacyVal >= 0) {
+                edit.putLong("version_${serverId}_$base", legacyVal)
+                edit.remove(legacyKey)
+            }
+        }
+        edit.apply()
+
         prefs.edit().putBoolean("migrated_two_head", true).apply()
     }
 }
