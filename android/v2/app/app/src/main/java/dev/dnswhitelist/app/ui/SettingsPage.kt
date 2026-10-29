@@ -37,7 +37,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     var newDevice by remember { mutableStateOf("") }
     var newServer by remember { mutableStateOf("") }
 
-    val servers = remember(activeServer) { DeviceStore.listServers(context) }
+    // listVersion bumps on create/switch so the enumeration refreshes
+    // immediately (a created server doesn't change activeServer)
+    var listVersion by remember { mutableStateOf(0) }
+    val servers = remember(activeServer, listVersion) { DeviceStore.listServers(context) }
     val device = remember { DeviceStore.deviceName(context) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
@@ -133,6 +136,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     subtitle = newServer,
                     onSuccess = {
                         DeviceStore.createServer(context, newServer)
+                        listVersion++
                         message = "created ${newServer.trim()}"
                         newServer = ""
                     },
