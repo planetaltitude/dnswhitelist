@@ -100,7 +100,7 @@ fun AppNav() {
         },
     ) { padding ->
         NavHost(nav, startDestination = "domains", Modifier.padding(padding)) {
-            composable("domains") { DomainsPage(handoff, state) }
+            composable("domains") { DomainsPage(handoff, state, activeServer) }
             composable("ips") { IpsPage(handoff, state) }
             composable("logs") { LogsPage(handoff, state) }
             composable("settings") {

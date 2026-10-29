@@ -27,7 +27,7 @@ import dev.dnswhitelist.app.store.WhitelistState
  * infrastructure) is wired.
  */
 @Composable
-fun DomainsPage(handoff: HandoffStore, state: WhitelistState) {
+fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
 
@@ -41,6 +41,12 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState) {
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Whitelist domains", style = MaterialTheme.typography.titleLarge)
+        // active server: the whitelist context for everything on this page
+        Text(
+            "server: $serverName",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.secondary,
+        )
         Spacer(Modifier.height(8.dp))
 
         if (!keyReady) {
