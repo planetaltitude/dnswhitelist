@@ -114,4 +114,24 @@ class StaleDaemonPlanTest {
             StaleDaemonPlan.victims(pgrep, exes::getValue, MARKER),
         )
     }
+
+    @Test
+    fun `single daemon is adoptable`() {
+        assertEquals(700, StaleDaemonPlan.adoptable(listOf(700)))
+    }
+
+    @Test
+    fun `no daemon is not adoptable`() {
+        assertEquals(null, StaleDaemonPlan.adoptable(emptyList()))
+    }
+
+    @Test
+    fun `multiple daemons are not adoptable - kill sweep handles orphans`() {
+        assertEquals(null, StaleDaemonPlan.adoptable(listOf(700, 701)))
+    }
+
+    @Test
+    fun `adoptable dedupes and filters non-positive pids`() {
+        assertEquals(700, StaleDaemonPlan.adoptable(listOf(700, 700, 0, -1)))
+    }
 }

@@ -42,6 +42,15 @@ class DaemonSupervisorService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
+            ACTION_RESTART -> {
+                // Server switch: the daemon MUST die and respawn — the
+                // new server's handoff dir is baked into the config at
+                // spawn. Adoption is the wrong answer here (it would
+                // keep serving the OLD server's whitelist).
+                stopping = false
+                stopDaemon()
+                spawnDaemon()
+            }
             else -> spawnDaemon()
         }
         // keep_alive: STICKY — a system kill revives the supervisor (and
@@ -71,6 +80,7 @@ class DaemonSupervisorService : Service() {
     private fun spawnDaemon() {
         if (daemonPid != null) return
         stopping = false
+        if (adoptHealthyDaemon()) return
         killStaleDaemons()
         val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
         logFile.parentFile?.mkdirs()
@@ -122,6 +132,39 @@ class DaemonSupervisorService : Service() {
             .format(java.util.Date())
         val f = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
         Shell.cmd("echo '${ts} $line' >> ${f.absolutePath}").exec()
+    }
+
+    /**
+     * Adopt an already-running healthy daemon instead of the kill+spawn
+     * cycle (the keep_alive thrash fix). When the service is recreated
+     * (START_STICKY revival after a system kill, notification tap,
+     * re-open), the new instance had daemonPid == null and killed the
+     * HEALTHY daemon before respawning — a kill/spawn storm every ~4s
+     * while Android kept reviving the sticky service (observed live:
+     * 690 kills in one hour, a full iptables teardown+setup per cycle).
+     *
+     * Inventory is the same pgrep + /proc/<pid>/exe verification the
+     * stale sweep uses (shell self-matches can't pass the exe check).
+     * Exactly ONE verified daemon → adopt: record its pid, start the
+     * liveness monitor, skip kill + respawn. Zero or multiple → no
+     * adoption; the caller falls through to the stale sweep.
+     *
+     * Adoption is only a no-op for the firewall (rules stay in place);
+     * the monitor takes over liveness exactly as after a spawn.
+     */
+    private fun adoptHealthyDaemon(): Boolean {
+        val marker = "libdnsdaemon.so"
+        val pgrep = Shell.cmd("pgrep -f $marker").exec().out
+        val candidates = StaleDaemonPlan.victims(pgrep, exeFor = { pid ->
+            Shell.cmd("readlink /proc/$pid/exe").exec().out.firstOrNull()?.trim() ?: ""
+        }, marker = marker, keepAlive = null)
+        val adopt = StaleDaemonPlan.adoptable(candidates)
+        if (adopt == null) return false
+        daemonPid = adopt
+        startMonitor(adopt)
+        logToDaemonLog("[*] adopted running daemon $adopt (no respawn)")
+        updateNotif("Daemon running (pid $adopt)")
+        return true
     }
 
     /**
@@ -335,6 +378,7 @@ class DaemonSupervisorService : Service() {
         const val NOTIF_ID = 1
         const val REOPEN_NOTIF_ID = 2
         const val ACTION_STOP = "dev.dnswhitelist.app.STOP_DAEMON"
+        const val ACTION_RESTART = "dev.dnswhitelist.app.RESTART_DAEMON"
         /** The daemon's UDP/TCP proxy port (matches buildConfig's
          *  PROXY_LISTEN_PORT); the port-clear guard checks this. */
         const val PORT = 5353

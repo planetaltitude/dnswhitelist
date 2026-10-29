@@ -46,4 +46,25 @@ object StaleDaemonPlan {
         "TERM" to graceMs,
         "KILL" to 1000L,
     )
+
+    /**
+     * Adoption decision: when the service is recreated (START_STICKY
+     * revival, notification tap) a fresh instance has daemonPid == null
+     * and used to kill the HEALTHY running daemon before respawning —
+     * the keep_alive thrash storm (a kill/spawn cycle every ~4s while
+     * Android kept restarting the sticky service). Instead, adopt.
+     *
+     * Pure decision over the same inventory killStaleDaemons() gathers:
+     * exactly ONE exe-verified daemon alive → adopt it (return its pid,
+     * suppress the kill+respawn). Zero or multiple → no adoption (zero:
+     * nothing to adopt, normal spawn; multiple: a previous crash left
+     * orphans, the kill sweep is still the right answer).
+     *
+     * @param daemonPids exe-verified daemon pids (candidates), any order
+     * @return the pid to adopt, or null → proceed with kill+spawn
+     */
+    fun adoptable(daemonPids: List<Int>): Int? {
+        val distinct = daemonPids.filter { it > 0 }.distinct()
+        return if (distinct.size == 1) distinct[0] else null
+    }
 }
