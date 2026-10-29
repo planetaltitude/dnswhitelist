@@ -72,7 +72,8 @@ fun LogsPage(handoff: dev.dnswhitelist.app.store.HandoffStore, state: WhitelistS
     LaunchedEffect(Unit) {
         while (true) {
             val out = withContext(Dispatchers.IO) {
-                Shell.cmd("tail -n 500 /data/adb/dnswhitelist/daemon.log 2>/dev/null").exec().out
+                val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(context)
+                Shell.cmd("tail -n 500 ${logFile.absolutePath} 2>/dev/null").exec().out
             }
             lines = out
             delay(2000)

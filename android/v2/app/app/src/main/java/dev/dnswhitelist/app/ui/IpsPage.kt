@@ -92,7 +92,7 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     LaunchedEffect(Unit) {
         val out = withContext(Dispatchers.IO) {
             com.topjohnwu.superuser.Shell.cmd(
-                "cat /data/adb/dnswhitelist/daemon.log 2>/dev/null"
+                "cat ${dev.dnswhitelist.app.store.DeviceStore.logFile(context).absolutePath} 2>/dev/null"
             ).exec().out
         }
         observed = LogParser.parse(out)
