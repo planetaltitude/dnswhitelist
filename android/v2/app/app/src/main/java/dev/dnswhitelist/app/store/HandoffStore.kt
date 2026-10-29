@@ -35,7 +35,8 @@ object Canonicalizer {
 /**
  * The handoff store: filesDir/handoff/{whitelist.txt,whitelist.sig,...}.
  * Atomic writes (temp + rename). The version counter is the monotonic
- * number signed into the message; persisted in prefs so app restarts
+ * number signed into the message; the version is the repo's commit
+ * count (monotonic by construction — history IS the version)
  * continue the sequence (the daemon ALSO persists its own floor).
  */
 class HandoffStore(private val context: Context, private val serverName: String) {
@@ -43,32 +44,30 @@ class HandoffStore(private val context: Context, private val serverName: String)
     // Signed files + version floors live INSIDE the repo: the daemon's
     // HANDOFF_DIR/STATE_DIR both point at servers/<id>/ (two-head layout).
     val dir: File = DeviceStore.serverDir(context, serverName)
-    private val prefs = context.getSharedPreferences("handoff", Context.MODE_PRIVATE)
-    // version counters keyed per-server in the shared prefs file
-    private fun versionKey(base: String) = "version_${serverName}_$base"
+    private val repo: File = DeviceStore.repoRoot(context)
 
     /**
-     * Version counter with self-seeding: when the app counter is 0 but
-     * the daemon's persisted floor file (<base>.version, same folder —
-     * STATE_DIR == HANDOFF_DIR) is higher, adopt it. Covers migration
-     * (legacy counters lost on key rename) and future repo clones: the
-     * app never republishes a version the daemon would reject as
-     * rollback (the Stage 5 live bug: app pushed v1 against floor 27 →
-     * whitelist rejected → "serving empty" → everything blocked).
+     * Version = the repo's commit count. Every gated change is a commit,
+     * so the number is monotonic BY CONSTRUCTION — no counters, no
+     * seeding, no migration. A repo with 27 history commits yields
+     * version 28 for the next change; the daemon's persisted floor can
+     * never exceed it (the floor itself was earned from this same
+     * history). Rollback protection (daemon-side *.version floors) still
+     * guards against genuine downgrades; ordering lives in the history.
      */
-    fun currentVersion(base: String): Long {
-        val own = prefs.getLong(versionKey(base), 0L)
-        if (own > 0) return own
-        val floor = File(dir, "$base.version")
-        val daemonFloor = runCatching {
-            java.lang.Long.parseLong(floor.readText().trim())
-        }.getOrDefault(0L)
-        if (daemonFloor > 0) {
-            prefs.edit().putLong(versionKey(base), daemonFloor).apply()
-            return daemonFloor
+    fun currentVersion(): Long =
+        try {
+            val r = org.eclipse.jgit.storage.file.FileRepositoryBuilder()
+                .setGitDir(File(repo, ".git"))
+                .build()
+            r.use { repository ->
+                org.eclipse.jgit.api.Git(repository).use { git ->
+                    git.log().call().count().toLong()
+                }
+            }
+        } catch (_: Exception) {
+            0L // uninitialized repo: first change becomes v1
         }
-        return 0L
-    }
 
     data class Entry(
         val base: String,
@@ -91,7 +90,7 @@ class HandoffStore(private val context: Context, private val serverName: String)
      * push with ".sig not base64".)
      */
     fun writeSigned(base: String, content: String, signFn: (Long, ByteArray) -> ByteArray): Entry {
-        val version = currentVersion(base) + 1
+        val version = currentVersion() + 1
         val bytes = content.toByteArray(Charsets.ISO_8859_1)
         val sig = signFn(version, bytes)
         // content file: version_le64 || content (the daemon parses [0..8) as
@@ -104,7 +103,6 @@ class HandoffStore(private val context: Context, private val serverName: String)
             }
         } + bytes }
         atomicWrite("$base.sig") { WireFormat.b64(sig) }
-        prefs.edit().putLong(versionKey(base), version).apply()
         return Entry(base, content, version, sig)
     }
 

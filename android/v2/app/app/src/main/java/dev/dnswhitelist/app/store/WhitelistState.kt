@@ -122,7 +122,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
         ipsUdp = udpIn
         writeRepoFiles()
         val n = domains.size + ipsTcp.size + ipsUdp.size
-        val v = handoff.currentVersion("whitelist") + 1
+        val v = handoff.currentVersion() + 1
         commit("v$v: import ($n entries) (server: $serverName)")
         publish(signFn)
     }
@@ -146,7 +146,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
     fun addDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray) {
         domains = domains + domain.trim().lowercase().trimEnd('.')
         writeRepoFiles()
-        val v = handoff.currentVersion("whitelist") + 1
+        val v = handoff.currentVersion() + 1
         commit("v$v: +$domain (${now()}) (server: $serverName)")
         publish(signFn)
     }
@@ -154,7 +154,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
     fun removeDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray) {
         domains = domains - domain.trim().lowercase().trimEnd('.')
         writeRepoFiles()
-        val v = handoff.currentVersion("whitelist") + 1
+        val v = handoff.currentVersion() + 1
         commit("v$v: -$domain (${now()}) (server: $serverName)")
         publish(signFn)
     }
@@ -166,8 +166,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
             else -> { ipsTcp = ipsTcp + network; ipsUdp = ipsUdp + network }
         }
         writeRepoFiles()
-        val base = "$proto/whitelist_cidrs"
-        val v = handoff.currentVersion(base) + 1
+        val v = handoff.currentVersion() + 1
         commit("v$v: +ip $network ($proto) (${now()}) (server: $serverName)")
         publish(signFn)
     }
@@ -176,8 +175,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
         ipsTcp = ipsTcp - network
         ipsUdp = ipsUdp - network
         writeRepoFiles()
-        val base = "$proto/whitelist_cidrs"
-        val v = handoff.currentVersion(base) + 1
+        val v = handoff.currentVersion() + 1
         commit("v$v: -ip $network ($proto) (${now()}) (server: $serverName)")
         publish(signFn)
     }
