@@ -441,15 +441,25 @@ pub fn build_setup_stream(cfg: &Config) -> String {
 /// Teardown stream: flush ALL four owned chains in one filter commit
 /// (pair rules die atomically with the baseline reload). The nat/raw
 /// chains are flushed by their own restore passes at teardown.
-pub fn build_teardown_flush_stream(cfg: &Config) -> String {
+/// Teardown flush stream: flush ALL four owned chains in one filter
+/// commit (pair rules die atomically with the baseline reload). The nat/raw
+/// chains are flushed by their own restore passes at teardown.
+/// fail_closed: after the flush, the WHITELIST chain is re-populated
+/// with JUST the REJECT tail — the FORWARD jump stays, so all new
+/// subnet traffic is rejected while the app is closed.
+pub fn build_teardown_flush_stream(cfg: &Config, policy: &str) -> String {
     let (in_chain, _nat, _raw) = chain_names();
-    restore_block(
-        "filter",
-        &[
-            format!("-F {}", cfg.whitelist_chain),
-            format!("-F {}", in_chain),
-        ],
-    )
+    let mut ops = vec![
+        format!("-F {}", cfg.whitelist_chain),
+        format!("-F {}", in_chain),
+    ];
+    if policy == "fail_closed" {
+        ops.push(format!(
+            "-A {} -j REJECT --reject-with icmp-port-unreachable",
+            cfg.whitelist_chain
+        ));
+    }
+    restore_block("filter", &ops)
 }
 
 pub fn build_teardown_flush_stream_nat(cfg: &Config) -> String {

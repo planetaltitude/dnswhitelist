@@ -1,58 +1,168 @@
 package dev.dnswhitelist.app.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
+import dev.dnswhitelist.app.security.Gatekeeper
+import dev.dnswhitelist.app.store.DeviceStore
+import dev.dnswhitelist.app.store.WhitelistSigner
 
 /**
- * Settings page: user-facing daemon options. Persisted in
- * SharedPreferences ("settings"); the supervisor reads them into
- * daemon_config.json on every spawn, so a toggle takes effect on the
- * next app open (config is re-written per spawn).
+ * Settings page: teardown mode (3-way), server switcher (biometric
+ * gate — switching rewrites the signed config), exports.
+ *
+ * Teardown policy takes effect on the NEXT app close: the daemon
+ * re-reads TEARDOWN_POLICY from its config file at teardown time, and
+ * the supervisor rewrites the config on every spawn.
+ *
+ * Server switch: gate → DeviceStore.setActiveServer → onServerSwitched
+ * re-keys the scoped stores in AppNav → restore+republish for the new
+ * server → daemon mtime-reloads → restart-on-change (fresh pair state).
  */
 @Composable
-fun SettingsPage() {
+fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     val context = LocalContext.current
+    val activity = context as? FragmentActivity
     val prefs = remember { context.getSharedPreferences("settings", 0) }
 
-    // PERSIST_FAIL_CLOSED: keep the raw :53 fail-closed drops after app
-    // teardown — tether clients keep a DNS blackhole while the app is
-    // closed (default ON: fail-closed posture; the toggle relaxes it).
-    var persistFailClosed by remember {
-        mutableStateOf(prefs.getBoolean("persist_fail_closed", true))
-    }
+    var mode by remember { mutableStateOf(prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") }
+    var message by remember { mutableStateOf<String?>(null) }
+    var newDevice by remember { mutableStateOf("") }
+    var newServer by remember { mutableStateOf("") }
+
+    val servers = remember(activeServer) { DeviceStore.listServers(context) }
+    val device = remember { DeviceStore.deviceName(context) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Settings", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(12.dp))
-        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Fail-closed DNS while closed")
-                Text(
-                    "Keep blocking tether DNS after the app is closed " +
-                        "(clients cannot resolve anything until the app " +
-                        "is reopened). Off: tether reverts to plain " +
-                        "vpnhotspot behaviour when closed.",
-                    style = MaterialTheme.typography.bodySmall,
+
+        // --- Teardown mode (3-way) ---
+        Text("When app closes", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(4.dp))
+        Row {
+            listOf("fail_closed", "fail_open", "keep_alive").forEach { m ->
+                FilterChip(
+                    selected = mode == m,
+                    onClick = {
+                        mode = m
+                        prefs.edit().putString("teardown_policy", m).apply()
+                        message = "mode: $m (applies on next app close)"
+                    },
+                    label = {
+                        Text(
+                            when (m) {
+                                "fail_closed" -> "Block all"
+                                "fail_open" -> "Allow all"
+                                else -> "Keep alive"
+                            }
+                        )
+                    },
                 )
+                Spacer(Modifier.width(4.dp))
             }
-            Spacer(Modifier.width(8.dp))
-            Switch(
-                checked = persistFailClosed,
-                onCheckedChange = { checked ->
-                    persistFailClosed = checked
-                    prefs.edit().putBoolean("persist_fail_closed", checked).apply()
-                },
+        }
+        Text(
+            when (mode) {
+                "fail_closed" -> "Fail-closed: all subnet traffic blocked until the app reopens."
+                "fail_open" -> "Fail-open: traffic follows afwall/vpnhotspot rules."
+                else -> "Keep alive: daemon keeps running with the whitelist enforced; a notification reopens the app if it dies."
+            },
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(16.dp))
+
+        // --- Server switcher ---
+        Text("Server (whitelist set)", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Device: $device · active: $activeServer",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(4.dp))
+        LazyColumn(Modifier.height(120.dp)) {
+            items(servers) { s ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(s, Modifier.weight(1f))
+                    if (s != activeServer) {
+                        TextButton(onClick = {
+                            if (activity == null) return@TextButton
+                            Gatekeeper.authenticate(
+                                activity,
+                                title = "Switch server",
+                                subtitle = s,
+                                onSuccess = {
+                                    DeviceStore.setActiveServer(context, s)
+                                    onServerSwitched()
+                                    message = "switched to $s"
+                                },
+                                onError = { message = "switch failed: $it" },
+                            )
+                        }) { Text("switch") }
+                    } else {
+                        Text("active", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row {
+            OutlinedTextField(
+                value = newServer,
+                onValueChange = { newServer = it },
+                label = { Text("new server name") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
             )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                if (newServer.isBlank()) return@Button
+                if (activity == null) return@Button
+                Gatekeeper.authenticate(
+                    activity,
+                    title = "Create server",
+                    subtitle = newServer,
+                    onSuccess = {
+                        DeviceStore.createServer(context, newServer)
+                        message = "created ${newServer.trim()}"
+                        newServer = ""
+                    },
+                    onError = { message = "create failed: $it" },
+                )
+            }) { Text("create") }
         }
         Spacer(Modifier.height(16.dp))
+
+        // --- Exports ---
+        Text("Export", style = MaterialTheme.typography.titleMedium)
+        Row {
+            Button(onClick = { ExportHelper.exportRuleset(context, activeServer) }) {
+                Text("ruleset")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { ExportHelper.exportLog(context) }) {
+                Text("logs")
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         Text(
-            "Changes apply on the next app open (the daemon config is " +
-                "rewritten at every start).",
+            "Exports go to Downloads via the system save dialog.",
             style = MaterialTheme.typography.labelSmall,
         )
+
+        message?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary)
+        }
     }
 }

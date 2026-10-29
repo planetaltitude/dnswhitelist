@@ -22,6 +22,7 @@ fn make_cfg() -> Config {
         reply_fwmark: 0x20000,
         resource_limits: false,
         persist_fail_closed: false,
+        teardown_policy: "fail_closed".to_string(),
     }
 }
 
@@ -330,7 +331,7 @@ fn test_setup_stream_tables_and_contents() {
 #[test]
 fn test_teardown_flush_stream() {
     let cfg = make_cfg();
-    let s = build_teardown_flush_stream(&cfg);
+    let s = build_teardown_flush_stream(&cfg, "fail_open");
     // filter commit flushes BOTH filter chains atomically
     assert_eq!(s, "*filter\n-F WHITELIST\n-F WHITELIST_IN\nCOMMIT\n");
 }
@@ -513,4 +514,17 @@ fn teardown_flush_raw_respects_persist_toggle() {
     // stream itself unchanged; the CALLER skips it. Document via the
     // config flag shape:
     assert!(cfg.persist_fail_closed);
+}
+
+// === TEARDOWN_POLICY 3-mode tests (fail-closed / fail-open / keep-alive) ===
+
+#[test]
+fn flush_stream_fail_closed_keeps_reject_tail() {
+    let cfg = make_cfg();
+    let s = build_teardown_flush_stream(&cfg, "fail_closed");
+    assert!(s.contains("-F WHITELIST"));
+    assert!(s.contains("-A WHITELIST -j REJECT --reject-with icmp-port-unreachable"));
+    // fail_open: no tail re-add (chain goes away entirely)
+    let open = build_teardown_flush_stream(&cfg, "fail_open");
+    assert!(!open.contains("-A WHITELIST"));
 }

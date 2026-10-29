@@ -36,7 +36,17 @@ pub struct Config {
     /// architecture): tether clients keep a DNS blackhole while the app
     /// is closed. Default false — with stateless start the drops are
     /// re-added within ~1s of relaunch, so persisting is optional.
+    /// SUPERSEDED by teardown_policy (migrated at load: true→fail_closed,
+    /// false→fail_open); kept for one release for config compatibility.
     pub persist_fail_closed: bool,
+    /// What happens to the firewall when the app closes (re-read from
+    /// the config FILE at teardown time so Settings changes apply on
+    /// the next close without a daemon restart):
+    /// - fail_closed: keep FORWARD→WHITELIST jump; replace chain
+    ///   contents with the REJECT tail only (all new traffic blocked)
+    /// - fail_open: full teardown (traffic per afwall/vpnhotspot)
+    /// - keep_alive: no teardown (daemon keeps serving)
+    pub teardown_policy: String,
 }
 
 fn jstr(v: &crate::minijson::Json) -> Option<String> {
@@ -109,7 +119,26 @@ pub fn load(path: &str) -> Result<Config, String> {
         // safer posture (tether clients get a blackhole, not open
         // tethering) — the Settings toggle can relax it
         persist_fail_closed: get("PERSIST_FAIL_CLOSED").map(|v| matches!(v, crate::minijson::Json::Bool(false))).unwrap_or(true),
+        // fail_closed default (safer posture); invalid values → default
+        teardown_policy: {
+            let v = get("TEARDOWN_POLICY").and_then(|v| jstr(&v))
+                .unwrap_or_else(|| "fail_closed".to_string());
+            match v.as_str() {
+                "fail_open" | "keep_alive" => v,
+                _ => "fail_closed".to_string(),
+            }
+        },
     })
+}
+
+/// Load the teardown policy directly from the config FILE — used at
+/// teardown time so a Settings change mid-run applies on the next
+/// close (the in-memory cfg was built at spawn).
+pub fn load_teardown_policy(path: &str) -> String {
+    match load(path) {
+        Ok(cfg) => cfg.teardown_policy,
+        Err(_) => "fail_closed".to_string(), // fail-safe: can't read → block
+    }
 }
 
 /// Validate a raw key/value list; returns named-key errors (empty = valid).
@@ -329,6 +358,7 @@ pub fn test_cfg() -> Config {
         reply_fwmark: 0x20000,
         resource_limits: false,
         persist_fail_closed: true,
+        teardown_policy: "fail_closed".to_string(),
     }
 }
 

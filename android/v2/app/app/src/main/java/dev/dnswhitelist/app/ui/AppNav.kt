@@ -9,6 +9,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.material.icons.Icons
@@ -38,16 +40,33 @@ import dev.dnswhitelist.app.store.WhitelistState
 fun AppNav() {
     val nav = rememberNavController()
     val context = androidx.compose.ui.platform.LocalContext.current
-    val handoff = remember { HandoffStore(context) }
-    val state = remember { WhitelistState(handoff) }
+    // Active server scopes everything: handoff dir, version counters,
+    // repo folder (two-head layout). Keyed remember: a switch rebuilds
+    // the scoped stores and the restore+republish runs for the new one.
+    var activeServer by remember {
+        mutableStateOf(dev.dnswhitelist.app.store.DeviceStore.activeServer(context))
+    }
+    val handoff = remember(activeServer) {
+        dev.dnswhitelist.app.store.HandoffStore(context, activeServer)
+    }
+    val state = remember(activeServer) {
+        dev.dnswhitelist.app.store.WhitelistState(handoff, activeServer)
+    }
+    // Expose the server switcher via a Settings-side callback channel:
+    // Settings writes the pref + binding file, then bumps this counter
+    // to force a re-key (see SettingsPage).
+    val serverSwitchSignal = remember { mutableStateOf(0) }
 
-    // Startup restore (F1): read the repo files into memory (no commit,
-    // no publish), then re-present the last signed handoff bytes for a
-    // fresh daemon. IO dispatcher (JGit/disk); a failure must never
-    // crash the app at launch.
+    // Startup restore (F1): migrate legacy state first (one-shot), then
+    // read the repo files into memory (no commit, no publish), then
+    // re-present the last signed handoff bytes for a fresh daemon. IO
+    // dispatcher (JGit/disk); a failure must never crash the app.
     LaunchedEffect(Unit) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
+                dev.dnswhitelist.app.store.DeviceStore.migrateLegacyIfNeeded(
+                    context, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_SERVER,
+                )
                 if (dev.dnswhitelist.app.security.SigningKey.exists()) {
                     state.restore()
                     handoff.republishAll()
@@ -84,7 +103,18 @@ fun AppNav() {
             composable("domains") { DomainsPage(handoff, state) }
             composable("ips") { IpsPage(handoff, state) }
             composable("logs") { LogsPage(handoff, state) }
-            composable("settings") { SettingsPage() }
+            composable("settings") {
+                SettingsPage(
+                    activeServer = activeServer,
+                    onServerSwitched = {
+                        // DeviceStore.setActiveServer ran (gated);
+                        // re-key the scoped stores for the new server
+                        activeServer =
+                            dev.dnswhitelist.app.store.DeviceStore.activeServer(context)
+                        serverSwitchSignal.value++
+                    },
+                )
+            }
         }
     }
 }

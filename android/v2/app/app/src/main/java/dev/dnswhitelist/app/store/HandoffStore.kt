@@ -38,12 +38,14 @@ object Canonicalizer {
  * number signed into the message; persisted in prefs so app restarts
  * continue the sequence (the daemon ALSO persists its own floor).
  */
-class HandoffStore(private val context: Context) {
+class HandoffStore(private val context: Context, private val serverName: String) {
 
-    private val dir: File = File(context.filesDir, "handoff").apply { mkdirs() }
+    // Signed files + version floors live INSIDE the repo: the daemon's
+    // HANDOFF_DIR/STATE_DIR both point at servers/<id>/ (two-head layout).
+    val dir: File = DeviceStore.serverDir(context, serverName)
     private val prefs = context.getSharedPreferences("handoff", Context.MODE_PRIVATE)
-
-    private fun versionKey(base: String) = "version_$base"
+    // version counters keyed per-server in the shared prefs file
+    private fun versionKey(base: String) = "version_${serverName}_$base"
 
     fun currentVersion(base: String): Long = prefs.getLong(versionKey(base), 0L)
 
@@ -101,7 +103,7 @@ class HandoffStore(private val context: Context) {
 
     fun republishAll(): Boolean {
         var any = false
-        for (base in listOf("whitelist", "ips_tcp", "ips_udp")) {
+        for (base in listOf("whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs")) {
             if (republishCurrent(base)) any = true
         }
         if (any) atomicWrite("pubkey") { pubkeyBytes() }
@@ -142,6 +144,6 @@ class HandoffStore(private val context: Context) {
         }
     }
 
-    /** The local JGit repo root (unsigned audit history). */
-    fun repoDir(): File = File(context.filesDir, "whitelist-repo").apply { mkdirs() }
+    /** The local JGit repo root (the two-head layout lives here). */
+    fun repoDir(): File = DeviceStore.repoRoot(context)
 }

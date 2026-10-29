@@ -1,0 +1,139 @@
+package dev.dnswhitelist.app.store
+
+import android.content.Context
+import java.io.File
+
+/**
+ * Device identity + active-server binding (the DEVICE head).
+ *
+ * Repo layout (two heads, linux-shaped):
+ *   devices/<device>/logs/daemon.log + active_server
+ *   servers/<name>/  {whitelist.txt, udp/whitelist_cidrs, tcp/…, sigs, pubkey}
+ *
+ * The device is stable across server swaps; the server is switchable.
+ */
+object DeviceStore {
+
+    const val DEFAULT_DEVICE = "device_default"
+    const val DEFAULT_SERVER = "server_default"
+    private const val PREFS = "device"
+
+    /** Sanitize a user-entered name to a folder-safe id. */
+    fun sanitize(name: String): String =
+        name.trim().lowercase()
+            .map { c -> if (c.isLetterOrDigit() || c == '_' || c == '-') c else '_' }
+            .joinToString("")
+            .trim { it == '_' || it == '-' }
+            .take(48)
+            .ifEmpty { "unnamed" }
+
+    fun deviceName(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.getString("device", null) ?: DEFAULT_DEVICE
+    }
+
+    /** One-time device naming (migration prompt). */
+    fun setDeviceName(context: Context, name: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString("device", sanitize(name)).apply()
+    }
+
+    fun deviceDir(context: Context): File =
+        File(repoRoot(context), "devices/${deviceName(context)}").apply { mkdirs() }
+
+    fun activeServer(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.getString("active_server", null)
+            ?: File(deviceDir(context), "active_server").takeIf { it.exists() }
+                ?.readText()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_SERVER
+    }
+
+    /** Set the active server: pref mirror + the tracked binding file. */
+    fun setActiveServer(context: Context, server: String) {
+        val id = sanitize(server)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString("active_server", id).apply()
+        val f = File(deviceDir(context), "active_server")
+        f.writeText("$id\n")
+    }
+
+    /** Enumerate servers: the directories under servers/. */
+    fun listServers(context: Context): List<String> =
+        File(repoRoot(context), "servers")
+            .listFiles { f -> f.isDirectory }
+            ?.map { it.name }
+            ?.sorted()
+            ?: emptyList()
+
+    /** Create a server folder (idempotent). */
+    fun createServer(context: Context, name: String): String {
+        val id = sanitize(name)
+        val dir = File(File(repoRoot(context), "servers"), id)
+        dir.mkdirs()
+        return id
+    }
+
+    /** The one shared JGit repo root. */
+    fun repoRoot(context: Context): File =
+        File(context.filesDir, "whitelist-repo").apply { mkdirs() }
+
+    /** Server folder: handoff files + version floors live HERE. */
+    fun serverDir(context: Context, serverId: String): File =
+        File(File(repoRoot(context), "servers"), sanitize(serverId)).apply { mkdirs() }
+
+    /** Repo-relative path for JGit staging: server/<id>. */
+    fun serverRepoPath(serverId: String): String = "servers/${sanitize(serverId)}"
+
+    /** daemon.log path (device head, gitignored via .gitignore). */
+    fun logFile(context: Context): File =
+        File(File(deviceDir(context), "logs").apply { mkdirs() }, "daemon.log")
+
+    /**
+     * Migration (first run of the two-head layout): the pre-profile
+     * state (legacy handoff dir + repo files at root) moves into
+     * servers/\<server\>/ plus devices/\<device\>/logs/. One-shot: guarded
+     * by a pref flag. The server name comes from the migration prompt
+     * (empty → device_default).
+     */
+    fun migrateLegacyIfNeeded(context: Context, serverName: String) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getBoolean("migrated_two_head", false)) return
+        val serverId = sanitize(serverName)
+        val legacyHandoff = File(context.filesDir, "handoff")
+        val legacyRepo = File(context.filesDir, "whitelist-repo")
+
+        // server head: move handoff files + repo root files
+        val serverDir = serverDir(context, serverId)
+        if (legacyHandoff.exists()) {
+            legacyHandoff.listFiles()?.forEach { f ->
+                val dst = File(serverDir, f.name)
+                if (!dst.exists()) f.renameTo(dst)
+            }
+            legacyHandoff.deleteRecursively()
+        }
+        val serverRoot = File(legacyRepo, "servers").apply { mkdirs() }
+        if (legacyRepo.exists()) {
+            // move tracked root files into the server folder
+            // legacy flat names → linux shapes during the move
+            val renames = listOf(
+                "whitelist.txt" to "whitelist.txt",
+                "ips_tcp.txt" to "tcp/whitelist_cidrs",
+                "ips_udp.txt" to "udp/whitelist_cidrs",
+            )
+            renames.forEach { (src, dstName) ->
+                val f = File(legacyRepo, src)
+                if (f.exists()) {
+                    val dst = File(serverDir, dstName)
+                    if (!dst.exists()) {
+                        dst.parentFile?.mkdirs()
+                        f.renameTo(dst)
+                    }
+                }
+            }
+        }
+        serverRoot.mkdirs()
+
+        prefs.edit().putBoolean("migrated_two_head", true).apply()
+    }
+}

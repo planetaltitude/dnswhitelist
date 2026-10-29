@@ -33,6 +33,8 @@ class DaemonSupervisorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val prefs = getSharedPreferences("settings", 0)
+        val keepAlive = (prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") == "keep_alive"
         when (intent?.action) {
             ACTION_STOP -> {
                 stopDaemon()
@@ -42,30 +44,43 @@ class DaemonSupervisorService : Service() {
             }
             else -> spawnDaemon()
         }
-        // NOT_STICKY: a crashed/killed app must not come back as a
-        // headless daemon supervisor (app lifecycle == daemon lifecycle,
-        // FLOWS F1/F4). The system restarting the service after a crash
-        // respawned the root daemon orphaned — Stage 5 finding.
-        return START_NOT_STICKY
+        // keep_alive: STICKY — a system kill revives the supervisor (and
+        // thus the daemon): the whitelist keeps being enforced even when
+        // the app dies. All other modes: NOT_STICKY (a crashed app must
+        // not come back as a headless supervisor — Stage 5 finding).
+        return if (keepAlive) START_STICKY else START_NOT_STICKY
     }
 
-    private fun logDir(): File {
-        // root-owned 0600 dir: contains client IPs + visited domains
-        val dir = File("/data/adb/dnswhitelist")
-        Shell.cmd("mkdir -p $dir", "chmod 700 $dir", "chown root:root $dir").exec()
-        return dir
+    /** Rotate the device log at MAX_LOG_BYTES: daemon.log → daemon-<n>.log,
+     *  keep 3 generations. Called on graceful stop (single live file,
+     *  bounded history). Root-owned dir (client IPs + visited domains). */
+    private fun rotateLog() {
+        val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
+        if (!logFile.exists() || logFile.length() < MAX_LOG_BYTES) return
+        val dir = logFile.parentFile ?: return
+        for (i in 2 downTo 1) {
+            val from = File(dir, "daemon-$i.log")
+            val to = File(dir, "daemon-${i + 1}.log")
+            if (from.exists()) Shell.cmd("mv ${from.absolutePath} ${to.absolutePath}").exec()
+        }
+        Shell.cmd("mv ${logFile.absolutePath} ${dir.absolutePath}/daemon-1.log").exec()
     }
+
+
 
     private fun spawnDaemon() {
         if (daemonPid != null) return
         stopping = false
         killStaleDaemons()
-        val dir = logDir()
+        val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
+        logFile.parentFile?.mkdirs()
         val bin = File(applicationInfo.nativeLibraryDir, "libdnsdaemon.so")
         val cfg = File(filesDir, "daemon_config.json")
-        // handoff/state dirs live under the app's filesDir (root can read;
-        // the app writes signed files there)
-        val handoff = File(filesDir, "handoff").apply { mkdirs() }
+        // Handoff/state point INTO the shared repo's active server folder
+        // (two-head layout): servers/<id>/ holds the signed files AND the
+        // version floors. The device name + active server come from prefs.
+        val server = dev.dnswhitelist.app.store.DeviceStore.activeServer(this)
+        val handoff = dev.dnswhitelist.app.store.DeviceStore.serverDir(this, server)
         val cfgText = buildConfig(handoff.absolutePath, settings())
         cfg.writeText(cfgText)
         // port-clear guard (Stage 5 incident: respawn raced the old
@@ -86,7 +101,7 @@ class DaemonSupervisorService : Service() {
             }
             try { Thread.sleep(500) } catch (_: InterruptedException) { return }
         }
-        val cmd = "setsid $bin $cfg >> ${dir.absolutePath}/daemon.log 2>&1 & echo \$!"
+        val cmd = "setsid $bin $cfg >> ${logFile.absolutePath} 2>&1 & echo \$!"
         val result = Shell.cmd(cmd).exec()
         val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
         daemonPid = pid
@@ -105,7 +120,8 @@ class DaemonSupervisorService : Service() {
         // time + ±HHMM offset) so supervisor lines blend into the tail
         val ts = java.text.SimpleDateFormat("MMM dd HH:mm:ss Z", java.util.Locale.US)
             .format(java.util.Date())
-        Shell.cmd("echo '${ts} $line' >> /data/adb/dnswhitelist/daemon.log").exec()
+        val f = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
+        Shell.cmd("echo '${ts} $line' >> ${f.absolutePath}").exec()
     }
 
     /**
@@ -182,7 +198,14 @@ class DaemonSupervisorService : Service() {
                 }
                 attempt += 1
                 if (attempt > 2) {
-                    updateNotif("Daemon keeps exiting; open the app to retry")
+                    if (keepAliveMode()) {
+                        // keep_alive reopen ladder: high-priority
+                        // notification with full-screen intent (auto-
+                        // opens where the OS allows; tap always works)
+                        postReopenNotification()
+                    } else {
+                        updateNotif("Daemon keeps exiting; open the app to retry")
+                    }
                     return@Thread
                 }
                 updateNotif("Daemon exited; restarting (attempt $attempt/2)")
@@ -208,9 +231,10 @@ class DaemonSupervisorService : Service() {
     /** User settings (Settings page prefs) folded into the daemon config. */
     private fun settings(): String {
         val prefs = getSharedPreferences("settings", 0)
-        // default true — matches the daemon-side default (fail-closed)
-        val persist = prefs.getBoolean("persist_fail_closed", true)
-        return "\"PERSIST_FAIL_CLOSED\": $persist,"
+        // teardown policy: fail_closed default (daemon-side too)
+        val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
+        // NOTE: last member — no trailing comma (strict JSON)
+        return "\"TEARDOWN_POLICY\": \"$policy\""
     }
 
     private fun buildConfig(handoffPath: String, settingsJson: String): String = """
@@ -223,9 +247,9 @@ class DaemonSupervisorService : Service() {
         "WHITELIST_CHAIN": "WHITELIST",
         "MAIN_CHAIN": "FORWARD",
         "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
-        $settingsJson
         "HANDOFF_DIR": "$handoffPath",
-        "STATE_DIR": "/data/adb/dnswhitelist/state"
+        "STATE_DIR": "$handoffPath",
+        $settingsJson
       }
     }
     """.trimIndent()
@@ -250,6 +274,7 @@ class DaemonSupervisorService : Service() {
             Shell.cmd("kill -KILL $pid").exec()
         }
         daemonPid = null
+        rotateLog()
     }
 
     private fun buildNotification(text: String): Notification {
@@ -269,11 +294,46 @@ class DaemonSupervisorService : Service() {
         nm.notify(NOTIF_ID, buildNotification(text))
     }
 
+    /** keep_alive mode: daemon exhausted restarts — post a high-priority
+     *  notification whose full-screen intent reopens the app (auto-
+     *  launches where the OS allows; tap-to-reopen always works). */
+    private fun postReopenNotification() {
+        val reopen = Intent(this, dev.dnswhitelist.app.MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        }
+        val fullScreen = android.app.PendingIntent.getActivity(
+            this, 0, reopen,
+            android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE,
+        )
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(REOPEN_CHANNEL_ID, "Daemon failure", NotificationManager.IMPORTANCE_HIGH)
+        nm.createNotificationChannel(channel)
+        val notif = Notification.Builder(this, REOPEN_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setContentTitle("DNS Whitelist daemon stopped")
+            .setContentText("Tap to reopen and restart the whitelist firewall")
+            .setPriority(Notification.PRIORITY_MAX)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .setFullScreenIntent(fullScreen, true)
+            .setContentIntent(fullScreen)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(REOPEN_NOTIF_ID, notif)
+    }
+
+    private fun keepAliveMode(): Boolean {
+        val prefs = getSharedPreferences("settings", 0)
+        return (prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") == "keep_alive"
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val MAX_LOG_BYTES = 5L * 1024 * 1024
         const val CHANNEL_ID = "daemon"
+        const val REOPEN_CHANNEL_ID = "daemon_reopen"
         const val NOTIF_ID = 1
+        const val REOPEN_NOTIF_ID = 2
         const val ACTION_STOP = "dev.dnswhitelist.app.STOP_DAEMON"
         /** The daemon's UDP/TCP proxy port (matches buildConfig's
          *  PROXY_LISTEN_PORT); the port-clear guard checks this. */

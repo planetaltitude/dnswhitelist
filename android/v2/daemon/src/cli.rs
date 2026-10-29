@@ -37,7 +37,7 @@ pub fn run(args: &[String]) -> Result<(), ExitCode> {
                 println!("{}", msg);
                 // stdout is captured by the supervisor into daemon.log
             });
-        dns_whitelist_daemon::daemon_loop::run(cfg, log);
+        dns_whitelist_daemon::daemon_loop::run(cfg, config_path, log);
         return Ok(());
     }
     let cfg = match config::load(config_path) {

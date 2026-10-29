@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.dnswhitelist.app.security.SigningKey
+import dev.dnswhitelist.app.store.DeviceStore
 import org.eclipse.jgit.api.Git
 import org.eclipse.jgit.internal.storage.file.FileRepository
 import org.eclipse.jgit.lib.PersonIdent
@@ -19,7 +20,7 @@ import java.io.File
  * aborted the import inside the biometric onSuccess path before the
  * handoff publish.
  */
-class WhitelistRepo(private val repoDir: File) {
+class WhitelistRepo(private val repoDir: File, private val filePatterns: List<String> = listOf("whitelist.txt")) {
 
     init { repoDir.mkdirs() }
 
@@ -43,9 +44,9 @@ class WhitelistRepo(private val repoDir: File) {
                 cfg.save()
             }
             val add = git.add()
-            add.addFilepattern("whitelist.txt")
-            add.addFilepattern("ips_tcp.txt")
-            add.addFilepattern("ips_udp.txt")
+            for (pattern in filePatterns) {
+                add.addFilepattern(pattern)
+            }
             add.call()
             git.commit()
                 .setAuthor(PersonIdent("dnswhitelist", "device-local"))
@@ -73,7 +74,16 @@ class WhitelistRepo(private val repoDir: File) {
  * One repo, three files, one commit per change with auto-messages
  * `v17: +example.com (2026-10-27T14:02)` (FLOWS F2).
  */
-class WhitelistState(private val handoff: HandoffStore) {
+class WhitelistState(private val handoff: HandoffStore, private val serverName: String) {
+
+    // Per-server folder in the shared repo (linux shape, singular heads):
+    //   server/<id>/whitelist.txt, udp/whitelist_cidrs, tcp/whitelist_cidrs
+    // The server dir IS the handoff dir (daemon reads/writes floors there).
+    private val serverDir: File = handoff.dir
+    private val serverRepoPath: String = DeviceStore.serverRepoPath(serverName)
+
+    private fun ipFile(proto: String): File = File(serverDir, "$proto/whitelist_cidrs")
+
 
     private var domains: Set<String> by mutableStateOf(emptySet())
     private var ipsTcp: Set<String> by mutableStateOf(emptySet())
@@ -85,14 +95,24 @@ class WhitelistState(private val handoff: HandoffStore) {
 
     /** Commit helper over the repo (initializes on first use). */
     private fun commit(message: String) {
-        WhitelistRepo(handoff.repoDir()).commit(message)
+        WhitelistRepo(
+            handoff.repoDir(),
+            listOf(
+                "$serverRepoPath/whitelist.txt",
+                "$serverRepoPath/udp/whitelist_cidrs",
+                "$serverRepoPath/tcp/whitelist_cidrs",
+            ),
+        ).commit(message)
     }
 
     private fun writeRepoFiles() {
         val repoDir = handoff.repoDir()
-        File(repoDir, "whitelist.txt").writeText(Canonicalizer.domains(domains))
-        File(repoDir, "ips_tcp.txt").writeText(Canonicalizer.ipEntries(ipsTcp))
-        File(repoDir, "ips_udp.txt").writeText(Canonicalizer.ipEntries(ipsUdp))
+        serverDir.mkdirs()
+        File(serverDir, "whitelist.txt").writeText(Canonicalizer.domains(domains))
+        ipFile("udp").parentFile?.mkdirs()
+        File(serverDir, "udp/whitelist_cidrs").writeText(Canonicalizer.ipEntries(ipsUdp))
+        ipFile("tcp").parentFile?.mkdirs()
+        File(serverDir, "tcp/whitelist_cidrs").writeText(Canonicalizer.ipEntries(ipsTcp))
     }
 
     /** Import (F0 step 5): replaces state, commit, new signature. */
@@ -103,7 +123,7 @@ class WhitelistState(private val handoff: HandoffStore) {
         writeRepoFiles()
         val n = domains.size + ipsTcp.size + ipsUdp.size
         val v = handoff.currentVersion("whitelist") + 1
-        commit("v$v: import ($n entries)")
+        commit("v$v: import ($n entries) (server: $serverName)")
         publish(signFn)
     }
 
@@ -114,12 +134,11 @@ class WhitelistState(private val handoff: HandoffStore) {
      * published dummy 0-byte signatures on every DomainsPage visit.)
      */
     fun restore(): Boolean {
-        val repoDir = handoff.repoDir()
-        val wl = File(repoDir, "whitelist.txt")
+        val wl = File(serverDir, "whitelist.txt")
         if (!wl.exists()) return false
         domains = parseEntries(wl)
-        ipsTcp = parseEntries(File(repoDir, "ips_tcp.txt"))
-        ipsUdp = parseEntries(File(repoDir, "ips_udp.txt"))
+        ipsTcp = parseEntries(ipFile("tcp"))
+        ipsUdp = parseEntries(ipFile("udp"))
         return true
     }
 
@@ -128,7 +147,7 @@ class WhitelistState(private val handoff: HandoffStore) {
         domains = domains + domain.trim().lowercase().trimEnd('.')
         writeRepoFiles()
         val v = handoff.currentVersion("whitelist") + 1
-        commit("v$v: +$domain (${now()})")
+        commit("v$v: +$domain (${now()}) (server: $serverName)")
         publish(signFn)
     }
 
@@ -136,7 +155,7 @@ class WhitelistState(private val handoff: HandoffStore) {
         domains = domains - domain.trim().lowercase().trimEnd('.')
         writeRepoFiles()
         val v = handoff.currentVersion("whitelist") + 1
-        commit("v$v: -$domain (${now()})")
+        commit("v$v: -$domain (${now()}) (server: $serverName)")
         publish(signFn)
     }
 
@@ -147,9 +166,9 @@ class WhitelistState(private val handoff: HandoffStore) {
             else -> { ipsTcp = ipsTcp + network; ipsUdp = ipsUdp + network }
         }
         writeRepoFiles()
-        val base = if (proto == "udp") "ips_udp" else "ips_tcp"
+        val base = "$proto/whitelist_cidrs"
         val v = handoff.currentVersion(base) + 1
-        commit("v$v: +ip $network ($proto) (${now()})")
+        commit("v$v: +ip $network ($proto) (${now()}) (server: $serverName)")
         publish(signFn)
     }
 
@@ -157,9 +176,9 @@ class WhitelistState(private val handoff: HandoffStore) {
         ipsTcp = ipsTcp - network
         ipsUdp = ipsUdp - network
         writeRepoFiles()
-        val base = if (proto == "udp") "ips_udp" else "ips_tcp"
+        val base = "$proto/whitelist_cidrs"
         val v = handoff.currentVersion(base) + 1
-        commit("v$v: -ip $network ($proto) (${now()})")
+        commit("v$v: -ip $network ($proto) (${now()}) (server: $serverName)")
         publish(signFn)
     }
 
@@ -169,8 +188,8 @@ class WhitelistState(private val handoff: HandoffStore) {
     private fun publish(signFn: (Long, ByteArray) -> ByteArray) {
         handoff.writePubkey()
         handoff.writeSigned("whitelist", Canonicalizer.domains(domains), signFn)
-        handoff.writeSigned("ips_tcp", Canonicalizer.ipEntries(ipsTcp), signFn)
-        handoff.writeSigned("ips_udp", Canonicalizer.ipEntries(ipsUdp), signFn)
+        handoff.writeSigned("tcp/whitelist_cidrs", Canonicalizer.ipEntries(ipsTcp), signFn)
+        handoff.writeSigned("udp/whitelist_cidrs", Canonicalizer.ipEntries(ipsUdp), signFn)
     }
 
     private fun now(): String =

@@ -180,25 +180,34 @@ pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync
 /// stale-daemon kill closes the orphan window; leaving them was needed
 /// only under per-shape teardown where a dead app left no daemon).
 /// If that policy changes, it's a one-line -F toggle here.
-pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
-    (ipt.log)("[*] Tearing down iptables rules...".to_string());
+pub fn teardown_firewall(ipt: &Iptables, cfg: &Config, config_path: &str) {
+    // Policy is re-read from the config FILE: a Settings change mid-run
+    // applies on the next close without a daemon restart (the in-memory
+    // cfg was built at spawn). Unreadable file → fail_closed (fail-safe).
+    let policy = crate::config::load_teardown_policy(config_path);
+    (ipt.log)(format!("[*] Tearing down iptables rules (policy: {})...", policy));
     let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
+
+    // keep_alive: leave EVERYTHING in place — the daemon keeps serving.
+    if policy == "keep_alive" {
+        (ipt.log)("[*] keep_alive: daemon keeps running".to_string());
+        return;
+    }
+
     const CAP: u32 = 8; // jumps: 1 per chain + legacy duplicates
 
-    // 1. Delete the 4 jumps (bounded sweep collapses legacy dupes)
-    let jumps: Vec<Vec<String>> = vec![
-        vec!["-j".into(), cfg.whitelist_chain.clone()], // FORWARD
-        vec!["-j".into(), in_chain.into()],             // INPUT
-        vec!["-j".into(), nat_chain.into()],            // nat PREROUTING
-        vec!["-j".into(), raw_chain.into()],            // raw PREROUTING
+    // 1. Delete the jumps. fail_closed KEEPS the FORWARD→WHITELIST jump
+    //    (the chain becomes the block-all tail); fail_open deletes all 4.
+    let jump_targets: [(&str, &str, &str, bool); 4] = [
+        ("filter", &cfg.main_chain, &cfg.whitelist_chain, policy != "fail_closed"),
+        ("filter", "INPUT", in_chain, true),
+        ("nat", "PREROUTING", nat_chain, true),
+        ("raw", "PREROUTING", raw_chain, true),
     ];
-    let jump_targets: [(&str, &str, &str); 4] = [
-        ("filter", &cfg.main_chain, &cfg.whitelist_chain),
-        ("filter", "INPUT", in_chain),
-        ("nat", "PREROUTING", nat_chain),
-        ("raw", "PREROUTING", raw_chain),
-    ];
-    for (table, from_chain, to_chain) in jump_targets {
+    for (table, from_chain, to_chain, delete) in jump_targets {
+        if !delete {
+            continue;
+        }
         let snapshot_args: Vec<String> = if table == "filter" {
             vec!["-S".into(), from_chain.into()]
         } else {
@@ -225,26 +234,23 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
         }
     }
 
-    // 2. Flush all four chains (atomic filter commit + nat/raw passes).
-    //    PERSIST_FAIL_CLOSED toggle: skip the raw flush — the :53
-    //    fail-closed drops survive app teardown so tether clients get a
-    //    DNS blackhole while the app is closed (user-facing setting).
-    //    The raw jump is STILL deleted (the chain is left populated,
-    //    unreachable from PREROUTING).
-    ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg), false);
+    // 2. Flush chains. fail_closed: WHITELIST keeps ONLY the REJECT tail
+    //    (block-all state; the FORWARD jump stays). Everything else is
+    //    flushed and deleted. keep_alive already returned above.
+    ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg, &policy), false);
     ipt.run_restore(&crate::iptables::build_teardown_flush_stream_nat(cfg), false);
-    if !cfg.persist_fail_closed {
-        ipt.run_restore(&crate::iptables::build_teardown_flush_stream_raw(cfg), false);
-    }
+    ipt.run_restore(&crate::iptables::build_teardown_flush_stream_raw(cfg), false);
 
-    // 3. Delete the chains (per-call; restore cannot -X). Tables matter:
-    // WHITELIST_IN is filter; WHITELIST_NAT/RAW live in their tables.
-    ipt.run_gated(&("v4", vec!["-X".into(), cfg.whitelist_chain.clone()]));
+    // 3. Delete the chains. fail_closed KEEPS the WHITELIST chain (it
+    //    holds the block-all tail); all others are deleted.
+    if policy != "fail_closed" {
+        ipt.run_gated(&("v4", vec!["-X".into(), cfg.whitelist_chain.clone()]));
+    }
     ipt.run_gated(&("v4", vec!["-X".into(), in_chain.into()]));
     ipt.run_gated(&("v4", vec!["-t".into(), "nat".into(), "-X".into(), nat_chain.into()]));
     ipt.run_gated(&("v4", vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()]));
 
-    // 4. Verify: zero rules remain in any of the four chains, chains gone.
+    // 4. Verify.
     let mut residue = 0u32;
     for (table, chain) in [
         ("filter", cfg.whitelist_chain.as_str()),
@@ -262,6 +268,18 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
             continue; // chain gone entirely: clean
         }
         residue += out.lines().filter(|l| l.starts_with("-A ")).count() as u32;
+    }
+    if policy == "fail_closed" {
+        // WHITELIST intentionally holds the REJECT tail — subtract it
+        let whitelisted = ipt
+            .run_capture(&("v4", vec!["-S".into(), cfg.whitelist_chain.clone()]))
+            .lines()
+            .filter(|l| l.contains("-j REJECT"))
+            .count() as u32;
+        if residue <= whitelisted {
+            (ipt.log)("[*] teardown verified clean (fail-closed state active)".to_string());
+            return;
+        }
     }
     if residue == 0 {
         (ipt.log)("[*] teardown verified clean".to_string());
@@ -474,7 +492,7 @@ pub fn load_signed_state_once(
             (log)("[*] whitelist not loaded (unpaired or rejected); serving empty".to_string());
         }
     }
-    for proto_base in ["ips_tcp", "ips_udp"] {
+    for proto_base in ["tcp/whitelist_cidrs", "udp/whitelist_cidrs"] {
         let mut st = None;
         let (_, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
         if let Some((version, nets)) = loaded {
@@ -491,7 +509,7 @@ pub fn load_signed_state_once(
 }
 
 /// The full daemon main loop. Returns after stop + teardown.
-pub fn run(mut cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
+pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + Sync>) {
     // timestamp support: capture the timezone offset before anything
     // logs, and wrap the sink so every line carries "Mon DD HH:MM:SS
     // ±HHMM" (python daemon parity + the offset).
@@ -516,7 +534,7 @@ pub fn run(mut cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
         (log)("[*] Waiting for firewall to be ready...".to_string());
         while !supervisor.firewall_ready() && !stop.is_set() {
             if stop.wait(Duration::from_millis(500)) {
-                teardown_firewall(&ipt, &cfg);
+                teardown_firewall(&ipt, &cfg, config_path);
                 return;
             }
         }
@@ -569,7 +587,7 @@ pub fn run(mut cfg: Config, log: Arc<dyn Fn(String) + Send + Sync>) {
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    teardown_firewall(&ipt, &cfg);
+    teardown_firewall(&ipt, &cfg, config_path);
     (log)("[*] Stopped".to_string());
 }
 

@@ -251,7 +251,13 @@ impl Poller {
             return;
         }
         let _ = std::fs::create_dir_all(&self.state_dir);
-        let _ = std::fs::write(self.state_dir.join(format!("{}.version", base)), version.to_string());
+        let path = self.state_dir.join(format!("{}.version", base));
+        // base may contain a folder component (linux shape: tcp/… or
+        // udp/…) — ensure the parent exists before writing
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, version.to_string());
     }
 
     pub fn persisted_version(&self, base: &str) -> u64 {
@@ -367,7 +373,7 @@ impl Poller {
     /// runs the full verify+load path on a real change — reload latency
     /// ~1s without paying the iptables-cycle cost per second.
     pub fn any_mtime_changed(&self) -> bool {
-        let bases = ["whitelist", "ips_tcp", "ips_udp"];
+        let bases = ["whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs"];
         for base in bases {
             let path = self.handoff_dir.join(base);
             let mtime = match mtime_of(&path) {
@@ -387,7 +393,7 @@ impl Poller {
     pub fn note_mtimes_seen(&self) {
         let mut last = self.known_mtime.lock().unwrap();
         last.clear();
-        for base in ["whitelist", "ips_tcp", "ips_udp"] {
+        for base in ["whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs"] {
             if let Some(t) = mtime_of(&self.handoff_dir.join(base)) {
                 last.insert(base.to_string(), t);
             }
