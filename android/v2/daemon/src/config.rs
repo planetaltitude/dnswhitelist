@@ -16,6 +16,13 @@ pub const REQUIRED_KEYS: &[&str] = &[
 pub struct Config {
     pub tether_interfaces: Vec<String>,
     pub tether_subnets: Vec<String>,
+    /// The FULL interface list (pre-resolution) — the watchdog's subnet
+    /// change detector re-checks these EVERY cycle. resolve_tether_
+    /// subnets drops unaddressed ifaces from tether_interfaces/tether_
+    /// subnets (rules aren't generated for a down iface), but a iface
+    /// that gains an address MID-RUN must be re-detected (Stage 5:
+    /// startup-down → tether-up left the daemon blind for hours).
+    pub all_tether_interfaces: Vec<String>,
     pub proxy_listen_port: u16,
     pub upstream_dns: std::net::SocketAddr,
     pub whitelist_chain: String,
@@ -95,6 +102,7 @@ pub fn load(path: &str) -> Result<Config, String> {
     }
     Ok(Config {
         tether_interfaces: jarr_strings(&get("TETHER_INTERFACES").unwrap()).unwrap_or_default(),
+        all_tether_interfaces: jarr_strings(&get("TETHER_INTERFACES").unwrap()).unwrap_or_default(),
         tether_subnets: jarr_strings(&get("TETHER_SUBNETS").unwrap()).unwrap_or_default(),
         proxy_listen_port: get("PROXY_LISTEN_PORT").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(5353),
         upstream_dns: get("UPSTREAM_DNS")
@@ -317,7 +325,7 @@ pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     }
     let mut ifaces = Vec::new();
     let mut subnets = Vec::new();
-    for iface in &cfg.tether_interfaces {
+    for iface in &cfg.all_tether_interfaces.clone() {
         match detect_iface_subnet(iface) {
             Some(sub) => {
                 (log)(format!("[*] detected {} subnet: {}", iface, sub));
@@ -343,6 +351,7 @@ pub fn test_cfg() -> Config {
     use std::str::FromStr;
     Config {
         tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+        all_tether_interfaces: vec!["wlan1".into(), "eth0".into()],
         tether_subnets: vec!["192.168.43.33/24".into(), "192.168.42.1/24".into()],
         proxy_listen_port: 5353,
         upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
@@ -370,8 +379,12 @@ pub fn subnet_set_changed(cfg: &Config, current_ifaces: &[String], current_subne
     if !cfg.tether_subnets.is_empty() {
         return false; // explicit config: operator's choice, no detection
     }
+    // Re-check the FULL interface list: an iface with no address at
+    // startup (dropped from tether_interfaces) may gain one mid-run —
+    // iterating only tether_interfaces is the blind spot that left the
+    // daemon DNS-dead for hours (Stage 5).
     let mut now: Vec<(String, String)> = Vec::new();
-    for iface in &cfg.tether_interfaces {
+    for iface in &cfg.all_tether_interfaces {
         if let Some(sub) = detect_iface_subnet(iface) {
             now.push((iface.clone(), sub));
         }
