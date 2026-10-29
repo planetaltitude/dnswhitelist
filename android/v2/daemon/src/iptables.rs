@@ -6,6 +6,17 @@ pub const ALLOWED_PORTS_TCP: &str = "22,80,123,443,1025:65535";
 pub const ALLOWED_PORTS_UDP: &str = "123,443,1025:65535";
 pub const NFLOG_SNAPLEN: u32 = 512;
 pub const NFLOG_GROUP: u16 = 1;
+/// NFLOG budget: 30/min with burst 30. The 5/min tail starved the raw-block
+/// log (raw blocks SHARE the -m limit quota across all NFLOG rules in the
+/// limit module's per-rule counters... each rule counts its own, but 5/min
+/// per rule still meant at most 5 blocks/min/shape — one busy domain
+/// drowned the rest). 30/min is plenty for visibility while still bounding
+/// the netlink volume; the consumer-side 60s dedup bounds the log lines.
+pub const NFLOG_RATE_LIMIT: &str = "30/min";
+pub const NFLOG_RATE_BURST: u32 = 30;
+/// Legacy shapes (5/min) accepted by whitelisted_chain_rule so rules from
+/// before the bump still match during dedup/teardown sweeps.
+pub const LEGACY_NFLOG_RATE_LIMITS: [&str; 1] = ["5/min"];
 
 /// Dedicated per-table chains (Stage 5 architecture): every rule we own
 /// lives in ONE of these four, so teardown = delete 4 jumps + flush +
@@ -67,10 +78,10 @@ pub fn build_ipv6_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
 }
 
 fn nflog_tail_args() -> Vec<String> {
-    v(&[
-        "-m", "limit", "--limit", "5/min", "--limit-burst", "5",
-        "-j", "NFLOG", "--nflog-size",
-    ])
+    let mut t = v(&["-m", "limit", "--limit", NFLOG_RATE_LIMIT, "--limit-burst"]);
+    t.push(NFLOG_RATE_BURST.to_string());
+    t.extend(v(&["-j", "NFLOG", "--nflog-size"]));
+    t
 }
 
 /// Tether-INPUT baseline. All rules insert at INPUT 1, so the LAST emitted
@@ -852,18 +863,32 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" {
         return true;
     }
-    if [
-        "-m limit --limit 5/min -j NFLOG --nflog-group 1",
-        "-m limit --limit 5/min -j NFLOG --nflog-size 512 --nflog-group 1",
-        "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1",
-        "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1",
-        // kernel prints NFLOG options group-first regardless of
-        // insertion order (the -X "Directory not empty" misfire)
-        "-m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1 --nflog-size 512",
-        "-m limit --limit 5/min -j NFLOG --nflog-group 1 --nflog-size 512",
-    ]
-    .contains(&body.as_str())
-    {
+    // NFLOG shapes: current rate + legacy rates (rules inserted before a
+    // rate bump must still match the dedup/teardown sweeps). Kernel
+    // prints NFLOG options group-first regardless of insertion order
+    // (the -X "Directory not empty" misfire).
+    let nflog_rates: Vec<String> = LEGACY_NFLOG_RATE_LIMITS
+        .iter()
+        .chain(std::iter::once(&NFLOG_RATE_LIMIT))
+        .flat_map(|rate| {
+            let bursts = if *rate == NFLOG_RATE_LIMIT {
+                vec![NFLOG_RATE_BURST.to_string()]
+            } else {
+                vec!["5".to_string()]
+            };
+            bursts.into_iter().flat_map(move |burst| {
+                [
+                    format!("-m limit --limit {rate} -j NFLOG --nflog-group 1"),
+                    format!("-m limit --limit {rate} -j NFLOG --nflog-size 512 --nflog-group 1"),
+                    format!("-m limit --limit {rate} --limit-burst {burst} -j NFLOG --nflog-group 1"),
+                    format!("-m limit --limit {rate} --limit-burst {burst} -j NFLOG --nflog-size 512 --nflog-group 1"),
+                    format!("-m limit --limit {rate} --limit-burst {burst} -j NFLOG --nflog-group 1 --nflog-size 512"),
+                    format!("-m limit --limit {rate} -j NFLOG --nflog-group 1 --nflog-size 512"),
+                ]
+            })
+        })
+        .collect();
+    if nflog_rates.iter().any(|shape| *shape == body) {
         return true;
     }
     if body == "-j REJECT" {

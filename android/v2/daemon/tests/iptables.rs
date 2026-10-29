@@ -47,7 +47,7 @@ fn test_setup_commands() {
     assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT"));
     // chain tail
     assert!(joined.iter().any(|c| c == "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1"));
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-size 512 --nflog-group 1"));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT"));
 }
 
@@ -59,7 +59,7 @@ fn test_dot_blocks_nflog_logged() {
     for subnet in ["192.168.43.0/24", "192.168.42.0/24"] {
         for proto in ["tcp", "udp"] {
             let nflog = format!(
-                "-A WHITELIST -s {subnet} -p {proto} --dport 853 -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-size 512 --nflog-group 1"
+                "-A WHITELIST -s {subnet} -p {proto} --dport 853 -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-size 512 --nflog-group 1"
             );
             let reject = format!("-A WHITELIST -s {subnet} -p {proto} --dport 853 -j REJECT");
             assert!(joined.contains(&nflog), "{}", nflog);
@@ -528,4 +528,37 @@ fn flush_stream_fail_closed_keeps_reject_tail() {
     // fail_open: no tail re-add (chain goes away entirely)
     let open = build_teardown_flush_stream(&cfg, "fail_open");
     assert!(!open.contains("-A WHITELIST"));
+}
+
+// === NFLOG rate bump (5/min -> 30/min) ===
+
+#[test]
+fn nflog_rules_carry_the_new_rate() {
+    let cfg = make_cfg();
+    let stream = build_setup_stream(&cfg);
+    assert!(stream.contains("--limit 30/min --limit-burst 30"));
+    assert!(!stream.contains("--limit 5/min"));
+}
+
+#[test]
+fn legacy_5min_nflog_shape_still_recognized() {
+    let cfg = make_cfg();
+    // a rule inserted before the bump (kernel-normalized form) must be
+    // recognized as ours so dedup/teardown sweeps still find it
+    for legacy in [
+        "-A WHITELIST -m limit --limit 5/min --limit-burst 5 -j NFLOG --nflog-group 1 --nflog-size 512",
+        "-A WHITELIST -m limit --limit 5/min -j NFLOG --nflog-group 1",
+    ] {
+        assert!(whitelisted_chain_rule(legacy, &cfg), "{}", legacy);
+    }
+    // the new shape must be recognized too
+    assert!(whitelisted_chain_rule(
+        "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-group 1 --nflog-size 512",
+        &cfg,
+    ));
+    // foreign NFLOG (different group) still rejected
+    assert!(!whitelisted_chain_rule(
+        "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-group 7",
+        &cfg,
+    ));
 }
