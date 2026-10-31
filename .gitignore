@@ -2,3 +2,4 @@ __pycache__/
 android/dns_whitelist_daemon_android.log
 android/whitelist.txt
 daemon.pid
+android/v2/env.sh
