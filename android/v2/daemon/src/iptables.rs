@@ -34,6 +34,50 @@ fn v(args: &[&str]) -> Vec<String> {
 }
 
 pub use crate::config::Config;
+pub use crate::config::COMMENT_MARK;
+
+/// Ownership-marker args for rules we insert into SHARED built-in
+/// chains: the fail_open sweep deletes by `--comment dnswhitelist`
+/// (provably ours — zero foreign-deletion risk). Empty when the kernel
+/// lacks xt_comment (probed at startup): unmarked rules then rely on
+/// the unique-shape matching in the sweep's legacy pass.
+pub fn comment_args(cfg: &Config) -> Vec<String> {
+    if cfg.comment_mark {
+        vec!["-m".into(), "comment".into(), "--comment".into(), COMMENT_MARK.into()]
+    } else {
+        vec![]
+    }
+}
+
+/// Restore-stream jump line into a shared chain (`-I <from> 1 -j <to>`),
+/// marked when comment_mark is on. Owned-chain jumps are still marked:
+/// the sweep's marker pass only deletes jumps whose TARGET is one of our
+/// chain names, so a foreign rule can never match regardless.
+pub fn jump_line(cfg: &Config, from_chain: &str, to_chain: &str) -> String {
+    if cfg.comment_mark {
+        format!("-I {} 1 -m comment --comment {} -j {}", from_chain, COMMENT_MARK, to_chain)
+    } else {
+        format!("-I {} 1 -j {}", from_chain, to_chain)
+    }
+}
+
+/// v6 variant (ip6tables-restore stream).
+pub fn jump_line_v6(cfg: &Config, from_chain: &str, to_chain: &str) -> String {
+    if cfg.comment_mark {
+        format!("-I {} 1 -m comment --comment {} -j {}", from_chain, COMMENT_MARK, to_chain)
+    } else {
+        format!("-I {} 1 -j {}", from_chain, to_chain)
+    }
+}
+
+/// Restore-stream AFWall RETURN line (shared AFWall chain), marked.
+pub fn afwall_return_line(cfg: &Config, chain: &str) -> String {
+    if cfg.comment_mark {
+        format!("-I {} 1 -m comment --comment {} -m owner --uid-owner 0 -j RETURN", chain, COMMENT_MARK)
+    } else {
+        format!("-I {} 1 -m owner --uid-owner 0 -j RETURN", chain)
+    }
+}
 
 /// IPv6 is not supported for tethered clients: REJECT DNS/DoT egress
 /// (kills hardcoded-v6 resolvers fast) and REJECT all forwarded v6 from
@@ -90,29 +134,32 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
     for iface in &cfg.tether_interfaces {
         for family in ["v4", "v6"] {
+            let mut drop = v(&["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]);
+            drop.extend(comment_args(cfg));
             cmds.push((family, v(&["-C", "INPUT", "-i", iface, "-j", "DROP"])));
-            cmds.push((family, v(&["-I", "INPUT", "1", "-i", iface, "-j", "DROP"])));
+            cmds.push((family, drop));
             let mut nflog = vec!["-C".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
+            nflog.extend(comment_args(cfg));
             nflog.extend(nflog_tail_args());
             nflog.push(NFLOG_SNAPLEN.to_string());
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());
             cmds.push((family, nflog));
             let mut nflog_i = vec!["-I".to_string(), "INPUT".into(), "1".into(), "-i".into(), iface.clone()];
+            nflog_i.extend(comment_args(cfg));
             nflog_i.extend(nflog_tail_args());
             nflog_i.push(NFLOG_SNAPLEN.to_string());
             nflog_i.push("--nflog-group".into());
             nflog_i.push(NFLOG_GROUP.to_string());
             cmds.push((family, nflog_i));
         }
+        let mut dhcp = v(&["-I", "INPUT", "1", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]);
+        dhcp.extend(comment_args(cfg));
         cmds.push((
             "v4",
             v(&["-C", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
         ));
-        cmds.push((
-            "v4",
-            v(&["-I", "INPUT", "1", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
-        ));
+        cmds.push(("v4", dhcp));
     }
     cmds
 }
@@ -154,22 +201,20 @@ pub fn build_input_rules(cfg: &Config) -> Vec<FamilyArgv> {
     let port = cfg.proxy_listen_port.to_string();
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
-            cmds.push((
-                "v4",
-                v(&[
-                    "-C", "INPUT", "-i", iface,
-                    "-m", "conntrack", "--ctstate", "DNAT",
-                    "-p", proto, "--dport", &port, "-j", "ACCEPT",
-                ]),
-            ));
-            cmds.push((
-                "v4",
-                v(&[
-                    "-I", "INPUT", "1", "-i", iface,
-                    "-m", "conntrack", "--ctstate", "DNAT",
-                    "-p", proto, "--dport", &port, "-j", "ACCEPT",
-                ]),
-            ));
+            let mut check = v(&[
+                "-C", "INPUT", "-i", iface,
+                "-m", "conntrack", "--ctstate", "DNAT",
+                "-p", proto, "--dport", &port, "-j", "ACCEPT",
+            ]);
+            let mut insert = v(&[
+                "-I", "INPUT", "1", "-i", iface,
+                "-m", "conntrack", "--ctstate", "DNAT",
+                "-p", proto, "--dport", &port, "-j", "ACCEPT",
+            ]);
+            check.extend(comment_args(cfg));
+            insert.extend(comment_args(cfg));
+            cmds.push(("v4", check));
+            cmds.push(("v4", insert));
         }
     }
     cmds
@@ -182,12 +227,13 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
     for (iface, subnet) in cfg.tether_interfaces.iter().zip(cfg.tether_subnets.iter()) {
         let gw = gateway_from_subnet(subnet);
         for proto in ["udp", "tcp"] {
-            let base = vec![
+            let mut base = vec![
                 "-i".to_string(), iface.clone(),
                 "-p".to_string(), proto.to_string(),
                 "--dport".to_string(), "53".to_string(),
                 "!".to_string(), "-d".to_string(), gw.clone(),
             ];
+            base.extend(comment_args(cfg));
             let mut nflog_c = vec!["-t".to_string(), "raw".into(), "-C".to_string(), "PREROUTING".into()];
             nflog_c.extend(base.clone());
             nflog_c.extend(nflog_tail_args());
@@ -258,11 +304,24 @@ pub fn build_ipset_commands(cfg: &Config, network: &str, proto: &str) -> Vec<Vec
 
 /// REDIRECT rules per iface/proto (nat PREROUTING). Extracted from
 /// build_iptables_commands' first loop for reuse by the position check.
+/// NOTE: unmarked — `redirect_spec` is also used by position checks and
+/// legacy-exact deletes; the marked variant for setup/sweep lives in
+/// `redirect_spec_marked`.
 pub fn redirect_spec(iface: &str, proto: &str, port: &str) -> Vec<String> {
     v(&[
         "-i", iface, "-p", proto, "--dport", "53",
         "-j", "REDIRECT", "--to-ports", port,
     ])
+}
+
+/// Marked REDIRECT spec (setup stream + sweep matching). `redirect_spec`
+/// (unmarked) stays the canonical shape for `-C`/position checks — the
+/// kernel matches rules regardless of the comment, so checks work
+/// against both generations.
+pub fn redirect_spec_marked(cfg: &Config, iface: &str, proto: &str, port: &str) -> Vec<String> {
+    let mut spec = redirect_spec(iface, proto, port);
+    spec.extend(comment_args(cfg));
+    spec
 }
 
 // === Atomic restore-stream support (Stage 5 redesign) ===
@@ -320,7 +379,7 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
     let (in_chain, _, _) = chain_names();
     // v6 baseline rules live in the v6 WHITELIST_IN chain (same 4-chain
     // layout); the jump from INPUT comes first (position 1 = topmost)
-    filter_ops.push(format!("-I INPUT 1 -j {}", in_chain));
+    filter_ops.push(jump_line_v6(cfg, "INPUT", in_chain));
     for (family, cmd) in build_inbound_baseline_commands(cfg) {
         if family != "v6" { continue; }
         let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
@@ -358,7 +417,7 @@ pub fn build_setup_stream(cfg: &Config) -> String {
 
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
-            let spec = redirect_spec(iface, proto, &port);
+            let spec = redirect_spec_marked(cfg, iface, proto, &port);
             let mut a = vec!["-A".to_string(), nat_chain.into()];
             a.extend(spec);
             nat_ops.push(restore_op_line(&a).unwrap());
@@ -367,9 +426,9 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     if !nat_ops.is_empty() {
         // the jump lives in the SAME table as the chain it targets:
         // nat PREROUTING → WHITELIST_NAT (position 1, above vpnhotspot)
-        nat_ops.push(format!("-I PREROUTING 1 -j {}", nat_chain));
+        nat_ops.push(jump_line(cfg, "PREROUTING", &nat_chain));
     }
-    filter_ops.push(format!("-I {} 1 -j {}", cfg.main_chain, chain));
+    filter_ops.push(jump_line(cfg, &cfg.main_chain, &chain));
 
     for (family, cmd) in build_resolver_destination_rules(cfg) {
         if family != "v4" { continue; }
@@ -385,7 +444,7 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     }
     if !raw_ops.is_empty() {
         // raw PREROUTING → WHITELIST_RAW (position 1, pre-conntrack)
-        raw_ops.push(format!("-I PREROUTING 1 -j {}", raw_chain));
+        raw_ops.push(jump_line(cfg, "PREROUTING", &raw_chain));
     }
 
     // INPUT-baseline rules live in the WHITELIST_IN chain. Append order
@@ -420,9 +479,9 @@ pub fn build_setup_stream(cfg: &Config) -> String {
         filter_ops.extend(ops);
     }
     // INPUT jump (top of INPUT, above AFWall/foreign rules)
-    filter_ops.push(format!("-I INPUT 1 -j {}", in_chain));
+    filter_ops.push(jump_line(cfg, "INPUT", in_chain));
     for afwall_chain in &cfg.afwall_return_chains {
-        filter_ops.push(format!("-I {} 1 -m owner --uid-owner 0 -j RETURN", afwall_chain));
+        filter_ops.push(afwall_return_line(cfg, afwall_chain));
     }
     for subnet in &cfg.tether_subnets {
         for rule in subnet_dns_rules(subnet) {
@@ -643,7 +702,10 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
 
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
-            let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());
+            // marked: this per-call path inserts INLINE rules (legacy
+            // fallback); unmarked checks would miss marked rules and
+            // duplicate them
+            let spec = redirect_spec_marked(cfg, iface, proto, &cfg.proxy_listen_port.to_string());
             cmds.push(("v4", {
                 let mut c = vec!["-t".to_string(), "nat".into(), "-C".to_string(), "PREROUTING".into()];
                 c.extend(spec.clone());
@@ -659,8 +721,12 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
 
     cmds.push(("v4", v(&["-N", chain])));
     cmds.push(("v4", v(&["-F", chain])));
-    cmds.push(("v4", v(&["-C", main_chain, "-j", chain])));
-    cmds.push(("v4", v(&["-I", main_chain, "1", "-j", chain])));
+    let mut jump_check = v(&["-C", main_chain, "-j", chain]);
+    jump_check.extend(comment_args(cfg));
+    let mut jump_insert = v(&["-I", main_chain, "1", "-j", chain]);
+    jump_insert.extend(comment_args(cfg));
+    cmds.push(("v4", jump_check));
+    cmds.push(("v4", jump_insert));
 
     // Raw-table non-gateway DNS drops: emitted FIRST (pre-conntrack)
     cmds.extend(build_resolver_destination_rules(cfg));
@@ -670,14 +736,12 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
 
     // AFWall REJECTs uid-0 LAN egress; our RETURN rules re-assert
     for afwall_chain in &cfg.afwall_return_chains {
-        cmds.push((
-            "v4",
-            v(&["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]),
-        ));
-        cmds.push((
-            "v4",
-            v(&["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]),
-        ));
+        let mut check = v(&["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]);
+        check.extend(comment_args(cfg));
+        let mut insert = v(&["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]);
+        insert.extend(comment_args(cfg));
+        cmds.push(("v4", check));
+        cmds.push(("v4", insert));
     }
 
     for subnet in &cfg.tether_subnets {
@@ -931,4 +995,147 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
         return true;
     }
     false
+}
+
+// === fail_open legacy sweep (ownership-marker based) ===
+//
+// Fail_open teardown must leave NO dnswhitelist rules behind — but
+// generations from before the 4-chain architecture live INLINE in
+// shared chains (raw PREROUTING :53 drops, nat REDIRECTs, INPUT
+// baseline) and survive chain flush/delete. The sweep is two passes:
+//
+// 1. MARKER pass (provably ours): exact -D of every -S line carrying
+//    `--comment dnswhitelist`. Zero foreign-deletion risk by
+//    construction.
+// 2. LEGACY pass (pre-marker generations): pattern-match on shapes
+//    with provably-unique tokens — port 5353 (our proxy port, only we
+//    bind it), nflog-group 1 (our NFLOG group), the WHITELIST chain
+//    name (ours), REDIRECT --to-ports <port>. Bare iface DROPs are
+//    deliberately NOT pattern-matched (a foreign tool could insert
+//    the identical shape); current-generation bare shapes are removed
+//    by the marker pass, stale ones don't affect forwarded client
+//    traffic. DHCP plumbing is never pattern-matched.
+
+/// True when an -S line belongs to us by the marker. Token-subset match
+/// (kernel normalization tolerant, mirrors RuleSpec::matches style).
+pub fn line_is_marked(line: &str) -> bool {
+    let norm: Vec<&str> = line.split_whitespace().collect();
+    norm.iter().any(|t| {
+        let t = t.strip_suffix("/32").unwrap_or(t);
+        *t == *COMMENT_MARK
+    })
+}
+
+/// One pattern delete decision for the legacy pass. Pure: (line, port,
+/// tether_ifaces) → Some(-D argv) when the line matches a uniquely-ours
+/// legacy shape, None otherwise (foreign, or ambiguous bare DROP).
+/// Input line is the raw `-A CHAIN ...` -S output.
+pub fn legacy_sweep_delete(line: &str, port: &str, ifaces: &[String]) -> Option<Vec<String>> {
+    let norm: Vec<String> = line
+        .split_whitespace()
+        .map(|t| t.strip_suffix("/32").unwrap_or(t).to_string())
+        .collect();
+    if norm.len() < 2 || norm[0] != "-A" {
+        return None;
+    }
+    let chain = norm[1].clone();
+    let has = |t: &str| norm.iter().any(|n| n == t);
+    // foreign targets are never ours
+    for foreign in ["-j DNAT", "-j SNAT", "-j MARK", "-j LOG"] {
+        if norm.windows(2).any(|w| w.join(" ") == foreign) {
+            return None;
+        }
+    }
+    let d = |args: Vec<String>| {
+        let mut out = vec!["-D".to_string()];
+        out.extend(args);
+        out
+    };
+    // FORWARD jump to OUR chain: unique by chain name, no iface needed
+    if chain == "FORWARD" && norm.last().map(|t| t == "WHITELIST").unwrap_or(false)
+        && norm.windows(2).any(|w| w[0] == "-j")
+    {
+        return Some(d(norm[1..].to_vec()));
+    }
+    let iface_of = || -> Option<String> {
+        let mut it = norm.iter();
+        while let Some(a) = it.next() {
+            if a == "-i" {
+                return it.next().cloned();
+            }
+        }
+        None
+    };
+    let iface = iface_of()?;
+    if !ifaces.iter().any(|i| *i == iface) {
+        return None; // not a tether iface: not ours
+    }
+    if has("--dport") && norm.iter().any(|n| n == "53") {
+        // raw :53 shapes: NFLOG group token proves ownership; a bare
+        // DROP (or REJECT) on dport 53 in the raw table on a tether
+        // iface is ours — the raw table is pre-NAT (no REDIRECT/DNAT
+        // targets there for other tools) and the :53 non-gateway drop
+        // design is exclusively ours
+        if has("--nflog-group") && norm.iter().any(|n| n == "1") {
+            return Some(d(norm[1..].to_vec()));
+        }
+        if has("-j") && norm.last().map(|t| t == "DROP" || t == "REJECT").unwrap_or(false) {
+            return Some(d(norm[1..].to_vec()));
+        }
+        // nat REDIRECT to OUR port: --to-ports 5353 (unique: only we bind)
+        if norm.windows(2).any(|w| w[0] == "--to-ports" && w[1] == port) {
+            return Some(d(norm[1..].to_vec()));
+        }
+    }
+    // INPUT legacy delivery shapes: our proxy port
+    if chain == "INPUT" && has("--dport") && norm.iter().any(|n| n == port) {
+        // DNAT-accept / subnet-accept / legacy proto-DROP for :5353
+        return Some(d(norm[1..].to_vec()));
+    }
+    None
+}
+
+/// The full fail_open sweep: for each shared-chain snapshot, emit exact
+/// -D argvs for marked lines (marker pass) and legacy-unique shapes
+/// (legacy pass). Pure over the snapshots; the caller executes gated.
+/// Snapshot chain_ref format: "<table>:<chain>" — the delete argv uses
+/// the CHAIN from the line itself, the table prefix tells the caller
+/// whether `-t` is needed.
+pub fn build_fail_open_sweep(
+    snapshots: &[(String, String)], // (table:chain, -S output)
+    port: &str,
+    ifaces: &[String],
+) -> Vec<(String, Vec<String>)> {
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    const CAP: usize = 64; // bound pathological duplication
+    for (chain_ref, snap) in snapshots {
+        let mut count = 0usize;
+        for line in snap.lines() {
+            if count >= CAP {
+                break;
+            }
+            if !(line.starts_with("-A ") || line.starts_with("-I ")) {
+                continue;
+            }
+            if line_is_marked(line) {
+                let argv = sweep_delete_argv(line);
+                out.push((chain_ref.clone(), argv));
+                count += 1;
+                continue;
+            }
+            if let Some(argv) = legacy_sweep_delete(line, port, ifaces) {
+                out.push((chain_ref.clone(), argv));
+                count += 1;
+            }
+        }
+    }
+    out
+}
+
+/// -D argv from an -S line: replace the leading -A/-I with -D (the rest
+/// of the line IS the exact rule spec the kernel printed).
+fn sweep_delete_argv(line: &str) -> Vec<String> {
+    let mut argv: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+    argv[0] = "-D".to_string();
+    argv
 }

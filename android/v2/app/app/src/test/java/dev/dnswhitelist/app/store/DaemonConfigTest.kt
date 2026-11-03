@@ -1,0 +1,50 @@
+package dev.dnswhitelist.app.store
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Daemon config contract: the daemon re-reads TEARDOWN_POLICY from the
+ * config FILE at teardown time, so the app must write it on toggle AND
+ * on spawn — this pins the exact JSON the file must carry for each
+ * policy (fail_open not applying on close was the bug: the file held
+ * the spawn-time policy).
+ */
+class DaemonConfigTest {
+
+    @Test
+    fun `teardown policy is embedded for all three modes`() {
+        for (mode in listOf("fail_closed", "fail_open", "keep_alive")) {
+            val json = DeviceStore.daemonConfigText("/data/x/servers/s1", mode)
+            assertTrue(json.contains("\"TEARDOWN_POLICY\": \"$mode\""))
+        }
+    }
+
+    @Test
+    fun `handoff dir is baked into both dir keys`() {
+        val json = DeviceStore.daemonConfigText("/data/x/servers/co2", "fail_closed")
+        assertTrue(json.contains("\"HANDOFF_DIR\": \"/data/x/servers/co2\""))
+        assertTrue(json.contains("\"STATE_DIR\": \"/data/x/servers/co2\""))
+    }
+
+    @Test
+    fun `strict json - no trailing comma before closing brace`() {
+        val json = DeviceStore.daemonConfigText("/x", "fail_open")
+        val flat = json.replace(Regex("\\s+"), "")
+        // inner object closes, then the outer one: "…<last-value>\"}}"
+        assertTrue(flat.endsWith("\"TEARDOWN_POLICY\":\"fail_open\"}}"))
+    }
+
+    @Test
+    fun `required daemon keys all present`() {
+        val json = DeviceStore.daemonConfigText("/x", "fail_closed")
+        for (key in listOf(
+            "TETHER_INTERFACES", "TETHER_SUBNETS", "PROXY_LISTEN_PORT",
+            "UPSTREAM_DNS", "WHITELIST_CHAIN", "MAIN_CHAIN",
+            "AFWALL_RETURN_CHAINS", "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
+        )) {
+            assertTrue("missing $key", json.contains("\"$key\""))
+        }
+    }
+}
