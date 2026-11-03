@@ -2,6 +2,7 @@
 //! android/test_daemon_logic.py IptablesCommandTests (+ IpSetTests shapes).
 
 use dns_whitelist_daemon::iptables::*;
+use dns_whitelist_daemon::executor::{forward_jump_owner, prerouting_dns_owner};
 
 fn make_cfg() -> Config {
     use std::str::FromStr;
@@ -24,6 +25,7 @@ fn make_cfg() -> Config {
         resource_limits: false,
         persist_fail_closed: false,
         teardown_policy: "fail_closed".to_string(),
+        comment_mark: false,
     }
 }
 
@@ -561,4 +563,127 @@ fn legacy_5min_nflog_shape_still_recognized() {
         "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-group 7",
         &cfg,
     ));
+}
+
+// === fail_open legacy sweep (ownership-marker based) ===
+
+#[test]
+fn marked_lines_swept_exactly() {
+    let port = "5353";
+    let ifaces = vec!["wlan1".to_string()];
+    let snapshots = vec![(
+        "raw:PREROUTING".to_string(),
+        // marked current-generation rule + a foreign rule
+        "-A PREROUTING -i wlan1 -p udp --dport 53 ! -d 10.0.0.1 -j DROP -m comment --comment dnswhitelist\n\
+         -A PREROUTING -j idletimer_raw_PREROUTING\n".to_string(),
+    )];
+    let out = build_fail_open_sweep(&snapshots, port, &ifaces);
+    assert_eq!(out.len(), 1, "only the marked line swept: {:?}", out);
+    assert_eq!(
+        out[0].1,
+        vec!["-D", "PREROUTING", "-i", "wlan1", "-p", "udp", "--dport", "53", "!", "-d", "10.0.0.1", "-j", "DROP", "-m", "comment", "--comment", "dnswhitelist"]
+    );
+}
+
+#[test]
+fn legacy_shapes_swept_by_unique_tokens() {
+    let port = "5353";
+    let ifaces = vec!["eth0".to_string()];
+    let snapshots = vec![
+        ("raw:PREROUTING".to_string(),
+         "-A PREROUTING -i eth0 -p udp --dport 53 ! -d 10.75.238.144 -j DROP\n\
+          -A PREROUTING -i eth0 -p tcp --dport 53 ! -d 10.75.238.144 -m limit --limit 5/min -j NFLOG --nflog-group 1 --nflog-size 512\n".to_string()),
+        ("nat:PREROUTING".to_string(),
+         "-A PREROUTING -i eth0 -p udp -m udp --dport 53 -j REDIRECT --to-ports 5353\n\
+          -A PREROUTING -i eth0 -s 10.0.0.5 -j DNAT --to-destination 1.2.3.4\n".to_string()),
+        ("filter:FORWARD".to_string(),
+         "-A FORWARD -j WHITELIST\n\
+          -A FORWARD -i eth0 -j vpnhotspot_fwd\n".to_string()),
+        ("filter:INPUT".to_string(),
+         "-A INPUT -i eth0 -m conntrack --ctstate DNAT -p udp --dport 5353 -j ACCEPT\n\
+          -A INPUT -i eth0 -j DROP\n".to_string()),
+    ];
+    let out = build_fail_open_sweep(&snapshots, port, &ifaces);
+    let joined: Vec<String> = out.iter().map(|(_, a)| a.join(" ")).collect();
+    // raw DROP swept (dport 53 + tether iface)
+    assert!(joined.iter().any(|c| c.contains("-D PREROUTING -i eth0 -p udp --dport 53") && c.ends_with("-j DROP")), "{:?}", joined);
+    // raw NFLOG swept (nflog-group 1)
+    assert!(joined.iter().any(|c| c.contains("--nflog-group 1")), "{:?}", joined);
+    // nat REDIRECT to OUR port swept
+    assert!(joined.iter().any(|c| c.contains("REDIRECT --to-ports 5353")), "{:?}", joined);
+    // FORWARD jump to OUR chain swept
+    assert!(joined.iter().any(|c| c == "-D FORWARD -j WHITELIST"), "{:?}", joined);
+    // INPUT :5353 delivery shape swept
+    assert!(joined.iter().any(|c| c.contains("--dport 5353")), "{:?}", joined);
+    // NOT swept: foreign DNAT target, foreign FORWARD jump, bare INPUT DROP
+    // (--ctstate DNAT is a MATCH condition on our delivery rule — fine;
+    // only `-j DNAT` as a TARGET is foreign)
+    assert!(!joined.iter().any(|c| c.contains("-j DNAT")), "{:?}", joined);
+    assert!(!joined.iter().any(|c| c.contains("vpnhotspot")), "{:?}", joined);
+    assert!(!joined.iter().any(|c| c == "-D INPUT -i eth0 -j DROP"), "{:?}", joined);
+    assert_eq!(out.len(), 5, "{:?}", joined);
+}
+
+#[test]
+fn sweep_ignores_non_tether_ifaces() {
+    let port = "5353";
+    let ifaces = vec!["wlan1".to_string()];
+    let snapshots = vec![(
+        "raw:PREROUTING".to_string(),
+        "-A PREROUTING -i rmnet0 -p udp --dport 53 -j DROP\n".to_string(),
+    )];
+    assert!(build_fail_open_sweep(&snapshots, port, &ifaces).is_empty());
+}
+
+#[test]
+fn sweep_bounded_by_cap() {
+    let port = "5353";
+    let ifaces = vec!["wlan1".to_string()];
+    let mut snap = String::new();
+    for i in 0..100 {
+        snap.push_str(&format!(
+            "-A PREROUTING -i wlan1 -p udp --dport 53 ! -d 10.0.0.{} -j DROP -m comment --comment dnswhitelist\n",
+            i % 254
+        ));
+    }
+    let out = build_fail_open_sweep(
+        &[("raw:PREROUTING".to_string(), snap)],
+        port,
+        &ifaces,
+    );
+    assert_eq!(out.len(), 64);
+}
+
+#[test]
+fn setup_stream_marks_shared_chain_rules() {
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    let stream = build_setup_stream(&cfg);
+    // REDIRECT, FORWARD jump, INPUT jump — all marked
+    assert!(stream.contains("--comment dnswhitelist"));
+    // owned-chain rules (WHITELIST etc.) — markers don't break their lines
+    assert!(stream.contains("-A WHITELIST"));
+    // v6 stream also marks its INPUT jump
+    let v6 = build_setup_stream_v6(&cfg);
+    assert!(v6.contains("--comment dnswhitelist"));
+}
+
+#[test]
+fn unmarked_mode_emits_no_comments() {
+    let mut cfg = make_cfg();
+    cfg.comment_mark = false;
+    let stream = build_setup_stream(&cfg);
+    assert!(!stream.contains("--comment"));
+}
+
+#[test]
+fn owner_checks_tolerate_marker_suffix() {
+    // kernel prints the comment before -j in -S output; the position
+    // checks must still recognize our jumps
+    let marked_jump = ["-A FORWARD -m comment --comment dnswhitelist -j WHITELIST"];
+    assert!(forward_jump_owner(&marked_jump, "WHITELIST"));
+    let redirect = [
+        "-A PREROUTING -i wlan1 -p udp -m comment --comment dnswhitelist --dport 53 -j REDIRECT --to-ports 5353",
+    ];
+    assert!(prerouting_dns_owner(&redirect, &["wlan1"], "5353"));
 }

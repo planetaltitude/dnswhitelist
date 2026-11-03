@@ -250,6 +250,57 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config, config_path: &str) {
     ipt.run_gated(&("v4", vec!["-t".into(), "nat".into(), "-X".into(), nat_chain.into()]));
     ipt.run_gated(&("v4", vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()]));
 
+    // 3b. fail_open only: sweep rules we own that live INLINE in shared
+    //     chains (pre-4-chain generations survive the flush/delete).
+    //     Marker pass deletes `--comment dnswhitelist` rules (provably
+    //     ours); legacy pass pattern-matches uniquely-ours tokens (port
+    //     5353, nflog-group 1, WHITELIST chain name). Bare iface DROPs
+    //     are NOT pattern-matched (foreign-deletion risk); DHCP
+    //     plumbing is never touched. fail_closed keeps every drop rule
+    //     (belt-and-braces DNS blackhole is the POINT of fail_closed);
+    //     keep_alive returned at the top.
+    if policy == "fail_open" {
+        let port = cfg.proxy_listen_port.to_string();
+        let snap = |table: &str, chain: &str| -> String {
+            let args: Vec<String> = if table == "filter" {
+                vec!["-S".into(), chain.into()]
+            } else {
+                vec!["-t".into(), table.into(), "-S".into(), chain.into()]
+            };
+            ipt.run_capture(&("v4", args))
+        };
+        let snapshots = vec![
+            ("filter:FORWARD".to_string(), snap("filter", &cfg.main_chain)),
+            ("filter:INPUT".to_string(), snap("filter", "INPUT")),
+            ("nat:PREROUTING".to_string(), snap("nat", "PREROUTING")),
+            ("raw:PREROUTING".to_string(), snap("raw", "PREROUTING")),
+            ("filter:afwall".to_string(), {
+                // AFWall chains hold our uid-0 RETURN; the chain name is
+                // IN the -S line (-A <chain> ...), so one merged snapshot
+                // works — the table prefix is what the caller needs.
+                let mut all = String::new();
+                for ch in &cfg.afwall_return_chains {
+                    all.push_str(&snap("filter", ch));
+                }
+                all
+            }),        ];
+        for (chain_ref, argv) in crate::iptables::build_fail_open_sweep(
+            &snapshots, &port, &cfg.tether_interfaces,
+        ) {
+            // argv is ["-D", <chain>, ...spec]; non-filter tables need
+            // the -t flag FIRST (iptables argv: -t precedes the op)
+            let table = chain_ref.split(':').next().unwrap_or("filter");
+            let mut cmd = if table == "filter" {
+                argv
+            } else {
+                let mut with_t = vec!["-t".to_string(), table.to_string()];
+                with_t.extend(argv);
+                with_t
+            };
+            ipt.run_gated(&("v4", cmd));
+        }
+    }
+
     // 4. Verify.
     let mut residue = 0u32;
     for (table, chain) in [
@@ -525,6 +576,22 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
     // the live interface addresses; vpnhotspot renumbers the tether
     // network between runs and static subnets blackholed client DNS.
     crate::config::resolve_tether_subnets(&mut cfg, log.as_ref());
+
+    // ownership-marker capability probe: rules in shared chains get
+    // `-m comment --comment dnswhitelist` only when the kernel supports
+    // xt_comment (kernels without it reject the rule — fail-closed bring
+    // up would die). One cheap call; failure keeps unmarked rules.
+    cfg.comment_mark = ipt
+        .run(&("v4", vec![
+            "-m".to_string(),
+            "comment".to_string(),
+            "--help".to_string(),
+        ]))
+        .map(|r| r.rc == 0)
+        .unwrap_or(false);
+    if !cfg.comment_mark {
+        (log)("[!] xt_comment unavailable; shared-chain rules unmarked (fail_open sweep falls back to shape matching)".to_string());
+    }
 
     init_firewall(&ipt, &cfg);
 

@@ -88,11 +88,9 @@ class DaemonSupervisorService : Service() {
         val cfg = File(filesDir, "daemon_config.json")
         // Handoff/state point INTO the shared repo's active server folder
         // (two-head layout): servers/<id>/ holds the signed files AND the
-        // version floors. The device name + active server come from prefs.
-        val server = dev.dnswhitelist.app.store.DeviceStore.activeServer(this)
-        val handoff = dev.dnswhitelist.app.store.DeviceStore.serverDir(this, server)
-        val cfgText = buildConfig(handoff.absolutePath, settings())
-        cfg.writeText(cfgText)
+        // version floors. The device name + active server + settings come
+        // from prefs (DeviceStore.writeDaemonConfig).
+        dev.dnswhitelist.app.store.DeviceStore.writeDaemonConfig(this)
         // port-clear guard (Stage 5 incident: respawn raced the old
         // process's exit → bind failure → silent dead daemon). Warn into
         // daemon.log, wait up to 3s in 500ms steps; proceed anyway after
@@ -271,39 +269,17 @@ class DaemonSupervisorService : Service() {
         }.apply { isDaemon = true; start() }
     }
 
-    /** User settings (Settings page prefs) folded into the daemon config. */
-    private fun settings(): String {
-        val prefs = getSharedPreferences("settings", 0)
-        // teardown policy: fail_closed default (daemon-side too)
-        val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
-        // NOTE: last member — no trailing comma (strict JSON)
-        return "\"TEARDOWN_POLICY\": \"$policy\""
-    }
-
-    private fun buildConfig(handoffPath: String, settingsJson: String): String = """
-    {
-      "dns_whitelist_daemon": {
-        "TETHER_INTERFACES": ["wlan1", "eth0"],
-        "TETHER_SUBNETS": [],
-        "PROXY_LISTEN_PORT": 5353,
-        "UPSTREAM_DNS": "10.64.0.1",
-        "WHITELIST_CHAIN": "WHITELIST",
-        "MAIN_CHAIN": "FORWARD",
-        "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
-        "HANDOFF_DIR": "$handoffPath",
-        "STATE_DIR": "$handoffPath",
-        $settingsJson
-      }
-    }
-    """.trimIndent()
-
     private fun stopDaemon() {
         stopping = true
         monitorThread?.interrupt()
         val pid = daemonPid ?: return
-        // SIGTERM, wait, verify teardown in the log, escalate to SIGKILL
+        // SIGTERM, wait, verify teardown in the log, escalate to SIGKILL.
+        // 15s grace: the fail_open teardown sweeps legacy inline rules
+        // (~14 gated -D commands), each iptables -w 5 can block 5s on the
+        // xtables lock under contention — 5s risked SIGKILL mid-teardown
+        // leaving half-deleted state.
         Shell.cmd("kill -TERM $pid").exec()
-        val deadline = System.currentTimeMillis() + 5000
+        val deadline = System.currentTimeMillis() + 15000
         var exited = false
         while (System.currentTimeMillis() < deadline) {
             val alive = Shell.cmd("kill -0 $pid 2>/dev/null && echo alive || echo gone").exec()

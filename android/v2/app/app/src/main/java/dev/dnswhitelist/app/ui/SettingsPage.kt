@@ -57,6 +57,12 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     onClick = {
                         mode = m
                         prefs.edit().putString("teardown_policy", m).apply()
+                        // Rewrite the daemon config NOW: the daemon
+                        // re-reads TEARDOWN_POLICY from the config FILE
+                        // at teardown time — without this the file held
+                        // the spawn-time policy and the toggle only
+                        // applied after the next respawn.
+                        dev.dnswhitelist.app.store.DeviceStore.writeDaemonConfig(context)
                         message = "mode: $m (applies on next app close)"
                     },
                     label = {

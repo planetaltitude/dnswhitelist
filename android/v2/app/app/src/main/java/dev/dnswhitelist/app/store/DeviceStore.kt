@@ -155,4 +155,44 @@ object DeviceStore {
 
         prefs.edit().putBoolean("migrated_two_head", true).apply()
     }
+
+    /**
+     * Write the daemon's runtime config (daemon_config.json). Called on
+     * EVERY spawn AND whenever a user setting that the daemon reads from
+     * the config FILE changes (teardown policy — the daemon re-reads it
+     * at teardown time, so a Settings toggle applies on the next app
+     * close without a respawn; skipping the rewrite left the file at the
+     * spawn-time policy and fail_open never took effect).
+     */
+    fun writeDaemonConfig(context: Context) {
+        val filesDir = context.filesDir
+        val server = activeServer(context)
+        val handoff = serverDir(context, server)
+        val prefs = context.getSharedPreferences("settings", 0)
+        val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
+        val cfgText = daemonConfigText(handoff.absolutePath, policy)
+        File(filesDir, "daemon_config.json").writeText(cfgText)
+    }
+
+    /**
+     * The daemon config body (strict JSON; TEARDOWN_POLICY last — no
+     * trailing comma). Kept here so spawn and toggle-time writes can't
+     * drift. TEARDOWN_POLICY comes from the settings prefs.
+     */
+    fun daemonConfigText(handoffPath: String, teardownPolicy: String): String = """
+    {
+      "dns_whitelist_daemon": {
+        "TETHER_INTERFACES": ["wlan1", "eth0"],
+        "TETHER_SUBNETS": [],
+        "PROXY_LISTEN_PORT": 5353,
+        "UPSTREAM_DNS": "10.64.0.1",
+        "WHITELIST_CHAIN": "WHITELIST",
+        "MAIN_CHAIN": "FORWARD",
+        "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+        "HANDOFF_DIR": "$handoffPath",
+        "STATE_DIR": "$handoffPath",
+        "TEARDOWN_POLICY": "$teardownPolicy"
+      }
+    }
+    """.trimIndent()
 }

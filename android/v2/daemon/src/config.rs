@@ -54,7 +54,16 @@ pub struct Config {
     /// - fail_open: full teardown (traffic per afwall/vpnhotspot)
     /// - keep_alive: no teardown (daemon keeps serving)
     pub teardown_policy: String,
+    /// Ownership markers (`-m comment --comment dnswhitelist`) on rules
+    /// we insert into SHARED built-in chains — the fail_open sweep
+    /// deletes by marker (provably ours, zero foreign-deletion risk).
+    /// Probed at startup (xt_comment availability); false = kernels
+    /// without the module keep today's unmarked rules.
+    pub comment_mark: bool,
 }
+
+/// The marker string on every shared-chain rule we own.
+pub const COMMENT_MARK: &str = "dnswhitelist";
 
 fn jstr(v: &crate::minijson::Json) -> Option<String> {
     match v {
@@ -136,6 +145,8 @@ pub fn load(path: &str) -> Result<Config, String> {
                 _ => "fail_closed".to_string(),
             }
         },
+        // not config-driven: probed at startup (xt_comment availability)
+        comment_mark: true,
     })
 }
 
@@ -368,6 +379,7 @@ pub fn test_cfg() -> Config {
         resource_limits: false,
         persist_fail_closed: true,
         teardown_policy: "fail_closed".to_string(),
+        comment_mark: true,
     }
 }
 
