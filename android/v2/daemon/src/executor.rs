@@ -407,6 +407,13 @@ impl<'a> Supervisor<'a> {
             };
             cmd.push("-j".into());
             cmd.push(to_chain.into());
+            // -C must match the rule EXACTLY: the setup inserts jumps
+            // MARKED (--comment dnswhitelist) and iptables-legacy's -C
+            // rejects the bare shape ("No chain/target/match by that
+            // name") — the gate then waited forever despite the jump
+            // being live. comment_args is empty when comment_mark is
+            // off, matching unmarked insertions.
+            cmd.extend(crate::iptables::comment_args(self.cfg));
             let present = self.ipt.run_gated(&("v4", cmd));
             if required && !present {
                 return false;

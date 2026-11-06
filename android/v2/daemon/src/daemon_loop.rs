@@ -404,15 +404,19 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
     // owned_rule_specs still covers those shapes; after this run they
     // are gone for good and the sweep is a cheap no-op.
     dedup_existing(ipt, cfg);
-    let jump_ok = ipt.run_gated(&(
-        "v4",
-        vec![
+    let jump_ok = {
+        let mut jump_check = vec![
             "-C".to_string(),
             cfg.main_chain.clone(),
             "-j".to_string(),
             cfg.whitelist_chain.clone(),
-        ],
-    ));
+        ];
+        // marked: the setup stream inserts the jump MARKED, and -C
+        // requires an exact match (bare -C fails against a marked rule
+        // → spurious "FORWARD jump missing" + endless ready-gate stall)
+        jump_check.extend(crate::iptables::comment_args(cfg));
+        ipt.run_gated(&("v4", jump_check))
+    };
     if !jump_ok {
         (ipt.log)(
             "[!] FORWARD jump missing after setup; packet-level filtering and raw-block logging are OFF"
