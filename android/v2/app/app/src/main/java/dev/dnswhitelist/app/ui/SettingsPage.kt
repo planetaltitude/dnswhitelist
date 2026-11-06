@@ -1,8 +1,8 @@
 package dev.dnswhitelist.app.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -43,7 +43,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     val servers = remember(activeServer, listVersion) { DeviceStore.listServers(context) }
     val device = remember { DeviceStore.deviceName(context) }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    Column(Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
         Text("Settings", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(12.dp))
 
@@ -95,8 +95,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(4.dp))
-        LazyColumn(Modifier.height(120.dp)) {
-            items(servers) { s ->
+        // plain column (not LazyColumn): the whole page scrolls, so the
+        // server list just grows with the server count
+        Column {
+            servers.forEach { s ->
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,

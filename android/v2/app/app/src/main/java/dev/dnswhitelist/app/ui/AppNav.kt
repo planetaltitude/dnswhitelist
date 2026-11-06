@@ -42,7 +42,8 @@ fun AppNav() {
     val context = androidx.compose.ui.platform.LocalContext.current
     // Active server scopes everything: handoff dir, version counters,
     // repo folder (two-head layout). Keyed remember: a switch rebuilds
-    // the scoped stores and the restore+republish runs for the new one.
+    // the scoped stores, and the LaunchedEffect below is keyed on the
+    // same value so restore+republish re-runs for the new one.
     var activeServer by remember {
         mutableStateOf(dev.dnswhitelist.app.store.DeviceStore.activeServer(context))
     }
@@ -52,16 +53,17 @@ fun AppNav() {
     val state = remember(activeServer) {
         dev.dnswhitelist.app.store.WhitelistState(handoff, activeServer)
     }
-    // Expose the server switcher via a Settings-side callback channel:
-    // Settings writes the pref + binding file, then bumps this counter
-    // to force a re-key (see SettingsPage).
-    val serverSwitchSignal = remember { mutableStateOf(0) }
 
-    // Startup restore (F1): migrate legacy state first (one-shot), then
-    // read the repo files into memory (no commit, no publish), then
+    // Startup/switch restore (F1): migrate legacy state first (one-shot),
+    // then read the repo files into memory (no commit, no publish), then
     // re-present the last signed handoff bytes for a fresh daemon. IO
     // dispatcher (JGit/disk); a failure must never crash the app.
-    LaunchedEffect(Unit) {
+    // Keyed on activeServer: a server switch re-keys the scoped stores
+    // (fresh WhitelistState with empty sets) — without the re-run the
+    // first gated edit on the new server would commit the EMPTY state
+    // over that server's repo files + handoff (observed live: switching
+    // a→b→a then adding a domain wiped a's allowlist).
+    LaunchedEffect(activeServer) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 dev.dnswhitelist.app.store.DeviceStore.migrateLegacyIfNeeded(
@@ -111,7 +113,6 @@ fun AppNav() {
                         // re-key the scoped stores for the new server
                         activeServer =
                             dev.dnswhitelist.app.store.DeviceStore.activeServer(context)
-                        serverSwitchSignal.value++
                         // Restart the daemon via explicit ACTION_RESTART:
                         // HANDOFF_DIR is per-process (baked into the
                         // config at spawn). A full respawn regenerates
