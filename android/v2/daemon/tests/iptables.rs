@@ -676,6 +676,50 @@ fn setup_stream_marks_shared_chain_rules() {
 }
 
 #[test]
+fn baseline_builder_checks_match_marked_inserts() {
+    // audit F1/F2: the per-call baseline builder's -C checks must carry
+    // the same marker as their -I inserts — bare checks fail against
+    // marked rules, the watchdog then re-inserts every cycle
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    let cmds = build_inbound_baseline_commands(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(f, c)| format!("{f} {}", c.join(" "))).collect();
+    for iface in ["wlan1", "eth0"] {
+        // DROP check: marked, -j DROP NOT last (marker follows it — the
+        // watchdog detector keys on the "-j DROP" pair now)
+        let drop4 = format!("v4 -C INPUT -i {iface} -j DROP -m comment --comment dnswhitelist");
+        let drop6 = format!("v6 -C INPUT -i {iface} -j DROP -m comment --comment dnswhitelist");
+        let dhcp4 = format!("v4 -C INPUT -i {iface} -p udp --sport 68 --dport 67 -j ACCEPT -m comment --comment dnswhitelist");
+        assert!(joined.iter().any(|c| *c == drop4));
+        assert!(joined.iter().any(|c| *c == drop6));
+        assert!(joined.iter().any(|c| *c == dhcp4));
+    }
+    // unmarked mode: checks stay bare (no stray markers)
+    let cfg = make_cfg();
+    let cmds = build_inbound_baseline_commands(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    assert!(joined.contains(&"-C INPUT -i wlan1 -j DROP".to_string()));
+    assert!(joined.contains(&"-C INPUT -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT".to_string()));
+    assert!(joined.iter().all(|c| !c.contains("--comment")));
+}
+
+#[test]
+fn rulespec_delete_covers_marked_generations() {
+    // audit F9: dedup sweeps delete marked (current) AND bare (legacy)
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    let spec = RuleSpec {
+        table: "filter",
+        chain: "FORWARD".into(),
+        spec: vec!["-j".into(), "WHITELIST".into()],
+    };
+    assert_eq!(spec.delete_argv(), vec!["-D", "FORWARD", "-j", "WHITELIST"]);
+    assert_eq!(
+        spec.delete_argv_marked(&cfg),
+        vec!["-D", "FORWARD", "-j", "WHITELIST", "-m", "comment", "--comment", "dnswhitelist"]
+    );}
+
+#[test]
 fn unmarked_mode_emits_no_comments() {
     let mut cfg = make_cfg();
     cfg.comment_mark = false;

@@ -219,16 +219,27 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config, config_path: &str) {
             .filter(|l| l.starts_with("-A ") && l.contains(&format!("-j {}", to_chain)))
             .count() as u32;
         count = count.min(CAP);
+        // delete attempts: marked FIRST (current-generation jumps carry
+        // the ownership marker; a bare -D silently no-ops against them —
+        // audit F6, masked by run_gated's "no match = ok" leniency — so
+        // fail_closed teardown left dangling jumps + undeletable chains),
+        // then bare fallback (pre-marker legacy generations).
+        let marked = crate::iptables::comment_args(cfg);
         while count > 0 {
-            let mut d: Vec<String> = if table == "filter" {
-                vec!["-D".into(), from_chain.into()]
-            } else {
-                vec!["-t".into(), table.into(), "-D".into(), from_chain.into()]
-            };
-            d.push("-j".into());
-            d.push(to_chain.into());
-            if !ipt.run_gated(&("v4", d)) {
-                break;
+            for variant in 0..2 {
+                let mut d: Vec<String> = if table == "filter" {
+                    vec!["-D".into(), from_chain.into()]
+                } else {
+                    vec!["-t".into(), table.into(), "-D".into(), from_chain.into()]
+                };
+                d.push("-j".into());
+                d.push(to_chain.into());
+                if variant == 0 {
+                    d.extend(marked.iter().cloned());
+                }
+                if !ipt.run_gated(&("v4", d)) {
+                    break;
+                }
             }
             count -= 1;
         }
@@ -437,9 +448,16 @@ fn dedup_existing(ipt: &Iptables, cfg: &Config) {
     // startup and never converged (Stage 5 thrash lesson).
     const CAP: u32 = 256;
     for spec in crate::iptables::owned_rule_specs(cfg) {
+        // count is marker-tolerant (subset match); delete attempts must
+        // cover BOTH generations: marked first (current inserts carry
+        // the marker; a bare -D silently no-ops against them — audit
+        // F9, masked by run_gated's "no match = ok"), then bare
+        // (pre-marker legacy shapes).
         let count = ipt.list_count(&spec);
         for _ in 1..count.min(CAP) {
-            ipt.run_gated(&("v4", spec.delete_argv()));
+            if !ipt.run_gated(&("v4", spec.delete_argv_marked(cfg))) {
+                ipt.run_gated(&("v4", spec.delete_argv()));
+            }
         }
     }
 }

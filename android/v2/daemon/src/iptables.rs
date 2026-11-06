@@ -134,9 +134,15 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
     for iface in &cfg.tether_interfaces {
         for family in ["v4", "v6"] {
+            // -C must match the INSERT exactly (marked): bare checks fail
+            // against marked rules on iptables-legacy, the watchdog then
+            // re-inserts every cycle → unbounded shared-chain accumulation
+            // (stall #3 class, audit F1)
+            let mut drop_check = v(&["-C", "INPUT", "-i", iface, "-j", "DROP"]);
+            drop_check.extend(comment_args(cfg));
+            cmds.push((family, drop_check));
             let mut drop = v(&["-I", "INPUT", "1", "-i", iface, "-j", "DROP"]);
             drop.extend(comment_args(cfg));
-            cmds.push((family, v(&["-C", "INPUT", "-i", iface, "-j", "DROP"])));
             cmds.push((family, drop));
             let mut nflog = vec!["-C".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
             nflog.extend(comment_args(cfg));
@@ -155,10 +161,10 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
         }
         let mut dhcp = v(&["-I", "INPUT", "1", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]);
         dhcp.extend(comment_args(cfg));
-        cmds.push((
-            "v4",
-            v(&["-C", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
-        ));
+        // marked check (audit F2): matches the marked insert exactly
+        let mut dhcp_check = v(&["-C", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]);
+        dhcp_check.extend(comment_args(cfg));
+        cmds.push(("v4", dhcp_check));
         cmds.push(("v4", dhcp));
     }
     cmds
@@ -583,6 +589,18 @@ impl RuleSpec {
             vec!["-t".into(), self.table.into(), "-D".into(), self.chain.clone()]
         };
         d.extend(self.spec.iter().cloned());
+        d
+    }
+
+    /// delete_argv with the ownership marker appended AFTER -j <target>
+    /// (a valid argv order: -C/D are position-independent). Current-
+    /// generation inserts are marked; a bare delete silently no-ops
+    /// against a marked rule on iptables-legacy, so sweeps must try
+    /// marked first and fall back to the bare shape for legacy
+    /// generations (audit F9).
+    pub fn delete_argv_marked(&self, cfg: &Config) -> Vec<String> {
+        let mut d = self.delete_argv();
+        d.extend(comment_args(cfg));
         d
     }
 

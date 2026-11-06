@@ -261,10 +261,13 @@ impl<'a> Supervisor<'a> {
             if op == "-C" {
                 check_failed = !self.ipt.run_gated(&(family, cmd.clone()));
                 if check_failed && cmd.len() >= 6 && cmd[1] == "INPUT" && cmd[2] == "-i"
-                    && cmd[cmd.len() - 1] == "DROP" && !cmd.join(" ").contains("--dport")
+                    && cmd.windows(2).any(|w| w[0] == "-j" && w[1] == "DROP")
+                    && !cmd.join(" ").contains("--dport")
                 {
-                    // baseline DROP tail (-C INPUT -i <iface> -j DROP);
-                    // protocol-agnostic (no --dport) excludes legacy drops
+                    // baseline DROP check (-C INPUT -i <iface> -j DROP
+                    // [+ -m comment --comment dnswhitelist]); keyed on the
+                    // "-j DROP" PAIR, not the last token — appending the
+                    // ownership marker moved it off the end
                     baseline_missing = true;
                 }
             } else if check_failed {
@@ -330,18 +333,31 @@ impl<'a> Supervisor<'a> {
                 "[*] Re-asserting {} jump (displaced)",
                 to_chain
             ));
-            for _ in 0..4 {
-                let mut d: Vec<String> = if table == "filter" {
-                    vec!["-D".into(), from_chain.clone()]
-                } else {
-                    vec!["-t".into(), table.into(), "-D".into(), from_chain.clone()]
-                };
-                d.push("-j".into());
-                d.push(to_chain.into());
-                if !self.ipt.run_gated(&("v4", d)) {
-                    break;
+            // deletes: marked FIRST (current generations insert marked;
+            // bare -D against a marked rule silently no-ops — stall #3
+            // class, audit F3), then bare fallback (pre-marker legacy
+            // jumps). The -D "no match = ok" leniency in run_gated means
+            // failed deletes vanish into "success" otherwise.
+            for variant in 0..2 {
+                for _ in 0..4 {
+                    let mut d: Vec<String> = if table == "filter" {
+                        vec!["-D".into(), from_chain.clone()]
+                    } else {
+                        vec!["-t".into(), table.into(), "-D".into(), from_chain.clone()]
+                    };
+                    d.push("-j".into());
+                    d.push(to_chain.into());
+                    if variant == 0 {
+                        d.extend(crate::iptables::comment_args(self.cfg));
+                    }
+                    if !self.ipt.run_gated(&("v4", d)) {
+                        break;
+                    }
                 }
             }
+            // insert marked (audit F4): the readiness gate checks marked;
+            // a bare reassert insert could never satisfy it, and would be
+            // invisible to the fail_open marker pass
             let mut i_cmd: Vec<String> = if table == "filter" {
                 vec!["-I".into(), from_chain.clone(), "1".into()]
             } else {
@@ -349,6 +365,7 @@ impl<'a> Supervisor<'a> {
             };
             i_cmd.push("-j".into());
             i_cmd.push(to_chain.into());
+            i_cmd.extend(crate::iptables::comment_args(self.cfg));
             self.ipt.run_gated(&("v4", i_cmd));
         }
     }
@@ -371,12 +388,24 @@ impl<'a> Supervisor<'a> {
         (self.ipt.log)("[*] Re-asserting DNS redirect above vpnhotspot DNAT".to_string());
         for iface in &self.cfg.tether_interfaces {
             for proto in ["udp", "tcp"] {
-                let spec = crate::iptables::redirect_spec(iface, proto, &self.cfg.proxy_listen_port.to_string());
-                let mut d_cmd = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
-                d_cmd.extend(spec.clone());
+                let port_str = self.cfg.proxy_listen_port.to_string();
+                // deletes: marked FIRST (setup/per-call insert
+                // redirect_spec_marked; bare -D silently no-ops against a
+                // marked rule — audit F5), then bare fallback (legacy
+                // generations). Insert MARKED: matches the generators and
+                // stays visible to the fail_open marker pass.
+                let bare = crate::iptables::redirect_spec(iface, proto, &port_str);
+                let mut marked = bare.clone();
+                marked.extend(crate::iptables::comment_args(self.cfg));
+                for spec in [&marked, &bare] {
+                    let mut d_cmd = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
+                    d_cmd.extend(spec.clone());
+                    if !self.ipt.run_gated(&("v4", d_cmd)) {
+                        break;
+                    }
+                }
                 let mut i_cmd = vec!["-t".to_string(), "nat".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
-                i_cmd.extend(spec);
-                self.ipt.run_gated(&("v4", d_cmd));
+                i_cmd.extend(marked);
                 self.ipt.run_gated(&("v4", i_cmd));
             }
         }
