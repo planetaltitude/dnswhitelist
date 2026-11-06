@@ -427,19 +427,19 @@ impl<'a> Supervisor<'a> {
     /// there. Parity: _inbound_baseline_ready.
     fn inbound_baseline_ready(&self) -> bool {
         let (in_chain, _, _) = crate::iptables::chain_names();
+        // -C must match exactly: the v6 baseline DROP is inserted MARKED
+        // (build_inbound_baseline_commands adds comment_args), and the
+        // bare check failed against it → the ready-gate stalled with the
+        // tether UP (tether-down passed vacuously on the empty iface
+        // list). comment_args is empty when comment_mark is off.
         for iface in &self.cfg.tether_interfaces {
             for family in ["v4", "v6"] {
-                let ok = self.ipt.run_gated(&(
-                    family,
-                    vec![
-                        "-C".to_string(),
-                        in_chain.into(),
-                        "-i".into(),
-                        iface.clone(),
-                        "-j".into(),
-                        "DROP".into(),
-                    ],
-                ));
+                let mut cmd: Vec<String> = vec!["-C".to_string(), in_chain.into(), "-i".into()];
+                cmd.push(iface.clone());
+                cmd.push("-j".into());
+                cmd.push("DROP".into());
+                cmd.extend(crate::iptables::comment_args(self.cfg));
+                let ok = self.ipt.run_gated(&(family, cmd));
                 if !ok {
                     return false;
                 }
