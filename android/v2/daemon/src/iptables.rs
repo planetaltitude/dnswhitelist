@@ -452,29 +452,40 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     // path for redirected :5353), then DHCP accept, then NFLOG, DROP
     // last (bottom). (Getting this backwards = 166 packets dropped at
     // position 1 while the accepts below starve — Stage 5.)
+    // MARKED: the v6 path (build_setup_stream_v6 → build_inbound_
+    // baseline_commands) inserts these shapes with the ownership
+    // marker; these v4 lines went unmarked and the readiness check
+    // (one shape for both families) failed against the v4 variant —
+    // third instance of the marked-vs-bare -C mismatch.
     for iface in &cfg.tether_interfaces {
         let mut ops: Vec<String> = Vec::new();
+        let mark = comment_args(cfg).join(" ");
         // :5353 DNAT delivery accepts (tcp, udp) — topmost
         for proto in ["tcp", "udp"] {
             ops.push(format!(
-                "-A {} -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT",
-                in_chain, iface, proto, port
+                "-A {} -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT{}",
+                in_chain, iface, proto, port,
+                if mark.is_empty() { String::new() } else { format!(" {}", mark) },
             ));
         }
         // DHCP accept
         ops.push(format!(
-            "-A {} -i {} -p udp --sport 68 --dport 67 -j ACCEPT",
-            in_chain, iface
+            "-A {} -i {} -p udp --sport 68 --dport 67 -j ACCEPT{}",
+            in_chain, iface,
+            if mark.is_empty() { String::new() } else { format!(" {}", mark) },
         ));
         // NFLOG tap
         let mut nflog = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
+        nflog.extend(comment_args(cfg));
         nflog.extend(nflog_tail_args());
         nflog.push(NFLOG_SNAPLEN.to_string());
         nflog.push("--nflog-group".into());
         nflog.push(NFLOG_GROUP.to_string());
         ops.push(restore_op_line(&nflog).unwrap());
         // DROP last (bottom)
-        let mut drop = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone(), "-j".into(), "DROP".into()];
+        let mut drop = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
+        drop.extend(comment_args(cfg));
+        drop.extend(vec!["-j".into(), "DROP".into()]);
         ops.push(restore_op_line(&drop).unwrap());
         filter_ops.extend(ops);
     }

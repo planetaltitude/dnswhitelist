@@ -666,6 +666,13 @@ fn setup_stream_marks_shared_chain_rules() {
     // v6 stream also marks its INPUT jump
     let v6 = build_setup_stream_v6(&cfg);
     assert!(v6.contains("--comment dnswhitelist"));
+    // v4 WHITELIST_IN baseline (DROP/DHCP/DNAT accepts/NFLOG) marked too:
+    // inbound_baseline_ready checks ONE shape for both families — a bare
+    // v4 insert against a marked check stalled the ready gate (and vice
+    // versa before the checks learned the marker)
+    assert!(stream.contains("-A WHITELIST_IN -i wlan1 -m comment --comment dnswhitelist -j DROP"));
+    assert!(stream.contains("-A WHITELIST_IN -i eth0 -p udp --sport 68 --dport 67 -j ACCEPT -m comment --comment dnswhitelist"));
+    assert!(stream.contains("-A WHITELIST_IN -i eth0 -m conntrack --ctstate DNAT -p tcp --dport 5353 -j ACCEPT -m comment --comment dnswhitelist"));
 }
 
 #[test]
