@@ -1,0 +1,394 @@
+//! AFWall+ startup-race regression tests — the "waiting for firewall to be
+//! ready" hang.
+//!
+//! The old startup gate blocked on `Supervisor::firewall_ready()` without
+//! ever running the re-assert machinery, and the watchdog thread only
+//! existed AFTER the gate passed. When DNS Whitelist started before
+//! AFWall+ had finished booting, AFWall's startup flush removed our rules
+//! with nothing to re-insert them — the gate could never pass again.
+//!
+//! These tests run the real Supervisor against a fake iptables binary
+//! directory (a shell-script emulator keeping rule state in a file), so
+//! the -C gating / re-assert / bring-up logic is exercised end-to-end:
+//!
+//! 1. displaced-jump flush (AFWall flushes built-in chains only) — the
+//!    per-call watchdog cycle alone must recover;
+//! 2. full flush (dedicated chains emptied) — only the re-run of the
+//!    atomic bring-up inside wait_for_firewall_ready recovers; polling
+//!    firewall_ready() alone never passes (the pre-fix hang);
+//! 3. the per-query fail-closed gate actually reads the shared readiness
+//!    flag (it was dead code before: stored but never read).
+
+#[cfg(unix)]
+mod fake {
+    use dns_whitelist_daemon::config::Config;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// The fake iptables/iptables-restore: POSIX sh, rule state in
+    /// $FAKE_STATE (lines: "<table> CHAIN <chain>" / "<table> RULE
+    /// <chain>|<args>"). v4/v6 share one state file — the gate logic under
+    /// test is family-agnostic.
+    pub const FAKE_IPTABLES: &str = r#"#!/bin/sh
+# fake iptables: stateful emulation for the firewall-gate tests.
+STATE="${FAKE_STATE:?}"
+shift 2  # drop -w 5 (the lock-wait the real binary gets)
+table=filter
+if [ "$1" = "-t" ]; then table=$2; shift 2; fi
+op=$1; shift
+chain=$1; shift
+case "$op" in
+  -N)
+    grep -Fxq "$table CHAIN $chain" "$STATE" 2>/dev/null \
+      || echo "$table CHAIN $chain" >> "$STATE"
+    exit 0 ;;
+  -F)
+    # iptables -F: drop the chain's rules, keep the chain
+    grep -Fv "$table RULE $chain|" "$STATE" > "$STATE.tmp" \
+      && mv "$STATE.tmp" "$STATE"
+    exit 0 ;;
+  -A)
+    echo "$table RULE $chain|$*" >> "$STATE"; exit 0 ;;
+  -I)
+    # optional position number (-I CHAIN 1 ...)
+    case "$1" in ''|*[!0-9]*) ;; *) shift ;; esac
+    echo "$table RULE $chain|$*" >> "$STATE"; exit 0 ;;
+  -C)
+    grep -Fxq "$table RULE $chain|$*" "$STATE" && exit 0
+    echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
+    exit 1 ;;
+  -D)
+    line="$table RULE $chain|$*"
+    if grep -Fxq "$line" "$STATE"; then
+      grep -Fvx "$line" "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+      exit 0
+    fi
+    echo "iptables: No chain/target/match by that name." >&2
+    exit 1 ;;
+  -S)
+    grep "^$table RULE $chain|" "$STATE" 2>/dev/null \
+      | sed "s/^$table RULE $chain|/-A $chain /"
+    exit 0 ;;
+  *)
+    exit 0 ;;
+esac
+"#;
+
+    pub const FAKE_RESTORE: &str = r#"#!/bin/sh
+# fake iptables-restore --noflush: ops come from stdin
+STATE="${FAKE_STATE:?}"
+table=filter
+while IFS= read -r line; do
+  case "$line" in
+    \**) table=${line#\*} ;;
+    "COMMIT"|""|\#*) ;;
+    *)
+      op=${line%% *}
+      rest=${line#* }
+      case "$op" in
+        -A)
+          chain=${rest%% *}; args=${rest#* }
+          echo "$table RULE $chain|$args" >> "$STATE" ;;
+        -I)
+          chain=${rest%% *}; rest=${rest#* }
+          # strip the optional position number (a leading "<n> ")
+          case "$rest" in
+            [0-9]*' '*) rest=${rest#* } ;;
+          esac
+          echo "$table RULE $chain|$rest" >> "$STATE" ;;
+        -N)
+          echo "$table CHAIN $rest" >> "$STATE" ;;
+      esac ;;
+  esac
+done
+exit 0
+"#;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    pub struct FakeEnv {
+        pub root: PathBuf,
+        pub state: PathBuf,
+        /// FAKE_STATE is a process-global env var: hold this lock for the
+        /// lifetime of the env so parallel tests don't cross-write states.
+        _env_guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl FakeEnv {
+        pub fn new() -> Self {
+            static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root = std::env::temp_dir().join(format!(
+                "dnswhitelist-gate-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            for name in ["iptables", "ip6tables"] {
+                write_script(&root, name, FAKE_IPTABLES);
+            }
+            for name in ["iptables-restore", "ip6tables-restore"] {
+                write_script(&root, name, FAKE_RESTORE);
+            }
+            let state = root.join("state");
+            std::fs::write(&state, "").unwrap();
+            std::env::set_var("FAKE_STATE", &state);
+            FakeEnv { root, state, _env_guard: env_guard }
+        }
+
+        pub fn state(&self) -> String {
+            std::fs::read_to_string(&self.state).unwrap_or_default()
+        }
+
+        /// Simulate an AFWall+ flush of the BUILT-IN chains only (what its
+        /// startup does to INPUT/FORWARD/PREROUTING): our inline jump
+        /// lines die, dedicated chains survive.
+        pub fn flush_builtin_chains(&self) {
+            let current = self.state();
+            let kept: Vec<&str> = current
+                .lines()
+                .filter(|l| {
+                    !(l.contains(" RULE FORWARD|")
+                        || l.contains(" RULE INPUT|")
+                        || l.contains("nat RULE PREROUTING|")
+                        || l.contains("raw RULE PREROUTING|"))
+                })
+                .collect();
+            let mut out = kept.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            std::fs::write(&self.state, out).unwrap();
+        }
+
+        /// Simulate a FULL AFWall+ flush (built-ins + dedicated chains).
+        pub fn flush_all(&self) {
+            std::fs::write(&self.state, "").unwrap();
+        }
+    }
+
+    impl Drop for FakeEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("FAKE_STATE");
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub fn make_cfg() -> Config {
+        use std::str::FromStr;
+        Config {
+            tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+            all_tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+            tether_subnets: vec!["192.168.43.0/24".into(), "192.168.42.0/24".into()],
+            proxy_listen_port: 5353,
+            upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
+            whitelist_chain: "WHITELIST".into(),
+            main_chain: "FORWARD".into(),
+            afwall_return_chains: vec![],
+            handoff_dir: String::new(),
+            state_dir: String::new(),
+            max_entries: 100,
+            rate_limit_qps: 25,
+            rate_limit_burst: 10,
+            max_tcp_clients: 32,
+            reply_fwmark: 0x20000,
+            resource_limits: false,
+            persist_fail_closed: false,
+            teardown_policy: "fail_closed".to_string(),
+            comment_mark: false,
+        }
+    }
+
+    pub fn log_sink() -> (
+        Arc<dyn Fn(String) + Send + Sync>,
+        Arc<Mutex<Vec<String>>>,
+    ) {
+        let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let f: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m: String| {
+            sink.lock().unwrap().push(m);
+        });
+        (f, lines)
+    }
+}
+
+#[cfg(unix)]
+mod tests {
+    use super::fake::*;
+    use dns_whitelist_daemon::daemon_loop::wait_for_firewall_ready;
+    use dns_whitelist_daemon::executor::{Iptables, Supervisor};
+    use dns_whitelist_daemon::listeners::StopFlag;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn bring_up(env: &FakeEnv) {
+        // mirror the real startup: init via the atomic bring-up path
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        dns_whitelist_daemon::daemon_loop::init_firewall(&ipt, &cfg);
+    }
+
+    /// 1. Reproduces the pre-fix hang: after an AFWall+ flush, polling
+    /// firewall_ready() alone never recovers — nothing re-asserts.
+    #[test]
+    fn firewall_ready_poll_alone_never_recovers_after_flush() {
+        let env = FakeEnv::new();
+        bring_up(&env);
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg);
+        assert!(sup.watchdog_cycle(), "ready straight after bring-up");
+
+        env.flush_builtin_chains();
+        for _ in 0..5 {
+            assert!(!sup.firewall_ready());
+        }
+    }
+
+    /// 2a. Fix level 1: the watchdog cycle re-inserts DISPLACED jumps
+    /// (built-in-chain flush, dedicated chains intact) and readiness
+    /// returns.
+    #[test]
+    fn watchdog_cycle_restores_displaced_jumps() {
+        let env = FakeEnv::new();
+        bring_up(&env);
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg);
+        assert!(sup.watchdog_cycle());
+
+        env.flush_builtin_chains();
+        assert!(!sup.firewall_ready(), "precondition: flush displaced us");
+        assert!(sup.watchdog_cycle(), "one cycle re-asserts and passes");
+        assert!(sup.firewall_ready());
+    }
+
+    /// 2b. Fix level 2: a FULL flush (dedicated chains emptied) cannot be
+    /// recovered by the per-call cycle — wait_for_firewall_ready re-runs
+    /// the atomic bring-up and the gate passes.
+    #[test]
+    fn full_flush_recovered_by_bringup_in_wait_gate() {
+        let env = FakeEnv::new();
+        bring_up(&env);
+        let cfg = make_cfg();
+        let (log, lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg);
+        assert!(sup.watchdog_cycle());
+
+        env.flush_all();
+        assert!(!sup.firewall_ready());
+
+        // with the OLD gate this loop ran forever without ever re-adding
+        let stop = StopFlag::new();
+        let started = Instant::now();
+        assert!(
+            wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log),
+            "the gate must recover after a full flush"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(sup.firewall_ready());
+        // the bring-up re-run is visible in the log
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(joined.contains("re-running atomic bring-up"));
+    }
+
+    /// 2c. The stop flag fires a clean exit out of the wait gate.
+    #[test]
+    fn wait_gate_exits_cleanly_on_stop() {
+        let env = FakeEnv::new();
+        bring_up(&env);
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg);
+        env.flush_all();
+        let stop = StopFlag::new();
+        stop.set();
+        assert!(!wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log));
+    }
+
+    /// 3. The per-query gate reads the shared readiness flag: queries are
+    /// dropped while the firewall is un-verified, served (here: blocked —
+    /// empty whitelist) once it is. Pre-fix the flag was never read.
+    #[test]
+    fn query_gate_follows_shared_firewall_ready_flag() {
+        use dns_whitelist_daemon::daemon_loop::{run_query_split, Shared};
+        use dns_whitelist_daemon::listeners::StopFlag as StopFlagAlias;
+        use dns_whitelist_daemon::pipeline::Pipeline;
+        use dns_whitelist_daemon::rate_limiter::RateLimiter;
+        use std::collections::HashSet;
+        use std::net::SocketAddr;
+        use std::sync::atomic::AtomicBool;
+
+        // wire_query("google.com") — a plain A query
+        let query = wire_query("google.com");
+
+        let make_shared = |ready: bool| -> Arc<Shared> {
+            let (log, _lines) = log_sink();
+            Arc::new(Shared {
+                cfg: make_cfg(),
+                stop: StopFlagAlias::new(),
+                log,
+                pipeline: std::sync::Mutex::new(Pipeline::new(HashSet::new(), 100)),
+                rate_limiter_udp: Arc::new(RateLimiter::new(25, 10)),
+                rate_limiter_tcp: Arc::new(RateLimiter::new(25, 10)),
+                firewall_ready: Arc::new(AtomicBool::new(ready)),
+            })
+        };
+
+        let upstream: SocketAddr = "10.64.0.1:53".parse().unwrap();
+        let mut sink = NoopSink;
+
+        // flag false → Drop: no reply at all (fail-closed)
+        let shared = make_shared(false);
+        assert!(run_query_split(&shared, &query, "192.168.43.50", upstream, &mut sink).is_none());
+
+        // flag true → the query runs: empty whitelist ⇒ blocked response
+        let shared = make_shared(true);
+        let out = run_query_split(&shared, &query, "192.168.43.50", upstream, &mut sink);
+        assert!(out.is_some(), "ready flag true ⇒ query processed");
+        // blocked reply: NOERROR (policy block, not an error) with exactly
+        // one answer — the A 0.0.0.0 convention
+        let out = out.unwrap();
+        assert!(out.len() > 12);
+        assert_eq!(out[2] & 0x80, 0x80, "QR bit set");
+        assert_eq!(out[3] & 0x0f, 0, "NOERROR, not SERVFAIL");
+        assert_eq!(out[7], 1, "exactly one answer (A 0.0.0.0)");
+    }
+
+    fn wire_query(qname: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x1234u16.to_be_bytes());
+        out.extend_from_slice(&0x0100u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        for label in qname.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&dns_whitelist_daemon::dns_wire::TYPE_A.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out
+    }
+
+    struct NoopSink;
+    impl dns_whitelist_daemon::pipeline::PairSink for NoopSink {
+        fn insert_pair(&mut self, _client: &str, _ip: &str) {}
+    }
+}

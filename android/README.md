@@ -1,4 +1,249 @@
-# DNS Whitelist — Android (Termux, rooted)
+# DNS Whitelist — Android
+
+Whitelist-only tethering firewall for a rooted Android phone: a root Rust
+daemon watches DNS queries on the tether network, allows connections only to
+IPs that a signed domain whitelist resolved to (plus signed IP entries), and
+blocks everything else — fail-closed. A Kotlin/Compose app manages
+configuration; every whitelist change requires biometric/PIN confirmation.
+
+Full app documentation (architecture, security model, troubleshooting,
+test plan): [`v2/README.md`](v2/README.md) and
+[`v2/docs/`](v2/docs/).
+
+This README is the end-to-end device guide: how to build the rooted phone,
+what to install on it, and how the pieces are developed.
+
+```
+tethered client (wlan1 / eth0)
+   │  plaintext :53  (all port-53 traffic is redirected to the daemon)
+   ▼
+Root Rust daemon :5353
+   ├─ not whitelisted → REJECTed (fail-closed, logged)
+   └─ whitelisted → resolved via upstream DNS (default 10.64.0.1)
+        ├─ IPs learned → per-client ACCEPT rules inserted
+        └─ everything else stays blocked at the firewall
+```
+
+## Building a rooted Pixel phone
+
+The phone runs **GrapheneOS rooted via Magisk, with the bootloader locked and
+AVB verified** — root is patched into official OTAs with
+[avbroot](https://github.com/chenxiaolong/avbroot) rather than obtained by
+unlocking away verification. The builds are produced by
+[`planetaltitude/ota`](https://github.com/planetaltitude/ota), a fork of
+[schnatterer/rooted-graphene](https://github.com/schnatterer/rooted-graphene)
+(which carries the full, canonical guide — read it before flashing). The fork
+builds patched OTAs nightly via GitHub Actions and serves them from its own
+GitHub Pages OTA server; because it's your own fork, **you own the signing
+keys** (`avb_pkmd.bin` is yours, not upstream's).
+
+> ⚠️ Flashing always carries risk of a soft/hard brick. Follow the steps
+> exactly, keep version numbers matched, and don't skip the sideload step.
+
+### 1. Install GrapheneOS
+
+Use the [web installer](https://grapheneos.org/install/web) or the
+[manual CLI install](https://grapheneos.org/install/cli) with the factory
+image. **Stop before "Locking the bootloader"** — the bootloader gets locked
+later, after the rooted OTA is on the device.
+
+- Write down the installed version, e.g. `caiman-install-2025032500.zip`.
+- Keep **OEM unlocking enabled**. Never disable it afterwards — that is a
+  hard-brick risk.
+- Version matching is mandatory: the rooted OTA applied in step 2 must be
+  the same version as the base install.
+
+### 2. Flash the rooted OTA from your fork
+
+Download the matching rooted OTA from
+[`planetaltitude/ota` releases](https://github.com/planetaltitude/ota/releases)
+with the **same version** as the base install, and install
+[avbroot](https://github.com/chenxiaolong/avbroot) on your PC. Then:
+
+```sh
+# Extract the patched partitions from the rooted OTA
+avbroot ota extract --input ota.zip.patched --directory extracted --fastboot
+
+export ANDROID_PRODUCT_OUT=extracted
+fastboot flashall --skip-reboot
+
+# Set YOUR fork's custom AVB public key (the OTA must be signed by it)
+fastboot reboot-bootloader
+fastboot erase avb_custom_key
+# avb_pkmd.bin from https://github.com/planetaltitude/ota
+fastboot flash avb_custom_key avb_pkmd.bin
+```
+
+Sideload the OTA itself (avoids `Device is corrupt. It can't be trusted`):
+
+1. `fastboot reboot recovery`
+2. Android icon with "No command" → hold **power**, press **volume up** once
+   to reach the recovery GUI
+3. Volume buttons → **Apply update from ADB** → confirm with power
+4. `adb sideload <path to rooted ota.zip>`
+5. Reboot to bootloader
+
+Lock the bootloader (triggers a data wipe):
+
+```sh
+fastboot flashing lock
+```
+
+Confirm with volume down + power, then reboot.
+
+> If a flash fails: **do not switch slots.** See the
+> [upstream troubleshooting](https://github.com/schnatterer/rooted-graphene#initial-installation-of-os)
+> before anything else.
+
+### 3. Set up OTA updates
+
+- Disable the **System Updater** app (Settings → Apps → See all apps →
+  Show system → System Updater → Disable) or block its network access.
+- Install [Custota](https://github.com/chenxiaolong/Custota) and set the OTA
+  server URL to **your fork's** server:
+  `https://planetaltitude.github.io/ota/magisk/`
+- The `rootless` flavor (no Magisk) is available as a fallback by pointing
+  Custota at `https://planetaltitude.github.io/ota/rootless/` — see upstream
+  "Switching between root and rootless".
+
+Verify root: open the Magisk app and check it shows a working install; the
+`su` prompt is what the daemon and AFWall+ will request later.
+
+### Gotchas
+
+- **Magisk zygisk does not work** on GrapheneOS upstream (and likely never
+  will), so Magisk is easily discovered — banking apps and other
+  root-detection users may refuse to run. This is accepted for this device.
+- Don't disable OEM unlocking (bricking risk). The OTA ships
+  [OEMUnlockOnBoot](https://github.com/chenxiaolong/OEMUnlockOnBoot), but
+  treat that as a backstop, not a license.
+- Don't mix up **factory image** and **OTA** — step 1 flashes the factory
+  image, step 2 the OTA.
+- Re-rooting after a GrapheneOS update: just take the next OTA from Custota —
+  the builds are produced nightly for the latest upstream release.
+
+## Installing on the rooted phone
+
+Install in this order — it matches the runtime startup order, where each
+layer inherits the posture of the previous one:
+
+| Order | App | Role |
+|---|---|---|
+| 1 | AFWall+ | phone-wide default-deny firewall (the phone's own INPUT) |
+| 2 | Mullvad | VPN tunnel; its in-tunnel DNS is the daemon's upstream |
+| 3 | VPN Hotspot | tethering over the tunnel (Wi-Fi `wlan1` / USB `eth0`) |
+| 4 | DNS Whitelist | the daemon + config app; owns the tether posture |
+
+### AFWall+
+
+1. Install from [F-Droid](https://f-droid.org/packages/dev.ukanth.ufirewall/).
+2. Grant the `su` request (AFWall+ runs as root to manage iptables).
+3. Configure your default-deny profile (which apps may talk, on which
+   interfaces). AFWall owns the phone's own INPUT/FORWARD posture.
+4. The daemon inserts its tether-INPUT baseline at `INPUT 1`, above AFWall's
+   chains, so ordering is deterministic regardless of AFWall drift — no
+   AFWall-side script edits are needed. See
+   [`v2/docs/APK_SCOPE_v2.md`](v2/docs/APK_SCOPE_v2.md) §5 for ownership
+   rationale.
+5. Startup order is tolerant: the daemon can be started before AFWall+ —
+   while the firewall is un-verified it holds "Waiting for firewall to be
+   ready" fail-closed, and once AFWall+ has settled its startup flush the
+   daemon re-asserts its own rules (within seconds) and picks up the
+   firewall. Tether clients stay blocked (fail-closed) throughout; the
+   phone's own control plane stays unfiltered only until AFWall+ starts.
+
+### Mullvad
+
+Install the Mullvad VPN app (Play Store or F-Droid) and keep the tunnel up.
+Recommended settings: **Double VPN** and **DAITA on**. The daemon forwards
+whitelisted DNS queries to the in-tunnel resolver — `10.64.0.1` — which is
+the default `UPSTREAM_DNS`; edit the config file the app writes on first
+daemon start if your network differs.
+
+### VPN Hotspot
+
+1. Install the FLOSS
+   [VPN Hotspot](https://github.com/Mygod/VPNHotspot) app (F-Droid:
+   `be.mygod.vpnhotspot`).
+2. Grant the `su` request on first tether start.
+3. Enable tethering — Wi-Fi (`wlan1`) or USB (`eth0`) — while the Mullvad
+   tunnel is up. Tethered clients ride the tunnel.
+4. Uplink note: the uplink selection is per-session — after any VPN change
+   (toggled off/on, reconnect, Double VPN switch) re-check/re-apply it in
+   VPN Hotspot before clients can reach the tunnel again.
+5. Tether subnets themselves are auto-detected from the live interfaces at
+   daemon startup, including after vpnhotspot renumbers the network — the
+   daemon needs no per-session configuration.
+
+### DNS Whitelist
+
+1. Sideload `dnswhitelist-app-v1.0.0-debug.apk` (Settings → allow unknown
+   apps → install). This is a DEBUG build signed with the debug keystore.
+2. Open the app → grant the Magisk superuser prompt when asked. AFWall+
+   does not need to be running yet: while the firewall is un-verified the
+   daemon fails closed and picks up the firewall once AFWall+ starts (see
+   the AFWall+ section below).
+3. First run: the app creates the signing key automatically, then starts the
+   daemon unpaired — **the tether is intentionally DARK until a whitelist is
+   imported** (fail-closed: no whitelist, no connectivity).
+4. Import the whitelist: Domains page → "import canonical list" → paste the
+   contents of your `whitelist.txt` (one domain per line, `#` comments
+   allowed; sorting, dedup and lowercasing happen automatically) → confirm
+   with fingerprint/PIN. The daemon picks it up within ~1s.
+5. Clients get DHCP/DNS from the tether as usual; whitelisted domains work
+   immediately, everything else is blocked and logged.
+
+Daily use: opening the app spawns the daemon (stale instances killed first);
+closing/swiping it away tears the daemon down and clients lose connectivity —
+that is intended, not a bug. See [`v2/README.md`](v2/README.md) for the
+editing flows (IP whitelisting, reverse-DNS lookup, log tailing) and the
+troubleshooting table.
+
+## Development
+
+Termux is used **on-device for development only** — building the APK and
+daemon on the phone itself. Nothing on the production phone needs Termux.
+
+### Building from source (on-device, Termux)
+
+```sh
+# daemon (Rust, cross-compile to aarch64-linux-android)
+cd android/v2/daemon && cargo build --release --target aarch64-linux-android
+# the app build copies the binary into jniLibs
+cd ../app && gradle :app:assembleDebug
+# → app/build/outputs/apk/debug/app-debug.apk
+```
+
+Tests: `cargo test` (daemon, 149) · `gradle :app:testDebugUnitTest` (app, 28).
+
+### On-device toolchain
+
+Full installed-package list and uninstall order:
+[`TOOLCHAIN_INSTALLED.md`](TOOLCHAIN_INSTALLED.md). Summary of what the
+on-device build needs:
+
+- **pkg (Termux):** `rust` + `binutils` (bionic `aarch64-linux-android`
+  target), `openjdk-17`, `aapt2` (aarch64 — AGP's x86_64 one can't run here;
+  wired via `android.aapt2FromMavenOverride`, needs the libc++ 30 side-load
+  from `~/tmp/libcxx30/`), `zip`.
+- **$HOME dirs:** `~/android-sdk/` (cmdline-tools, platform-tools,
+  android-34, build-tools 34.0.0), `~/gradle-tool/` (Gradle 8.7).
+- **Env for builds:**
+  ```sh
+  export JAVA_HOME=/data/data/com.termux/files/usr/lib/jvm/java-17-openjdk
+  export ANDROID_HOME=$HOME/android-sdk
+  export PATH=$HOME/gradle-tool/bin:$PATH
+  export GRADLE_OPTS=-Xmx1024m   # capped heap on-device
+  ```
+
+### Legacy v1 (Termux daemon)
+
+The original implementation ran the Python daemon
+(`dns_whitelist_daemon_android.py`) directly in Termux with a root `su`
+session — no APK, every install step manual. Kept below for reference; see
+[`v2/README.md`](v2/README.md) for what replaced it.
+
+---
 
 Android port of `dns_whitelist_daemon_hardened`. Runs on-device alongside
 AFWall and Mullvad (vpnhotspot tethering): tethered clients are filtered by a
@@ -27,7 +272,7 @@ direct tether query to `:5353` matches nothing and is dropped + logged as
 a raw block. This also makes the delivery path immune to vpnhotspot
 re-subnetting (no subnet terms in the rule).
 
-## How it differs from the Linux daemon
+### How it differs from the Linux daemon
 
 - **No scapy** — scapy packet capture doesn't work on Android. The daemon is
   instead a local DNS resolver: tethered port 53 is NAT-redirected to it, so
@@ -92,7 +337,7 @@ re-subnetting (no subnet terms in the rule).
   Entries become permanent pair-shaped rules (same per-proto port lists),
   hot-swapped on file change (−old/+new under the entry lock).
 
-## Files
+### Files
 
 | File | Purpose |
 |---|---|
@@ -102,7 +347,7 @@ re-subnetting (no subnet terms in the rule).
 | `config.json` | Daemon settings (`dns_whitelist_daemon_android` section) |
 | `TEST_PLAN.md` | What is covered by tests and how to run them |
 
-## Setup
+### Setup
 
 1. Rooted device, Termux. vpnhotspot tethering on `wlan1`/`eth0`, Mullvad up.
 2. Install the iptables binary. It lives in the `termux-root` repo (not
@@ -152,7 +397,7 @@ re-subnetting (no subnet terms in the rule).
    hardening; RLIMIT_AS is intentionally not set — it caused MemoryError on
    Android's Python during integration testing.
 
-## Managing the whitelist
+### Managing the whitelist
 
 The whitelist file (`WHITELIST_FILE` in `config.json`, one domain per line,
 `#` comments allowed) is the single source of truth. The daemon hot-reloads
@@ -175,7 +420,7 @@ A future admin app only needs
 write access to that one file (or to invoke `whitelist.py`) — e.g. via
 Termux:Widget / `termux-job-scheduler` as an interim "button".
 
-## Logging contract
+### Logging contract
 
 All lines are single-line, sanitized, timestamped, written to `LOG_FILE` and
 stdout. Machine-parseable prefixes (consumed by `extract_ip_whitelist.py` and
@@ -193,7 +438,7 @@ Blocked queries are answered `A 0.0.0.0` (consistent with the parser's
 sentinel convention) and logged only as `[-] Blocked:` — resolver failures
 are logged `[!]` and answered SERVFAIL, so logs never conflate the two.
 
-## Security model
+### Security model
 
 The resolver is deliberately tiny (stdlib only, no cache, no recursion), but
 it is network-facing from tethered clients, so it hardens the realistic
@@ -227,7 +472,7 @@ adding its FTL/web/PHP surface (not Termux-supported anyway). Its good ideas
 (rate limiting, strict qname hygiene, response validation) are already
 implemented here.
 
-## Startup order (all fail-closed)
+### Startup order (all fail-closed)
 
 ```
 1. AFWall       — default-deny baseline (FORWARD DROPs, input NEW DROP)
@@ -246,7 +491,7 @@ implemented here.
 | Mid-run rule loss | watchdog re-asserts + re-gates listeners |
 | Tether replies EPERM (`sendto` "Operation not permitted", log shows queries but clients get nothing) | missing `SO_MARK 0x20000` (uid-0 egress forced into tun0) — set `REPLY_FWMARK`; or AFWall rejecting uid-0 LAN egress — add chains to `AFWALL_RETURN_CHAINS` |
 
-## On-device smoke checklist
+### On-device smoke checklist
 
 - [ ] `sudo python dns_whitelist_daemon_android.py` starts, logs whitelist count
 - [ ] From a tethered client: `nslookup google.com` returns real IPs;
@@ -279,7 +524,7 @@ implemented here.
       answers FROM the client-facing address; log shows `[+] Rules inserted`
       and pair rules carry the real client IP, not 127.0.0.1)
 
-## Integration test results (2026-10-25, un-rooted Termux)
+### Integration test results (2026-10-25, un-rooted Termux)
 
 Exercised the real resolver end-to-end against the live Mullvad tunnel
 (`10.64.0.1` reachable through `tun0`). iptables enforcement was root-denied

@@ -581,6 +581,50 @@ pub fn load_signed_state_once(
     }
 }
 
+/// Startup firewall gate — runs the supervisor's watchdog cycle while
+/// waiting so a concurrently-starting AFWall+ (which flushes all chains)
+/// gets our rules re-asserted and the gate can pass ("pick up the firewall
+/// when it starts"). Returns false when the stop flag fired first (clean
+/// teardown path). Testable against a fake iptables binary directory.
+///
+/// Two recovery levels: the per-call re-assert cycle fixes DISPLACED jumps
+/// (our jump lines live inline in the built-in chains AFWall flushes), but
+/// the dedicated chains' CONTENTS (WHITELIST_IN baseline etc.) come from
+/// the atomic bring-up restore streams — once those are flushed only a
+/// re-run of init_firewall restores them. Learned pair rules die with the
+/// flush either way, so the re-run is lossless. Re-init is paced (every
+/// 3rd failed cycle) so a mid-boot AFWall doesn't thrash the restore.
+pub fn wait_for_firewall_ready(
+    supervisor: &mut Supervisor,
+    ipt: &Iptables,
+    cfg: &Config,
+    stop: &StopFlag,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) -> bool {
+    let mut logged_waiting = false;
+    let mut failed_cycles: u32 = 0;
+    loop {
+        if supervisor.watchdog_cycle() {
+            return true;
+        }
+        if !logged_waiting {
+            (log)("[*] Waiting for firewall to be ready...".to_string());
+            logged_waiting = true;
+        }
+        failed_cycles += 1;
+        if failed_cycles % 3 == 0 {
+            (log)(
+                "[*] per-call re-assert insufficient (chains flushed?); re-running atomic bring-up"
+                    .to_string(),
+            );
+            init_firewall(ipt, cfg);
+        }
+        if stop.wait(Duration::from_millis(500)) {
+            return false;
+        }
+    }
+}
+
 /// The full daemon main loop. Returns after stop + teardown.
 pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + Sync>) {
     // timestamp support: capture the timezone offset before anything
@@ -617,16 +661,21 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
 
     init_firewall(&ipt, &cfg);
 
-    // fail-closed gate: block until the firewall is confirmed
-    let supervisor = Supervisor::new(&ipt, &cfg);
-    if !supervisor.firewall_ready() {
-        (log)("[*] Waiting for firewall to be ready...".to_string());
-        while !supervisor.firewall_ready() && !stop.is_set() {
-            if stop.wait(Duration::from_millis(500)) {
-                teardown_firewall(&ipt, &cfg, config_path);
-                return;
-            }
-        }
+    // fail-closed gate: block until the firewall is confirmed, RUNNING THE
+    // WATCHDOG while we wait (AFWall-startup race): AFWall+ flushes all
+    // chains as it boots. If it flushes after our init_firewall, nothing
+    // would ever re-insert our rules during this wait — the watchdog thread
+    // only exists after spawn_all below — and firewall_ready() would never
+    // pass again: the daemon hung forever on "Waiting for firewall to be
+    // ready" (observed when DNS Whitelist started before AFWall+). Running
+    // supervisor cycles here re-asserts our rules within ~1s of AFWall
+    // settling, so the daemon picks up the firewall when it starts. The
+    // tether plane stays fail-closed the whole time either way: our
+    // WHITELIST chain tail is REJECT by construction.
+    let mut supervisor = Supervisor::new(&ipt, &cfg);
+    if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log) {
+        teardown_firewall(&ipt, &cfg, config_path);
+        return;
     }
 
     // signed state
@@ -820,7 +869,8 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 /// Split-phase query execution for listener threads: validate under lock,
 /// fetch upstream UNLOCKED (the 5s x2 retry window must never block other
 /// clients' queries), pair-learn under lock, return the reply bytes.
-fn run_query_split(
+/// pub(crate)-visible for the firewall-gate propagation tests.
+pub fn run_query_split(
     shared: &Arc<Shared>,
     query: &[u8],
     client_ip: &str,
@@ -829,6 +879,13 @@ fn run_query_split(
 ) -> Option<Vec<u8>> {
     let decision = {
         let mut pipeline = shared.pipeline.lock().unwrap();
+        // per-query fail-closed gate: the watchdog stores firewall readiness
+        // (a mid-run AFWall flush un-verifies the firewall until its next
+        // cycle re-asserts the rules) — queries served in that window would
+        // bypass the whitelist firewall. Without this copy the flag was
+        // never read: pipeline.firewall_ready was initialized true and
+        // stayed true forever (dead gate).
+        pipeline.firewall_ready = shared.firewall_ready.load(Ordering::Relaxed);
         pipeline.begin_query(query, client_ip)
     };
     match decision {
