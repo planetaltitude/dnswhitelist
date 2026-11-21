@@ -25,7 +25,11 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 - Rooted device (Magisk). Grant the root prompt on first run.
 - FLOSS [vpnhotspot](https://github.com/Mygod/VPNHotspot) for tethering
-  (USB `eth0` / Wi-Fi `wlan1`).
+  (USB `eth0` / Wi-Fi `wlan1`). Interfaces are fixed by the app's config
+  (`TETHER_INTERFACES`, extensible in one place); subnets are always
+  AUTO-DETECTED from the live interface addresses at daemon start and
+  re-detected by the watchdog when vpnhotspot renumbers — never configured
+  statically (a drifted static subnet blackholes that interface's DNS).
 - Android 10+ with biometric hardware or a screen-lock PIN (the signing
   key lives in hardware Keystore / StrongBox when available).
 - An upstream DNS resolver on the LAN the daemon forwards whitelisted

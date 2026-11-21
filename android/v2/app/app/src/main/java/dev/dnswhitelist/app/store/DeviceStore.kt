@@ -18,6 +18,21 @@ object DeviceStore {
     const val DEFAULT_SERVER = "server_default"
     private const val PREFS = "device"
 
+    /**
+     * Fixed tether interface set (decision): the vpnhotspot Wi-Fi hotspot
+     * (wlan1) and the USB tether (eth0). Extending later = changing this
+     * one constant (or a future UI toggle feeding daemonConfigText's
+     * parameter) — the daemon side is already interface-count-agnostic.
+     *
+     * GATING CONTRACT: if a UI toggle ever mutates this list at runtime,
+     * the change MUST go through [dev.dnswhitelist.app.security.Gatekeeper]
+     * .authenticate (fresh screenlock prompt) before persisting to prefs
+     * and respawning the daemon — same as every whitelist change. The
+     * gate lives where a human chooses WHICH interfaces are covered;
+     * the daemon's mid-run subnet self-heal must stay ungated.
+     */
+    val DEFAULT_TETHER_INTERFACES = listOf("wlan1", "eth0")
+
     /** Sanitize a user-entered name to a folder-safe id. */
     fun sanitize(name: String): String =
         name.trim().lowercase()
@@ -178,21 +193,37 @@ object DeviceStore {
      * The daemon config body (strict JSON; TEARDOWN_POLICY last — no
      * trailing comma). Kept here so spawn and toggle-time writes can't
      * drift. TEARDOWN_POLICY comes from the settings prefs.
+     *
+     * TETHER_INTERFACES is serialized from the [tetherInterfaces]
+     * parameter — single source of truth [DEFAULT_TETHER_INTERFACES],
+     * never an inline literal. Subnets stay empty: the daemon
+     * AUTO-DETECTS each interface's live address at startup and the
+     * watchdog self-heals vpnhotspot renumbering (static subnets
+     * blackhole renumbered tethers — the documented footgun).
      */
-    fun daemonConfigText(handoffPath: String, teardownPolicy: String): String = """
-    {
-      "dns_whitelist_daemon": {
-        "TETHER_INTERFACES": ["wlan1", "eth0"],
-        "TETHER_SUBNETS": [],
-        "PROXY_LISTEN_PORT": 5353,
-        "UPSTREAM_DNS": "10.64.0.1",
-        "WHITELIST_CHAIN": "WHITELIST",
-        "MAIN_CHAIN": "FORWARD",
-        "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
-        "HANDOFF_DIR": "$handoffPath",
-        "STATE_DIR": "$handoffPath",
-        "TEARDOWN_POLICY": "$teardownPolicy"
-      }
+    fun daemonConfigText(
+        handoffPath: String,
+        teardownPolicy: String,
+        tetherInterfaces: List<String> = DEFAULT_TETHER_INTERFACES,
+    ): String {
+        val ifaceJson = tetherInterfaces.joinToString(
+            prefix = "[", postfix = "]",
+        ) { "\"$it\"" }
+        return """
+        {
+          "dns_whitelist_daemon": {
+            "TETHER_INTERFACES": $ifaceJson,
+            "TETHER_SUBNETS": [],
+            "PROXY_LISTEN_PORT": 5353,
+            "UPSTREAM_DNS": "10.64.0.1",
+            "WHITELIST_CHAIN": "WHITELIST",
+            "MAIN_CHAIN": "FORWARD",
+            "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+            "HANDOFF_DIR": "$handoffPath",
+            "STATE_DIR": "$handoffPath",
+            "TEARDOWN_POLICY": "$teardownPolicy"
+          }
+        }
+        """.trimIndent()
     }
-    """.trimIndent()
 }

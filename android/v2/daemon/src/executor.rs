@@ -394,10 +394,21 @@ impl<'a> Supervisor<'a> {
             return; // capture failed: skip this cycle
         }
         let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+        // Jump-aware ownership: our nat jump (PREROUTING 1 → WHITELIST_NAT)
+        // routes ALL tether :53 into our REDIRECTs — a foreign DNAT BELOW
+        // the jump is inert, and the inline REDIRECT copies the legacy
+        // builder re-adds are irrelevant while the jump owns position 1.
+        // Checking only the inline :53 rules (pre-fix) logged a false
+        // "Re-asserting DNS redirect above vpnhotspot DNAT" every cycle
+        // while the path was already owned. Same pure decision as
+        // forward_jump_owner.
+        if forward_jump_owner(&rules, &crate::iptables::chain_names().1) {
+            return; // we own nat position 1: the path is ours
+        }
         let iface_refs: Vec<&str> = self.cfg.tether_interfaces.iter().map(|s| s.as_str()).collect();
         let port_str = self.cfg.proxy_listen_port.to_string();
         if prerouting_dns_owner(&rules, &iface_refs, &port_str) {
-            return; // we own position 1 for every tether iface
+            return; // inline REDIRECTs own every tether iface's :53
         }
         (self.ipt.log)("[*] Re-asserting DNS redirect above vpnhotspot DNAT".to_string());
         for iface in &self.cfg.tether_interfaces {

@@ -687,3 +687,56 @@ fn owner_checks_tolerate_marker_suffix() {
     ];
     assert!(prerouting_dns_owner(&redirect, &["wlan1"], "5353"));
 }
+
+#[test]
+fn no_forwarder_or_dnat_hole_anywhere() {
+    // Guard for the whitelist-only invariant: tether clients must NEVER
+    // resolve off-whitelist domains — so no builder may ever emit a hole
+    // that lets displaced tether DNS reach a forwarder (e.g. vpnhotspot's
+    // 127.0.0.1:38220) or any local listener other than our own :5353.
+    // Any "graceful degradation" here must be a conscious, reviewed change.
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true; // device configuration
+
+    let all_streams = [
+        build_setup_stream(&cfg),
+        build_setup_stream_v6(&cfg),
+        build_teardown_flush_stream(&cfg, "fail_closed"),
+    ];
+    let all_cmds: Vec<String> = [
+        build_iptables_commands(&cfg),
+        build_inbound_baseline_commands(&cfg),
+        build_input_rules(&cfg),
+        build_resolver_destination_rules(&cfg),
+        build_ipv6_block_commands(&cfg),
+    ]
+    .concat()
+    .iter()
+    .map(|(_, c)| c.join(" "))
+    .collect();
+
+    for (source, blob) in all_streams
+        .iter()
+        .map(|s| ("stream", s.clone()))
+        .chain(all_cmds.iter().map(|c| ("cmds", c.clone())))
+    {
+        assert!(
+            !blob.contains("38220"),
+            "{}: forwarder hole leaked: {}",
+            source,
+            blob
+        );
+        assert!(
+            !blob.contains("127.0.0.1"),
+            "{}: loopback destination leaked: {}",
+            source,
+            blob
+        );
+        assert!(
+            !blob.contains("--dport 53 -j DNAT"),
+            "{}: foreign-DNAT shape leaked: {}",
+            source,
+            blob
+        );
+    }
+}
