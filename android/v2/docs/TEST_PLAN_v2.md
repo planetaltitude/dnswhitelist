@@ -2,7 +2,7 @@
 
 The python TEST_PLAN (android/TEST_PLAN.md) remains the business-logic
 spec; this plan covers the v2 stack. Rust tests: `cd android/v2/daemon &&
-cargo test` (117). App unit tests:
+cargo test` (152). App unit tests:
 `cd android/v2/app && gradle :app:testDebugUnitTest` (7).
 
 ## Stage 1 — pure logic parity (COMPLETE, 2026-10-27/28)
@@ -24,6 +24,16 @@ Rust ports transcribed from the python suite, byte-for-byte semantics:
    persisted), strict grammar gate, unpair, SPKI parse.
 8. config (12): fail-fast validation incl. the network-address-form rule.
 9. upstream (4), listeners (6), nflog_consumer (4).
+10. firewall_gate (5, added with the AFWall+ startup-race fix): run the
+    real Supervisor against a fake iptables binary directory that keeps
+    rule state — a. a firewall_ready poll alone never recovers after an
+    AFWall+ flush (documents the pre-fix "Waiting for firewall to be
+    ready" hang), b. a DISPLACED-jump flush (built-in chains only) is
+    recovered by one watchdog cycle, c. a FULL flush (dedicated chains
+    emptied) needs the bring-up re-run inside wait_for_firewall_ready,
+    d. the stop flag exits the gate cleanly, e. the per-query fail-closed
+    gate actually reads the shared readiness flag (pre-fix it was stored
+    but never read — dead code).
 
 ## Stage 2 — --check parity gate (COMPLETE, 2026-10-27)
 

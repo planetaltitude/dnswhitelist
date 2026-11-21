@@ -145,10 +145,12 @@ layer inherits the posture of the previous one:
    AFWall-side script edits are needed. See
    [`v2/docs/APK_SCOPE_v2.md`](v2/docs/APK_SCOPE_v2.md) §5 for ownership
    rationale.
-5. ⚠️ **Known issue (fix pending):** let AFWall+ fully start its firewall
-   before launching DNS Whitelist. If AFWall is still initializing, the
-   daemon hangs on `waiting for firewall to be ready`. This is a bug and
-   will be fixed shortly — for now, AFWall first, then DNS Whitelist.
+5. Startup order is tolerant: the daemon can be started before AFWall+ —
+   while the firewall is un-verified it holds "Waiting for firewall to be
+   ready" fail-closed, and once AFWall+ has settled its startup flush the
+   daemon re-asserts its own rules (within seconds) and picks up the
+   firewall. Tether clients stay blocked (fail-closed) throughout; the
+   phone's own control plane stays unfiltered only until AFWall+ starts.
 
 ### Mullvad
 
@@ -177,9 +179,10 @@ daemon start if your network differs.
 
 1. Sideload `dnswhitelist-app-v1.0.0-debug.apk` (Settings → allow unknown
    apps → install). This is a DEBUG build signed with the debug keystore.
-2. Open the app → grant the Magisk superuser prompt when asked. Make sure
-   AFWall+ has fully started its firewall first — the daemon hangs on
-   `waiting for firewall to be ready` otherwise (known bug, fix pending).
+2. Open the app → grant the Magisk superuser prompt when asked. AFWall+
+   does not need to be running yet: while the firewall is un-verified the
+   daemon fails closed and picks up the firewall once AFWall+ starts (see
+   the AFWall+ section below).
 3. First run: the app creates the signing key automatically, then starts the
    daemon unpaired — **the tether is intentionally DARK until a whitelist is
    imported** (fail-closed: no whitelist, no connectivity).

@@ -21,6 +21,10 @@ pub struct Iptables {
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     failed_once: Mutex<HashSet<(String, Vec<String>)>>,
     pub available: Mutex<bool>,
+    /// Optional test seam: directory containing fake `iptables`/`ip6tables`
+    /// executables to run instead of the system PATH ones (firewall-gate
+    /// tests use a stateful shell-script fake to simulate AFWall flushes).
+    pub binary_dir: Option<std::path::PathBuf>,
 }
 
 /// One run result, parsed into the gating vocabulary.
@@ -36,6 +40,23 @@ impl Iptables {
             log,
             failed_once: Mutex::new(HashSet::new()),
             available: Mutex::new(true),
+            binary_dir: None,
+        }
+    }
+
+    /// Test seam: run `<root>/iptables` / `<root>/ip6tables` instead of the
+    /// system ones. The fake keeps a state file and answers like real
+    /// iptables (rc 0 = rule present / applied, rc 1 = absent), which makes
+    /// the supervisor's re-assert cycle unit-testable.
+    pub fn with_binary_dir(
+        log: Arc<dyn Fn(String) + Send + Sync>,
+        root: &std::path::Path,
+    ) -> Self {
+        Iptables {
+            log,
+            failed_once: Mutex::new(HashSet::new()),
+            available: Mutex::new(true),
+            binary_dir: Some(root.to_path_buf()),
         }
     }
 
@@ -44,7 +65,11 @@ impl Iptables {
     /// retry; resolver-only degradation).
     pub fn run(&self, family_args: &FamilyArgv) -> Result<RunResult, std::io::Error> {
         let (family, args) = family_args;
-        let mut cmd = Command::new(binary_for(family));
+        let binary = match &self.binary_dir {
+            Some(root) => root.join(binary_for(family)),
+            None => std::path::PathBuf::from(binary_for(family)),
+        };
+        let mut cmd = Command::new(binary);
         cmd.arg("-w").arg("5").args(args);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         match cmd.output() {
@@ -145,7 +170,13 @@ impl Iptables {
         use std::io::Write;
         use std::process::{Command, Stdio};
         let binary = if v6 { "ip6tables-restore" } else { "iptables-restore" };
-        let mut child = match Command::new(binary)
+        // the test seam must cover the restore path too: init_firewall's
+        // atomic bring-up is the only writer of the dedicated chains
+        let program = match &self.binary_dir {
+            Some(root) => root.join(binary),
+            None => std::path::PathBuf::from(binary),
+        };
+        let mut child = match Command::new(program)
             .arg("--noflush")
             // -w: wait for the xtables lock like every other iptables
             // call (Stage 5 thrash: without it, restore fails instantly
