@@ -12,7 +12,7 @@ pub const REQUIRED_KEYS: &[&str] = &[
 ];
 
 /// The daemon's runtime configuration. Values are pre-validated.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub tether_interfaces: Vec<String>,
     pub tether_subnets: Vec<String>,
@@ -83,6 +83,12 @@ fn jarr_strings(v: &crate::minijson::Json) -> Option<Vec<String>> {
 pub fn load(path: &str) -> Result<Config, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("cannot read config {}: {}", path, e))?;
+    from_slice(raw.as_bytes())
+}
+
+pub fn from_slice(body: &[u8]) -> Result<Config, String> {
+    let raw = String::from_utf8(body.to_vec())
+        .map_err(|_| "config is not UTF-8".to_string())?;
     let root = crate::minijson::parse(&raw)?;
     let section = match &root {
         crate::minijson::Json::Obj(pairs) => pairs
@@ -150,14 +156,48 @@ pub fn load(path: &str) -> Result<Config, String> {
     })
 }
 
-/// Load the teardown policy directly from the config FILE — used at
-/// teardown time so a Settings change mid-run applies on the next
-/// close (the in-memory cfg was built at spawn).
-pub fn load_teardown_policy(path: &str) -> String {
-    match load(path) {
-        Ok(cfg) => cfg.teardown_policy,
-        Err(_) => "fail_closed".to_string(), // fail-safe: can't read → block
+/// The UNPAIRED bootstrap config: no signed config verified (no pinned
+/// key yet — fresh install), so the daemon runs on constants baked into
+/// the binary. Identical to the app's defaults; a compromised app
+/// process cannot change them (they are not runtime-writable state).
+/// The tether is still dark until a whitelist is imported (unpaired).
+pub fn embedded(handoff: &str, state: &str) -> Config {
+    use std::str::FromStr;
+    Config {
+        tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+        all_tether_interfaces: vec!["wlan1".into(), "eth0".into()],
+        tether_subnets: vec![], // auto-detect
+        proxy_listen_port: 5353,
+        upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
+        whitelist_chain: "WHITELIST".into(),
+        main_chain: "FORWARD".into(),
+        afwall_return_chains: vec!["afwall-wifi-lan".into(), "afwall-tether".into()],
+        handoff_dir: handoff.into(),
+        state_dir: state.into(),
+        max_entries: 100000,
+        rate_limit_qps: 25,
+        rate_limit_burst: 10,
+        max_tcp_clients: 32,
+        reply_fwmark: 0x20000,
+        resource_limits: false,
+        persist_fail_closed: true,
+        teardown_policy: "fail_closed".to_string(),
+        comment_mark: true, // probed at startup anyway
     }
+}
+
+/// True when two configs differ ONLY in teardown_policy — a hot-swappable
+/// diff (the policy is read at teardown from the latest verified config).
+/// Anything else (interfaces, upstream, ports, chains) changes the
+/// firewall shape → the daemon must clean-restart for fresh rules.
+pub fn same_except_policy(a: &Config, b: &Config) -> bool {
+    let mut x = a.clone();
+    let mut y = b.clone();
+    x.teardown_policy = String::new();
+    y.teardown_policy = String::new();
+    x.tether_subnets.clear(); // auto-detect values are recomputed per run
+    y.tether_subnets.clear();
+    x == y
 }
 
 /// Validate a raw key/value list; returns named-key errors (empty = valid).

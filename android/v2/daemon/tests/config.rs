@@ -292,3 +292,76 @@ fn subnet_change_same_set_is_false() {
     ));
 }
 
+
+/// A minimal VALID config body (all REQUIRED_KEYS + optional keys) —
+/// used by the signed-config tests and from_slice checks.
+pub fn valid_config_body() -> String {
+    r#"{
+  "dns_whitelist_daemon": {
+    "TETHER_INTERFACES": ["wlan1", "eth0"],
+    "TETHER_SUBNETS": [],
+    "PROXY_LISTEN_PORT": 5353,
+    "UPSTREAM_DNS": "10.64.0.1",
+    "WHITELIST_CHAIN": "WHITELIST",
+    "MAIN_CHAIN": "FORWARD",
+    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+    "HANDOFF_DIR": "/data/x/servers/s1",
+    "STATE_DIR": "/data/x/servers/s1",
+    "TEARDOWN_POLICY": "fail_closed"
+  }
+}"#
+    .to_string()
+}
+
+#[test]
+fn test_from_slice_parses_and_validates() {
+    let cfg = dns_whitelist_daemon::config::from_slice(valid_config_body().as_bytes())
+        .expect("valid body must parse");
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0"]);
+    assert_eq!(cfg.teardown_policy, "fail_closed");
+    assert_eq!(cfg.proxy_listen_port, 5353);
+}
+
+#[test]
+fn test_from_slice_rejects_garbage() {
+    assert!(dns_whitelist_daemon::config::from_slice(b"not json").is_err());
+    assert!(dns_whitelist_daemon::config::from_slice(b"{}").is_err()); // missing keys
+    let mut bad = valid_config_body();
+    bad = bad.replace("10.64.0.1", "not-an-ip");
+    assert!(dns_whitelist_daemon::config::from_slice(bad.as_bytes()).is_err());
+}
+
+#[test]
+fn test_embedded_defaults_match_app_defaults() {
+    let cfg = dns_whitelist_daemon::config::embedded("/h", "/s");
+    // identical to the app's hardcoded defaults (DeviceStore): interfaces
+    // fixed, subnets auto-detect, upstream the in-tunnel resolver
+    assert_eq!(cfg.all_tether_interfaces, vec!["wlan1", "eth0"]);
+    assert!(cfg.tether_subnets.is_empty());
+    assert_eq!(cfg.proxy_listen_port, 5353);
+    assert_eq!(cfg.upstream_dns.to_string(), "10.64.0.1:53");
+    assert_eq!(cfg.teardown_policy, "fail_closed");
+    assert_eq!(cfg.handoff_dir, "/h");
+    assert_eq!(cfg.state_dir, "/s");
+}
+
+#[test]
+fn test_same_except_policy() {
+    use dns_whitelist_daemon::config::{embedded, same_except_policy};
+    let mut a = embedded("/h", "/s");
+    let mut b = a.clone();
+    assert!(same_except_policy(&a, &b));
+    // policy-only diff: hot-swappable
+    b.teardown_policy = "keep_alive".into();
+    assert!(same_except_policy(&a, &b));
+    // shape diff: restart
+    b.tether_interfaces = vec!["wlan1".into()];
+    assert!(!same_except_policy(&a, &b));
+    // auto-detected subnets (recomputed per run) must not count as a shape
+    // diff: same everything else, different detected subnets
+    a.tether_subnets = vec!["10.1.2.3/24".into()];
+    b = a.clone();
+    b.teardown_policy = "fail_open".into();
+    b.tether_subnets = vec!["10.9.8.7/24".into()];
+    assert!(same_except_policy(&a, &b));
+}

@@ -361,19 +361,34 @@ pub fn ip_grammar(body: &[u8]) -> Option<Vec<String>> {
     Some(nets.into_iter().collect())
 }
 
+/// Config variant, strict: the body must parse + validate COMPLETELY
+/// (every key in range, interface names well-formed, subnets parallel).
+/// The signature authenticates the source; this gate is the sanity.
+/// On success the caller re-parses the body into a Config — a vec return
+/// keeps poll()'s line-based contract (empty = valid).
+pub fn config_grammar(body: &[u8]) -> Option<Vec<String>> {
+    crate::config::from_slice(body).map(|_| Vec::new()).ok()
+}
+
 /// Convenience: read a handoff file's mtime without loading (poll fast-path).
 pub fn mtime_of(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok()?.modified().ok()
 }
 
 impl Poller {
-    /// Cheap fast-path check: true when ANY of the three handoff files
-    /// has an mtime different from the last accepted one. Split-cadence
-    /// support (Stage 5): the watchdog stat-checks every second and only
-    /// runs the full verify+load path on a real change — reload latency
-    /// ~1s without paying the iptables-cycle cost per second.
+    /// Cheap fast-path check: true when ANY of the handoff files
+    /// (whitelist, per-proto ipsets, config) has an mtime different from
+    /// the last accepted one. Split-cadence support (Stage 5): the
+    /// watchdog stat-checks every second and only runs the full
+    /// verify+load path on a real change — reload latency ~1s without
+    /// paying the iptables-cycle cost per second.
     pub fn any_mtime_changed(&self) -> bool {
-        let bases = ["whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs"];
+        let bases = [
+            "whitelist",
+            "tcp/whitelist_cidrs",
+            "udp/whitelist_cidrs",
+            "config",
+        ];
         for base in bases {
             let path = self.handoff_dir.join(base);
             let mtime = match mtime_of(&path) {
@@ -393,7 +408,12 @@ impl Poller {
     pub fn note_mtimes_seen(&self) {
         let mut last = self.known_mtime.lock().unwrap();
         last.clear();
-        for base in ["whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs"] {
+        for base in [
+            "whitelist",
+            "tcp/whitelist_cidrs",
+            "udp/whitelist_cidrs",
+            "config",
+        ] {
             if let Some(t) = mtime_of(&self.handoff_dir.join(base)) {
                 last.insert(base.to_string(), t);
             }

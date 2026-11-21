@@ -172,27 +172,29 @@ object DeviceStore {
     }
 
     /**
-     * Write the daemon's runtime config (daemon_config.json). Called on
-     * EVERY spawn AND whenever a user setting that the daemon reads from
-     * the config FILE changes (teardown policy — the daemon re-reads it
-     * at teardown time, so a Settings toggle applies on the next app
-     * close without a respawn; skipping the rewrite left the file at the
-     * spawn-time policy and fail_open never took effect).
+     * Build the daemon config BODY for the ACTIVE server + the given
+     * teardown policy. The body is UNSIGNED until it goes through
+     * [HandoffStore.writeSigned] inside a Gatekeeper-onSuccess path —
+     * the daemon only accepts the SIGNED handoff file (`config` +
+     * `config.sig`), so a compromised app process cannot retarget
+     * UPSTREAM_DNS / TETHER_INTERFACES / TEARDOWN_POLICY without the
+     * screenlock-gated key session.
+     *
+     * There is no unsigned write path anymore: the old
+     * writeDaemonConfig (plain daemon_config.json) is gone — the daemon
+     * falls back to embedded defaults when the config is missing/
+     * rejected (fail-closed, identical values).
      */
-    fun writeDaemonConfig(context: Context) {
-        val filesDir = context.filesDir
+    fun daemonConfigBody(context: Context, teardownPolicy: String): String? {
         val server = activeServer(context)
         val handoff = serverDir(context, server)
-        val prefs = context.getSharedPreferences("settings", 0)
-        val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
-        val cfgText = daemonConfigText(handoff.absolutePath, policy)
-        File(filesDir, "daemon_config.json").writeText(cfgText)
+        return daemonConfigText(handoff.absolutePath, teardownPolicy)
     }
 
     /**
      * The daemon config body (strict JSON; TEARDOWN_POLICY last — no
-     * trailing comma). Kept here so spawn and toggle-time writes can't
-     * drift. TEARDOWN_POLICY comes from the settings prefs.
+     * trailing comma). Kept here so the signed write can't drift.
+     * TEARDOWN_POLICY comes from the settings prefs.
      *
      * TETHER_INTERFACES is serialized from the [tetherInterfaces]
      * parameter — single source of truth [DEFAULT_TETHER_INTERFACES],

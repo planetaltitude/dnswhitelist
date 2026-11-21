@@ -6,41 +6,44 @@ use dns_whitelist_daemon::iptables;
 use std::process::ExitCode;
 
 fn usage() -> ExitCode {
-    eprintln!("usage: dns_whitelist_daemon [--check] <config.json>");
+    eprintln!("usage: dns_whitelist_daemon <handoff_dir> <state_dir>");
+    eprintln!("       dns_whitelist_daemon --check <config.json>");
     ExitCode::FAILURE
 }
 
 pub fn run(args: &[String]) -> Result<(), ExitCode> {
     let mut check = false;
-    let mut config_path: Option<&str> = None;
+    let mut rest: Vec<&str> = Vec::new();
     for a in args.iter().skip(1) {
         match a.as_str() {
             "--check" => check = true,
-            _ => config_path = Some(a),
+            _ => rest.push(a),
         }
     }
-    let config_path = match config_path {
-        Some(p) => p,
-        None => return Err(usage()),
-    };
     if !check {
-        // full daemon mode (FLOWS F1): block until stop + fail-closed teardown
-        let cfg = match dns_whitelist_daemon::config::load(config_path) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("{}", e);
-                return Err(ExitCode::FAILURE);
-            }
+        // full daemon mode (FLOWS F1): the runtime config is the SIGNED
+        // handoff file (`config` + `config.sig`, verified against the
+        // TOFU-pinned key); the CLI passes the two dirs only. Unpaired /
+        // rejected → embedded defaults baked into the binary.
+        let (handoff_dir, state_dir) = match (rest.first(), rest.get(1)) {
+            (Some(h), Some(s)) => (h.to_string(), s.to_string()),
+            _ => return Err(usage()),
         };
         let log: std::sync::Arc<dyn Fn(String) + Send + Sync> =
             std::sync::Arc::new(|msg: String| {
                 println!("{}", msg);
                 // stdout is captured by the supervisor into daemon.log
             });
-        dns_whitelist_daemon::daemon_loop::run(cfg, config_path, log);
+        dns_whitelist_daemon::daemon_loop::run(&handoff_dir, &state_dir, log);
         return Ok(());
     }
-    let cfg = match config::load(config_path) {
+    // --check stays a DEV tool over a plain config path (no signature
+    // verification — it never touches the firewall)
+    let config_path = match rest.first() {
+        Some(p) => p.to_string(),
+        None => return Err(usage()),
+    };
+    let cfg = match config::load(&config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("{}", e);

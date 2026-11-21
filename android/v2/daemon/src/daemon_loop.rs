@@ -8,7 +8,9 @@ use crate::executor::{Iptables, Supervisor};
 use crate::listeners::{StopFlag, TcpServer, UdpServer};
 use crate::pipeline::Pipeline;
 use crate::rate_limiter::RateLimiter;
-use crate::signed_files::{domain_grammar, ip_grammar, LoadOutcome, Poller};
+use crate::signed_files::{
+    config_grammar, domain_grammar, ip_grammar, LoadOutcome, Poller, SignedFileState,
+};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -127,6 +129,11 @@ pub struct Shared {
     pub rate_limiter_udp: Arc<RateLimiter>,
     pub rate_limiter_tcp: Arc<RateLimiter>,
     pub firewall_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Latest VERIFIED teardown policy: the config hot-reload swaps this
+    /// (policy-only diffs hot-swap; shape diffs clean-restart), teardown
+    /// reads it — a Settings change applies on the next close without a
+    /// daemon restart, exactly like the old file re-read but signed.
+    pub teardown_policy: Mutex<String>,
 }
 
 impl Shared {
@@ -180,11 +187,12 @@ pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync
 /// stale-daemon kill closes the orphan window; leaving them was needed
 /// only under per-shape teardown where a dead app left no daemon).
 /// If that policy changes, it's a one-line -F toggle here.
-pub fn teardown_firewall(ipt: &Iptables, cfg: &Config, config_path: &str) {
-    // Policy is re-read from the config FILE: a Settings change mid-run
-    // applies on the next close without a daemon restart (the in-memory
-    // cfg was built at spawn). Unreadable file → fail_closed (fail-safe).
-    let policy = crate::config::load_teardown_policy(config_path);
+pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
+    // Policy comes from the caller: the LATEST VERIFIED config (the
+    // hot-reload swaps Shared.teardown_policy; the re-read of the file at
+    // teardown was the old unsigned mechanism). The verified config can
+    // only have been produced through the signed handoff.
+    let policy = &cfg.teardown_policy;
     (ipt.log)(format!("[*] Tearing down iptables rules (policy: {})...", policy));
     let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
 
@@ -525,8 +533,7 @@ pub fn load_signed_state_once(
                 "[*] whitelist changed v{} → v{}; restarting for fresh pair state",
                 prev, version
             ));
-            request_restart();
-        }
+            request_restart();        }
     } else {
         // Log the specific reason (bad signature, not base64, rollback…)
         // once per distinct reason — the generic "unpaired" line hides
@@ -557,6 +564,56 @@ pub fn load_signed_state_once(
             // insertion happens via PairSink below (not yet wired here).
         }
     }
+}
+
+/// Config hot-reload (watchdog reload branch, runs only on a real mtime
+/// change): verify the signed config, then
+/// - policy-only diff → hot-swap Shared.teardown_policy (a Settings
+///   toggle applies on the next close, no restart — the signed
+///   replacement for the old file re-read at teardown),
+/// - shape diff (interfaces/upstream/ports/chains) → clean restart
+///   (fresh rules; same mechanism as whitelist changes),
+/// - rejected/rollback → keep the last verified config (fail-closed).
+pub fn load_signed_config(poller: &Poller, shared: &Arc<Shared>) {
+    let mut state = None;
+    let (outcome, loaded) = poller.poll("config", &mut state, &config_grammar);
+    if let Some((version, _)) = &loaded {
+        let body = &state.as_ref().unwrap().content[8..];
+        match crate::config::from_slice(body) {
+            Ok(new_cfg) => {
+                poller.persist_version("config", *version);
+                if crate::config::same_except_policy(&shared.cfg, &new_cfg) {
+                    let mut policy = shared.teardown_policy.lock().unwrap();
+                    if *policy != new_cfg.teardown_policy {
+                        *policy = new_cfg.teardown_policy.clone();
+                        (shared.log)(format!(
+                            "[+] config v{} loaded (teardown policy: {})",
+                            version, policy
+                        ));
+                    }
+                } else {
+                    (shared.log)(format!(
+                        "[*] config v{}: firewall shape changed; restarting for fresh rules",
+                        version
+                    ));
+                    shared.stop.set();
+                }
+            }
+            Err(e) => {
+                (shared.log)(format!(
+                    "[!] config v{} rejected at parse: {} (keeping last verified)",
+                    version, e
+                ));
+            }
+        }
+    } else if let LoadOutcome::Rejected(reason) = outcome {
+        (shared.log)(format!(
+            "[-] config rejected: {} (keeping last verified)",
+            reason
+        ));
+    }
+    // Unpaired/Unchanged: nothing to do (unpaired is impossible once the
+    // key is pinned; Unchanged means the fast-path already covered it)
 }
 
 /// Startup firewall gate — runs the supervisor's watchdog cycle while
@@ -604,7 +661,12 @@ pub fn wait_for_firewall_ready(
 }
 
 /// The full daemon main loop. Returns after stop + teardown.
-pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + Sync>) {
+///
+/// `handoff_dir` / `state_dir` are the ONLY CLI inputs: the runtime
+/// config is the signed handoff file (`config` + `config.sig`, verified
+/// against the TOFU-pinned key) — falling back to
+/// [`crate::config::embedded`] defaults when unpaired/rejected.
+pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + Sync>) {
     // timestamp support: capture the timezone offset before anything
     // logs, and wrap the sink so every line carries "Mon DD HH:MM:SS
     // ±HHMM" (python daemon parity + the offset).
@@ -615,6 +677,51 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
     };
     let ipt = Iptables::new(log.clone());
     let stop = StopFlag::new();
+
+    // signed-config bootstrap: the runtime config comes from the handoff
+    // dir (`config` + `config.sig`, ECDSA over version||body, TOFU-pinned
+    // key — the same trust gate as the whitelist). No verified config:
+    // embedded defaults baked into the binary (fresh install → unpaired
+    // startup, same first-run UX; bad sig/rollback → fail-closed
+    // defaults + loud log; a compromised app process cannot move
+    // UPSTREAM_DNS/TETHER_INTERFACES/TEARDOWN_POLICY without the
+    // screenlock-gated key session).
+    let handoff = PathBuf::from(handoff_dir);
+    let state = PathBuf::from(state_dir);
+    let bootstrap_poller = Arc::new(Poller::new(handoff.clone(), state.clone(), log.clone()));
+    let mut config_state: Option<SignedFileState> = None;
+    let mut cfg: Config = {
+        let mut verified: Option<Config> = None;
+        match bootstrap_poller
+            .poll("config", &mut config_state, &config_grammar)
+        {
+            (LoadOutcome::Loaded, Some((version, _))) => {
+                if let Ok(c) = crate::config::from_slice(&config_state.as_ref().unwrap().content[8..]) {
+                    bootstrap_poller.persist_version("config", version);
+                    (log)(format!(
+                        "[*] config: using verified config v{} from handoff",
+                        version
+                    ));
+                    verified = Some(c);
+                } else {
+                    (log)("[!] config: re-parse failed; using embedded defaults".to_string());
+                }
+            }
+            (LoadOutcome::Unpaired, _) => {
+                (log)("[*] config: unpaired (no pinned key) — using embedded defaults".to_string());
+            }
+            (LoadOutcome::Rejected(reason), _) => {
+                (log)(format!(
+                    "[!] config: rejected ({}); using embedded defaults (fail-closed)",
+                    reason
+                ));
+            }
+            _ => {
+                (log)("[*] config: absent — using embedded defaults (fail-closed)".to_string());
+            }
+        }
+        verified.unwrap_or_else(|| crate::config::embedded(handoff_dir, state_dir))
+    };
 
     // auto-detect mode (Stage 5): empty TETHER_SUBNETS = resolve from
     // the live interface addresses; vpnhotspot renumbers the tether
@@ -668,23 +775,14 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
     // WHITELIST chain tail is REJECT by construction.
     let mut supervisor = Supervisor::new(&ipt, &cfg);
     if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log) {
-        teardown_firewall(&ipt, &cfg, config_path);
+        teardown_firewall(&ipt, &cfg);
         return;
     }
 
-    // signed state
-    let handoff = if cfg.handoff_dir.is_empty() {
-        PathBuf::from(".")
-    } else {
-        PathBuf::from(&cfg.handoff_dir)
-    };
-    let state_dir = if cfg.state_dir.is_empty() {
-        PathBuf::from("/data/local/tmp/dnswhitelist-state")
-    } else {
-        PathBuf::from(&cfg.state_dir)
-    };
-    let poller = Arc::new(Poller::new(handoff, state_dir, log.clone()));
-
+    // signed state: the bootstrap poller (created above for the config
+    // verify) continues as THE poller — one pinned-key instance, one
+    // mtime baseline.
+    let poller = bootstrap_poller;
     let pipeline = Pipeline::new(HashSet::new(), cfg.max_entries);
     let shared = Arc::new(Shared {
         pipeline: Mutex::new(pipeline),
@@ -694,6 +792,7 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
         cfg: cfg.clone(),
         stop: StopFlag::new(),
         log: log.clone(),
+        teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
     });
     // the shared stop is separate from the outer run stop? Keep one:
     let _ = &shared;
@@ -719,7 +818,11 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
         std::thread::sleep(Duration::from_millis(200));
     }
 
-    teardown_firewall(&ipt, &cfg, config_path);
+    // teardown honors the LATEST verified policy (config hot-reload swaps
+    // it mid-run — the old file re-read, now signed)
+    let mut teardown_cfg = cfg.clone();
+    teardown_cfg.teardown_policy = shared.teardown_policy.lock().unwrap().clone();
+    teardown_firewall(&ipt, &teardown_cfg);
     (log)("[*] Stopped".to_string());
 }
 
@@ -767,6 +870,11 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                             shared.stop.set()
                         });
                     }
+                    // config change → verify → policy-only diffs hot-swap
+                    // into Shared.teardown_policy (applies on next close,
+                    // no restart); shape diffs → clean restart for fresh
+                    // rules (same mechanism as whitelist changes)
+                    load_signed_config(&poller, &shared);
                     poller.note_mtimes_seen();
                 }
                 if tick % 10 == 1 {

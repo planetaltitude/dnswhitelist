@@ -45,6 +45,15 @@ Rust ports transcribed from the python suite, byte-for-byte semantics:
     subnets untouched). Related: config.rs multi-address logging
     (`detect_iface_addresses`) and the one-line `[*] tether:` startup
     map are exercised indirectly via the existing detection tests.
+12. signed config (4 + 4 additions): signed_files config-base tests —
+    verify+persist+rollback floor, tamper (UPSTREAM retarget) rejected,
+    wrong-key rejected, strict `config_grammar`; config tests —
+    `from_slice` parse/validate, `embedded` defaults equal the app
+    defaults, `same_except_policy` (policy-only hot-swap vs shape
+    restart). Spawn contract: `daemon <handoff> <state>` — the runtime
+    config is the signed handoff file; unpaired/rejected → embedded
+    defaults (fail-closed). Config hot-reload: policy-only diffs swap
+    the teardown policy, shape diffs clean-restart.
 
 ## Stage 2 — --check parity gate (COMPLETE, 2026-10-27)
 

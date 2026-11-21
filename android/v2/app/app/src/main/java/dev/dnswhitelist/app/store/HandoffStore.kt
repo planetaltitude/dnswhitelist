@@ -122,7 +122,7 @@ class HandoffStore(private val context: Context, private val serverName: String)
 
     fun republishAll(): Boolean {
         var any = false
-        for (base in listOf("whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs")) {
+        for (base in listOf("config", "whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs")) {
             if (republishCurrent(base)) any = true
         }
         if (any) atomicWrite("pubkey") { pubkeyBytes() }
