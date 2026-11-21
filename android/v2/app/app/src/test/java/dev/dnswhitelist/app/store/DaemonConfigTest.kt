@@ -47,4 +47,26 @@ class DaemonConfigTest {
             assertTrue("missing $key", json.contains("\"$key\""))
         }
     }
+
+    @Test
+    fun `default tether interfaces are the fixed wlan1 and eth0`() {
+        val json = DeviceStore.daemonConfigText("/x", "fail_closed")
+        assertTrue(
+            json.contains("\"TETHER_INTERFACES\": [\"wlan1\", \"eth0\"]"),
+        )
+        // subnets stay empty: the daemon auto-detects live addresses and
+        // self-heals renumbering (static subnets blackhole renumbered
+        // tethers)
+        assertTrue(json.contains("\"TETHER_SUBNETS\": [],"))
+    }
+
+    @Test
+    fun `custom tether interfaces serialize in order and subnets stay empty`() {
+        val json = DeviceStore.daemonConfigText(
+            "/x", "fail_closed",
+            tetherInterfaces = listOf("usb0", "wlan1"),
+        )
+        assertTrue(json.contains("\"TETHER_INTERFACES\": [\"usb0\", \"wlan1\"]"))
+        assertTrue(json.contains("\"TETHER_SUBNETS\": [],"))
+    }
 }

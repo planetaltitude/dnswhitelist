@@ -643,6 +643,22 @@ pub fn run(mut cfg: Config, config_path: &str, log: Arc<dyn Fn(String) + Send + 
     // network between runs and static subnets blackholed client DNS.
     crate::config::resolve_tether_subnets(&mut cfg, log.as_ref());
 
+    // one-line effective tether map: "which interfaces does the running
+    // daemon serve, at which addresses" is the first thing to check when
+    // a tether's DNS misbehaves — make it always answerable from the log.
+    if cfg.tether_interfaces.is_empty() {
+        (log)("[*] tether: (no interfaces up — no tether rules this run)".to_string());
+    } else {
+        let map = cfg
+            .tether_interfaces
+            .iter()
+            .zip(cfg.tether_subnets.iter())
+            .map(|(i, s)| format!("{}={}", i, s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        (log)(format!("[*] tether: {}", map));
+    }
+
     // ownership-marker capability probe: rules in shared chains get
     // `-m comment --comment dnswhitelist` only when the kernel supports
     // xt_comment (kernels without it reject the rule — fail-closed bring

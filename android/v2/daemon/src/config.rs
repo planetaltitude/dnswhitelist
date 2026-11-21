@@ -307,22 +307,30 @@ pub fn parse_ip_addr_output(lines: &[&str]) -> Vec<String> {
 /// Detect the subnet for ONE interface; None when the iface has no
 /// global IPv4 address (down or not yet configured).
 pub fn detect_iface_subnet(iface: &str) -> Option<String> {
-    let out = std::process::Command::new("ip")
+    detect_iface_addresses(iface).into_iter().next()
+}
+
+/// ALL global IPv4 addresses on ONE interface (first global v4 wins at
+/// the caller). Exposed for the multi-address log: an interface carrying
+/// more than one address makes "which one is the gateway clients use?"
+/// ambiguous — silently taking the first has bitten us before.
+pub fn detect_iface_addresses(iface: &str) -> Vec<String> {
+    let out = match std::process::Command::new("ip")
         .arg("-4")
         .arg("addr")
         .arg("show")
         .arg("dev")
         .arg(iface)
         .output()
-        .ok()?;
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
     if !out.status.success() {
-        return None;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let first = parse_ip_addr_output(&text.lines().collect::<Vec<_>>())
-        .into_iter()
-        .next()?;
-    Some(first)
+    parse_ip_addr_output(&text.lines().collect::<Vec<_>>())
 }
 
 /// Fill in cfg.tether_subnets when auto-detect mode is active (empty
@@ -332,16 +340,33 @@ pub fn detect_iface_subnet(iface: &str) -> Option<String> {
 /// Config-provided subnets are never overwritten.
 pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     if !cfg.tether_subnets.is_empty() {
-        return; // explicit config wins
+        // explicit config wins — but the watchdog self-heal
+        // (subnet_set_changed) is disabled in this mode by design, so a
+        // drifted hotspot address silently blackholes its DNS (the raw
+        // :53 drops pin the configured gateway). Say so, once.
+        (log)(
+            "[*] explicit TETHER_SUBNETS: watchdog self-heal disabled — ensure they match live addresses"
+                .to_string(),
+        );
+        return;
     }
     let mut ifaces = Vec::new();
     let mut subnets = Vec::new();
     for iface in &cfg.all_tether_interfaces.clone() {
-        match detect_iface_subnet(iface) {
+        let addrs = detect_iface_addresses(iface);
+        match addrs.first() {
             Some(sub) => {
                 (log)(format!("[*] detected {} subnet: {}", iface, sub));
+                if addrs.len() > 1 {
+                    (log)(format!(
+                        "[*] {} has multiple addresses; using {} (candidates: {})",
+                        iface,
+                        sub,
+                        addrs.join(", ")
+                    ));
+                }
                 ifaces.push(iface.clone());
-                subnets.push(sub);
+                subnets.push(sub.clone());
             }
             None => {
                 (log)(format!(

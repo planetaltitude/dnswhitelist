@@ -34,6 +34,17 @@ Rust ports transcribed from the python suite, byte-for-byte semantics:
     d. the stop flag exits the gate cleanly, e. the per-query fail-closed
     gate actually reads the shared readiness flag (pre-fix it was stored
     but never read — dead code).
+11. wlan-tether work (3 additions): iptables `no_forwarder_or_dnat_
+    hole_anywhere` (whitelist-only guard: no builder may emit a
+    forwarder hole / loopback destination / foreign-DNAT shape);
+    executor `nat_jump_ownership_uses_same_decision_as_forward`
+    (reassert_prerouting_position is jump-aware — a foreign DNAT below
+    our jump is inert, no false re-assert churn); config
+    `test_resolve_keeps_explicit_subnets` updated for the new contract
+    (explicit mode emits exactly one warning — self-heal disabled —
+    subnets untouched). Related: config.rs multi-address logging
+    (`detect_iface_addresses`) and the one-line `[*] tether:` startup
+    map are exercised indirectly via the existing detection tests.
 
 ## Stage 2 — --check parity gate (COMPLETE, 2026-10-27)
 

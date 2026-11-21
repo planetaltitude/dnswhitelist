@@ -193,13 +193,18 @@ fn test_parse_no_address_yields_empty() {
 #[test]
 fn test_resolve_keeps_explicit_subnets() {
     let mut cfg = test_cfg();
-    let calls = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let c2 = calls.clone();
-    resolve_tether_subnets(&mut cfg, &move |_m: String| {
-        *c2.borrow_mut() += 1;
+    resolve_tether_subnets(&mut cfg, &move |m: String| {
+        c2.borrow_mut().push(m);
     });
     assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24", "192.168.42.1/24"]);
-    assert_eq!(*calls.borrow(), 0, "no detection when config provides subnets");
+    // explicit mode emits exactly one line: the self-heal-disabled warning
+    // (a drifted subnet silently blackholes its tether's DNS otherwise)
+    let logged = calls.borrow();
+    assert_eq!(logged.len(), 1, "one warning, no detection: {:?}", *logged);
+    assert!(logged[0].contains("explicit TETHER_SUBNETS"));
+    assert!(logged[0].contains("self-heal disabled"));
 }
 
 #[test]

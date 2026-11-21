@@ -41,3 +41,28 @@ fn non_suffix_chain_match_ignored() {
     let rules = ["-A FORWARD -j WHITELIST_EXTRA", "-A FORWARD -j WHITELIST"];
     assert!(!forward_jump_owner(&rules, "WHITELIST"));
 }
+
+#[test]
+fn nat_jump_ownership_uses_same_decision_as_forward() {
+    // reassert_prerouting_position checks OUR JUMP at nat PREROUTING 1
+    // (not just the inline :53 rules) — a foreign DNAT BELOW our jump is
+    // inert (REDIRECT terminates nat traversal from our chain). The pure
+    // decision is forward_jump_owner applied to the nat snapshot.
+    use dns_whitelist_daemon::iptables::chain_names;
+    let (_, nat_chain, _) = chain_names();
+    assert_eq!(nat_chain, "WHITELIST_NAT");
+
+    // owned: our jump is first (marker tolerated), foreign DNAT below
+    let owned = [
+        "-A PREROUTING -m comment --comment dnswhitelist -j WHITELIST_NAT",
+        "-A PREROUTING -i wlan1 -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
+    ];
+    assert!(forward_jump_owner(&owned, "WHITELIST_NAT"));
+
+    // displaced: foreign DNAT leads — the path must be re-asserted
+    let displaced = [
+        "-A PREROUTING -i wlan1 -p udp --dport 53 -j DNAT --to-destination 127.0.0.1:38220",
+        "-A PREROUTING -j WHITELIST_NAT",
+    ];
+    assert!(!forward_jump_owner(&displaced, "WHITELIST_NAT"));
+}
