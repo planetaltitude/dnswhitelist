@@ -112,3 +112,25 @@ fn reload_never_fires_without_mtime_change_regardless_of_tick() {
     assert_eq!(0, calls.load(Ordering::SeqCst), "no verify lines in 100 ticks");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn config_base_is_watched_by_the_fast_path() {
+    let dir = unique_dir("cfg-fast");
+    let (poller, _calls) = setup(&dir);
+    // absent config: nothing armed
+    assert!(!poller.any_mtime_changed());
+    // a config appearing arms the reload
+    touch_slow(&dir, "config");
+    assert!(poller.any_mtime_changed());
+    poller.note_mtimes_seen();
+    assert!(!poller.any_mtime_changed()); // baseline matches
+
+    // an unrelated file must NOT arm the reload
+    touch_slow(&dir, "unrelated");
+    assert!(!poller.any_mtime_changed());
+
+    // config renumber/rename etc. re-arms
+    touch_slow(&dir, "config");
+    assert!(poller.any_mtime_changed());
+    std::fs::remove_dir_all(&dir).ok();
+}

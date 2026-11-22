@@ -358,3 +358,58 @@ fn test_config_grammar_strict() {
         .replace("10.64.0.1", "nope");
     assert!(config_grammar(bad.as_bytes()).is_none());
 }
+
+#[test]
+fn poll_detects_same_mtime_size_changes() {
+    // same-mtime fast successive writes (coarse filesystem timestamps):
+    // the (mtime, size) pair must catch a size-different rewrite even
+    // when the mtime matches the last accepted one
+    let dir = tempdir("samemtime");
+    let state_dir = tempdir("samemtime_state");
+    let (logger, _log) = make_logger();
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    let signer = TestSigner::new();
+
+    let body = b"example.com\n";
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&4u64.to_le_bytes());
+    msg.extend_from_slice(body);
+    std::fs::write(dir.join("whitelist"), &msg).unwrap();
+    std::fs::write(dir.join("whitelist.sig"), signer.sign(4, body)).unwrap();
+    std::fs::write(dir.join("pubkey"), signer.pubkey_raw()).unwrap();
+
+    let meta = std::fs::metadata(dir.join("whitelist")).unwrap();
+    let mtime = meta.modified().unwrap();
+
+    // baseline matching mtime AND size → Unchanged (true fast-path hit)
+    let mut state = Some(SignedFileState {
+        mtime: Some(mtime),
+        version: 4,
+        content: msg.clone(),
+        size: meta.len(),
+    });
+    let (outcome, loaded) = poller.poll("whitelist", &mut state, &domain_grammar);
+    assert!(matches!(outcome, LoadOutcome::Unchanged));
+    assert!(loaded.is_none());
+
+    // matching mtime but DIFFERENT size (content rewritten within the
+    // same mtime window) → NOT unchanged: the update must be loaded
+    let longer_body = b"example.com\ngithub.com\n";
+    let mut msg2 = Vec::new();
+    msg2.extend_from_slice(&4u64.to_le_bytes());
+    msg2.extend_from_slice(longer_body);
+    std::fs::write(dir.join("whitelist"), &msg2).unwrap();
+    std::fs::write(dir.join("whitelist.sig"), signer.sign(4, longer_body)).unwrap();
+
+    let mut stale_state = Some(SignedFileState {
+        mtime: Some(mtime), // pretend the mtime did not move
+        version: 4,
+        content: msg.clone(),
+        size: meta.len(), // stale size ≠ new file size
+    });
+    let (outcome, loaded) = poller.poll("whitelist", &mut stale_state, &domain_grammar);
+    assert!(matches!(outcome, LoadOutcome::Loaded), "size change must be loaded");
+    assert!(loaded.is_some());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&state_dir).ok();
+}
