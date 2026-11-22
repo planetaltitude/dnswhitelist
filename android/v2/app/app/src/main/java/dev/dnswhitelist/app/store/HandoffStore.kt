@@ -55,17 +55,23 @@ class HandoffStore(private val context: Context, private val serverName: String)
      * history). Rollback protection (daemon-side *.version floors) still
      * guards against genuine downgrades; ordering lives in the history.
      *
-     * RESIDUAL RISK (documented, accepted): the commit count is SHARED by
-     * the whitelist and config versions — both derive from one history.
-     * If the repo is ever REBUILT from scratch (app reinstall loses
-     * filesDir, manual wipe), the count resets to 1 while the daemon's
-     * persisted floors stay high: every push is rejected as "rollback"
-     * until the count passes the floor again. Recovery paths: keep making
-     * gated changes until the count passes the floor, or (root shell)
-     * delete the stale `servers/<id>/*.version` floors. Not a security
-     * issue — rejection is fail-closed — but a confusing availability
-     * trap. A per-file persisted sequence number would remove it; not
-     * implemented by decision.
+     * Residual risk, documented and accepted: the commit count is SHARED
+     * by the whitelist and config versions — both derive from one
+     * history. REINSTALLS ARE SAFE: an update-in-place keeps filesDir
+     * (count and floors survive together); a true uninstall wipes
+     * filesDir ENTIRELY — the repo, the daemon's *.version floors AND
+     * the pinned pubkey die together, so the daemon simply comes up
+     * unpaired (embedded defaults, dark tether until re-import) with NO
+     * version trap. The rollback-rejection trap requires losing the
+     * .git history while `servers/<id>/*.version` survives — a manual
+     * repo wipe only: the count resets while the floors stay high, and
+     * every push is rejected as "rollback" until the count passes the
+     * floor again. Recovery paths: keep making gated changes until the
+     * count passes the floor, or (root shell) delete the stale
+     * `servers/<id>/*.version` floors. Not a security issue — rejection
+     * is fail-closed — but a confusing availability trap. A per-file
+     * persisted sequence number would remove it; not implemented by
+     * decision.
      */
     fun currentVersion(): Long =
         try {

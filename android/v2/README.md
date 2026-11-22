@@ -95,12 +95,17 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - Version counters are monotonic; a rollback push (older version, even
   correctly signed by the right key) is rejected and logged. Versions
   derive from the shared JGit commit count (one history for whitelist
-  AND config). Residual risk, documented and accepted: rebuilding that
-  repo (app reinstall) resets the count while the daemon's persisted
-  floors stay high — pushes are rejected as "rollback" (fail-closed,
-  logged `[-] ... rollback`) until the count passes the floor again.
-  Recovery: keep making gated changes past the floor, or delete the
-  stale `servers/<id>/*.version` floors from a root shell.
+  AND config). REINSTALLS ARE SAFE: an update-in-place keeps filesDir
+  (count and floors survive together); a true uninstall wipes filesDir
+  entirely — the repo, the daemon's `*.version` floors and the pinned
+  pubkey die together, so the daemon simply comes up unpaired (embedded
+  defaults, dark tether until re-import) with no version trap. The
+  rollback-rejection trap requires losing the `.git` history while
+  `servers/<id>/*.version` survives (manual repo wipe only): pushes are
+  then rejected as "rollback" (fail-closed, logged `[-] ... rollback`)
+  until the count passes the floor again. Recovery: keep making gated
+  changes past the floor, or delete the stale `servers/<id>/*.version`
+  floors from a root shell.
 - A signature alone is not enough: content must also pass the daemon's
   strict grammar gate.
 - The runtime config is signed like the whitelist: no verified config
