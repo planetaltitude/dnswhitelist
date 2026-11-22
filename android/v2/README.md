@@ -93,9 +93,20 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   (deliberate): the app freezes (banner) and the daemon keeps serving the
   last valid whitelist while rejecting new pushes until you re-pair.
 - Version counters are monotonic; a rollback push (older version, even
-  correctly signed by the right key) is rejected and logged.
+  correctly signed by the right key) is rejected and logged. Versions
+  derive from the shared JGit commit count (one history for whitelist
+  AND config). Residual risk, documented and accepted: rebuilding that
+  repo (app reinstall) resets the count while the daemon's persisted
+  floors stay high — pushes are rejected as "rollback" (fail-closed,
+  logged `[-] ... rollback`) until the count passes the floor again.
+  Recovery: keep making gated changes past the floor, or delete the
+  stale `servers/<id>/*.version` floors from a root shell.
 - A signature alone is not enough: content must also pass the daemon's
   strict grammar gate.
+- The runtime config is signed like the whitelist: no verified config
+  (fresh install / rejected / rollback) → the daemon runs its embedded
+  defaults (fail-closed, same values); every config change needs one
+  screenlock confirmation.
 - Audit history: every change is committed to a local JGit repo
   (unsigned, local-only; the daemon never trusts git).
 

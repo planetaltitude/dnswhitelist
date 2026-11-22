@@ -54,6 +54,18 @@ class HandoffStore(private val context: Context, private val serverName: String)
      * never exceed it (the floor itself was earned from this same
      * history). Rollback protection (daemon-side *.version floors) still
      * guards against genuine downgrades; ordering lives in the history.
+     *
+     * RESIDUAL RISK (documented, accepted): the commit count is SHARED by
+     * the whitelist and config versions — both derive from one history.
+     * If the repo is ever REBUILT from scratch (app reinstall loses
+     * filesDir, manual wipe), the count resets to 1 while the daemon's
+     * persisted floors stay high: every push is rejected as "rollback"
+     * until the count passes the floor again. Recovery paths: keep making
+     * gated changes until the count passes the floor, or (root shell)
+     * delete the stale `servers/<id>/*.version` floors. Not a security
+     * issue — rejection is fail-closed — but a confusing availability
+     * trap. A per-file persisted sequence number would remove it; not
+     * implemented by decision.
      */
     fun currentVersion(): Long =
         try {
