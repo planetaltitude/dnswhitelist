@@ -232,3 +232,30 @@ fn same_version_republish_never_restarts() {
     h.reload();
     assert!(!shared.stop.is_set(), "same-version republish must not restart");
 }
+
+#[test]
+fn version_floors_are_per_server_isolated() {
+    // Server switch = a different handoff dir AND a different state dir
+    // (both point at servers/<id>/): a high version floor earned in one
+    // server must never reject the fresh low versions of another. If the
+    // floors were global, a switch to a new server (commit count 1)
+    // would brick its config as "rollback" until the count caught up.
+    let (shared_a, _log_a) = make_shared();
+    let ha = make_harness(shared_a.clone(), Arc::new(Mutex::new(Vec::new())));
+    ha.publish(9, &config_body("fail_closed", &["wlan1", "eth0"]), false);
+    ha.reload();
+    assert_eq!("fail_closed", ha.policy());
+
+    let (shared_b, _log_b) = make_shared();
+    let hb = make_harness(shared_b.clone(), Arc::new(Mutex::new(Vec::new())));
+    // server B: version 1 (fresh repo history) — must be ACCEPTED
+    hb.publish(1, &config_body("keep_alive", &["wlan1", "eth0"]), false);
+    hb.reload();
+    assert_eq!("keep_alive", hb.policy(), "server B v1 must not be a rollback");
+    assert!(!shared_b.stop.is_set());
+
+    // and server A's floor does not apply to B's later pushes either
+    hb.publish(2, &config_body("fail_open", &["wlan1", "eth0"]), false);
+    hb.reload();
+    assert_eq!("fail_open", hb.policy());
+}
