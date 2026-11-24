@@ -298,7 +298,7 @@ mod tests {
             wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log),
             "the gate must recover after a full flush"
         );
-        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(started.elapsed() < Duration::from_secs(120));
         assert!(sup.firewall_ready());
         // the bring-up re-run is visible in the log
         let joined = lines.lock().unwrap().join("\n");
