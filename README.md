@@ -3,8 +3,8 @@
 `dnswhitelist` implements a simple, but powerful, next-generation firewall (NGFW) that
 only allows connections to IP addresses returned in DNS responses from a whitelist, in contrast to the
 default-open or static blocking policies found in most other routers. Ensures that 
-that your Nest cam only talks to Nest servers, for example, or your email client only
-talks to email servers.
+that your Nest cam only talks to Nest servers, for example, or that your laptop email client only
+talks to email servers. This provides defense-in-depth against arbitrary endpoint compromises.
 
 The Android app is more
 secure and easier to use than most travel routers (signed configs using biometric auth,
@@ -14,7 +14,7 @@ via ethernet and Wifi to cell, Ethernet and Wifi upstream links.
 
 The Linux Python app implements similar behavior and can be set up as a remote Wireguard
 endpoint though the Android app is recommended (lower-dependency) and is the primary
-development thread.
+development thread. The Android app + rooted build has been running in prod since early November.
 ```
 android/   # the v2 Android tether firewall (Rust daemon + Kotlin app) — ACTIVE
 linux/     # the original Linux NGFW stack (sniff → iptables, log pipeline)
