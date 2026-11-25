@@ -10,6 +10,7 @@ fn make_cfg() -> Config {
         tether_interfaces: vec!["wlan1".into(), "eth0".into()],
         all_tether_interfaces: vec!["wlan1".into(), "eth0".into()],
         tether_subnets: vec!["192.168.43.0/24".into(), "192.168.42.0/24".into()],
+        subnets_explicit: false,
         proxy_listen_port: 5353,
         upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
         whitelist_chain: "WHITELIST".into(),
@@ -143,11 +144,13 @@ fn test_afwall_return_rules_emitted_when_configured() {
     cfg.afwall_return_chains = vec!["afwall-wifi-lan".into(), "afwall-tether".into()];
     let joined: Vec<String> = build_iptables_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
     for chain in ["afwall-wifi-lan", "afwall-tether"] {
-        assert!(joined.iter().any(|c| c == &format!("-C {chain} -m owner --uid-owner 0 -j RETURN")));
+        // gate is now the -S snapshot sentinel + -I insert pair (the
+        // exact -C lost to kernel module-order normalization → dupes)
+        assert!(joined.iter().any(|c| c == &format!("-S {chain}")));
         assert!(joined.iter().any(|c| c == &format!("-I {chain} 1 -m owner --uid-owner 0 -j RETURN")));
     }
-    // check precedes add (watchdog gating contract)
-    let c_pos = joined.iter().position(|c| c == "-C afwall-wifi-lan -m owner --uid-owner 0 -j RETURN").unwrap();
+    // snapshot precedes add (watchdog gating contract)
+    let c_pos = joined.iter().position(|c| c == "-S afwall-wifi-lan").unwrap();
     let i_pos = joined.iter().position(|c| c == "-I afwall-wifi-lan 1 -m owner --uid-owner 0 -j RETURN").unwrap();
     assert!(c_pos < i_pos);
     let tjoined: Vec<String> = build_teardown_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();

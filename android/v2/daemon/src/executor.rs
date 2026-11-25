@@ -4,7 +4,7 @@
 //! class (log once per signature; -C absence and idempotent -N are
 //! non-errors).
 
-use crate::iptables::{cmd_op, FamilyArgv};
+use crate::iptables::{afwall_uid0_return_present, cmd_op, FamilyArgv};
 use std::collections::HashSet;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -284,9 +284,33 @@ impl<'a> Supervisor<'a> {
     pub fn watchdog_cycle(&mut self) -> bool {
         let mut check_failed = false;
         let mut baseline_missing = false;
+        // pending afwall RETURN -S snapshots (the "-S <chain>" sentinel
+        // followed by the -I insert — see build_iptables_commands)
+        let mut afwall_snapshot: Option<String> = None;
         for (family, cmd) in crate::iptables::build_iptables_commands(self.cfg) {
             let op = cmd_op(&cmd);
             if op == "-N" || op == "-F" {
+                continue;
+            }
+            if op == "-S" && cmd.len() == 2 && cmd[1].starts_with("afwall-") {
+                afwall_snapshot = Some(self.ipt.run_capture(&(family, cmd.clone())));
+                continue;
+            }
+            if op == "-I" && cmd.len() >= 7 && cmd[1].starts_with("afwall-")
+                && cmd.windows(2).any(|w| w[0] == "-j" && w[1] == "RETURN")
+            {
+                // insert only when NO uid-0 RETURN (any token order,
+                // marked or bare) is present in the snapshot: the -C
+                // exact check loses to kernel module-order normalization
+                let have = afwall_snapshot
+                    .as_deref()
+                    .map(|s| afwall_uid0_return_present(s))
+                    .unwrap_or(true); // no snapshot: don't re-insert (fail-safe)
+                afwall_snapshot = None;
+                if have {
+                    continue;
+                }
+                self.ipt.run_gated(&(family, cmd));
                 continue;
             }
             if op == "-C" {

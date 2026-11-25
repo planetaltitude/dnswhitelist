@@ -763,13 +763,24 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
     cmds.extend(build_inbound_baseline_commands(cfg));
     cmds.extend(build_input_rules(cfg));
 
-    // AFWall REJECTs uid-0 LAN egress; our RETURN rules re-assert
+    // AFWall REJECTs uid-0 LAN egress; our RETURN rules re-assert.
+    // The -C gate here is token-ORDER-sensitive: the kernel lists the
+    // inserted "-m owner --uid-owner 0 -m comment ... -j RETURN" back
+    // as "-m comment ... -m owner --uid-owner 0 -j RETURN" (module
+    // order normalized), so the exact -C fails against our own insert
+    // every bring-up → one duplicate per bring-up per chain (observed
+    // live: 3/6/5 copies). Gate on a per-chain -S snapshot with the
+    // set-match semantic instead: insert ONLY when zero RETURNs with
+    // our uid-0 + comment shape exist (any token order). The executor
+    // runs -S right before the insert and drops the insert when the
+    // count is nonzero (RETURN_SNAPSHOT sentinel below).
     for afwall_chain in &cfg.afwall_return_chains {
-        let mut check = v(&["-C", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]);
-        check.extend(comment_args(cfg));
+        cmds.push((
+            "v4",
+            v(&["-S", afwall_chain]),
+        ));
         let mut insert = v(&["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]);
         insert.extend(comment_args(cfg));
-        cmds.push(("v4", check));
         cmds.push(("v4", insert));
     }
 
@@ -909,10 +920,55 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
 
 /// Return the operation token (-C/-I/-A/-D/-N/-F) from an iptables argv,
 /// skipping leading -t table flags. Parity: _cmd_op.
+/// True when an `-S <afwall_chain>` snapshot contains at least one
+/// `-A ...` line with our uid-0 RETURN shape: `-m owner --uid-owner 0`
+/// (any token order) + optional ownership comment, `-j RETURN`
+/// terminal, and NO protocol/service scoping (kernel module-order
+/// normalization defeated the exact -C gate — one duplicate per
+/// bring-up, observed live: 3/6/5 copies across the three chains).
+/// AFWall's own uid-0 rules are proto-scoped (`-p udp ... --sport 53`)
+/// and do NOT match: our shape is the bare catch-all RETURN.
+pub fn afwall_uid0_return_present(snapshot: &str) -> bool {
+    const OUR_MODULES: [&str; 2] = ["owner", "comment"];
+    snapshot.lines().any(|line| {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() < 6 || t[0] != "-A" {
+            return false;
+        }
+        if t[t.len() - 1] != "RETURN" || t[t.len() - 2] != "-j" {
+            return false;
+        }
+        let body = &t[1..t.len() - 2];
+        // -p <proto> scoping = a foreign (AFWall) rule
+        if body.iter().any(|b| *b == "-p") {
+            return false;
+        }
+        // every -m module in the body must be one of ours (owner/comment);
+        // udp/tcp/multiport/conntrack/limit = a foreign proto-scoped rule
+        let mut module_ok = true;
+        let mut i = 0;
+        while i < body.len() {
+            if body[i] == "-m" && i + 1 < body.len() {
+                if !OUR_MODULES.contains(&body[i + 1]) {
+                    module_ok = false;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        module_ok
+            && body.iter().any(|b| *b == "--uid-owner")
+            && body.iter().any(|b| *b == "0")
+            && body.iter().any(|b| *b == "owner")
+    })
+}
+
 pub fn cmd_op(cmd: &[String]) -> &'static str {
     for token in cmd {
         match token.as_str() {
             "-C" => return "-C",
+            "-S" => return "-S",
             "-I" => return "-I",
             "-A" => return "-A",
             "-D" => return "-D",
@@ -1167,4 +1223,54 @@ fn sweep_delete_argv(line: &str) -> Vec<String> {
     let mut argv: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
     argv[0] = "-D".to_string();
     argv
+}
+
+#[cfg(test)]
+mod afwall_return_tests {
+    use super::afwall_uid0_return_present;
+
+    #[test]
+    fn matches_kernel_normalized_marked_shape() {
+        // what the kernel lists back after our marked insert (module
+        // order normalized: comment first, owner second)
+        let snap = "-A afwall-wifi-postcustom -m comment --comment dnswhitelist -m owner --uid-owner 0 -j RETURN\n-A afwall-wifi-postcustom -m owner --uid-owner 1014 -j RETURN";
+        assert!(afwall_uid0_return_present(snap));
+    }
+
+    #[test]
+    fn matches_insert_order_shape() {
+        let snap = "-A afwall-tether -m owner --uid-owner 0 -m comment --comment dnswhitelist -j RETURN";
+        assert!(afwall_uid0_return_present(snap));
+    }
+
+    #[test]
+    fn matches_unmarked_legacy_shape() {
+        let snap = "-A afwall-wifi-lan -m owner --uid-owner 0 -j RETURN";
+        assert!(afwall_uid0_return_present(snap));
+    }
+
+    #[test]
+    fn rejects_afwall_own_proto_scoped_rules() {
+        // AFWall's own uid-0 rules are proto-scoped (--sport 53 etc.):
+        // they must NOT satisfy our dedup gate
+        let snap = "-A afwall-wifi-tether -p udp -m owner --uid-owner 0 -m udp --sport 53 -j RETURN\n-A afwall-tether -m owner --uid-owner 9999 -j RETURN";
+        assert!(!afwall_uid0_return_present(snap));
+    }
+
+    #[test]
+    fn rejects_empty_and_foreign() {
+        assert!(!afwall_uid0_return_present(""));
+        assert!(!afwall_uid0_return_present("-A afwall-x -m owner --uid-owner 1014 -j RETURN"));
+        // -j RETURN not terminal → not our shape
+        assert!(!afwall_uid0_return_present(
+            "-A afwall-x -m owner --uid-owner 0 -j RETURN -m comment --comment x"
+        ));
+    }
+
+    #[test]
+    fn rejects_uid_other_than_zero() {
+        assert!(!afwall_uid0_return_present(
+            "-A afwall-wifi-lan -m owner --uid-owner 1052 -j RETURN"
+        ));
+    }
 }
