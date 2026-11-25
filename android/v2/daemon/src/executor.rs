@@ -349,8 +349,85 @@ impl<'a> Supervisor<'a> {
         self.reassert_prerouting_position();
         self.reassert_forward_jump();
         self.reassert_conntrack_fastpath();
+        self.reassert_ap_isolate_guard();
         let _ = transition;
         self.firewall_ready()
+    }
+
+    /// AP-isolate guard position re-assert: each guard REJECT must sit
+    /// DIRECTLY below our WHITELIST jump (position 2) — the bring-up
+    /// restore stream appends the guards at the chain TAIL (observed
+    /// live: guard at FORWARD 42, below vpnhotspot's per-iface DROPs
+    /// at 2-6, so every inter-client packet died at the foreign DROP
+    /// before our guard could REJECT it with a visible ICMP). Delete
+    /// every guard copy and re-insert at 2 whenever one is not at
+    /// position 2. Skipped when ap_isolate is off (the rules shouldn't
+    /// exist at all; the teardown sweep owns their removal).
+    fn reassert_ap_isolate_guard(&mut self) {
+        if !self.cfg.ap_isolate || self.cfg.tether_interfaces.is_empty() {
+            return;
+        }
+        let out = self.ipt.run_capture(&(
+            "v4",
+            vec!["-S".into(), self.cfg.main_chain.clone()],
+        ));
+        if out.is_empty() {
+            return; // capture failed: skip this cycle
+        }
+        let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+        let is_guard = |l: &str| -> bool {
+            l.contains("-j REJECT")
+                && l.contains("--reject-with icmp-port-unreachable")
+                && l.contains("conntrack") == false
+                && self.cfg.tether_interfaces.iter().any(|i| l.contains(&format!("-i {} ", i)) && l.contains(&format!("-o {} ", i)))
+        };
+        // expected: position 1 = our jump, position 2 = first guard
+        let jump_at_1 = rules
+            .first()
+            .map(|l| l.contains(&format!("-j {}", self.cfg.whitelist_chain)))
+            .unwrap_or(false);
+        let guard_ok = rules
+            .get(1)
+            .map(|l| is_guard(l))
+            .unwrap_or(false);
+        if jump_at_1 && guard_ok {
+            return; // positioned correctly
+        }
+        if rules.iter().any(|l| is_guard(l)) {
+            (self.ipt.log)("[*] Re-asserting AP-isolate guard (FORWARD 2)".to_string());
+            // delete every guard copy (exact -S inverse, marker-tolerant)
+            for l in &rules {
+                if !is_guard(l) {
+                    continue;
+                }
+                let tokens: Vec<&str> = l.split_whitespace().collect();
+                if tokens.len() >= 2 {
+                    let mut d: Vec<String> = vec!["-D".into(), tokens[1].into()];
+                    d.extend(tokens[2..].iter().map(|s| s.to_string()));
+                    self.ipt.run_gated(&("v4", d));
+                }
+            }
+            // re-insert at 2 (below the jump) — only when the jump owns 1
+            if jump_at_1 {
+                for iface in &self.cfg.tether_interfaces {
+                    let mut i = vec![
+                        "-I".into(),
+                        self.cfg.main_chain.clone(),
+                        "2".into(),
+                        "-i".into(),
+                        iface.clone(),
+                        "-o".into(),
+                        iface.clone(),
+                        "-j".into(),
+                        "REJECT".into(),
+                        "--reject-with".into(),
+                        "icmp-port-unreachable".into(),
+                    ];
+                    i.extend(crate::iptables::comment_args(self.cfg));
+                    self.ipt.run_gated(&("v4", i));
+                }
+            }
+        }
     }
 
     /// Conntrack fast-path position re-assert: the ESTABLISHED,RELATED
