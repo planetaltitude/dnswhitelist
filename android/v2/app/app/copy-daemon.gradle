@@ -1,8 +1,19 @@
 // Sync the Rust daemon binary into jniLibs (build once in ../daemon, the
 // app build picks it up). Run: ./gradlew -PdaemonOnly copyDaemon
-tasks.register('copyDaemon', Copy) {
-    from rootProject.file('../daemon/target/aarch64-linux-android/release/dns_whitelist_daemon')
-    into file('src/main/jniLibs/arm64-v8a')
-    rename { 'libdnsdaemon.so' }
+//
+// When the cargo target binary is missing (e.g. a desktop build machine
+// without the Android NDK), the copy is SKIPPED and the committed
+// jniLibs binary ships as-is — the release freshness check
+// (scripts/release.sh build) verifies the packaged .so against the
+// committed source of truth, so a stale binary fails the release.
+def daemonBin = rootProject.file('../daemon/target/aarch64-linux-android/release/dns_whitelist_daemon')
+if (daemonBin.exists()) {
+    tasks.register('copyDaemon', Copy) {
+        from daemonBin
+        into file('src/main/jniLibs/arm64-v8a')
+        rename { 'libdnsdaemon.so' }
+    }
+    preBuild.dependsOn 'copyDaemon'
+} else {
+    println "copyDaemon: ${daemonBin} missing — using the committed jniLibs libdnsdaemon.so"
 }
-preBuild.dependsOn 'copyDaemon'

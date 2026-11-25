@@ -3,3 +3,6 @@ android/dns_whitelist_daemon_android.log
 android/whitelist.txt
 daemon.pid
 android/v2/env.sh
+# machine-local (per build machine)
+android/v2/app/local.properties
+dist/

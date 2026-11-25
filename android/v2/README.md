@@ -44,8 +44,10 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 ## Install
 
-1. Sideload `dnswhitelist-app-v1.0.0-debug.apk` (Settings → allow unknown
-   apps → install). This is a DEBUG build signed with the debug keystore.
+1. Sideload `dnswhitelist-v1.1.0-release.apk` (Settings → allow unknown
+   apps → install). This is the hardware-key-signed release build (or
+   `dnswhitelist-v1.1.0-release-unsigned.apk` signed with the release
+   keystore on the signing machine).
 2. Open the app → grant the Magisk superuser prompt when asked.
 3. First run: the app creates the signing key automatically, then starts
    the daemon unpaired — the tether is intentionally DARK until a
@@ -128,13 +130,42 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 ## Building from source
 
+### Desktop (build machine — the release pipeline)
+
 ```sh
-# daemon (Rust, cross-compile to aarch64-linux-android)
+# one-time: point sdk.dir at the Android SDK (android/v2/app/local.properties)
+# releases: build → sign (YubiKey) → gpg → verify → publish
+scripts/release.sh build 1.1.0
+cd android/v2 && ./sign.sh && cd -   # YubiKey PKCS11 — expect the touch
+scripts/release.sh sign 1.1.0        # gpg --detach-sign every staged APK
+scripts/release.sh verify 1.1.0
+scripts/release.sh publish 1.1.0
+```
+
+The desktop build cannot cross-compile the Rust daemon (no NDK there):
+`copy-daemon.gradle` skips the copy when the cargo target binary is
+missing and the committed `jniLibs/arm64-v8a/libdnsdaemon.so` ships
+as-is. `scripts/release.sh build` verifies the packaged `.so` against
+the committed binary — a stale build fails the release. Bump the daemon
+ONLY on a machine that can build it (see below): rebuild, refresh
+jniLibs, commit, then release.
+
+Debug builds work the same way: `cd android/v2/app && ./gradlew
+assembleDebug` (first run downloads Gradle 8.7 via the wrapper).
+
+### On-device (Termux — can build the daemon)
+
+```sh
 cd android/v2/daemon && cargo build --release --target aarch64-linux-android
 # the app build copies the binary into jniLibs
 cd ../app && gradle :app:assembleDebug
-# → app/build/outputs/apk/debug/app-debug.apk
+# or, for the release: rebuild the daemon first, refresh jniLibs, commit
+# (the on-device gradle.properties needs the aapt2 override line re-added)
 ```
+
+`build_apk.sh` (Termux) builds daemon + debug APK, verifies the
+packaged `.so` is fresh, and can install as root: `bash
+android/v2/build_apk.sh -i -r`.
 
 Tests: `cargo test` (daemon, 149) · `gradle :app:testDebugUnitTest` (app, 28).
 

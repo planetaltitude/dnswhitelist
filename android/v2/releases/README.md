@@ -1,18 +1,32 @@
 # v2 release APKs
 
-Unsigned release builds, committed so they can be pulled and signed on
+Release artifacts, staged by `scripts/release.sh` into `dist/v<version>/`
+(gitignored — they live on the GitHub release, not in git). The older
+unsigned APKs below are committed so they can be pulled and signed on
 another machine (`apksigner sign` with the release keystore).
 
-- Naming: `app-release-unsigned-<git-count>.apk` where `<git-count>` is
-  `git rev-list --count HEAD` at build time (the project's version
-  convention — git history IS the version).
-- Build: `bash android/v2/build_apk.sh` builds the daemon + debug APK;
-  release comes from `cd android/v2/app && gradle assembleRelease` (the
-  Rust daemon binary is built first and picked up by copyDaemon).
-- Verify the packaged daemon binary matches the fresh build before
-  committing:
+- Naming: `dnswhitelist-v<version>-release.apk` (hardware-key-signed)
+  and `dnswhitelist-v<version>-release-unsigned.apk`, where `<version>`
+  is the app `versionName`. The legacy committed APKs are
+  `app-release-unsigned-<git-count>.apk` — `<git-count>` was
+  `git rev-list --count HEAD` at build time.
+- Build: `scripts/release.sh build <version>` runs
+  `cd android/v2/app && ./gradlew assembleRelease` and stages the
+  unsigned APK + the hardware-signed one when
+  `android/v2/app-release-signed.apk` exists. It verifies the packaged
+  daemon binary matches the committed `jniLibs/libdnsdaemon.so` before
+  staging (the desktop build machine cannot rebuild the Rust daemon).
+- Hardware signing (on-device YubiKey via OpenSC/PKCS11 — the linuxpass
+  machinery): `cd android/v2 && ./sign.sh` — expects the touch; writes
+  `android/v2/app-release-signed.apk`.
+- GPG detach-sign the staged artifacts:
+  `scripts/release.sh sign <version>` (touch; run in YOUR terminal —
+  pinentry needs a TTY).
+- Verify: `scripts/release.sh verify <version>`; publish (tag + GitHub
+  release): `scripts/release.sh publish <version>`.
+- Verify the packaged daemon binary matches the committed build:
   `unzip -p app-release-unsigned.apk lib/arm64-v8a/libdnsdaemon.so | md5sum`
-  vs `md5sum android/v2/daemon/target/aarch64-linux-android/release/dns_whitelist_daemon`
-- Sign on the signing machine:
+  vs `md5sum android/v2/app/app/src/main/jniLibs/arm64-v8a/libdnsdaemon.so`
+- Sign on a software-keystore machine (legacy flow):
   `apksigner sign --ks <keystore> --out dnswhitelist-<count>.apk app-release-unsigned-<count>.apk`
-- Install: `pm install -r dnswhitelist-<count>.apk` (root) or adb sideload.
+- Install: `pm install -r dnswhitelist-*.apk` (root) or adb sideload.
