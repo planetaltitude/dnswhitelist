@@ -1,8 +1,10 @@
 # DNS Whitelist
 
 `dnswhitelist` implements a simple, but powerful, next-generation firewall (NGFW) that
-only allows connections to IP addresses returned in DNS responses, in contrast to the
-default-open or static blocking policies found in most other routers.
+only allows connections to IP addresses returned in DNS responses from a whitelist, in contrast to the
+default-open or static blocking policies found in most other routers. Ensures that 
+that your Nest can only talks to Nest servers, for example, or your email client only
+talks to email servers.
 
 The Android app is more
 secure and easier to use than most travel routers (signed configs using biometric auth,
