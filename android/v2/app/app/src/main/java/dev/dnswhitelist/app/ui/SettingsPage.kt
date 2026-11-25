@@ -121,6 +121,70 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(16.dp))
 
+        // --- AP isolation (inter-client guard) ---
+        var apIsolate by remember {
+            mutableStateOf(prefs.getBoolean("ap_isolate", true))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("AP isolation", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Block tether client-to-client traffic (default on). " +
+                        "Gateway↔client traffic is unaffected. Note: same-AP " +
+                        "(wlan1↔wlan1) client traffic is bridged in the Wi-Fi " +
+                        "driver and bypasses the firewall — this guard covers " +
+                        "routed paths (cross-subnet, VPN private-space leaks).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = apIsolate,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    // Config-mutating change → signed + screenlock-gated,
+                    // same as every whitelist/teardown change (both
+                    // directions gate: isolation is a firewall-shape fact)
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "AP isolation: ON" else "AP isolation: OFF",
+                        onSuccess = {
+                            apIsolate = want
+                            prefs.edit().putBoolean("ap_isolate", want).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, mode)
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} ap_isolate=$want")
+                            // AP_ISOLATE is a firewall-shape diff → the
+                            // daemon's config hot-reload clean-restarts
+                            // itself for fresh FORWARD rules (no explicit
+                            // restart intent needed)
+                            message = "config v${entry.version} signed (ap_isolate=$want; daemon restarts)"
+                        },
+                        onError = { message = "config change failed: $it" },
+                    )
+                },
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+
         // --- Server switcher ---
         Text("Server (whitelist set)", style = MaterialTheme.typography.titleMedium)
         Text(
