@@ -63,12 +63,12 @@ class HandoffStore(private val context: Context, private val serverName: String)
      * the pinned pubkey die together, so the daemon simply comes up
      * unpaired (embedded defaults, dark tether until re-import) with NO
      * version trap. The rollback-rejection trap requires losing the
-     * .git history while `servers/<id>/*.version` survives — a manual
+     * .git history while the servers/<id> version floors survive — a manual
      * repo wipe only: the count resets while the floors stay high, and
      * every push is rejected as "rollback" until the count passes the
      * floor again. Recovery paths: keep making gated changes until the
      * count passes the floor, or (root shell) delete the stale
-     * `servers/<id>/*.version` floors. Not a security issue — rejection
+     * the servers/<id> version floors. Not a security issue — rejection
      * is fail-closed — but a confusing availability trap. A per-file
      * persisted sequence number would remove it; not implemented by
      * decision.
