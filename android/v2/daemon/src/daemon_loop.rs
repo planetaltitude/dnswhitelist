@@ -872,10 +872,18 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         let log = shared.log.clone();
         let mut sink = RuleInsertSink { shared: shared.clone() };
         if let Some(r) = run_query_split(shared, &data, &src.ip().to_string(), cfg.upstream_dns, &mut sink) {
-            if server.sock.send_to(&r, src).is_err() {
+            if let Err(e) = server.sock.send_to(&r, src) {
                 server.stats.reply_errors.fetch_add(1, Ordering::Relaxed);
-                // full tuple + errno logging for the EPERM diagnosis
-                log(format!("[!] reply send failed: {} -> {}", src, r.len()));
+                // full tuple + errno: distinguishes route (ENETUNREACH/
+                // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
+                // failure classes for the wlan1-reply bug
+                log(format!(
+                    "[!] reply send failed: {} -> {} bytes: {} (errno {})",
+                    src,
+                    r.len(),
+                    e,
+                    e.raw_os_error().unwrap_or(-1),
+                ));
             }
         }
         let _ = log;

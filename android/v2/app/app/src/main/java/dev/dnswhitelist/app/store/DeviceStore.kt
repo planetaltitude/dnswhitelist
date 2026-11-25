@@ -194,6 +194,15 @@ object DeviceStore {
      * trailing comma). Kept here so spawn and toggle-time writes can't
      * drift. TEARDOWN_POLICY comes from the settings prefs.
      *
+     * AFWALL_RETURN_CHAINS: the daemon inserts a marked
+     * `uid-owner 0 RETURN` into each listed AFWall chain so its own
+     * OUTPUT traffic (DNS replies, sport 5353) survives AFWall's
+     * default-deny Wi-Fi rules. afwall-wifi-postcustom is the first
+     * post-custom hop of the -o wlan+ branch — without a RETURN there,
+     * replies to SoftAP (wlan1) clients hit afwall-wifi-wan-reject
+     * (EPERM on send_to; observed live: 160 REJECTed reply packets).
+     * eth0 replies escape via the rmnet branch and never needed this.
+     *
      * TETHER_INTERFACES is serialized from the [tetherInterfaces]
      * parameter — single source of truth [DEFAULT_TETHER_INTERFACES],
      * never an inline literal. Subnets stay empty: the daemon
@@ -218,7 +227,7 @@ object DeviceStore {
             "UPSTREAM_DNS": "10.64.0.1",
             "WHITELIST_CHAIN": "WHITELIST",
             "MAIN_CHAIN": "FORWARD",
-            "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+            "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
             "HANDOFF_DIR": "$handoffPath",
             "STATE_DIR": "$handoffPath",
             "TEARDOWN_POLICY": "$teardownPolicy"

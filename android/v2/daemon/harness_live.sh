@@ -23,7 +23,7 @@ cat > "$D/harness_config.json" <<CFG
     "UPSTREAM_DNS": "10.64.0.1",
     "WHITELIST_CHAIN": "WHITELIST",
     "MAIN_CHAIN": "FORWARD",
-    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether"],
+    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
     "HANDOFF_DIR": "$HANDOFF",
     "STATE_DIR": "$STATE"
   }
