@@ -1,0 +1,78 @@
+package dev.dnswhitelist.redteam
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+
+class DnsTest {
+
+    /** A question section for "example.com" A: 12B header + 5 labels... exactly 29B. */
+    private fun question(): ByteArray = Dns.buildQuery(0x1234, "example.com")
+
+    private fun reply(an: Int, rcode: Int, answers: ByteArray = ByteArray(0)): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x12, 0x34, 0x81.toByte(), (0x80 or rcode).toByte(), 0, 1, (an shr 8).toByte(), an.toByte(), 0, 0, 0, 0))
+        val q = question()
+        out.write(q, 12, q.size - 12) // echo the question section
+        out.write(answers)
+        return out.toByteArray()
+    }
+
+    @Test fun `query has the expected wire shape`() {
+        val q = question()
+        assertEquals(29, q.size)
+        assertEquals(0x12, q[0].toInt() and 0xff)
+        assertEquals(1, q[2].toInt() and 1) // RD bit
+    }
+
+    @Test fun `parses a real A answer`() {
+        val answer = byteArrayOf(
+            0xC0.toByte(), 0x0C,        // pointer to the question name
+            0, 1, 0, 1,                 // type A, class IN
+            0, 0, 1, 0x2C,              // ttl 300
+            0, 4,                       // rdlen
+            93, -72, -40, 34,           // 93.184.216.34
+        )
+        val r = Dns.parse(reply(1, 0, answer), 12 + 17 + 16)
+        assertTrue(r.realAnswer)
+        assertEquals(listOf("93.184.216.34"), r.a)
+        assertEquals("NOERROR", r.rcodeName)
+    }
+
+    @Test fun `parses NXDOMAIN with no answers`() {
+        val r = Dns.parse(reply(0, 3), 12 + 17)
+        assertFalse(r.realAnswer)
+        assertEquals(3, r.rcode)
+        assertEquals("NXDOMAIN", r.rcodeName)
+    }
+
+    @Test fun `AAAA answers are collected separately`() {
+        val answer = byteArrayOf(
+            0xC0.toByte(), 0x0C, 0, 28, 0, 1, 0, 0, 1, 0x2C, 0, 16,
+            0x26, 6, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -6, -119, // 2606:4700::... (truncated-form bytes)
+        )
+        val r = Dns.parse(reply(1, 0, answer), 64)
+        assertTrue(r.answered)
+        assertTrue(r.a.isEmpty())
+        assertEquals(1, r.aaaa.size)
+        assertFalse(r.realAnswer) // realAnswer counts A records only
+    }
+
+    @Test fun `short reply is not an answer`() {
+        val r = Dns.parse(byteArrayOf(1, 2, 3), 3)
+        assertFalse(r.answered)
+        assertTrue(r.error!!.contains("short reply"))
+    }
+
+    @Test fun `oversized label is rejected at build time`() {
+        var threw = false
+        try {
+            Dns.buildQuery(1, "a".repeat(64) + ".com")
+        } catch (e: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue(threw)
+    }
+}
