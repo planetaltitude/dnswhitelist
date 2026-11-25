@@ -23,6 +23,16 @@ pub struct Config {
     /// that gains an address MID-RUN must be re-detected (Stage 5:
     /// startup-down → tether-up left the daemon blind for hours).
     pub all_tether_interfaces: Vec<String>,
+    /// Whether TETHER_SUBNETS was non-empty in the JSON (set at parse
+    /// time, BEFORE resolve_tether_subnets fills the list). The
+    /// watchdog's self-heal arm/disarm decision reads THIS, never
+    /// tether_subnets: the startup fill makes the detected values
+    /// indistinguishable from an explicit config and would otherwise
+    /// permanently disable mid-run detection (observed live: an iface
+    /// coming up mid-run never triggered the restart — daemon stuck on
+    /// its startup interface set until manually restarted, 17:04 wlan1
+    /// and 17:43 eth0 incidents).
+    pub subnets_explicit: bool,
     pub proxy_listen_port: u16,
     pub upstream_dns: std::net::SocketAddr,
     pub whitelist_chain: String,
@@ -113,6 +123,11 @@ pub fn load(path: &str) -> Result<Config, String> {
         tether_interfaces: jarr_strings(&get("TETHER_INTERFACES").unwrap()).unwrap_or_default(),
         all_tether_interfaces: jarr_strings(&get("TETHER_INTERFACES").unwrap()).unwrap_or_default(),
         tether_subnets: jarr_strings(&get("TETHER_SUBNETS").unwrap()).unwrap_or_default(),
+        // from the RAW JSON value, pre-fill: resolve_tether_subnets
+        // overwrites tether_subnets with detected values at startup
+        subnets_explicit: !jarr_strings(&get("TETHER_SUBNETS").unwrap())
+            .unwrap_or_default()
+            .is_empty(),
         proxy_listen_port: get("PROXY_LISTEN_PORT").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(5353),
         upstream_dns: get("UPSTREAM_DNS")
             .and_then(|v| jstr(&v))
@@ -339,7 +354,12 @@ pub fn detect_iface_addresses(iface: &str) -> Vec<String> {
 /// lists stay parallel). Returns the subnets in effect, for logging.
 /// Config-provided subnets are never overwritten.
 pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
-    if !cfg.tether_subnets.is_empty() {
+    // explicit-config check reads the parse-time fact (subnets_
+    // explicit), NOT tether_subnets: in auto-detect mode the fill
+    // below populates the list, and re-entry (or a later caller)
+    // must still resolve — the same staleness that disarmed the
+    // watchdog self-heal (see subnet_set_changed)
+    if cfg.subnets_explicit {
         // explicit config wins — but the watchdog self-heal
         // (subnet_set_changed) is disabled in this mode by design, so a
         // drifted hotspot address silently blackholes its DNS (the raw
@@ -389,6 +409,7 @@ pub fn test_cfg() -> Config {
         tether_interfaces: vec!["wlan1".into(), "eth0".into()],
         all_tether_interfaces: vec!["wlan1".into(), "eth0".into()],
         tether_subnets: vec!["192.168.43.33/24".into(), "192.168.42.1/24".into()],
+        subnets_explicit: true,
         proxy_listen_port: 5353,
         upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
         whitelist_chain: "WHITELIST".into(),
@@ -413,7 +434,11 @@ pub fn test_cfg() -> Config {
 /// whether it DIFFERS from the running daemon's set — empty→appeared,
 /// renumbering, interface drop. Explicit-config mode never changes.
 pub fn subnet_set_changed(cfg: &Config, current_ifaces: &[String], current_subnets: &[String]) -> bool {
-    if !cfg.tether_subnets.is_empty() {
+    // explicit-config detection must read the PARSE-TIME fact, not the
+    // current list: resolve_tether_subnets fills tether_subnets with
+    // detected values at startup, making auto-detect mode look explicit
+    // and permanently disarming the mid-run self-heal
+    if cfg.subnets_explicit {
         return false; // explicit config: operator's choice, no detection
     }
     // Re-check the FULL interface list: an iface with no address at

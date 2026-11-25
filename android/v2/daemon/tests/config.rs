@@ -12,7 +12,7 @@ fn base_pairs() -> Vec<(String, Json)> {
             "UPSTREAM_DNS": "10.64.0.1",
             "WHITELIST_CHAIN": "WHITELIST",
             "MAIN_CHAIN": "FORWARD",
-            "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan"]
+            "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]
         }
     }"#;
     match parse(raw).unwrap() {
@@ -135,7 +135,7 @@ fn test_load_full_config() {
     assert_eq!(cfg.upstream_dns.to_string(), "10.64.0.1:53");
     assert_eq!(cfg.rate_limit_qps, 25);
     assert_eq!(cfg.rate_limit_burst, 10);
-    assert_eq!(cfg.afwall_return_chains, vec!["afwall-wifi-lan", "afwall-tether"]);
+    assert_eq!(cfg.afwall_return_chains, vec!["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]);
 }
 
 #[test]
@@ -211,6 +211,7 @@ fn test_resolve_keeps_explicit_subnets() {
 fn test_resolve_drops_unaddressed_ifaces() {
     let mut cfg = test_cfg();
     cfg.tether_subnets = vec![]; // auto mode
+    cfg.subnets_explicit = false;
     resolve_tether_subnets(&mut cfg, &|_m: String| {});
     // iface/subnet lists stay parallel and every subnet is addr-form
     assert_eq!(cfg.tether_interfaces.len(), cfg.tether_subnets.len());
@@ -289,6 +290,48 @@ fn subnet_change_same_set_is_false() {
     explicit.tether_subnets = vec!["10.0.0.1/24".into()];
     assert!(!dns_whitelist_daemon::config::subnet_set_changed(
         &explicit, &[], &[]
+    ));
+}
+
+/// REGRESSION (observed live, wlan1 17:04 / eth0 17:43 incidents): the
+/// watchdog's mid-run self-heal read `tether_subnets.is_empty()` as its
+/// explicit-config signal — but resolve_tether_subnets FILLS that list
+/// with detected values at startup, so auto-detect mode looked explicit
+/// and the self-heal was permanently disarmed. An iface coming up
+/// mid-run never triggered the restart; the daemon stayed on its
+/// startup interface set until manually restarted. The arm/disarm
+/// decision must read the parse-time fact (subnets_explicit).
+#[test]
+fn test_selfheal_survives_startup_fill() {
+    // auto-detect mode: parse-time fact says NOT explicit
+    let mut cfg = test_cfg();
+    cfg.tether_subnets = vec![];
+    cfg.subnets_explicit = false;
+    // simulate the startup fill (what resolve_tether_subnets produces
+    // when the interfaces have live addresses) — deterministic, no `ip`
+    cfg.tether_interfaces = vec!["wlan1".into()];
+    cfg.tether_subnets = vec!["10.98.195.138/24".into()];
+    assert!(!cfg.tether_subnets.is_empty(), "fill happened");
+    // the self-heal MUST still be armed: iface-set changed mid-run
+    assert!(dns_whitelist_daemon::config::subnet_set_changed(
+        &cfg,
+        &["wlan1".to_string()],
+        &["10.98.195.138/24".to_string()],
+    ));
+    // and pure iface-swap (wlan1 gone, eth0 appeared) differs too
+    assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
+        &[("eth0".to_string(), "10.13.79.221/24".to_string())],
+        &["wlan1".to_string()],
+        &["10.98.195.138/24".to_string()],
+    ));
+    // explicit mode stays disarmed even after a (hypothetical) fill
+    let mut explicit = test_cfg();
+    explicit.subnets_explicit = true;
+    explicit.tether_subnets = vec![];
+    assert!(!dns_whitelist_daemon::config::subnet_set_changed(
+        &explicit,
+        &["wlan1".to_string()],
+        &["10.98.195.138/24".to_string()],
     ));
 }
 

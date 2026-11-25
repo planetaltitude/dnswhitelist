@@ -189,6 +189,7 @@ exit 0
             tether_interfaces: vec!["wlan1".into(), "eth0".into()],
             all_tether_interfaces: vec!["wlan1".into(), "eth0".into()],
             tether_subnets: vec!["192.168.43.0/24".into(), "192.168.42.0/24".into()],
+            subnets_explicit: false,
             proxy_listen_port: 5353,
             upstream_dns: std::net::SocketAddr::from_str("10.64.0.1:53").unwrap(),
             whitelist_chain: "WHITELIST".into(),
