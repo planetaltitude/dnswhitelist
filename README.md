@@ -20,7 +20,7 @@ android/   # the v2 Android tether firewall (Rust daemon + Kotlin app) — ACTIV
 linux/     # the original Linux NGFW stack (sniff → iptables, log pipeline)
 ```
 
-## android/ — Android tether firewall (active)
+## android/ — Android tether firewall
 
 A rooted Android phone runs a root Rust daemon that watches DNS queries on
 the tether network, allows connections only to IPs that a **signed** domain
