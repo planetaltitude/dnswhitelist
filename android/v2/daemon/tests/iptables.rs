@@ -18,7 +18,7 @@ fn make_cfg() -> Config {
         afwall_return_chains: vec![],
         handoff_dir: String::new(),
         state_dir: String::new(),
-        max_entries: 100,
+        max_entries: 500,
         rate_limit_qps: 25,
         rate_limit_burst: 10,
         max_tcp_clients: 32,
@@ -48,8 +48,11 @@ fn test_setup_commands() {
     // DoT rejected
     assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT"));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT"));
-    // chain tail
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"));
+    // chain tail — NO conntrack copy in the per-call builder: the
+    // marked fast-path is stream-only (position 1); its exact-shape -C
+    // loses to kernel ctstate-order normalization → dupe per cycle.
+    // Mid-run existence is the fast-path re-assert's job.
+    assert!(!joined.iter().any(|c| c.contains("ESTABLISHED,RELATED") && c.starts_with("-A WHITELIST")));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-size 512 --nflog-group 1"));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT"));
 }
@@ -92,12 +95,14 @@ fn test_pair_commands() {
     let cfg = make_cfg();
     let cmds = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4");
     let joined: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
-    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport --dports 123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport --sports 123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT"));
+    // PAIR_INSERT_POSITION (2): every pair insert sits directly below
+    // the conntrack fast-path rule at WHITELIST position 1
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport --dports 123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport --sports 123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT"));
     assert_eq!(cmds.len(), 6);
 }
 
@@ -371,12 +376,12 @@ fn test_delete_argv_carries_table_and_chain() {
 fn test_owned_specs_cover_all_shapes() {
     let cfg = make_cfg();
     let specs = owned_rule_specs(&cfg);
-    // 2 ifaces × 2 protos = 4 nat REDIRECTs
-    assert_eq!(specs.iter().filter(|s| s.table == "nat").count(), 4);
-    // 2 ifaces × 2 protos × (NFLOG + DROP) = 8 raw shapes
-    assert_eq!(specs.iter().filter(|s| s.table == "raw").count(), 8);
-    // FORWARD jump only (iface DROPs are vpnhotspot/AFWall's, NOT ours)
-    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 1);
+    // 2 ifaces × 2 protos = 4 nat REDIRECTs (+ the PREROUTING→WHITELIST_NAT jump)
+    assert_eq!(specs.iter().filter(|s| s.table == "nat").count(), 5);
+    // 2 ifaces × 2 protos × (NFLOG + DROP) = 8 raw shapes (+ the raw jump)
+    assert_eq!(specs.iter().filter(|s| s.table == "raw").count(), 9);
+    // filter: FORWARD + INPUT jumps (iface DROPs are vpnhotspot/AFWall's, NOT ours)
+    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 2);
     // chain always present (the thrash bug: chainless -D)
     for s in &specs {
         assert!(!s.chain.is_empty(), "{}", s.chain);
@@ -793,4 +798,59 @@ fn no_forwarder_or_dnat_hole_anywhere() {
             blob
         );
     }
+}
+
+#[test]
+fn test_pair_inserts_below_conntrack_fastpath() {
+    let cfg = make_cfg();
+    let cmds = dns_whitelist_daemon::iptables::build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
+    for cmd in &cmds {
+        // position 2: directly below the ESTABLISHED,RELATED fast-path
+        // rule that owns position 1 (bring-up emits it first)
+        assert_eq!(cmd[2], "2", "pair insert position: {:?}", cmd);
+    }
+}
+
+#[test]
+fn test_setup_stream_fastpath_first_in_whitelist() {
+    let cfg = make_cfg();
+    let stream = dns_whitelist_daemon::iptables::build_setup_stream(&cfg);
+    // find the WHITELIST chain ops in the filter block: the fast-path
+    // rule must be the FIRST -A op targeting WHITELIST (streams append
+    // in order → first = position 1)
+    let mut first_wl_rule: Option<&str> = None;
+    for line in stream.lines() {
+        if let Some(rest) = line.strip_prefix("-A ") {
+            let chain = rest.split_whitespace().next().unwrap_or("");
+            if chain == "WHITELIST" {
+                first_wl_rule = Some(line);
+                break;
+            }
+        }
+    }
+    let first = first_wl_rule.expect("stream must populate WHITELIST");
+    assert!(
+        first.contains("--ctstate ESTABLISHED,RELATED") && first.ends_with("-j ACCEPT"),
+        "fast-path must be WHITELIST rule #1, got: {}",
+        first
+    );
+}
+
+#[test]
+fn test_owned_specs_cover_all_four_jumps() {
+    let cfg = make_cfg();
+    let specs = dns_whitelist_daemon::iptables::owned_rule_specs(&cfg);
+    let has_jump = |table: &str, chain: &str, target: &str| {
+        specs.iter().any(|s| {
+            s.table == table
+                && s.chain == chain
+                && s.spec.len() == 2
+                && s.spec[0] == "-j"
+                && s.spec[1] == target
+        })
+    };
+    assert!(has_jump("filter", "FORWARD", "WHITELIST"));
+    assert!(has_jump("filter", "INPUT", "WHITELIST_IN"));
+    assert!(has_jump("nat", "PREROUTING", "WHITELIST_NAT"));
+    assert!(has_jump("raw", "PREROUTING", "WHITELIST_RAW"));
 }

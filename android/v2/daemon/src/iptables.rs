@@ -284,7 +284,11 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
         vec!["-s", client_ip, "-d", resolved_ip, "-p", "icmp", "-j", "ACCEPT"],
         vec!["-s", resolved_ip, "-d", client_ip, "-p", "icmp", "-j", "ACCEPT"],
     ] {
-        let mut cmd = vec!["-I".to_string(), chain.clone()];
+        // PAIR_INSERT_POSITION (2): below the conntrack fast-path rule
+        // at position 1 — established traffic matches one rule instead
+        // of walking the whole pair list (which grows unbounded with
+        // DNS round-robin pairs)
+        let mut cmd = vec!["-I".to_string(), chain.clone(), PAIR_INSERT_POSITION.into()];
         cmd.extend(spec.iter().map(|s| s.to_string()));
         cmds.push(cmd);
     }
@@ -500,6 +504,20 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     for afwall_chain in &cfg.afwall_return_chains {
         filter_ops.push(afwall_return_line(cfg, afwall_chain));
     }
+    // CONNTRACK FAST-PATH FIRST (before any pair/subnet/tail rule): the
+    // WHITELIST chain is pair-accumulation-ordered (every learned pair
+    // inserts above), so a tail-position ESTABLISHED,RELATED ACCEPT sank
+    // below ~1050 pair rules — every established packet traversed the
+    // whole pair list (observed live: chain at 1051 rules, conntrack
+    // rule LAST, intermittent stalls on both tethers). Restore streams
+    // append in order, so emitting this op FIRST lands it at position 1.
+    // Pair inserts use -I <chain> 2 (PAIR_INSERT_POSITION) to stay below
+    // it; the watchdog re-asserts its position when displaced. MARKED:
+    // the marker is the re-assert's identification anchor (exact match,
+    // immune to ctstate-order normalization).
+    let mut fastpath = vec!["-A".to_string(), chain.clone()];
+    fastpath.extend(conntrack_fastpath_rule_marked(cfg));
+    filter_ops.push(restore_op_line(&fastpath).unwrap());
     for subnet in &cfg.tether_subnets {
         for rule in subnet_dns_rules(subnet) {
             let mut a = vec!["-A".to_string(), chain.clone()];
@@ -512,7 +530,7 @@ pub fn build_setup_stream(cfg: &Config) -> String {
             filter_ops.push(restore_op_line(&a).unwrap());
         }
     }
-    for rule in tail_rules() {
+    for rule in tail_rules(cfg, true) {
         let mut a = vec!["-A".to_string(), chain.clone()];
         a.extend(rule);
         filter_ops.push(restore_op_line(&a).unwrap());
@@ -673,7 +691,7 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
             });
         }
     }
-    // filter: FORWARD jump only. The FORWARD -i <iface> -j DROP rules
+    // filter: FORWARD jump. The FORWARD -i <iface> -j DROP rules
     // belong to vpnhotspot/AFWall (NOT ours — live -S shows 5x dupes we
     // never inserted); claiming them made our dedup/teardown delete
     // THEIR fail-close rules. INPUT iface DROPs ARE ours (below).
@@ -681,6 +699,29 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
         table: "filter",
         chain: cfg.main_chain.clone(),
         spec: vec!["-j".into(), cfg.whitelist_chain.clone()],
+    });
+    // The other three entry-chain jumps. Every bring-up inserts one of
+    // each (-I 1) and keep_alive teardown never removes them, so
+    // restart-heavy sessions accumulated 5/7/10 copies (observed live
+    // after the self-heal made mid-run restarts common): every tether
+    // packet traversed the target chain once per stale jump. These
+    // chains are daemon-private (the names are ours alone) so the
+    // dedup sweep cannot collide with foreign rules here.
+    let (in_chain, nat_chain, raw_chain) = chain_names();
+    out.push(RuleSpec {
+        table: "filter",
+        chain: "INPUT".into(),
+        spec: vec!["-j".into(), in_chain.into()],
+    });
+    out.push(RuleSpec {
+        table: "nat",
+        chain: "PREROUTING".into(),
+        spec: vec!["-j".into(), nat_chain.into()],
+    });
+    out.push(RuleSpec {
+        table: "raw",
+        chain: "PREROUTING".into(),
+        spec: vec!["-j".into(), raw_chain.into()],
     });
     out
 }
@@ -713,13 +754,64 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
     out
 }
 
-fn tail_rules() -> Vec<Vec<String>> {
-    let conntrack = v(&["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]);
+/// The conntrack fast-path rule shape (ESTABLISHED,RELATED ACCEPT).
+/// Emitted at WHITELIST position 1 by the bring-up stream; the tail
+/// keeps a copy too (belt-and-braces: if the fast-path copy is ever
+/// deleted, established traffic still matches before the REJECT tail).
+pub fn conntrack_fastpath_rule() -> Vec<String> {
+    v(&["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
+}
+
+/// Marked fast-path shape (the canonical insert: marker appended after
+/// the target). The marker makes re-assert identification exact — the
+/// kernel's ctstate-order normalization (ESTABLISHED,RELATED listed
+/// back as RELATED,ESTABLISHED) only matters for shape matching, and
+/// the marker sidesteps it entirely.
+pub fn conntrack_fastpath_rule_marked(cfg: &Config) -> Vec<String> {
+    let mut r = conntrack_fastpath_rule();
+    r.extend(comment_args(cfg));
+    r
+}
+
+/// Same rule with the kernel's normalized ctstate order — the kernel
+/// lists ESTABLISHED,RELATED back as RELATED,ESTABLISHED, and -D
+/// matching is order-sensitive (observed live: exact-shape -D failed
+/// "Bad rule" against the normalized listing). Kept for the
+/// comment_mark=false fallback (no marker → shape matching required).
+pub fn conntrack_fastpath_rule_swapped() -> Vec<String> {
+    v(&["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"])
+}
+
+/// Position pair rules are inserted at: 2 = directly below the
+/// conntrack fast-path (which owns position 1). Keeps established
+/// traffic at a single-rule match while new pairs stay first among
+/// the pair rules.
+pub const PAIR_INSERT_POSITION: &str = "2";
+
+/// The WHITELIST chain tail: NFLOG tap + REJECT. `include_conntrack`
+/// gates the tail conntrack copy: the bring-up STREAM emits the marked
+/// fast-path at position 1 (see build_setup_stream) and its tail copy
+/// is the position-1-loss fallback; the per-call builder (watchdog
+/// path) must NOT re-add it — its exact-shape -C loses to the kernel's
+/// ctstate-order normalization and inserts one duplicate per cycle.
+/// Mid-run existence is the conntrack fast-path re-assert's job.
+fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
+    // marked: same marker anchor as the position-1 fast-path — an
+    // unmarked tail copy would accumulate one per bring-up (each
+    // generation's copy unremovable by the marker-keyed sweeps)
+    let mut conntrack = conntrack_fastpath_rule();
+    conntrack.extend(comment_args(cfg));
     let mut nflog = nflog_tail_args();
     nflog.push(NFLOG_SNAPLEN.to_string());
     nflog.push("--nflog-group".into());
     nflog.push(NFLOG_GROUP.to_string());
-    vec![conntrack, nflog, v(&["-j", "REJECT"])]
+    let mut out = Vec::new();
+    if include_conntrack {
+        out.push(conntrack);
+    }
+    out.push(nflog);
+    out.push(v(&["-j", "REJECT"]));
+    out
 }
 
 /// All iptables invocations as (family, argv) tuples. Order matters.
@@ -811,7 +903,7 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
         }
     }
 
-    for rule in tail_rules() {
+    for rule in tail_rules(cfg, false) {
         cmds.push(("v4", {
             let mut c = vec!["-C".to_string(), chain.clone()];
             c.extend(rule.clone());

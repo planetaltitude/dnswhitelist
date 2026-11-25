@@ -197,7 +197,7 @@ exit 0
             afwall_return_chains: vec![],
             handoff_dir: String::new(),
             state_dir: String::new(),
-            max_entries: 100,
+            max_entries: 500,
             rate_limit_qps: 25,
             rate_limit_burst: 10,
             max_tcp_clients: 32,

@@ -269,6 +269,9 @@ pub struct Supervisor<'a> {
     pub ipt: &'a Iptables,
     pub cfg: &'a crate::config::Config,
     pub baseline_repaired: bool,
+    /// one-time warning flag: xt_comment unavailable → conntrack
+    /// fast-path re-assert disabled (see reassert_conntrack_fastpath)
+    fastpath_warned: bool,
 }
 
 impl<'a> Supervisor<'a> {
@@ -277,6 +280,7 @@ impl<'a> Supervisor<'a> {
             ipt,
             cfg,
             baseline_repaired: false,
+            fastpath_warned: false,
         }
     }
 
@@ -344,8 +348,70 @@ impl<'a> Supervisor<'a> {
         };
         self.reassert_prerouting_position();
         self.reassert_forward_jump();
+        self.reassert_conntrack_fastpath();
         let _ = transition;
         self.firewall_ready()
+    }
+
+    /// Conntrack fast-path position re-assert: the ESTABLISHED,RELATED
+    /// ACCEPT must own WHITELIST position 1 — pair rules insert at 2+
+    /// and would otherwise bury it below the whole accumulated pair
+    /// list (observed live: rule sank to position 1051 of 1051, every
+    /// established packet walked the entire pair list → intermittent
+    /// stalls on both tethers).
+    ///
+    /// Identification: our ownership MARKER (exact, immune to the
+    /// kernel's ctstate-order normalization — shape matching alone
+    /// failed live: -D "Bad rule" + re-insert every cycle). Without
+    /// xt_comment (comment_mark=false) the re-assert is DISABLED with
+    /// a one-time warning: shape matching against kernel-normalized
+    /// ctstate order re-inserts every cycle (the exact failure class
+    /// this marker-first rewrite exists to avoid), and a missing
+    /// fast-path degrades to the tail-position copy — slow, not
+    /// broken. All modern kernels carry xt_comment.
+    fn reassert_conntrack_fastpath(&mut self) {
+        if !self.cfg.comment_mark {
+            if !self.fastpath_warned {
+                (self.ipt.log)("[!] xt_comment unavailable: conntrack fast-path position re-assert disabled (established traffic falls back to the chain tail — slower, still correct)".to_string());
+                self.fastpath_warned = true;
+            }
+            return;
+        }
+        let chain = &self.cfg.whitelist_chain;
+        let out = self.ipt.run_capture(&("v4", vec!["-S".into(), chain.clone()]));
+        if out.is_empty() {
+            return; // capture failed: skip this cycle
+        }
+        let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+        let marked = crate::iptables::COMMENT_MARK;
+        // marker anchor: any conntrack ACCEPT carrying our marker
+        let is_fastpath = |l: &str| -> bool {
+            l.contains("--comment") && l.contains(marked)
+                && l.contains("conntrack") && l.ends_with("-j ACCEPT")
+        };
+        match rules.first() {
+            Some(first) if is_fastpath(first) => return, // we own position 1
+            _ => {}
+        }
+        // displaced (or absent): delete every fastpath copy, insert at 1
+        (self.ipt.log)("[*] Re-asserting conntrack fast-path (WHITELIST 1)".to_string());
+        for l in &rules {
+            if !is_fastpath(l) {
+                continue;
+            }
+            // build the -D from the ACTUAL -S line (swap the leading
+            // "-A <chain>" for "-D <chain>") — exact inverse, no shape
+            // guessing; run_gated tolerates already-gone rules
+            let tokens: Vec<&str> = l.split_whitespace().collect();
+            if tokens.len() >= 2 {
+                let mut d: Vec<String> = vec!["-D".into(), tokens[1].into()];
+                d.extend(tokens[2..].iter().map(|s| s.to_string()));
+                self.ipt.run_gated(&("v4", d));
+            }
+        }
+        let mut i = vec!["-I".into(), chain.clone(), "1".into()];
+        i.extend(crate::iptables::conntrack_fastpath_rule_marked(self.cfg));
+        self.ipt.run_gated(&("v4", i));
     }
 
     /// FORWARD jump reassert: vpnhotspot re-inserts its own jump at
