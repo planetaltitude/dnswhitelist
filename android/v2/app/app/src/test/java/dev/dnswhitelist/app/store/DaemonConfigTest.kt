@@ -42,10 +42,20 @@ class DaemonConfigTest {
         for (key in listOf(
             "TETHER_INTERFACES", "TETHER_SUBNETS", "PROXY_LISTEN_PORT",
             "UPSTREAM_DNS", "WHITELIST_CHAIN", "MAIN_CHAIN",
-            "AFWALL_RETURN_CHAINS", "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
+            "AFWALL_RETURN_CHAINS", "AP_ISOLATE", "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
         )) {
             assertTrue("missing $key", json.contains("\"$key\""))
         }
+    }
+
+    @Test
+    fun `ap isolate defaults on and round-trips off`() {
+        val json = DeviceStore.daemonConfigText("/x", "fail_closed")
+        assertTrue("default ON", json.contains("\"AP_ISOLATE\": true"))
+        val off = DeviceStore.daemonConfigText("/x", "fail_closed", apIsolate = false)
+        assertTrue("explicit OFF", off.contains("\"AP_ISOLATE\": false"))
+        // the daemon parses bool strictly: no quotes
+        assertTrue(!off.contains("\"AP_ISOLATE\": \"false\""))
     }
 
     @Test

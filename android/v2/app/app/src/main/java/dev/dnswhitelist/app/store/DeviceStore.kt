@@ -188,7 +188,13 @@ object DeviceStore {
     fun daemonConfigBody(context: Context, teardownPolicy: String): String? {
         val server = activeServer(context)
         val handoff = serverDir(context, server)
-        return daemonConfigText(handoff.absolutePath, teardownPolicy)
+        val apIsolate = context.getSharedPreferences("settings", 0)
+            .getBoolean("ap_isolate", true)
+        return daemonConfigText(
+            handoff.absolutePath,
+            teardownPolicy,
+            apIsolate = apIsolate,
+        )
     }
 
     /**
@@ -217,6 +223,7 @@ object DeviceStore {
         handoffPath: String,
         teardownPolicy: String,
         tetherInterfaces: List<String> = DEFAULT_TETHER_INTERFACES,
+        apIsolate: Boolean = true,
     ): String {
         val ifaceJson = tetherInterfaces.joinToString(
             prefix = "[", postfix = "]",
@@ -232,6 +239,7 @@ object DeviceStore {
             "WHITELIST_CHAIN": "WHITELIST",
             "MAIN_CHAIN": "FORWARD",
             "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
+            "AP_ISOLATE": $apIsolate,
             "HANDOFF_DIR": "$handoffPath",
             "STATE_DIR": "$handoffPath",
             "TEARDOWN_POLICY": "$teardownPolicy"
