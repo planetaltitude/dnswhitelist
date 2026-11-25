@@ -236,6 +236,15 @@ on-device build needs:
   export GRADLE_OPTS=-Xmx1024m   # capped heap on-device
   ```
 
+## Red-team client app
+
+[`redteam/`](redteam/README.md) is a standalone, debug-signed app that runs
+on a tethered CLIENT and actively verifies the firewall's posture — DNS
+whitelist gate, hardcoded-resolver interception, FORWARD pair rules and
+port policy, IPv6, INPUT/AP isolation, and a guided fail-closed sweep
+(close the phone app, everything must go dark). Each probe reports
+PASS/FAIL with expected vs observed; **Copy report** produces the log.
+
 ### Legacy v1 (Termux daemon)
 
 The original implementation ran the Python daemon
