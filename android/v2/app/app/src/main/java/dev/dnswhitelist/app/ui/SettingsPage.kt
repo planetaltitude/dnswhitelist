@@ -18,9 +18,13 @@ import dev.dnswhitelist.app.store.WhitelistSigner
  * Settings page: teardown mode (3-way), server switcher (biometric
  * gate — switching rewrites the signed config), exports.
  *
- * Teardown policy takes effect on the NEXT app close: the daemon
- * re-reads TEARDOWN_POLICY from its config file at teardown time, and
- * the supervisor rewrites the config on every spawn.
+ * Teardown policy: EVERY config change is signed — the toggle opens a
+ * fresh Gatekeeper prompt, signs `config`+`config.sig` into the active
+ * server's handoff dir (audit-committed; version = commit count), and
+ * the daemon hot-reloads it within ~1s (policy-only diffs swap the
+ * teardown policy; shape diffs clean-restart). The unsigned write path
+ * (daemon_config.json) is gone — the daemon rejects unsigned config and
+ * falls back to its embedded defaults (fail-closed).
  *
  * Server switch: gate → DeviceStore.setActiveServer → onServerSwitched
  * re-keys the scoped stores in AppNav → restore+republish for the new
@@ -57,13 +61,42 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     onClick = {
                         mode = m
                         prefs.edit().putString("teardown_policy", m).apply()
-                        // Rewrite the daemon config NOW: the daemon
-                        // re-reads TEARDOWN_POLICY from the config FILE
-                        // at teardown time — without this the file held
-                        // the spawn-time policy and the toggle only
-                        // applied after the next respawn.
-                        dev.dnswhitelist.app.store.DeviceStore.writeDaemonConfig(context)
-                        message = "mode: $m (applies on next app close)"
+                        val act = activity ?: return@FilterChip
+                        // Config change = signed + screenlock-gated (the
+                        // daemon rejects unsigned config): one fresh
+                        // Gatekeeper prompt, same as every whitelist change.
+                        dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                            act,
+                            title = "Config change",
+                            subtitle = "teardown policy: $m",
+                            onSuccess = {
+                                val store = dev.dnswhitelist.app.store.HandoffStore(
+                                    context,
+                                    dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                                )
+                                val body = dev.dnswhitelist.app.store.DeviceStore
+                                    .daemonConfigBody(context, m)
+                                    ?: return@authenticate
+                                val entry = store.writeSigned(
+                                    "config",
+                                    body,
+                                ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                                // audit history (version = commit count, monotonic
+                                // by construction — same as the whitelist files)
+                                dev.dnswhitelist.app.store.WhitelistRepo(
+                                    dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                    listOf(
+                                        dev.dnswhitelist.app.store.DeviceStore
+                                            .serverRepoPath(
+                                                dev.dnswhitelist.app.store.DeviceStore
+                                                    .activeServer(context)
+                                            ) + "/config",
+                                    ),
+                                ).commit("config v${entry.version} teardown=$m")
+                                message = "config v${entry.version} signed ($m applies on next app close)"
+                            },
+                            onError = { message = "config change failed: $it" },
+                        )
                     },
                     label = {
                         Text(

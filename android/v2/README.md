@@ -8,9 +8,15 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 ## How it works
 
-- The app (unprivileged) signs whitelist files with an ECDSA P-256 key in
-  hardware Keystore. The daemon (root via Magisk su) accepts ONLY signed
-  files — a compromised app process cannot silently change the firewall.
+- The app (unprivileged) signs the whitelist AND the runtime config with
+  an ECDSA P-256 key in hardware Keystore. The daemon (root via Magisk
+  su) accepts ONLY signed files — a compromised app process cannot
+  silently change the firewall or retarget the upstream resolver.
+- Every CONFIG change is screenlock-gated: a config write happens only
+  inside a fresh BiometricPrompt session (the same Gatekeeper as
+  whitelist changes). When the config is missing/rejected/unpaired, the
+  daemon falls back to its embedded defaults (fail-closed, identical
+  values baked into the binary).
 - Clients' DNS queries are redirected to the daemon (:5353). Whitelisted
   domains resolve through your upstream DNS; their IPs are learned and
   ACCEPT rules inserted per client (pair learning). Everything else is
@@ -33,8 +39,8 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - Android 10+ with biometric hardware or a screen-lock PIN (the signing
   key lives in hardware Keystore / StrongBox when available).
 - An upstream DNS resolver on the LAN the daemon forwards whitelisted
-  queries to (`UPSTREAM_DNS`, default `10.64.0.1` — edit the config file
-  the app writes on first daemon start if your network differs).
+  queries to (`UPSTREAM_DNS`, default `10.64.0.1` — a SIGNED config
+  change, i.e. one screenlock confirmation, if your network differs).
 
 ## Install
 
@@ -44,6 +50,8 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 3. First run: the app creates the signing key automatically, then starts
    the daemon unpaired — the tether is intentionally DARK until a
    whitelist is imported (fail-closed: no whitelist, no connectivity).
+   The unsigned config is never consulted: until the first signed config
+   exists, the daemon runs on its embedded defaults (same values).
 
 ## First-run setup
 
@@ -85,9 +93,25 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   (deliberate): the app freezes (banner) and the daemon keeps serving the
   last valid whitelist while rejecting new pushes until you re-pair.
 - Version counters are monotonic; a rollback push (older version, even
-  correctly signed by the right key) is rejected and logged.
+  correctly signed by the right key) is rejected and logged. Versions
+  derive from the shared JGit commit count (one history for whitelist
+  AND config). REINSTALLS ARE SAFE: an update-in-place keeps filesDir
+  (count and floors survive together); a true uninstall wipes filesDir
+  entirely — the repo, the daemon's `*.version` floors and the pinned
+  pubkey die together, so the daemon simply comes up unpaired (embedded
+  defaults, dark tether until re-import) with no version trap. The
+  rollback-rejection trap requires losing the `.git` history while
+  `servers/<id>/*.version` survives (manual repo wipe only): pushes are
+  then rejected as "rollback" (fail-closed, logged `[-] ... rollback`)
+  until the count passes the floor again. Recovery: keep making gated
+  changes past the floor, or delete the stale `servers/<id>/*.version`
+  floors from a root shell.
 - A signature alone is not enough: content must also pass the daemon's
   strict grammar gate.
+- The runtime config is signed like the whitelist: no verified config
+  (fresh install / rejected / rollback) → the daemon runs its embedded
+  defaults (fail-closed, same values); every config change needs one
+  screenlock confirmation.
 - Audit history: every change is committed to a local JGit repo
   (unsigned, local-only; the daemon never trusts git).
 

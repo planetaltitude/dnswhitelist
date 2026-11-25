@@ -85,12 +85,15 @@ class DaemonSupervisorService : Service() {
         val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
         logFile.parentFile?.mkdirs()
         val bin = File(applicationInfo.nativeLibraryDir, "libdnsdaemon.so")
-        val cfg = File(filesDir, "daemon_config.json")
-        // Handoff/state point INTO the shared repo's active server folder
-        // (two-head layout): servers/<id>/ holds the signed files AND the
-        // version floors. The device name + active server + settings come
-        // from prefs (DeviceStore.writeDaemonConfig).
-        dev.dnswhitelist.app.store.DeviceStore.writeDaemonConfig(this)
+        // Spawn contract (signed config): the CLI takes the two dirs only —
+        // the runtime config is the SIGNED handoff file (`config` +
+        // `config.sig`) inside the active server dir, verified against the
+        // TOFU-pinned key. Unpaired/rejected → the daemon's embedded
+        // defaults (fail-closed, identical values). There is no
+        // daemon_config.json anymore (the unsigned path is gone).
+        val handoff = dev.dnswhitelist.app.store.DeviceStore
+            .serverDir(this, dev.dnswhitelist.app.store.DeviceStore.activeServer(this))
+        val state = handoff
         // port-clear guard (Stage 5 incident: respawn raced the old
         // process's exit → bind failure → silent dead daemon). Warn into
         // daemon.log, wait up to 3s in 500ms steps; proceed anyway after
@@ -109,7 +112,7 @@ class DaemonSupervisorService : Service() {
             }
             try { Thread.sleep(500) } catch (_: InterruptedException) { return }
         }
-        val cmd = "setsid $bin $cfg >> ${logFile.absolutePath} 2>&1 & echo \$!"
+        val cmd = "setsid $bin $handoff $state >> ${logFile.absolutePath} 2>&1 & echo \$!"
         val result = Shell.cmd(cmd).exec()
         val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
         daemonPid = pid

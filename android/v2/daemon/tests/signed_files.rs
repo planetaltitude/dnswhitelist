@@ -238,3 +238,178 @@ fn test_pubkey_parse_sec1_and_spki() {
     spki.extend_from_slice(&raw);
     assert!(parse_pubkey(&spki).is_some());
 }
+
+/// Minimal valid config body (mirrors the app's daemonConfigText output).
+fn config_body() -> Vec<u8> {
+    r#"{
+  "dns_whitelist_daemon": {
+    "TETHER_INTERFACES": ["wlan1", "eth0"],
+    "TETHER_SUBNETS": [],
+    "PROXY_LISTEN_PORT": 5353,
+    "UPSTREAM_DNS": "10.64.0.1",
+    "WHITELIST_CHAIN": "WHITELIST",
+    "MAIN_CHAIN": "FORWARD",
+    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
+    "HANDOFF_DIR": "/h",
+    "STATE_DIR": "/s",
+    "TEARDOWN_POLICY": "fail_closed"
+  }
+}"#
+    .as_bytes()
+    .to_vec()
+}
+
+#[test]
+fn test_signed_config_verify_and_rollback() {
+    let dir = tempdir("cfg");
+    let state_dir = tempdir("cfg_state");
+    let (logger, _log) = make_logger();
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    let signer = TestSigner::new();
+
+    let mut state = None;
+    // v1 accepted + persisted
+    write_handoff_signed(&dir, &signer, "config", 1, &config_body());
+    let (outcome, loaded) = poller.poll("config", &mut state, &config_grammar);
+    assert!(matches!(outcome, LoadOutcome::Loaded));
+    assert!(loaded.is_some());
+    poller.persist_version("config", 1);
+
+    // rollback (v0 correctly signed) must be rejected
+    let mut stale = config_body();
+    stale.truncate(0);
+    let _ = stale;
+    let body0 = config_body();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&0u64.to_le_bytes());
+    msg.extend_from_slice(&body0);
+    std::fs::write(dir.join("config"), &msg).unwrap();
+    std::fs::write(dir.join("config.sig"), signer.sign(0, &body0)).unwrap();
+    let mut state2 = None;
+    let (outcome, loaded) = poller.poll("config", &mut state2, &config_grammar);
+    assert!(matches!(outcome, LoadOutcome::Rejected(r) if r.contains("rollback")));
+    assert!(loaded.is_none());
+}
+
+#[test]
+fn test_signed_config_tamper_rejected() {
+    let dir = tempdir("cfg_tamper");
+    let state_dir = tempdir("cfg_tamper_state");
+    let (logger, _log) = make_logger();
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    let signer = TestSigner::new();
+    // sign the honest body, then flip UPSTREAM_DNS to an attacker resolver
+    let honest = config_body();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&7u64.to_le_bytes());
+    msg.extend_from_slice(&honest);
+    std::fs::write(dir.join("config"), &msg).unwrap();
+    std::fs::write(dir.join("config.sig"), signer.sign(7, &honest)).unwrap();
+    std::fs::write(dir.join("pubkey"), signer.pubkey_raw()).unwrap();
+
+    let tampered = String::from_utf8(honest)
+        .unwrap()
+        .replace("10.64.0.1", "6.6.6.6")
+        .into_bytes();
+    let mut tmsg = Vec::new();
+    tmsg.extend_from_slice(&7u64.to_le_bytes());
+    tmsg.extend_from_slice(&tampered);
+    std::fs::write(dir.join("config"), &tmsg).unwrap();
+    // sig still over the HONEST body (the app never signed the tampered one)
+
+    let (logger2, _l2) = make_logger();
+    let poller2 = Poller::new(dir.clone(), state_dir.clone(), logger2);
+    let mut state = None;
+    let (outcome, loaded) = poller2.poll("config", &mut state, &config_grammar);
+    assert!(matches!(outcome, LoadOutcome::Rejected(r) if r.contains("bad signature")));
+    assert!(loaded.is_none());
+}
+
+#[test]
+fn test_signed_config_wrong_key_rejected() {
+    let dir = tempdir("cfg_wrongkey");
+    let state_dir = tempdir("cfg_wrongkey_state");
+    let (logger, _log) = make_logger();
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    // attacker pairs THEIR key, signs their config — the daemon pins it
+    // (TOFU accepted residual risk pre-pairing); post-pairing the floor
+    // + pin protect. Here: right shape, wrong signer vs the pinned one.
+    let signer = TestSigner::new();
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&3u64.to_le_bytes());
+    msg.extend_from_slice(&config_body());
+    std::fs::write(dir.join("config"), &msg).unwrap();
+    std::fs::write(dir.join("config.sig"), TestSigner::sign_wrong_key(3, &config_body())).unwrap();
+    std::fs::write(dir.join("pubkey"), signer.pubkey_raw()).unwrap();
+    let mut state = None;
+    let (outcome, loaded) = poller.poll("config", &mut state, &config_grammar);
+    assert!(matches!(outcome, LoadOutcome::Rejected(r) if r.contains("bad signature")));
+    assert!(loaded.is_none());
+}
+
+#[test]
+fn test_config_grammar_strict() {
+    assert!(config_grammar(&config_body()).is_some());
+    assert!(config_grammar(b"{}").is_none()); // missing keys
+    assert!(config_grammar(b"garbage").is_none());
+    // bad upstream rejected
+    let bad = String::from_utf8(config_body())
+        .unwrap()
+        .replace("10.64.0.1", "nope");
+    assert!(config_grammar(bad.as_bytes()).is_none());
+}
+
+#[test]
+fn poll_detects_same_mtime_size_changes() {
+    // same-mtime fast successive writes (coarse filesystem timestamps):
+    // the (mtime, size) pair must catch a size-different rewrite even
+    // when the mtime matches the last accepted one
+    let dir = tempdir("samemtime");
+    let state_dir = tempdir("samemtime_state");
+    let (logger, _log) = make_logger();
+    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    let signer = TestSigner::new();
+
+    let body = b"example.com\n";
+    let mut msg = Vec::new();
+    msg.extend_from_slice(&4u64.to_le_bytes());
+    msg.extend_from_slice(body);
+    std::fs::write(dir.join("whitelist"), &msg).unwrap();
+    std::fs::write(dir.join("whitelist.sig"), signer.sign(4, body)).unwrap();
+    std::fs::write(dir.join("pubkey"), signer.pubkey_raw()).unwrap();
+
+    let meta = std::fs::metadata(dir.join("whitelist")).unwrap();
+    let mtime = meta.modified().unwrap();
+
+    // baseline matching mtime AND size → Unchanged (true fast-path hit)
+    let mut state = Some(SignedFileState {
+        mtime: Some(mtime),
+        version: 4,
+        content: msg.clone(),
+        size: meta.len(),
+    });
+    let (outcome, loaded) = poller.poll("whitelist", &mut state, &domain_grammar);
+    assert!(matches!(outcome, LoadOutcome::Unchanged));
+    assert!(loaded.is_none());
+
+    // matching mtime but DIFFERENT size (content rewritten within the
+    // same mtime window) → NOT unchanged: the update must be loaded
+    let longer_body = b"example.com\ngithub.com\n";
+    let mut msg2 = Vec::new();
+    msg2.extend_from_slice(&4u64.to_le_bytes());
+    msg2.extend_from_slice(longer_body);
+    std::fs::write(dir.join("whitelist"), &msg2).unwrap();
+    std::fs::write(dir.join("whitelist.sig"), signer.sign(4, longer_body)).unwrap();
+
+    let mut stale_state = Some(SignedFileState {
+        mtime: Some(mtime), // pretend the mtime did not move
+        version: 4,
+        content: msg.clone(),
+        size: meta.len(), // stale size ≠ new file size
+    });
+    let (outcome, loaded) = poller.poll("whitelist", &mut stale_state, &domain_grammar);
+    assert!(matches!(outcome, LoadOutcome::Loaded), "size change must be loaded");
+    assert!(loaded.is_some());
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&state_dir).ok();
+}

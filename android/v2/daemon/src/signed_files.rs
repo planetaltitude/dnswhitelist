@@ -24,6 +24,11 @@ pub struct SignedFileState {
     pub mtime: Option<SystemTime>,
     pub version: u64,
     pub content: Vec<u8>,
+    /// File size at last accept: mtime-only change detection misses
+    /// fast successive writes that land in the same mtime-granularity
+    /// window (coarse filesystem timestamps) — the (mtime, size) pair
+    /// catches a size-different rewrite even when the mtime matches.
+    pub size: u64,
 }
 
 pub struct Poller {
@@ -31,9 +36,9 @@ pub struct Poller {
     pub state_dir: PathBuf,
     pub pinned_key: Mutex<Option<VerifyingKey>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
-    /// Last-seen handoff mtimes (split-cadence fast-path baseline). The
-    /// Poller is shared across threads (Arc), so Mutex not RefCell.
-    known_mtime: Mutex<std::collections::HashMap<String, SystemTime>>,
+    /// Last-seen handoff (mtime, size) fast-path baseline. The Poller is
+    /// shared across threads (Arc), so Mutex not RefCell.
+    known_mtime: Mutex<std::collections::HashMap<String, (SystemTime, u64)>>,
 }
 
 #[derive(Debug)]
@@ -168,9 +173,9 @@ impl Poller {
     ) -> (LoadOutcome, Option<(u64, Vec<String>)>) {
         let content_path = self.handoff_dir.join(base);
         let sig_path = self.handoff_dir.join(format!("{}.sig", base));
-        let mtime: SystemTime = match std::fs::metadata(&content_path) {
+        let (mtime, size): (SystemTime, u64) = match std::fs::metadata(&content_path) {
             Ok(m) => match m.modified().ok() {
-                Some(t) => t,
+                Some(t) => (t, m.len()),
                 None => return (LoadOutcome::Unchanged, None),
             },
             Err(_) => {
@@ -179,7 +184,10 @@ impl Poller {
             }
         };
         if let Some(prev) = state {
-            if prev.mtime == Some(mtime) {
+            // (mtime, size) pair: an mtime match with a different size is
+            // a REAL change (same-mtime fast successive writes land in one
+            // coarse timestamp window) — never treated as unchanged
+            if prev.mtime == Some(mtime) && prev.size == size {
                 return (LoadOutcome::Unchanged, None);
             }
         }
@@ -239,6 +247,7 @@ impl Poller {
             mtime: Some(mtime),
             version,
             content: content.clone(),
+            size,
         });
         (self.log)(format!("[+] {} verified: version {} ({} entries)", base, version, lines.len()));
         (LoadOutcome::Loaded, Some((version, lines)))
@@ -361,47 +370,76 @@ pub fn ip_grammar(body: &[u8]) -> Option<Vec<String>> {
     Some(nets.into_iter().collect())
 }
 
-/// Convenience: read a handoff file's mtime without loading (poll fast-path).
-pub fn mtime_of(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).ok()?.modified().ok()
+/// Config variant, strict: the body must parse + validate COMPLETELY
+/// (every key in range, interface names well-formed, subnets parallel).
+/// The signature authenticates the source; this gate is the sanity.
+/// On success the caller re-parses the body into a Config — a vec return
+/// keeps poll()'s line-based contract (empty = valid).
+pub fn config_grammar(body: &[u8]) -> Option<Vec<String>> {
+    crate::config::from_slice(body).map(|_| Vec::new()).ok()
+}
+
+/// Convenience: cheap stat of a handoff file — (mtime, size). The size
+/// half catches same-mtime fast successive writes on coarse-timestamp
+/// filesystems.
+pub fn mtime_of(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 impl Poller {
-    /// Cheap fast-path check: true when ANY of the three handoff files
-    /// has an mtime different from the last accepted one. Split-cadence
-    /// support (Stage 5): the watchdog stat-checks every second and only
-    /// runs the full verify+load path on a real change — reload latency
-    /// ~1s without paying the iptables-cycle cost per second.
+    /// Cheap fast-path check: true when ANY of the handoff files
+    /// (whitelist, per-proto ipsets, config) has an mtime different from
+    /// the last accepted one. Split-cadence support (Stage 5): the
+    /// watchdog stat-checks every second and only runs the full
+    /// verify+load path on a real change — reload latency ~1s without
+    /// paying the iptables-cycle cost per second.
     pub fn any_mtime_changed(&self) -> bool {
-        let bases = ["whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs"];
+        let bases = [
+            "whitelist",
+            "tcp/whitelist_cidrs",
+            "udp/whitelist_cidrs",
+            "config",
+        ];
         for base in bases {
             let path = self.handoff_dir.join(base);
-            let mtime = match mtime_of(&path) {
-                Some(t) => t,
+            let (mtime, size): (SystemTime, u64) = match mtime_of(&path) {
+                Some((t, s)) => (t, s),
                 None => continue, // absent: nothing to pick up
             };
             let last = self.known_mtime.lock().unwrap();
-            if last.get(base).map(|t| *t != mtime).unwrap_or(true) {
+            if last
+                .get(base)
+                .map(|(t, s)| *t != mtime || *s != size)
+                .unwrap_or(true)
+            {
                 return true;
             }
         }
         false
     }
 
-    /// Record the current mtimes as the "seen" baseline (called after a
-    /// full load pass so the fast-path stops firing on unchanged files).
+    /// Record the current (mtime, size) as the "seen" baseline (called
+    /// after a full load pass so the fast-path stops firing on unchanged
+    /// files).
     pub fn note_mtimes_seen(&self) {
         let mut last = self.known_mtime.lock().unwrap();
         last.clear();
-        for base in ["whitelist", "tcp/whitelist_cidrs", "udp/whitelist_cidrs"] {
-            if let Some(t) = mtime_of(&self.handoff_dir.join(base)) {
-                last.insert(base.to_string(), t);
+        for base in [
+            "whitelist",
+            "tcp/whitelist_cidrs",
+            "udp/whitelist_cidrs",
+            "config",
+        ] {
+            if let Some((t, s)) = mtime_of(&self.handoff_dir.join(base)) {
+                last.insert(base.to_string(), (t, s));
             }
         }
     }
 
-    /// Public mtime reader for a single handoff base (log-dedup keys).
-    pub fn mtime_of_base(&self, base: &str) -> Option<SystemTime> {
+    /// Public (mtime, size) reader for a single handoff base
+    /// (log-dedup keys).
+    pub fn mtime_of_base(&self, base: &str) -> Option<(SystemTime, u64)> {
         mtime_of(&self.handoff_dir.join(base))
     }
 }

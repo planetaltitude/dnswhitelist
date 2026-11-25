@@ -347,6 +347,7 @@ mod tests {
                 rate_limiter_udp: Arc::new(RateLimiter::new(25, 10)),
                 rate_limiter_tcp: Arc::new(RateLimiter::new(25, 10)),
                 firewall_ready: Arc::new(AtomicBool::new(ready)),
+                teardown_policy: std::sync::Mutex::new("fail_closed".to_string()),
             })
         };
 
