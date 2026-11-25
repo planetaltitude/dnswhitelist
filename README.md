@@ -15,7 +15,8 @@ via ethernet and Wifi to cell, Ethernet and Wifi upstream links.
 The Linux Python app implements similar behavior and can be set up as a remote Wireguard
 endpoint though the Android app is recommended (lower-dependency) and is the primary
 development thread. The Android app + rooted build has been running in prod since early November,
-sharing early to friends and family as hacks become more mainstream again.
+sharing early to friends and family as hacks become mainstream again, with corresponding 
+opportunities.
 ```
 android/   # the v2 Android tether firewall (Rust daemon + Kotlin app) — ACTIVE
 linux/     # the original Linux NGFW stack (sniff → iptables, log pipeline)
