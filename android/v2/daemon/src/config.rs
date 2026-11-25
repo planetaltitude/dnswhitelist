@@ -70,6 +70,20 @@ pub struct Config {
     /// Probed at startup (xt_comment availability); false = kernels
     /// without the module keep today's unmarked rules.
     pub comment_mark: bool,
+    /// AP isolation: REJECT same-interface client-to-client FORWARD
+    /// traffic (`-i <if> -o <if>` per tether iface, below our WHITELIST
+    /// jump). Default TRUE — whitelist-only semantics: pair rules can
+    /// never name a client IP as a resolved IP, so inter-client is
+    /// already unreachable; the guard is defense-in-depth against
+    /// RFC1918-style upstream answers leaking client↔client paths
+    /// (e.g. a VPN route for private space) and future pair-rule
+    /// shape changes. Gateway↔client traffic is untouched: it lives
+    /// in INPUT/OUTPUT, not FORWARD. NOTE: same-AP (wlan1↔wlan1)
+    /// client traffic is bridged inside the Wi-Fi driver and NEVER
+    /// traverses netfilter — ap_isolate=1 in hostapd is the only real
+    /// same-BSS isolation; this guard covers cross-subnet and any
+    /// routed path. Set the comment marker for dedup/reassert.
+    pub ap_isolate: bool,
 }
 
 /// The marker string on every shared-chain rule we own.
@@ -168,6 +182,9 @@ pub fn from_slice(body: &[u8]) -> Result<Config, String> {
         },
         // not config-driven: probed at startup (xt_comment availability)
         comment_mark: true,
+        // AP isolation: default ON (whitelist-only posture). Only an
+        // explicit JSON false turns it off.
+        ap_isolate: !matches!(get("AP_ISOLATE"), Some(crate::minijson::Json::Bool(false))),
     })
 }
 
@@ -203,6 +220,7 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         persist_fail_closed: true,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true, // probed at startup anyway
+        ap_isolate: true,
     }
 }
 
@@ -471,6 +489,7 @@ pub fn test_cfg() -> Config {
         persist_fail_closed: true,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true,
+        ap_isolate: true,
     }
 }
 

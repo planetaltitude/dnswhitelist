@@ -407,3 +407,35 @@ fn test_same_except_policy() {
     b.tether_subnets = vec!["10.9.8.7/24".into()];
     assert!(same_except_policy(&a, &b));
 }
+
+/// AP_ISOLATE parse semantics: absent → true (whitelist-only default),
+/// explicit false → off, explicit true → on. Non-bool garbage → default.
+#[test]
+fn test_ap_isolate_parse() {
+    use dns_whitelist_daemon::config::from_slice;
+    let body = |ap: &str| {
+        format!(
+            r#"{{"dns_whitelist_daemon": {{
+        "TETHER_INTERFACES": ["wlan1"],
+        "TETHER_SUBNETS": [],
+        "PROXY_LISTEN_PORT": 5353,
+        "UPSTREAM_DNS": "10.64.0.1",
+        "WHITELIST_CHAIN": "WHITELIST",
+        "MAIN_CHAIN": "FORWARD",
+        "AP_ISOLATE": {ap}
+    }}
+}}"#
+        )
+    };
+    let cfg_absent = from_slice(
+        body("true").replace(" \"AP_ISOLATE\": true,", "").as_bytes(),
+    )
+    .unwrap();
+    assert!(cfg_absent.ap_isolate, "absent key defaults ON");
+    assert!(from_slice(body("true").as_bytes()).unwrap().ap_isolate);
+    assert!(!from_slice(body("false").as_bytes()).unwrap().ap_isolate);
+    // non-bool value: the key lookup only matches Json::Bool(false), so a
+    // string "false" still defaults ON (same lenient pattern as
+    // RESOURCE_LIMITS)
+    assert!(from_slice(body("\"false\"").as_bytes()).unwrap().ap_isolate);
+}

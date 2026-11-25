@@ -206,6 +206,7 @@ exit 0
             persist_fail_closed: false,
             teardown_policy: "fail_closed".to_string(),
             comment_mark: false,
+            ap_isolate: true,
         }
     }
 

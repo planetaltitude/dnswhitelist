@@ -25,6 +25,7 @@ cat > "$D/harness_config.json" <<CFG
     "WHITELIST_CHAIN": "WHITELIST",
     "MAIN_CHAIN": "FORWARD",
     "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
+    "AP_ISOLATE": true,
     "HANDOFF_DIR": "$HANDOFF",
     "STATE_DIR": "$STATE"
   }

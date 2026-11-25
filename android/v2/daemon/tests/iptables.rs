@@ -27,6 +27,7 @@ fn make_cfg() -> Config {
         persist_fail_closed: false,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: false,
+        ap_isolate: true,
     }
 }
 
@@ -380,8 +381,8 @@ fn test_owned_specs_cover_all_shapes() {
     assert_eq!(specs.iter().filter(|s| s.table == "nat").count(), 5);
     // 2 ifaces × 2 protos × (NFLOG + DROP) = 8 raw shapes (+ the raw jump)
     assert_eq!(specs.iter().filter(|s| s.table == "raw").count(), 9);
-    // filter: FORWARD + INPUT jumps (iface DROPs are vpnhotspot/AFWall's, NOT ours)
-    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 2);
+    // filter: FORWARD + INPUT jumps + 2 AP-isolate guards (2 ifaces)
+    assert_eq!(specs.iter().filter(|s| s.table == "filter").count(), 4);
     // chain always present (the thrash bug: chainless -D)
     for s in &specs {
         assert!(!s.chain.is_empty(), "{}", s.chain);
@@ -853,4 +854,47 @@ fn test_owned_specs_cover_all_four_jumps() {
     assert!(has_jump("filter", "INPUT", "WHITELIST_IN"));
     assert!(has_jump("nat", "PREROUTING", "WHITELIST_NAT"));
     assert!(has_jump("raw", "PREROUTING", "WHITELIST_RAW"));
+}
+
+#[test]
+fn test_ap_isolate_rules_emitted_and_gated() {
+    let mut cfg = make_cfg();
+    // ON: one marked same-iface REJECT per tether iface, at FORWARD 2
+    let joined: Vec<String> = dns_whitelist_daemon::iptables::build_ap_isolate_commands(&cfg)
+        .iter().map(|(_, c)| c.join(" ")).collect();
+    assert_eq!(joined.len(), 4, "2 ifaces x (check+insert): {:?}", joined);
+    for iface in ["wlan1", "eth0"] {
+        assert!(joined.iter().any(|c| *c == format!(
+            "-C {} -i {} -o {} -j REJECT --reject-with icmp-port-unreachable",
+            cfg.main_chain, iface, iface)));
+        assert!(joined.iter().any(|c| *c == format!(
+            "-I {} 2 -i {} -o {} -j REJECT --reject-with icmp-port-unreachable",
+            cfg.main_chain, iface, iface)));
+    }
+    // OFF: nothing emitted
+    cfg.ap_isolate = false;
+    let off = dns_whitelist_daemon::iptables::build_ap_isolate_commands(&cfg);
+    assert!(off.is_empty());
+    // OFF also removes the shapes from the sweep source of truth
+    let specs = dns_whitelist_daemon::iptables::owned_rule_specs(&cfg);
+    assert!(!specs.iter().any(|s| s.spec.contains(&"REJECT".to_string())));
+    // ON puts them back (teardown sweep needs them to clear the rules)
+    cfg.ap_isolate = true;
+    let specs_on = dns_whitelist_daemon::iptables::owned_rule_specs(&cfg);
+    assert_eq!(specs_on.iter().filter(|s| s.table == "filter").count(), 4);
+}
+
+#[test]
+fn test_ap_isolate_stream_wiring() {
+    let cfg = make_cfg();
+    let stream = dns_whitelist_daemon::iptables::build_setup_stream(&cfg);
+    let wl_jumps = stream.matches("-j WHITELIST").count();
+    let guards = stream.matches("-o wlan1 -j REJECT").count()
+        + stream.matches("-o eth0 -j REJECT").count();
+    assert_eq!(guards, 2, "one guard per iface in the stream");
+    // guards must come AFTER the jump line (append order → below it)
+    let jump_pos = stream.find("-j WHITELIST").unwrap();
+    let guard_pos = stream.find("-o wlan1 -j REJECT").unwrap();
+    assert!(guard_pos > jump_pos, "guard below the WHITELIST jump");
+    let _ = wl_jumps;
 }

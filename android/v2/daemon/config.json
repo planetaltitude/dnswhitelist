@@ -7,6 +7,7 @@
     "MAX_ENTRIES": 500,
     "WHITELIST_CHAIN": "WHITELIST",
     "MAIN_CHAIN": "FORWARD",
-    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]
+    "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
+    "AP_ISOLATE": true
   }
 }

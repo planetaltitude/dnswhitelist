@@ -226,6 +226,36 @@ pub fn build_input_rules(cfg: &Config) -> Vec<FamilyArgv> {
     cmds
 }
 
+/// AP-isolation guard: REJECT same-interface client-to-client FORWARD
+/// traffic. Position 2 in FORWARD — directly below our marked
+/// WHITELIST jump (position 1), above vpnhotspot's per-iface DROPs, so
+/// inter-client packets die before ANY foreign evaluation while
+/// whitelisted internet traffic still flows through the jump. Marked
+/// for the dedup/reassert machinery. Skipped entirely when
+/// cfg.ap_isolate is false (the toggle-off path: teardown sweep
+/// removes existing guards via owned_rule_specs).
+pub fn build_ap_isolate_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut cmds = Vec::new();
+    if !cfg.ap_isolate {
+        return cmds;
+    }
+    for iface in &cfg.tether_interfaces {
+        let mut check = v(&[
+            "-C", &cfg.main_chain, "-i", iface, "-o", iface,
+            "-j", "REJECT", "--reject-with", "icmp-port-unreachable",
+        ]);
+        check.extend(comment_args(cfg));
+        let mut insert = v(&[
+            "-I", &cfg.main_chain, "2", "-i", iface, "-o", iface,
+            "-j", "REJECT", "--reject-with", "icmp-port-unreachable",
+        ]);
+        insert.extend(comment_args(cfg));
+        cmds.push(("v4", check));
+        cmds.push(("v4", insert));
+    }
+    cmds
+}
+
 /// Raw-table non-gateway :53 drops (pre-conntrack; prevents reply-tuple
 /// conflicts). Parity: build_resolver_destination_rules.
 pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
@@ -439,6 +469,24 @@ pub fn build_setup_stream(cfg: &Config) -> String {
         nat_ops.push(jump_line(cfg, "PREROUTING", &nat_chain));
     }
     filter_ops.push(jump_line(cfg, &cfg.main_chain, &chain));
+    // AP-isolation guards ride the same filter commit, appended AFTER
+    // the jump (streams append in order → they land at FORWARD 2+,
+    // below the jump — same relative position the per-call -I 2 gives)
+    for (family, cmd) in build_ap_isolate_commands(cfg) {
+        if family != "v4" { continue; }
+        if let Some(line) = restore_op_line(&cmd) {
+            // force -A: the builder emits -C checks and -I 2 pairs
+            let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
+            if a[0] == "-C" || a[0] == "-I" {
+                a[0] = "-A".into();
+                // drop the "-I CHAIN 2" position token (a[2] == "2")
+                if a.len() > 2 && a[2] == "2" {
+                    a.remove(2);
+                }
+                filter_ops.push(a.join(" "));
+            }
+        }
+    }
 
     for (family, cmd) in build_resolver_destination_rules(cfg) {
         if family != "v4" { continue; }
@@ -723,6 +771,23 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
         chain: "PREROUTING".into(),
         spec: vec!["-j".into(), raw_chain.into()],
     });
+    // AP-isolation guards: same-iface FORWARD REJECT per tether iface.
+    // Gated on the config flag so the toggle-off teardown sweep finds
+    // and removes them (specs are the sweep's source of truth).
+    if cfg.ap_isolate {
+        for iface in &cfg.tether_interfaces {
+            out.push(RuleSpec {
+                table: "filter",
+                chain: cfg.main_chain.clone(),
+                spec: vec![
+                    "-i".into(), iface.clone(),
+                    "-o".into(), iface.clone(),
+                    "-j".into(), "REJECT".into(),
+                    "--reject-with".into(), "icmp-port-unreachable".into(),
+                ],
+            });
+        }
+    }
     out
 }
 
@@ -854,6 +919,7 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
     // Tether-INPUT baseline, then the :5353 delivery ACCEPTs
     cmds.extend(build_inbound_baseline_commands(cfg));
     cmds.extend(build_input_rules(cfg));
+    cmds.extend(build_ap_isolate_commands(cfg));
 
     // AFWall REJECTs uid-0 LAN egress; our RETURN rules re-assert.
     // The -C gate here is token-ORDER-sensitive: the kernel lists the
