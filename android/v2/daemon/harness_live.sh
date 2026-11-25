@@ -21,6 +21,7 @@ cat > "$D/harness_config.json" <<CFG
     "TETHER_SUBNETS": [],
     "PROXY_LISTEN_PORT": 5353,
     "UPSTREAM_DNS": "10.64.0.1",
+    "MAX_ENTRIES": 500,
     "WHITELIST_CHAIN": "WHITELIST",
     "MAIN_CHAIN": "FORWARD",
     "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
