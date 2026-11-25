@@ -121,10 +121,20 @@ pub fn build_ipv6_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     cmds
 }
 
-fn nflog_tail_args() -> Vec<String> {
+/// NFLOG prefixes: discriminate the two tap sources in the log. The
+/// kernel frame carries no L4 payload (no ports parseable), so the
+/// prefix is the ONLY way to tell a raw-table pre-DNS drop from a
+/// WHITELIST-tail reject (both feed group 1; without the prefix every
+/// line logs identically as 'Raw block' and 'site does not load'
+/// incidents are undiagnosable — observed live: 'Raw block: client ->
+/// 185.199.x' could be either a :53 drop or an HTTPS tail reject).
+pub const NFLOG_PREFIX_RAW: &str = "raw53";
+pub const NFLOG_PREFIX_TAIL: &str = "tail";
+
+fn nflog_tail_args(prefix: &str) -> Vec<String> {
     let mut t = v(&["-m", "limit", "--limit", NFLOG_RATE_LIMIT, "--limit-burst"]);
     t.push(NFLOG_RATE_BURST.to_string());
-    t.extend(v(&["-j", "NFLOG", "--nflog-size"]));
+    t.extend(v(&["-j", "NFLOG", "--nflog-prefix", prefix, "--nflog-size"]));
     t
 }
 
@@ -146,14 +156,14 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
             cmds.push((family, drop));
             let mut nflog = vec!["-C".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
             nflog.extend(comment_args(cfg));
-            nflog.extend(nflog_tail_args());
+            nflog.extend(nflog_tail_args("in"));
             nflog.push(NFLOG_SNAPLEN.to_string());
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());
             cmds.push((family, nflog));
             let mut nflog_i = vec!["-I".to_string(), "INPUT".into(), "1".into(), "-i".into(), iface.clone()];
             nflog_i.extend(comment_args(cfg));
-            nflog_i.extend(nflog_tail_args());
+            nflog_i.extend(nflog_tail_args("in"));
             nflog_i.push(NFLOG_SNAPLEN.to_string());
             nflog_i.push("--nflog-group".into());
             nflog_i.push(NFLOG_GROUP.to_string());
@@ -178,7 +188,7 @@ pub fn build_inbound_baseline_teardown_commands(cfg: &Config) -> Vec<FamilyArgv>
         for family in ["v4", "v6"] {
             cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));
             let mut nflog = vec!["-D".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
-            nflog.extend(nflog_tail_args());
+            nflog.extend(nflog_tail_args("in"));
             nflog.push(NFLOG_SNAPLEN.to_string());
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());
@@ -272,7 +282,7 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
             base.extend(comment_args(cfg));
             let mut nflog_c = vec!["-t".to_string(), "raw".into(), "-C".to_string(), "PREROUTING".into()];
             nflog_c.extend(base.clone());
-            nflog_c.extend(nflog_tail_args());
+            nflog_c.extend(nflog_tail_args("raw53"));
             nflog_c.push(NFLOG_SNAPLEN.to_string());
             nflog_c.push("--nflog-group".into());
             nflog_c.push(NFLOG_GROUP.to_string());
@@ -280,7 +290,7 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
 
             let mut nflog_i = vec!["-t".to_string(), "raw".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
             nflog_i.extend(base.clone());
-            nflog_i.extend(nflog_tail_args());
+            nflog_i.extend(nflog_tail_args("raw53"));
             nflog_i.push(NFLOG_SNAPLEN.to_string());
             nflog_i.push("--nflog-group".into());
             nflog_i.push(NFLOG_GROUP.to_string());
@@ -535,7 +545,7 @@ pub fn build_setup_stream(cfg: &Config) -> String {
         // NFLOG tap
         let mut nflog = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
         nflog.extend(comment_args(cfg));
-        nflog.extend(nflog_tail_args());
+        nflog.extend(nflog_tail_args("in"));
         nflog.push(NFLOG_SNAPLEN.to_string());
         nflog.push("--nflog-group".into());
         nflog.push(NFLOG_GROUP.to_string());
@@ -715,7 +725,7 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
                 "--dport".into(), "53".into(),
                 "!".into(), "-d".into(), gw.clone(),
             ];
-            nflog.extend(nflog_tail_args());
+            nflog.extend(nflog_tail_args("raw53"));
             nflog.push(NFLOG_SNAPLEN.to_string());
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());
@@ -806,7 +816,7 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
             "-s".to_string(), subnet.to_string(), "-p".to_string(), proto.to_string(),
             "--dport".to_string(), "853".to_string(),
         ];
-        nflog.extend(nflog_tail_args());
+        nflog.extend(nflog_tail_args("dot853"));
         nflog.push(NFLOG_SNAPLEN.to_string());
         nflog.push("--nflog-group".into());
         nflog.push(NFLOG_GROUP.to_string());
@@ -866,7 +876,7 @@ fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
     // generation's copy unremovable by the marker-keyed sweeps)
     let mut conntrack = conntrack_fastpath_rule();
     conntrack.extend(comment_args(cfg));
-    let mut nflog = nflog_tail_args();
+    let mut nflog = nflog_tail_args("tail");
     nflog.push(NFLOG_SNAPLEN.to_string());
     nflog.push("--nflog-group".into());
     nflog.push(NFLOG_GROUP.to_string());
@@ -1009,7 +1019,7 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
             ];
             let mut nflog = vec!["-t".to_string(), "raw".into()];
             nflog.extend(base.clone());
-            nflog.extend(nflog_tail_args());
+            nflog.extend(nflog_tail_args("raw53"));
             nflog.push(NFLOG_SNAPLEN.to_string());
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());
@@ -1041,7 +1051,7 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
         for family in ["v4", "v6"] {
             cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));
             let mut nflog = vec!["-D".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
-            nflog.extend(nflog_tail_args());
+            nflog.extend(nflog_tail_args("in"));
             nflog.push(NFLOG_SNAPLEN.to_string());
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());

@@ -151,3 +151,28 @@ fn test_fuzz_never_panics() {
         let _ = parse_nfulnl_packet(&raw); // must not panic
     }
 }
+
+#[test]
+fn test_parses_prefix_tlv() {
+    // real frames from the prefixed rules carry NFULA_PREFIX (TLV 10):
+    // NUL-terminated "raw53"/"tail" text at the top level
+    let mut raw = frame("10.98.195.49", "185.199.108.215");
+    let prefix = b"tail\0";
+    let tlv = nla(10, prefix, false);
+    // splice the TLV INSIDE the netlink length (the parser reads
+    // raw[20..nl_len]) — patch nl_len to cover it
+    raw.extend_from_slice(&tlv);
+    let new_len = (raw.len() as u32).to_le_bytes();
+    raw[0] = new_len[0];
+    raw[1] = new_len[1];
+    raw[2] = new_len[2];
+    raw[3] = new_len[3];
+    let parsed = parse_nfulnl_packet(&raw).unwrap();
+    assert_eq!(parsed.prefix.as_deref(), Some("tail"));
+}
+
+#[test]
+fn test_prefix_absent_is_none() {
+    let parsed = parse_nfulnl_packet(&frame("10.0.0.1", "10.0.0.2")).unwrap();
+    assert_eq!(parsed.prefix, None);
+}

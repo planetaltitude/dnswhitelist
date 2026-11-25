@@ -54,7 +54,7 @@ fn test_setup_commands() {
     // loses to kernel ctstate-order normalization → dupe per cycle.
     // Mid-run existence is the fast-path re-assert's job.
     assert!(!joined.iter().any(|c| c.contains("ESTABLISHED,RELATED") && c.starts_with("-A WHITELIST")));
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-size 512 --nflog-group 1"));
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-prefix tail --nflog-size 512 --nflog-group 1"));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT"));
 }
 
@@ -66,7 +66,7 @@ fn test_dot_blocks_nflog_logged() {
     for subnet in ["192.168.43.0/24", "192.168.42.0/24"] {
         for proto in ["tcp", "udp"] {
             let nflog = format!(
-                "-A WHITELIST -s {subnet} -p {proto} --dport 853 -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-size 512 --nflog-group 1"
+                "-A WHITELIST -s {subnet} -p {proto} --dport 853 -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-prefix dot853 --nflog-size 512 --nflog-group 1"
             );
             let reject = format!("-A WHITELIST -s {subnet} -p {proto} --dport 853 -j REJECT");
             assert!(joined.contains(&nflog), "{}", nflog);

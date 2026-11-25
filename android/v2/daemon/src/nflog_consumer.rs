@@ -190,7 +190,22 @@ pub fn run_consumer(
                 };
                 let now = Instant::now();
                 if dedup.should_log(&parsed.src, &parsed.dst, now) {
-                    log_raw_block(format!("[-] Raw block: {} -> {}", parsed.src, parsed.dst));
+                    // prefix discriminates the tap: raw53 = raw-table
+                    // pre-DNS drop, tail = WHITELIST-tail reject (silent
+                    // unlearned-IP block), in = INPUT baseline, dot853 =
+                    // DoT probe. Without it every line logged as a bare
+                    // 'Raw block' and the two failure modes were
+                    // indistinguishable (the wlan1-vs-eth0 github
+                    // incident cost a full session of guesswork).
+                    let tap = parsed.prefix.as_deref().unwrap_or("?");
+                    let tag = match tap {
+                        "tail" => "Tail reject",
+                        _ => "Raw block",
+                    };
+                    log_raw_block(format!(
+                        "[-] {} ({}): {} -> {}",
+                        tag, tap, parsed.src, parsed.dst
+                    ));
                 }
             }
             Ok(None) => continue, // timeout: keep polling
