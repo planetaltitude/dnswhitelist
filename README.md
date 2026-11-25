@@ -1,9 +1,18 @@
 # DNS Whitelist
 
-`dnswhitelist` implements a simple next-generation firewall (NGFW) that
-only allows connections to IP addresses returned in DNS responses, as
-well as whitelisted IP blocks — fail-closed, whitelist-only networking.
+`dnswhitelist` implements a simple, but powerful, next-generation firewall (NGFW) that
+only allows connections to IP addresses returned in DNS responses, in contrast to the
+default-open or static blocking policies found in most other routers.
 
+The Android app is more
+secure and easier to use than most travel routers (signed configs using biometric auth,
+Secure Boot, regular patch updates from mainline Graphene or AOSP sources, distributed
+supply chain, out-of-band management channel via cellphone screen). It supports tethering
+via ethernet and Wifi to cell, Ethernet and Wifi upstream links.
+
+The Linux Python app implements similar behavior and can be set up as a remote Wireguard
+endpoint though the Android app is recommended (lower-dependency) and is the primary
+development thread.
 ```
 android/   # the v2 Android tether firewall (Rust daemon + Kotlin app) — ACTIVE
 linux/     # the original Linux NGFW stack (sniff → iptables, log pipeline)
@@ -23,7 +32,7 @@ change requires biometric/PIN confirmation.
 - `android/v2/docs/` — APK scope, flows, test plan
 - Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish)
 
-## linux/ — the original Linux NGFW stack
+## linux/ — Linux NGFW stack
 
 `client -> local network interface (tether or VPN) -> stubby -> remote
 Adguard DNS server`
