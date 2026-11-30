@@ -1,0 +1,32 @@
+# LOG CONTRACT — raw-block line shapes emitted by android/v2/daemon.
+#
+# This file is the single sync point between the daemon's log lines and
+# the app's parsers:
+#   - daemon side: tests/log_contract.rs asserts that what the daemon
+#     formats (nflog_consumer::format_block_line) is EXACTLY a line in
+#     this file, and that every line here has app-parseable shape.
+#   - app side: LogParserContractTest.kt parses every line here with
+#     LogParser (IpsPage.kt) and asserts the (src, dst) pairs.
+#
+# Changing the daemon's line format REQUIRES adding the new shape here
+# AND updating LogParser in the same change — the Nov-2026 regression
+# (nflog tap suffix `(?):` added; app regex still expected `Raw block:`)
+# silently emptied the IPs tab for a month while the Logs page kept
+# showing the lines fine.
+#
+# Lines start with the raw log text (a timestamp prefix precedes them in
+# daemon.log; both parsers must match mid-line). '#' comments and blank
+# lines are ignored by both tests. IPs chosen to match tests/nflog.rs.
+#
+# legacy (pre-tap-discrimination, pre-ab209ae) — still in rotated logs:
+[-] Raw block: 10.144.21.188 -> 8.8.8.8
+# current kernel (this device): nfulnl drops NFULA_PREFIX entirely —
+# the tap renders as '?' (verified by live frame capture):
+[-] Raw block (?): 10.144.21.188 -> 8.8.8.8
+# kernels that deliver NFULA_PREFIX (tap-tagged shapes):
+[-] Raw block (raw53): 10.144.21.188 -> 8.8.8.8
+[-] Raw block (in): 10.144.21.188 -> 10.64.0.1
+[-] Raw block (dot853): 10.144.21.188 -> 8.8.8.8
+# WHITELIST-tail reject (silent unlearned-IP block) — also an
+# IP-whitelist candidate on the IPs page:
+[-] Tail reject (tail): 10.144.21.188 -> 185.199.108.153

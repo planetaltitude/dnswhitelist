@@ -129,7 +129,9 @@ fun LogsPage(handoff: dev.dnswhitelist.app.store.HandoffStore, state: WhitelistS
             "All" -> lines
             "Matched" -> lines.filter { "[.] Matched" in it }
             "Blocked" -> lines.filter { "[-] Blocked" in it }
-            "Raw block" -> lines.filter { "[-] Raw block" in it }
+            "Raw block" -> lines.filter {
+                "[-] Raw block" in it || "[-] Tail reject" in it
+            }
             "[!]" -> lines.filter { "[!] " in it }
             "[*]" -> lines.filter { "[*] " in it }
             else -> lines

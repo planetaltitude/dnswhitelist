@@ -2,7 +2,8 @@
 //! bind via raw syscalls (std has no AF_NETLINK). Binds group 1
 //! (NETLINK_NETFILTER), receives kernel frames with a 1s timeout, parses
 //! with the hardened parser, dedups (src,dst) pairs on a 60s window with
-//! a bounded cache (256 entries), logs `[-] Raw block: <src> -> <dst>`.
+//! a bounded cache (256 entries), logs `[-] Raw block (<tap>): <src> ->
+//! <dst>` (see [format_block_line] — THE log contract with the app).
 
 use crate::nflog::parse_nfulnl_packet;
 use std::collections::HashMap;
@@ -170,6 +171,34 @@ impl DedupCache {
     }
 }
 
+/// The raw-block line format — THE log contract with the app's IPs page
+/// (`LogParser` in android/v2/app/.../ui/IpsPage.kt) and the Logs page's
+/// filter chips. The prefix discriminates the tap: raw53 = raw-table
+/// pre-DNS drop, tail = WHITELIST-tail reject (silent unlearned-IP
+/// block), in = INPUT baseline, dot853 = DoT probe. Without it every
+/// line logged as a bare 'Raw block' and the two failure modes were
+/// indistinguishable (the wlan1-vs-eth0 github incident cost a full
+/// session of guesswork).
+///
+/// Every shape this function can emit MUST be listed in
+/// `tests/fixtures/raw_block_lines.txt` — the daemon-side contract test
+/// (`tests/log_contract.rs`) asserts emitted lines against that file,
+/// and the app-side contract test parses the SAME file into (src, dst).
+/// Changing this format REQUIRES updating the fixture and the app's
+/// LogParser in the same change: the Nov-2026 regression shipped a
+/// format change here without touching the app regex, which silently
+/// emptied the IPs tab (the Logs page's substring filter kept working,
+/// so the lines were visible while the tab stayed "(no raw blocks
+/// logged yet)").
+pub fn format_block_line(prefix: Option<&str>, src: &str, dst: &str) -> String {
+    let tap = prefix.unwrap_or("?");
+    let tag = match tap {
+        "tail" => "Tail reject",
+        _ => "Raw block",
+    };
+    format!("[-] {} ({}): {} -> {}", tag, tap, src, dst)
+}
+
 /// Run the consumer loop until `stop` is set. `log_raw_block` receives the
 /// formatted message; failures degrade (return) without panicking.
 pub fn run_consumer(
@@ -190,21 +219,10 @@ pub fn run_consumer(
                 };
                 let now = Instant::now();
                 if dedup.should_log(&parsed.src, &parsed.dst, now) {
-                    // prefix discriminates the tap: raw53 = raw-table
-                    // pre-DNS drop, tail = WHITELIST-tail reject (silent
-                    // unlearned-IP block), in = INPUT baseline, dot853 =
-                    // DoT probe. Without it every line logged as a bare
-                    // 'Raw block' and the two failure modes were
-                    // indistinguishable (the wlan1-vs-eth0 github
-                    // incident cost a full session of guesswork).
-                    let tap = parsed.prefix.as_deref().unwrap_or("?");
-                    let tag = match tap {
-                        "tail" => "Tail reject",
-                        _ => "Raw block",
-                    };
-                    log_raw_block(format!(
-                        "[-] {} ({}): {} -> {}",
-                        tag, tap, parsed.src, parsed.dst
+                    log_raw_block(format_block_line(
+                        parsed.prefix.as_deref(),
+                        &parsed.src,
+                        &parsed.dst,
                     ));
                 }
             }
