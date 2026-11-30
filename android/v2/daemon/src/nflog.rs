@@ -6,10 +6,16 @@
 
 /// Parsed packet identity. Ports are always None in this kernel's format
 /// (no L4 payload attribute) — src/dst IPs are what the raw-block
-/// pipeline needs.
+/// pipeline needs. `prefix` is the `--nflog-prefix` text from the
+/// iptables rule that logged the packet (TLV 10 / NFULA_PREFIX; absent
+/// in legacy rules) — it discriminates the tap source (raw53 = raw-table
+/// pre-DNS drop, tail = WHITELIST-tail reject, in = INPUT baseline,
+/// dot853 = DoT probe) which is otherwise indistinguishable and made
+/// 'site does not load' incidents undiagnosable.
 pub struct NflogPacket {
     pub src: String,
     pub dst: String,
+    pub prefix: Option<String>,
 }
 
 fn nla_walk(buf: &[u8]) -> Vec<(u16, bool, &[u8])> {
@@ -29,15 +35,19 @@ fn nla_walk(buf: &[u8]) -> Vec<(u16, bool, &[u8])> {
     out
 }
 
-fn find_ips(buf: &[u8], depth: u8, out: &mut Vec<(u16, [u8; 4])>) {
-    // Depth-bounded recursive search: yields (1, src4B) / (2, dst4B)
-    // plain TLVs wherever they appear inside a nested attribute blob.
+fn find_ips(buf: &[u8], depth: u8, out: &mut Vec<(u16, Vec<u8>)>) {
+    // Depth-bounded recursive search: yields plain TLVs of interest —
+    // (1, src4B) / (2, dst4B) wherever they appear inside a nested
+    // attribute blob, and (10, prefix-text) wherever the prefix TLV
+    // nests with them.
     if depth > 4 {
         return;
     }
     for (t, nested, val) in nla_walk(buf) {
         if !nested && val.len() == 4 && (t == 1 || t == 2) {
-            out.push((t, [val[0], val[1], val[2], val[3]]));
+            out.push((t, val.to_vec()));
+        } else if !nested && t == 10 && val.len() > 2 {
+            out.push((t, val.to_vec()));
         } else if nested {
             find_ips(val, depth + 1, out);
         }
@@ -74,24 +84,41 @@ pub fn parse_nfulnl_packet(raw: &[u8]) -> Option<NflogPacket> {
 
     let mut src: Option<String> = None;
     let mut dst: Option<String> = None;
+    let mut prefix: Option<String> = None;
     // walk the top-level TLVs (host order, nested flag respected)
     for (_t, nested, val) in nla_walk(body) {
+        if !nested && _t == 10 && val.len() > 2 {
+            // NFULA_PREFIX (10): NUL-terminated text (top-level placement)
+            let end = val.iter().position(|b| *b == 0).unwrap_or(val.len());
+            prefix = Some(String::from_utf8_lossy(&val[..end]).into_owned());
+        }
         if nested && val.len() > 4 {
             // recursively find the packet-identity block: plain TLVs
-            // {1: src_ip(4B), 2: dst_ip(4B)} at any nesting depth
+            // {1: src_ip(4B), 2: dst_ip(4B)} at any nesting depth — and
+            // the prefix TLV, which some kernels nest with the payload
             let mut found = Vec::new();
             find_ips(val, 0, &mut found);
             for (ct, cv) in found {
-                if ct == 1 && src.is_none() {
-                    src = Some(ip_str(&cv));
-                } else if ct == 2 && dst.is_none() {
-                    dst = Some(ip_str(&cv));
+                match ct {
+                    1 if src.is_none() => {
+                        let b = [cv[0], cv[1], cv[2], cv[3]];
+                        src = Some(ip_str(&b));
+                    }
+                    2 if dst.is_none() => {
+                        let b = [cv[0], cv[1], cv[2], cv[3]];
+                        dst = Some(ip_str(&b));
+                    }
+                    10 if prefix.is_none() => {
+                        let end = cv.iter().position(|b| *b == 0).unwrap_or(cv.len());
+                        prefix = Some(String::from_utf8_lossy(&cv[..end]).into_owned());
+                    }
+                    _ => {}
                 }
             }
         }
     }
     match (src, dst) {
-        (Some(src), Some(dst)) => Some(NflogPacket { src, dst }),
+        (Some(src), Some(dst)) => Some(NflogPacket { src, dst, prefix }),
         _ => None,
     }
 }
