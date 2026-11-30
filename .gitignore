@@ -5,4 +5,9 @@ daemon.pid
 android/v2/env.sh
 # machine-local (per build machine)
 android/v2/app/local.properties
+# release artifacts live on the GitHub release + dist/, never in git
+# (the v1.1.1 release stopped tracking APKs; the v1.1.0-era signed pair
+# was the last tracked one)
+android/v2/app-release-signed.apk
+android/v2/app-release-signed.apk.idsig
 dist/

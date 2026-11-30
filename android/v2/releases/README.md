@@ -1,9 +1,12 @@
 # v2 release APKs
 
 Release artifacts, staged by `scripts/release.sh` into `dist/v<version>/`
-(gitignored — they live on the GitHub release, not in git). The older
-unsigned APKs below are committed so they can be pulled and signed on
-another machine (`apksigner sign` with the release keystore).
+(gitignored — they live on the GitHub release, not in git). Since v1.1.1
+the hardware-signed APK is gitignored too: the YubiKey machine builds,
+signs and publishes in one place, so nothing needs to travel through
+the repo. The older unsigned APKs below stay committed for history —
+that was the legacy "pull and sign on another machine" flow
+(`apksigner sign` with the release keystore); do not add new ones.
 
 - Naming: `dnswhitelist-v<version>-release.apk` (hardware-key-signed)
   and `dnswhitelist-v<version>-release-unsigned.apk`, where `<version>`
