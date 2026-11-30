@@ -10,8 +10,23 @@ android {
         applicationId "dev.dnswhitelist.app"
         minSdk 24
         targetSdk 34
-        versionCode 2
-        versionName "1.1.0"
+        // Release machinery (releases/README.md): v* tags name the build,
+        // the rev-list count codes it (release filenames are
+        // app-release-unsigned-<count>.apk). Derive BOTH from git so
+        // tagging is the only release step: versionName = the nearest v*
+        // tag ("1.1.1" at the v1.1.1 tag, "1.1.1-N-g<sha>" between tags),
+        // versionCode = rev-list count (monotonic — never regresses
+        // across merges/branch shuffles; v1.1.0 shipped code 2, so the
+        // jump upward is clean). Static fallback = the last released
+        // constants, for tarball/no-git builds.
+        def gitCount = 2
+        def gitName = "1.1.0"
+        try {
+            gitCount = 'git rev-list --count HEAD'.execute([], projectDir).text.trim().toInteger()
+            gitName = 'git describe --tags --match v* --always'.execute([], projectDir).text.trim().replaceFirst('^v', '')
+        } catch (Exception ignored) { /* no git → fallback */ }
+        versionCode gitCount
+        versionName gitName
     }
     buildTypes {
         release {
