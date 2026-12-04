@@ -576,6 +576,38 @@ fn log_reject_once(reason: &str) -> bool {
 static UPSTREAM_FAIL_LOGGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Unix-seconds of the last MAX_ENTRIES warning (rate limit: one per
+/// minute, plus the count suppressed since — a burst of unique domains
+/// otherwise spams one line per query). Should be unreachable with the
+/// LRU cap (eviction makes room) — the log is the "this changed" tripwire.
+static CAP_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Count of CapReached refusals suppressed since the last warning line.
+static CAP_SUPPRESSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Log a rate-limited per-minute warning via the caller's log closure;
+/// `suppressed` should carry the count suppressed since the last emission.
+fn log_rate_limited(
+    clock: &std::sync::atomic::AtomicU64,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+    line: String,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = clock.load(Ordering::SeqCst);
+    if now.saturating_sub(last) < 60 {
+        return;
+    }
+    if clock
+        .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        (log)(line);
+    }
+}
+
 pub fn load_signed_state_once(
     poller: &Poller,
     pipeline: &mut Pipeline,
@@ -1144,7 +1176,52 @@ pub fn run_query_split(
                                 "[.] Matched {}: {} ↔ {}",
                                 qname, client_ip, resolved_ip
                             ));
-                            let _ = pipeline.allow_pair(sink, client_ip, &resolved_ip);
+                            match pipeline.allow_pair(sink, client_ip, &resolved_ip) {
+                                crate::pipeline::PairInsert::Inserted { evicted } => {
+                                    // LRU eviction: drop the victim's
+                                    // kernel rules (memory state already
+                                    // freed inside allow_pair). A delete
+                                    // of an already-absent rule fails
+                                    // harmlessly under run_gated.
+                                    if let Some((vc, vr)) = evicted {
+                                        sink.delete_pair(&vc, &vr);
+                                        (shared.log)(format!(
+                                            "[.] Evicted pair (LRU cap): {} ↔ {}",
+                                            vc, vr
+                                        ));
+                                    }
+                                }
+                                // Duplicate stays silent (v1 parity): a
+                                // burst of repeat queries would spam.
+                                crate::pipeline::PairInsert::Duplicate => {}
+                                crate::pipeline::PairInsert::SelfPair => {}
+                                crate::pipeline::PairInsert::InvalidIp(reason) => {
+                                    // v1 parity (daemon line 1501): every
+                                    // invalid pair is logged — rare, and
+                                    // it is a security-relevant signal.
+                                    (shared.log)(format!(
+                                        "[!] Refusing pair with invalid IP: {}",
+                                        reason
+                                    ));
+                                }
+                                // Unreachable with the LRU cap (eviction
+                                // makes room) — kept as the tripwire for
+                                // a logic bug, rate-limited to 1/min
+                                // with the suppressed count (v1 parity
+                                // text, daemon line 1507).
+                                crate::pipeline::PairInsert::CapReached(reason) => {
+                                    CAP_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+                                    let suppressed = CAP_SUPPRESSED.load(Ordering::Relaxed);
+                                    log_rate_limited(
+                                        &CAP_LOGGED,
+                                        &shared.log,
+                                        format!(
+                                            "[!] MAX_ENTRIES reached; refusing pair {} ({} suppressed since last warning)",
+                                            reason, suppressed.saturating_sub(1)
+                                        ),
+                                    );
+                                }
+                            }
                         }
                     }
                     Some(stripped)
@@ -1198,6 +1275,23 @@ impl crate::pipeline::PairSink for RuleInsertSink {
             });
         }
         (self.shared.log)(format!("[+] Rules inserted: {} ↔ {}", client_ip, resolved_ip));
+    }
+
+    /// LRU-evicted pair: delete the exact -D of the insert commands.
+    /// Absent-rule failures are tolerated by the executor ("No
+    /// chain/target/match" on -D => fine); a stale half-pair (rare
+    /// partial failure) is inert until the next flush-repair sweep.
+    fn delete_pair(&mut self, client_ip: &str, resolved_ip: &str) {
+        for cmd in crate::iptables::build_pair_delete_commands(&self.shared.cfg, client_ip, resolved_ip) {
+            thread_local! {
+                static IPT: std::cell::RefCell<Option<Iptables>> = const { std::cell::RefCell::new(None) };
+            }
+            IPT.with(|cell| {
+                let mut opt = cell.borrow_mut();
+                let ipt = opt.get_or_insert_with(|| Iptables::new(self.shared.log.clone()));
+                ipt.run_gated(&("v4", cmd));
+            });
+        }
     }
 }
 

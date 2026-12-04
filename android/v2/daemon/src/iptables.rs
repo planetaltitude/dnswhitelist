@@ -344,6 +344,22 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
     cmds
 }
 
+/// Per-proto pair DELETES for an LRU-evicted pair: the exact -D of
+/// each build_pair_commands insert. Deletion is -C-gated at the
+/// executor (run_gated): a rule already gone (flush, partial loss)
+/// fails the -C harmlessly — "No chain/target/match" -D failures are
+/// explicitly tolerated (executor.rs). Marked, so any delete we issue
+/// is provably-ours by construction.
+pub fn build_pair_delete_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> Vec<Vec<String>> {
+    build_pair_commands(cfg, client_ip, resolved_ip)
+        .into_iter()
+        .map(|mut cmd| {
+            cmd[0] = "-D".to_string();
+            cmd
+        })
+        .collect()
+}
+
 /// Permanent IP-whitelist rules for one network, scoped to one protocol.
 /// Parity: build_ipset_commands.
 pub fn build_ipset_commands(cfg: &Config, network: &str, proto: &str) -> Vec<Vec<String>> {

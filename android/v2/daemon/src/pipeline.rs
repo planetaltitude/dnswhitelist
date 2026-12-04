@@ -5,11 +5,15 @@
 
 use crate::dns_wire::*;
 use crate::grammar::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What the caller does for each learned pair / inserted rule.
 pub trait PairSink {
     fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str);
+    /// Kernel-side delete for an LRU-evicted pair (default: no-op —
+    /// memory-only sinks in tests). I/O stays out of pipeline; the
+    /// caller runs this on PairInsert::Inserted { evicted: Some }.
+    fn delete_pair(&mut self, _client_ip: &str, _resolved_ip: &str) {}
 }
 
 #[derive(Debug, PartialEq)]
@@ -37,15 +41,23 @@ pub struct Pipeline {
     /// whitelisted domains (lowercase, trailing dot stripped)
     pub whitelist: HashSet<String>,
     pub max_entries: usize,
-    /// (client_ip, resolved_ip) pairs already learned
-    pub dns_seen_v4: HashSet<(String, String)>,
+    /// (client_ip, resolved_ip) pairs already learned, with the stamp of
+    /// the most recent use (LRU: Duplicate touches, cap evicts the least
+    /// recently used). Eviction is MEMORY-ONLY at this layer — the
+    /// caller deletes the evicted pair's kernel rules (see PairInsert).
+    pub dns_seen_v4: HashMap<(String, String), u64>,
+    /// monotonic clock for the LRU stamps
+    pub lru_clock: u64,
     /// set when firewall gating fails; queries dropped (fail-closed)
     pub firewall_ready: bool,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum PairInsert {
-    Inserted,
+    /// New pair learned. `evicted` carries the LRU-victim pair when the
+    /// cap forced one out (None = under cap). The CALLER owns the
+    /// kernel-side delete of the victim — pipeline stays I/O-free.
+    Inserted { evicted: Option<(String, String)> },
     Duplicate,
     CapReached(String),
     InvalidIp(String),
@@ -57,15 +69,22 @@ impl Pipeline {
         Pipeline {
             whitelist,
             max_entries,
-            dns_seen_v4: HashSet::new(),
+            dns_seen_v4: HashMap::new(),
+            lru_clock: 0,
             firewall_ready: true,
         }
     }
 
-    /// allow_pair decision logic (parity: Daemon.allow_pair). The insert
-    /// happens via PairSink only when the pair is new and valid; the
-    /// dns_seen set updates BEFORE insertion (python semantics: cap
+    /// allow_pair decision logic (parity: Daemon.allow_pair, with a v2
+    /// LRU twist: at the cap the LEAST-recently-used pair is evicted
+    /// instead of the new pair being refused — v1 python wedged at cap
+    /// until restart, a burst of unique domains then made every match
+    /// insert nothing). Duplicate touches the stamp (true recency).
+    /// The dns_seen map updates BEFORE insertion (python semantics: cap
     /// counting happens under the lock before the insert attempt).
+    /// The insert happens via PairSink only when the pair is new and
+    /// valid; the evicted pair's kernel-rule delete is the caller's job
+    /// (I/O stays out of pipeline).
     pub fn allow_pair(&mut self, sink: &mut dyn PairSink, client_ip: &str, resolved_ip: &str) -> PairInsert {
         if client_ip == resolved_ip {
             return PairInsert::SelfPair;
@@ -73,15 +92,34 @@ impl Pipeline {
         if !(valid_ipv4(client_ip) && valid_ipv4(resolved_ip)) {
             return PairInsert::InvalidIp(format!("{} <-> {}", client_ip, resolved_ip));
         }
-        if self.dns_seen_v4.contains(&(client_ip.to_string(), resolved_ip.to_string())) {
+        let key = (client_ip.to_string(), resolved_ip.to_string());
+        self.lru_clock += 1;
+        if self.dns_seen_v4.contains_key(&key) {
+            // touch: refresh recency, no re-insert (kernel rule still
+            // in place; -C-gated re-learning would be a no-op anyway)
+            let stamp = self.lru_clock;
+            self.dns_seen_v4.insert(key, stamp);
             return PairInsert::Duplicate;
         }
+        // Evict the min-stamp entry when at cap. O(n) scan (n <= 500):
+        // eviction is rare after the initial fill, and the scan cost is
+        // trivial vs the iptables spawn the delete will cost anyway.
+        let mut evicted = None;
         if self.dns_seen_v4.len() >= self.max_entries {
-            return PairInsert::CapReached(format!("{} <-> {}", client_ip, resolved_ip));
+            if let Some(victim) = self
+                .dns_seen_v4
+                .iter()
+                .min_by_key(|(_, stamp)| **stamp)
+                .map(|(k, _)| k.clone())
+            {
+                self.dns_seen_v4.remove(&victim);
+                evicted = Some(victim);
+            }
         }
-        self.dns_seen_v4.insert((client_ip.to_string(), resolved_ip.to_string()));
+        let stamp = self.lru_clock;
+        self.dns_seen_v4.insert(key, stamp);
         sink.insert_pair(client_ip, resolved_ip);
-        PairInsert::Inserted
+        PairInsert::Inserted { evicted }
     }
 
     /// handle_query decision logic (parity: Daemon.handle_query).

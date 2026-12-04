@@ -116,7 +116,7 @@ fn test_forwarded_response_learns_pairs() {
         QueryOutcome::Forwarded(r) => assert_eq!(r, upstream),
         _ => panic!("expected forwarded"),
     }
-    assert!(p.dns_seen_v4.contains(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
     assert_eq!(sink.pairs, vec![("192.168.43.50".to_string(), "1.2.3.4".to_string())]);
 }
 
@@ -140,14 +140,71 @@ fn test_max_entries_cap() {
     let mut sink = RecordingSink { pairs: vec![] };
     let upstream = upstream_a_response("google.com", [1, 1, 1, 1], 0x1234);
     let u1 = upstream.clone(); let u2 = upstream.clone(); let u3 = upstream;
-    p.handle_query(&wire_query("google.com"), "192.168.43.50",
+    let r1 = p.handle_query(&wire_query("google.com"), "192.168.43.50",
                    &mut queue_fetch(vec![Some(u1)]), &mut sink);
-    p.handle_query(&wire_query("google.com"), "192.168.43.51",
+    let r2 = p.handle_query(&wire_query("google.com"), "192.168.43.51",
                    &mut queue_fetch(vec![Some(u2)]), &mut sink);
-    p.handle_query(&wire_query("google.com"), "192.168.43.52",
+    let r3 = p.handle_query(&wire_query("google.com"), "192.168.43.52",
                    &mut queue_fetch(vec![Some(u3)]), &mut sink);
-    assert_eq!(sink.pairs.len(), 2); // third refused by cap
-    assert_eq!(p.dns_seen_v4.len(), 2);
+    for r in [r1, r2, r3] {
+        assert!(matches!(r, QueryOutcome::Forwarded(_)));
+    }
+    // LRU: the third pair is INSERTED, evicting the least-recently-used
+    // (43.50) — the cap no longer wedges the daemon (v1 wedged forever).
+    assert_eq!(sink.pairs.len(), 3);
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.51".to_string(), "1.1.1.1".to_string())));
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
+    assert!(!p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
+}
+
+#[test]
+fn test_lru_evicts_least_recently_used() {
+    let mut p = make_pipeline(&["google.com"], 2);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let upstream = upstream_a_response("google.com", [1, 1, 1, 1], 0x1234);
+    // learn A(50), B(51)
+    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1");
+    p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1");
+    // touch A (Duplicate refreshes its recency)
+    assert_eq!(p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1"), PairInsert::Duplicate);
+    // insert C: victim must be B (least recent), not A
+    match p.allow_pair(&mut sink, "192.168.43.52", "1.1.1.1") {
+        PairInsert::Inserted { evicted } => {
+            assert_eq!(evicted, Some(("192.168.43.51".to_string(), "1.1.1.1".to_string())));
+        }
+        other => panic!("expected Inserted with eviction, got {:?}", other),
+    }
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
+}
+
+#[test]
+fn test_lru_eviction_carries_victim_for_caller_delete() {
+    // The pipeline stays I/O-free: the victim travels out via
+    // PairInsert::Inserted { evicted } and the CALLER invokes
+    // PairSink::delete_pair (daemon_loop wires it to iptables -D).
+    struct DeleteSink {
+        deleted: Vec<(String, String)>,
+    }
+    impl PairSink for DeleteSink {
+        fn insert_pair(&mut self, _c: &str, _r: &str) {}
+        fn delete_pair(&mut self, c: &str, r: &str) {
+            self.deleted.push((c.to_string(), r.to_string()));
+        }
+    }
+    let mut p = make_pipeline(&["google.com"], 1);
+    let mut sink = DeleteSink { deleted: vec![] };
+    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1");
+    let evicted = match p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1") {
+        PairInsert::Inserted { evicted } => evicted,
+        other => panic!("expected Inserted with eviction, got {:?}", other),
+    };
+    // caller-side wiring (as in run_query_split): delete what was evicted
+    if let Some((vc, vr)) = &evicted {
+        sink.delete_pair(vc, vr);
+    }
+    assert_eq!(sink.deleted, vec![("192.168.43.50".to_string(), "1.1.1.1".to_string())]);
+    assert_eq!(p.dns_seen_v4.len(), 1);
 }
 
 #[test]
@@ -235,6 +292,6 @@ fn test_multi_ip_response_learns_all_pairs() {
     p.handle_query(&wire_query("google.com"), "192.168.43.50",
                    &mut queue_fetch(vec![Some(upstream)]), &mut sink);
     assert_eq!(sink.pairs.len(), 2);
-    assert!(p.dns_seen_v4.contains(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
-    assert!(p.dns_seen_v4.contains(&("192.168.43.50".to_string(), "5.6.7.8".to_string())));
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "5.6.7.8".to_string())));
 }
