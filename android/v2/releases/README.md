@@ -33,3 +33,30 @@ that was the legacy "pull and sign on another machine" flow
 - Sign on a software-keystore machine (legacy flow):
   `apksigner sign --ks <keystore> --out dnswhitelist-<count>.apk app-release-unsigned-<count>.apk`
 - Install: `pm install -r dnswhitelist-*.apk` (root) or adb sideload.
+
+## v1.2.0 — debug-only release (no hardware-signed artifact)
+
+v1.2.0 stages WITHOUT the YubiKey-signed release APK: the hardware
+signing step (`sign.sh` — YubiKey touch + GPG detach-sign) did not run
+for this release. What ships:
+
+- `dnswhitelist-v1.2.0-debug.apk` — DEBUG-SIGNED debug build. This is
+  the v1.1.1 → v1.2.0 deliverable (flush-repair, NFLOG tap
+  discrimination, on-device build fixes); it is the same build that has
+  been running on the deployment device throughout the flush-repair
+  work. A debug APK is not hardened for production distribution (no
+  release signing, debuggable=false is set but the signing key is the
+  debug keystore) — fine for the private install base this project
+  serves; re-run the sign + publish steps to mint a hardware-signed
+  v1.2.0 when the YubiKey session is available.
+- `dnswhitelist-redteam-v0.1.0-debug.apk` — the red-team companion
+  (22 probes incl. the v6 evasion set), debug-signed by design (it is
+  a test client, not a release artifact).
+- `SHA256SUMS.txt` / `RELEASE_NOTES.md` — checksums + the delta notes.
+
+Publishing in this state still requires the GPG ceremony over every
+staged APK (`scripts/release.sh sign 1.2.0` signs ALL staged APKs
+including the red-team one, then `verify`, then `publish`) — publish
+hard-dies on an unsigned staged APK. What is skipped is only the
+YubiKey APK-signing layer (debug signing stands in for it). The tag
+`v1.2.0` is cut locally regardless.
