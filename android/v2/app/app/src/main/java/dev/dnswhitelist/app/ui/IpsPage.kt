@@ -128,6 +128,9 @@ object PtrResolver {
                     when {
                         verified == null -> Result.NoPtr(verified = false)
                         verified == "NXDOMAIN" -> Result.NoPtr(verified = true)
+                        verified.startsWith("FAILED:") ->
+                            Result.Failed("raw PTR query failed: " +
+                                verified.removePrefix("FAILED:"))
                         verified.isBlank() -> Result.Failed("raw PTR query failed")
                         else -> Result.Name(verified)
                     }
@@ -177,10 +180,14 @@ object IpUtil {
 object RawPtr {
     /** Wire verdict contract (mirrors the classify hook's expectations):
      *  "NXDOMAIN" = no PTR (rcode 3, or rcode 0 with zero answers);
-     *  a non-blank name = the PTR target; "" = transport failure. */
-    fun verify(ip: String, timeoutMs: Int = 3_000): String {
-        val query = queryFor(ip) ?: return ""
-        for (resolver in RESOLVERS) {
+     *  a non-blank name = the PTR target; "FAILED: <detail>" = transport
+     *  failure with the cause surfaced (classify maps it to Failed —
+     *  the UI shows WHY instead of an opaque failure); "" is no longer
+     *  produced (it used to silently flatten every failure). */
+    fun verify(ip: String, timeoutMs: Int = 3_000, resolvers: Array<String> = RESOLVERS): String {
+        val query = queryFor(ip) ?: return "FAILED: not an IPv4 address: $ip"
+        var lastError: String? = null
+        for (resolver in resolvers) {
             try {
                 java.net.DatagramSocket().use { s ->
                     s.soTimeout = timeoutMs
@@ -190,14 +197,16 @@ object RawPtr {
                     val buf = ByteArray(4096)
                     val pkt = java.net.DatagramPacket(buf, buf.size)
                     s.receive(pkt)
-                    val parsed = parsePtr(buf, pkt.length)
-                    if (parsed != null) return parsed
+                    parsePtr(buf, pkt.length)?.let { return it }
+                    lastError = "$resolver: unusable reply"
                 }
-            } catch (_: Exception) {
-                // try the next resolver; if all fail, fall out to ""
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e // structured-concurrency contract: never swallow
+            } catch (e: Exception) {
+                lastError = "$resolver: ${e.message ?: e.javaClass.simpleName}"
             }
         }
-        return ""
+        return "FAILED: ${lastError ?: "no resolver attempted"}"
     }
 
     /** The in-addr.arpa PTR wire query for a dotted-quad IPv4, or null

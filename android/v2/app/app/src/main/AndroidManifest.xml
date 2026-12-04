@@ -5,6 +5,12 @@
          action per FLOWS.md F3). Everything else — CRUD, logs, daemon
          control — is network-free. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- PTR page network-request path: a raw PTR query needs a usable/
+         validated network; when the process has none (observed after VPN
+         re-handling during AFWall churn), NetAccess checks + requests one
+         and binds the process before firing the query. Normal permission
+         — no runtime prompt. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
