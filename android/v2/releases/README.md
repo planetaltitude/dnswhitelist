@@ -53,6 +53,14 @@ for this release. What ships:
   (22 probes incl. the v6 evasion set), debug-signed by design (it is
   a test client, not a release artifact).
 - `SHA256SUMS.txt` / `RELEASE_NOTES.md` — checksums + the delta notes.
+- Restage note (Dec 3, late): the staged `dnswhitelist-v1.2.0-debug.apk`
+  was re-cut after v1.2.0 was tagged and carries three additional
+  user-facing fixes: the PTR ground-truth fix (raw wire fallback +
+  NetAccess network-request path — the IPs page resolves real hostnames
+  again), onTaskRemoved teardown-policy enforcement (swipe-away now
+  honors Block all / Allow all), and the fail-open confirm dialog. The
+  red-team companion also gained `linux/redteam/` (the 19-probe python
+  suite for non-Android clients).
 
 Publishing in this state still requires the GPG ceremony over every
 staged APK (`scripts/release.sh sign 1.2.0` signs ALL staged APKs
