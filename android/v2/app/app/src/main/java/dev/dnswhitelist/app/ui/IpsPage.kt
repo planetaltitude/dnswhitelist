@@ -129,7 +129,7 @@ object PtrResolver {
                         verified == null -> Result.NoPtr(verified = false)
                         verified == "NXDOMAIN" -> Result.NoPtr(verified = true)
                         verified.startsWith("FAILED:") ->
-                            Result.Failed("raw PTR query failed: " +
+                            Result.Failed("raw PTR query failed:" +
                                 verified.removePrefix("FAILED:"))
                         verified.isBlank() -> Result.Failed("raw PTR query failed")
                         else -> Result.Name(verified)
@@ -137,6 +137,8 @@ object PtrResolver {
                 }
                 else -> if (name.isBlank()) Result.Failed("empty hostname") else Result.Name(name)
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e // structured-concurrency contract: never swallow
         } catch (e: Exception) {
             Result.Failed(e.message ?: e.javaClass.simpleName)
         }
