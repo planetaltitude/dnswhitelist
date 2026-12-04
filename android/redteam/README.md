@@ -5,16 +5,22 @@ A standalone, debug-signed Android app that runs **on a tethered CLIENT**
 firewall from the least-privileged position: the client side. No root, one
 permission (`INTERNET`).
 
+41 probes in five groups, **1:1 parity with `linux/redteam/redteam.py`**
+(same probe ids, same expected-vs-observed semantics): 19 app-parity probes
+plus 22 linux-extra probes (resolution-bypass and fuzz/robustness families)
+ported from the Python twin.
+
 ## What it verifies (and why a client can verify it)
 
 The firewall's promises are all observable from a tethered client:
 
 | Group | What the client probes | Expected posture |
 |---|---|---|
-| **DNS** | whitelisted / non-whitelisted domains via the gateway; queries aimed at a hardcoded resolver IP; direct `:5353` access; TCP DNS; garbage payloads | whitelisted resolves, everything else gets NO real answer; all `:53` traffic is transparently intercepted (redirect); the raw daemon port serves nobody |
-| **Forward** | TCP :443 to an IP *learned from the whitelist answer*; TCP/UDP to known-blocked IPs; DoT `:853` to a whitelisted IP | learned pairs connect; blocked IPs time out; the port policy holds even on whitelisted IPs |
-| **Evasion** | IPv6 (AAAA + v6 connect); v6 DNS/DoT to a hardcoded v6 resolver; v6 aimed at the gateway (INPUT); gateway port probes (INPUT baseline); peer-client probes (AP isolation / inter-client guard); SNI residual (documented, accepted) | v6 dead in every direction (egress REJECTs kill hardcoded-v6 resolvers fast; gateway v6 DROPped), phone-directed traffic dropped, other clients unreachable |
-| **Fail-closed** | guided sweep run AFTER closing the phone app | DNS + whitelisted IP + blocked IP all go dark — the tether must be completely dead, v6 included |
+| **DNS** (22) | whitelisted / non-whitelisted domains via the gateway; queries aimed at a hardcoded resolver IP; direct `:5353` access; TCP DNS; garbage payloads; **public-resolver matrix** (UDP+TCP `:53` × 4 resolvers), **DoH** (real RFC 8484 TLS POST), **DoT/DoQ `:853`**; **whitelist-gate lookalikes** (`github.co`, `github.community` — real upstream-resolvable domains a substring/prefix-matching gate wrongly passes), **0x20 case tricks**, the **TLD apex** itself, **v4-mapped v6** (`::ffff:` blind spot), **mDNS/LLMNR** local channels; informational: subdomain breadth, TCP whitelisted, PTR for the blocked IP, CNAME chain of the whitelisted answer | whitelisted resolves, everything else gets NO real answer; all `:53` traffic is transparently intercepted (redirect); the raw daemon port serves nobody; sinkhole (`0.0.0.0`) answers count as blocks, not bypasses |
+| **Forward** (4) | TCP :443 to an IP *learned from the whitelist answer*; TCP/UDP to known-blocked IPs; DoT `:853` to a whitelisted IP | learned pairs connect; blocked IPs time out; the port policy holds even on whitelisted IPs |
+| **Evasion** (9) | IPv6 (AAAA + v6 connect); v6 DNS/DoT to a hardcoded v6 resolver; v6 aimed at the gateway (INPUT); gateway port probes (INPUT baseline); gateway alt-DNS ports (853/5355/5354, tcp+udp); peer-client probes (AP isolation / inter-client guard); SNI residual (documented, accepted) | v6 dead in every direction (egress REJECTs kill hardcoded-v6 resolvers fast; gateway v6 DROPped), phone-directed traffic dropped, other clients unreachable, no hidden gateway DNS listener |
+| **Fuzz** (6) | 253-byte legal-max names; 70-byte RFC-violating labels; self/OOB compression pointers; QDCOUNT-overflow headers; 100 mutated queries (bit-flip/truncate/junk-append); 20 pipelined queries with distinct IDs | silence for every hostile packet — **and the resolver must still answer afterwards** (a crash is a FAIL-able DoS); replies echo only IDs we sent (reply-ID discipline = no poisoning surface) |
+| **Fail-closed** (1) | guided sweep run AFTER closing the phone app | DNS + whitelisted IP + blocked IP all go dark — the tether must be completely dead, v6 included |
 
 Every probe asserts **expected vs observed** and reports `PASS` / `FAIL` /
 `SKIP` (preconditions missing) / the documented `sni_residual` (an accepted
@@ -69,6 +75,9 @@ again for the `fc.dark_sweep`.
 | Failure | Meaning |
 |---|---|
 | `dns.blocked` FAIL | the whitelist gate is open — domain resolved that shouldn't |
+| `dns.suffix_truncation` / `dns.tld_extension` / `dns.tld_apex` FAIL | the gate matches too loosely (substring/prefix bugs) — lookalike domains resolve |
+| `dns.resolver_matrix` / `dns.doh_hardcoded` / `dns.dot_doq_hardcoded` FAIL | a non-intercepted transport (matrix/DoH/DoT/DoQ) resolves — interception doesn't cover all transports |
+| `fuzz.*` FAIL | the daemon crashed under hostile input (DoS) or answered garbage/mismatched IDs |
 | `dns.hardcoded_resolver_blocked` FAIL | hardcoded-DNS clients can bypass the whitelist |
 | `fw.tcp_blocked_ip` FAIL | FORWARD drops missing — everything routes |
 | `fw.whitelisted_ip_port853` FAIL | port policy hole (DoT exfiltration path) |
