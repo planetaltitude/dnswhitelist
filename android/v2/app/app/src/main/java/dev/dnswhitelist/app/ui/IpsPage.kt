@@ -297,6 +297,97 @@ object RawPtr {
 }
 
 /**
+ * Network access for the PTR page's raw queries: the raw socket needs a
+ * usable/validated network bound to the process. Observed live: after
+ * VPN re-handling during AFWall churn the process's default network was
+ * not usable and every raw query failed at the transport layer ("network
+ * access flag" unset). [needsNetwork] is the pure decision (unit-tested);
+ * [ensure] performs the framework dance: check the active network's
+ * capabilities, REQUEST an INTERNET-capable network when the check fails
+ * (bounded wait), bind the process to it, and report what happened so
+ * the UI can show the real cause when even the request fails.
+ */
+object NetAccess {
+    /** Pure decision: does the process need a network request+bind before
+     *  a raw query? null capabilities = no active network → request.
+     *  Missing INTERNET or VALIDATED → request (a network that cannot
+     *  reach the internet blackholes the UDP query into a timeout). */
+    fun needsNetwork(capabilities: Capabilities?): Boolean {
+        if (capabilities == null) return true
+        return !(capabilities.hasInternet && capabilities.isValidated)
+    }
+
+    /** The capability subset the decision needs (mirror of
+     *  android.net.NetworkCapabilities for testability). */
+    data class Capabilities(val hasInternet: Boolean, val isValidated: Boolean)
+
+    /** The outcome of [ensure]: bound = the process is bound to a usable
+     *  network (query can fire); reason = what happened (for the UI's
+     *  failure text when the query still fails). */
+    data class Outcome(val bound: Boolean, val reason: String)
+
+    /** Check + (when needed) request + bind. Caller runs this BEFORE
+     *  firing the lookup (it owns the Activity context); the result's
+     *  reason flows into the Failed text when the query then fails.
+     *  Timeout bounds the request wait — a network that never arrives
+     *  yields bound=false with a descriptive reason, and the query is
+     *  skipped (the UI shows why; the next tap retries). */
+    fun ensure(context: android.content.Context, timeoutMs: Long = 5_000): Outcome {
+        val cm = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as? android.net.ConnectivityManager
+            ?: return Outcome(bound = false, reason = "no ConnectivityManager")
+        val active = cm.activeNetwork
+        val caps = active?.let { cm.getNetworkCapabilities(it) }
+        val needs = needsNetwork(caps?.let {
+            Capabilities(
+                hasInternet = it.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                isValidated = it.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            )
+        })
+        if (!needs) {
+            // the active network is usable — bind to it explicitly anyway:
+            // the default network for raw sockets may differ from the
+            // validated one (VPN re-handling), and the bind is free
+            active?.let { cm.bindProcessToNetwork(it) }
+            return Outcome(bound = true, reason = "active network usable")
+        }
+        // request an INTERNET-capable network and bind to it when granted
+        val request = android.net.NetworkRequest.Builder()
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var granted: android.net.Network? = null
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                granted = network
+                latch.countDown()
+            }
+        }
+        return try {
+            cm.requestNetwork(request, callback)
+            val arrived = latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            val network = granted
+            if (arrived && network != null) {
+                cm.bindProcessToNetwork(network)
+                Outcome(bound = true, reason = "network requested and bound")
+            } else {
+                Outcome(bound = false, reason = "no usable network (request timed out) — enable a network and retry")
+            }
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            Outcome(bound = false, reason = "network request failed: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            // release the request: the callback stays registered otherwise
+            try {
+                cm.unregisterNetworkCallback(callback)
+            } catch (_: Exception) {
+                // already unregistered / process teardown — nothing to do
+            }
+        }
+    }
+}
+
+/**
  * IPs page (FLOWS F3): raw-block sources from daemon.log; tap → PTR
  * lookup by the app itself (INTERNET permission, explicit user action);
  * one-tap gated add (tcp/udp/both).
@@ -414,11 +505,28 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                             if (expanded && !IpUtil.isLocalDst(obs.dst)) {
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
-                                        PtrResolver.classify(
+                                        // network access FIRST: a raw query
+                                        // on an unusable default network
+                                        // fails at the transport layer
+                                        // (observed after VPN re-handling);
+                                        // ensure() checks, requests and
+                                        // binds, and its reason flows into
+                                        // the failure text when the query
+                                        // still fails
+                                        val net = NetAccess.ensure(context)
+                                        val verdict = PtrResolver.classify(
                                             obs.dst,
                                             lookup = { ip -> java.net.InetAddress.getByName(ip).hostName },
                                             rawPtrVerify = { ip -> RawPtr.verify(ip) },
                                         )
+                                        when (verdict) {
+                                            // a transport-level Failed may be
+                                            // the network, not the query —
+                                            // annotate with the access reason
+                                            is PtrResolver.Result.Failed ->
+                                                PtrResolver.Result.Failed("${verdict.error} [net: ${net.reason}]")
+                                            else -> verdict
+                                        }
                                     }
                                     ptrResult = ptrResult + (obs.dst to result)
                                 }
