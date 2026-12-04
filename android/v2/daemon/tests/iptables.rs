@@ -898,3 +898,118 @@ fn test_ap_isolate_stream_wiring() {
     assert!(guard_pos > jump_pos, "guard below the WHITELIST jump");
     let _ = wl_jumps;
 }
+
+// === Flush-repair: marked pair inserts + pair sweep ===
+
+#[test]
+fn test_pair_inserts_marked() {
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    let cmds = build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
+    assert_eq!(cmds.len(), 6);
+    for cmd in &cmds {
+        let joined = cmd.join(" ");
+        assert!(
+            joined.contains("-m comment --comment dnswhitelist"),
+            "pair insert unmarked: {}",
+            joined
+        );
+        // marker BEFORE the target: the kernel lists -m modules before
+        // `-j <target>` (validated live), so -j ACCEPT stays terminal
+        // and the shape predicates match without stripping
+        let target = joined.rfind("-j ACCEPT").unwrap();
+        let marker = joined.rfind("--comment dnswhitelist").unwrap();
+        assert!(marker < target, "marker before target: {}", joined);
+        // and nothing between marker and target but the -j itself
+        assert!(
+            joined[target - 5..target].ends_with(" "),
+            "spacing sanity: {}",
+            joined
+        );
+        assert!(
+            joined.ends_with("-j ACCEPT"),
+            "-j ACCEPT terminal: {}",
+            joined
+        );
+    }
+}
+
+#[test]
+fn test_whitelisted_chain_rule_matches_marked_pair_shapes() {
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    let cmds = build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
+    for cmd in &cmds {
+        // what -S prints: "-A WHITELIST <spec...>" (position dropped,
+        // host tokens get a /32 suffix — appends AFTER each token with
+        // a space back, matching observed kernel normalization)
+        let line = format!("-A WHITELIST {} ", cmd[3..].join(" "));
+        let line = line
+            .replace("10.0.0.9 ", "10.0.0.9/32 ")
+            .replace("1.2.3.4 ", "1.2.3.4/32 ");
+        let line = line.trim_end().to_string();
+        assert!(
+            whitelisted_chain_rule(&line, &cfg),
+            "marked pair shape not recognized: {}",
+            line
+        );
+    }
+}
+
+#[test]
+fn test_whitelisted_chain_rule_still_rejects_foreign() {
+    let cfg = make_cfg();
+    // a marked foreign rule must NOT pass the shape checks (marker
+    // before the target, as our marked inserts are shaped)
+    let line = "-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp --dport 22 -m comment --comment dnswhitelist -j ACCEPT";
+    assert!(!whitelisted_chain_rule(line, &cfg));
+}
+
+#[test]
+fn test_pair_sweep_deletes_marked_pairs_only() {
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    // a realistic -S WHITELIST snapshot: baseline + marked pairs
+    // (marker before target, as the kernel lists them) + unmarked
+    // legacy pair + foreign/marked non-pair rules
+    let snapshot = "\
+-P WHITELIST ACCEPT
+-A WHITELIST -m comment --comment dnswhitelist -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp -m udp --dport 53 -j ACCEPT
+-A WHITELIST -s 10.0.0.9/32 -d 1.2.3.4/32 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -m comment --comment dnswhitelist -j ACCEPT
+-A WHITELIST -d 10.0.0.9/32 -s 1.2.3.4/32 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -m comment --comment dnswhitelist -j ACCEPT
+-A WHITELIST -s 10.0.0.9/32 -d 1.2.3.4/32 -p icmp -m comment --comment dnswhitelist -j ACCEPT
+-A WHITELIST -s 10.0.0.9/32 -d 1.2.3.4/32 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT
+-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-prefix tail --nflog-size 512 --nflog-group 1
+-A WHITELIST -j REJECT";
+    let deletes = build_pair_sweep(snapshot);
+    // 3 marked pair rules swept (tcp dports, tcp sports, icmp); the
+    // unmarked legacy pair, the subnet DNS accept, fastpath, NFLOG and
+    // REJECT tail must be untouched
+    assert_eq!(deletes.len(), 3, "swept argvs: {:?}", deletes);
+    for d in &deletes {
+        assert_eq!(d[0], "-D");
+        assert_eq!(d[1], "WHITELIST");
+        assert!(d.iter().any(|t| t == "dnswhitelist"), "marked delete: {:?}", d);
+    }
+    let joined = deletes.iter().map(|d| d.join(" ")).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("--dports 22,80,123,443,1025:65535"));
+    assert!(joined.contains("--sports 22,80,123,443,1025:65535"));
+    assert!(joined.contains("-p icmp"));
+    assert!(!joined.contains("--sport 53"), "subnet DNS rule must not be swept");
+    assert!(!joined.contains("REJECT"), "tail must not be swept");
+    assert!(!joined.contains("NFLOG"), "nflog tail must not be swept");
+}
+
+#[test]
+fn test_pair_sweep_empty_and_unmarked_snapshots() {
+    let cfg = make_cfg();
+    assert!(build_pair_sweep("").is_empty());
+    // legacy unmarked pair: NOT swept (flush kills it anyway)
+    let snap = "-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT";
+    assert!(build_pair_sweep(snap).is_empty());
+    // non-pair marked rules: not swept
+    let snap2 = "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp -m udp --dport 53 -j ACCEPT -m comment --comment dnswhitelist";
+    assert!(build_pair_sweep(snap2).is_empty());
+    let _ = cfg;
+}

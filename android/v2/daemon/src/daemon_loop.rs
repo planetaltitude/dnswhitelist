@@ -470,6 +470,60 @@ fn dedup_existing(ipt: &Iptables, cfg: &Config) {
     }
 }
 
+/// Flush repair (direct detection): the supervisor's baseline_repaired
+/// false→true transition is the AFWall-flush signature — a flush
+/// empties WHITELIST_IN so the -C INPUT baseline check fails. The
+/// watchdog's -C-gated cycle re-asserts every baseline shape, but pair
+/// rules are NOT in that path (they exist only as learned state): after
+/// a flush, dns_seen_v4 still holds every pair while the kernel holds
+/// none — every match logs "[.] Matched" and inserts nothing, the
+/// REJECT tail blocks everything (the "Matched without Rules inserted"
+/// stall).
+///
+/// Recovery: sweep the MARKED pair rules out of WHITELIST (exact -D on
+/// the -S lines; marked = provably ours) and clear dns_seen_v4, so the
+/// next whitelisted DNS answer re-learns and re-inserts through the
+/// normal allow_pair path (≤10s self-heal, no re-insert sweep).
+pub fn handle_flush_repair(
+    ipt: &Iptables,
+    cfg: &Config,
+    pipeline: &mut Pipeline,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    if pipeline.dns_seen_v4.is_empty() {
+        return; // nothing learned yet: the flush took nothing we own
+    }
+    let snapshot = ipt.run_capture(&(
+        "v4",
+        vec!["-S".into(), cfg.whitelist_chain.clone()],
+    ));
+    if snapshot.is_empty() {
+        // capture failed: cannot sweep — clear the memory anyway (the
+        // kernel side re-learns from fresh answers; stale rules are
+        // inert copies of what allow_pair would re-insert)
+        let n = pipeline.dns_seen_v4.drain().count();
+        (log)(format!(
+            "[-] flush detected; -S capture failed, cleared {} learned pair(s) (re-learning from DNS)",
+            n
+        ));
+        return;
+    }
+    let deletes = crate::iptables::build_pair_sweep(&snapshot);
+    let mut done = 0usize;
+    for argv in &deletes {
+        if ipt.run_gated(&("v4", argv.clone())) {
+            done += 1;
+        }
+    }
+    let n = pipeline.dns_seen_v4.drain().count();
+    (log)(format!(
+        "[-] flush detected; swept {}/{} pair rule(s) from WHITELIST, cleared {} learned pair(s) — re-learning from DNS",
+        done,
+        deletes.len(),
+        n
+    ));
+}
+
 /// Load the signed handoff files (whitelist + ipsets) at startup. Unpaired
 /// or invalid => EMPTY state (fail-closed); the poller keeps retrying on
 /// the watchdog cadence so late handoff writes are picked up.
@@ -873,6 +927,10 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
             let ipt = Iptables::new(shared.log.clone());
             let mut supervisor = Supervisor::new(&ipt, &shared.cfg);
             let mut tick = 0u64;
+            // consecutive failed firewall-ready cycles (no flush detected):
+            // 3 in a row → escalate to a full atomic bring-up re-run (the
+            // mid-run mirror of wait_for_firewall_ready's escalation)
+            let mut failed_ready_cycles = 0u32;
             loop {
                 if shared.stop.wait(RELOAD_POLL_INTERVAL) {
                     return;
@@ -921,6 +979,48 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                         return;
                     }
                     let ready = supervisor.watchdog_cycle();
+                    if supervisor.flush_detected {
+                        // A full flush empties the DEDICATED chains too
+                        // (WHITELIST_IN etc.): the per-call re-assert only
+                        // writes inline built-in-chain copies, so without a
+                        // bring-up re-run the resolver stays fail-closed
+                        // (firewall_ready never passes) until an external
+                        // restart trigger. Re-run the atomic bring-up
+                        // immediately — the -F inside kills pair rules,
+                        // which is exactly what handle_flush_repair wants
+                        // (fresh pair state either way).
+                        (shared.log)(
+                            "[*] flush detected; re-running atomic bring-up (dedicated chains rebuilt)"
+                                .to_string(),
+                        );
+                        init_firewall(&ipt, &shared.cfg);
+                        // re-assert the baseline transition state: the
+                        // re-init ran INSIDE a cycle that already flagged
+                        // baseline_missing; the NEXT cycle re-checks from
+                        // the restored chains. Sweep pair rules after the
+                        // flush so dns_seen_v4 matches the emptied kernel.
+                        let mut pipeline = shared.pipeline.lock().unwrap();
+                        handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
+                    } else if !ready {
+                        // no flush, but something is off (displaced rules
+                        // the per-call cycle could not fix): give the next
+                        // cycles a chance to self-heal before escalating
+                        // (keeps the escalation off the startup AFWall
+                        // race, which wait_for_firewall_ready owns)
+                        failed_ready_cycles += 1;
+                        if failed_ready_cycles % 3 == 0 {
+                            (shared.log)(
+                                "[*] per-call re-assert insufficient; re-running atomic bring-up"
+                                    .to_string(),
+                            );
+                            init_firewall(&ipt, &shared.cfg);
+                            let mut pipeline = shared.pipeline.lock().unwrap();
+                            handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
+                        }
+                    }
+                    if ready {
+                        failed_ready_cycles = 0;
+                    }
                     shared
                         .firewall_ready
                         .store(ready, Ordering::Relaxed);

@@ -312,17 +312,24 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
     cmds
 }
 
-/// Per-proto pair rules. Parity: build_pair_commands.
+/// Per-proto pair rules. Parity: build_pair_commands. MARKED: the
+/// ownership marker makes flush-repair sweeps provably-ours (exact -D
+/// on the -S line, immune to kernel shape normalization). The marker
+/// goes BEFORE the target: the kernel lists -m modules before
+/// `-j <target>` (validated live: every marked rule lists back with
+/// the target terminal), so the `ends_with("-j ACCEPT")` shape
+/// predicates in whitelisted_chain_rule match marked pair rules
+/// without any stripping.
 pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> Vec<Vec<String>> {
     let chain = &cfg.whitelist_chain;
     let mut cmds = Vec::new();
     for spec in [
-        vec!["-s", client_ip, "-d", resolved_ip, "-p", "tcp", "-m", "multiport", "--dports", ALLOWED_PORTS_TCP, "-j", "ACCEPT"],
-        vec!["-s", resolved_ip, "-d", client_ip, "-p", "tcp", "-m", "multiport", "--sports", ALLOWED_PORTS_TCP, "-j", "ACCEPT"],
-        vec!["-s", client_ip, "-d", resolved_ip, "-p", "udp", "-m", "multiport", "--dports", ALLOWED_PORTS_UDP, "-j", "ACCEPT"],
-        vec!["-s", resolved_ip, "-d", client_ip, "-p", "udp", "-m", "multiport", "--sports", ALLOWED_PORTS_UDP, "-j", "ACCEPT"],
-        vec!["-s", client_ip, "-d", resolved_ip, "-p", "icmp", "-j", "ACCEPT"],
-        vec!["-s", resolved_ip, "-d", client_ip, "-p", "icmp", "-j", "ACCEPT"],
+        vec!["-s", client_ip, "-d", resolved_ip, "-p", "tcp", "-m", "multiport", "--dports", ALLOWED_PORTS_TCP],
+        vec!["-s", resolved_ip, "-d", client_ip, "-p", "tcp", "-m", "multiport", "--sports", ALLOWED_PORTS_TCP],
+        vec!["-s", client_ip, "-d", resolved_ip, "-p", "udp", "-m", "multiport", "--dports", ALLOWED_PORTS_UDP],
+        vec!["-s", resolved_ip, "-d", client_ip, "-p", "udp", "-m", "multiport", "--sports", ALLOWED_PORTS_UDP],
+        vec!["-s", client_ip, "-d", resolved_ip, "-p", "icmp"],
+        vec!["-s", resolved_ip, "-d", client_ip, "-p", "icmp"],
     ] {
         // PAIR_INSERT_POSITION (2): below the conntrack fast-path rule
         // at position 1 — established traffic matches one rule instead
@@ -330,6 +337,8 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
         // DNS round-robin pairs)
         let mut cmd = vec!["-I".to_string(), chain.clone(), PAIR_INSERT_POSITION.into()];
         cmd.extend(spec.iter().map(|s| s.to_string()));
+        cmd.extend(comment_args(cfg));
+        cmd.extend(["-j".to_string(), "ACCEPT".to_string()]);
         cmds.push(cmd);
     }
     cmds
@@ -1177,6 +1186,10 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     let body = body
         .replace(" --reject-with icmp-port-unreachable", "")
         .replace("--ctstate RELATED,ESTABLISHED", "--ctstate ESTABLISHED,RELATED");
+    // MARKED pair rules carry the marker BEFORE the target (see
+    // build_pair_commands), so `-j ACCEPT` stays terminal and the
+    // ends_with("-j ACCEPT") shape predicates below match marked and
+    // unmarked pair rules alike — no marker stripping needed.
     if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" {
         return true;
     }
@@ -1243,9 +1256,30 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     {
         return true;
     }
-    // icmp pair rules
-    if body.contains("-p icmp") && body.ends_with("-j ACCEPT") && !body.contains("-m") {
+    // icmp pair rules (the ownership comment module is tolerated —
+    // marked pair rules carry `-m comment` before the target; any
+    // OTHER -m module means it's not a bare icmp pair rule)
+    if body.contains("-p icmp") && body.ends_with("-j ACCEPT") && !has_foreign_match_module(&body) {
         return true;
+    }
+    false
+}
+
+/// True when the body carries a match module OTHER than the ownership
+/// comment (conntrack/limit/owner/... = not a bare pair rule shape).
+fn has_foreign_match_module(body: &str) -> bool {
+    let toks: Vec<&str> = body.split_whitespace().collect();
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i] == "-m" {
+            let module = toks.get(i + 1).copied().unwrap_or("");
+            if module != "comment" {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
     false
 }
@@ -1391,6 +1425,72 @@ fn sweep_delete_argv(line: &str) -> Vec<String> {
     let mut argv: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
     argv[0] = "-D".to_string();
     argv
+}
+
+/// Flush-repair sweep: delete EVERY learned-pair rule in the WHITELIST
+/// chain snapshot. Fired when an external flush (AFWall+) wiped the
+/// baseline: learned-pair state in dns_seen_v4 and the kernel must both
+/// reset so the next DNS answer re-learns cleanly (the watchdog's
+/// -C-gated cycle restores everything else the flush killed).
+///
+/// Identification: MARKED lines (line_is_marked) carrying a pair shape
+/// — multiport dports/sports with our allowed port lists, or the bare
+/// icmp pair ACCEPT. The marker makes the delete provably-ours by
+/// construction; the -D is built from the kernel-printed -S line
+/// (sweep_delete_argv), so kernel normalization is a non-issue.
+/// Legacy UNMARKED pair rules (pre-marker binary generations) are NOT
+/// swept here: they are dead after a flush anyway (the flush removed
+/// them) — a surviving copy would only matter with a partial loss,
+/// which the bare-shape paths in the dedup/teardown sweeps still own.
+/// Pure over the snapshot; the caller executes. Bounded by CAP.
+pub fn build_pair_sweep(snapshot: &str) -> Vec<Vec<String>> {
+    const CAP: usize = 4096;
+    let mut out = Vec::new();
+    for line in snapshot.lines() {
+        if out.len() >= CAP {
+            break;
+        }
+        if !(line.starts_with("-A ") || line.starts_with("-I ")) {
+            continue;
+        }
+        if !line_is_marked(line) {
+            continue;
+        }
+        if !is_pair_rule_line(line) {
+            continue;
+        }
+        out.push(sweep_delete_argv(line));
+    }
+    out
+}
+
+/// Pair-shape test over a raw -S line (/32-tolerant). Marked pair
+/// rules list back with the marker before the terminal `-j ACCEPT`
+/// (validated live), so the same ends_with predicates as
+/// whitelisted_chain_rule match without marker stripping.
+fn is_pair_rule_line(line: &str) -> bool {
+    let norm: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = match norm.splitn(3, ' ').nth(2) {
+        Some(b) => b.to_string(),
+        None => return false,
+    };
+    let tcp = format!("--dports {}", ALLOWED_PORTS_TCP);
+    let tcp_s = format!("--sports {}", ALLOWED_PORTS_TCP);
+    let udp = format!("--dports {}", ALLOWED_PORTS_UDP);
+    let udp_s = format!("--sports {}", ALLOWED_PORTS_UDP);
+    if body.contains("-m multiport")
+        && (body.contains(&tcp)
+            || body.contains(&tcp_s)
+            || body.contains(&udp)
+            || body.contains(&udp_s))
+        && body.ends_with("-j ACCEPT")
+    {
+        return true;
+    }
+    if body.contains("-p icmp") && body.ends_with("-j ACCEPT") && !has_foreign_match_module(&body) {
+        return true;
+    }
+    false
 }
 
 #[cfg(test)]

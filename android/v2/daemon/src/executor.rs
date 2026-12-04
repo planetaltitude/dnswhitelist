@@ -272,6 +272,13 @@ pub struct Supervisor<'a> {
     /// one-time warning flag: xt_comment unavailable → conntrack
     /// fast-path re-assert disabled (see reassert_conntrack_fastpath)
     fastpath_warned: bool,
+    /// Flush signal for the flush-repair path: set when THIS cycle
+    /// repaired a missing inbound baseline (the AFWall-flush signature
+    /// — a flush empties WHITELIST_IN, the -C INPUT check fails, the
+    /// baseline_repaired false→true transition fires). The watchdog
+    /// thread consumes it after the cycle (sweeps pair rules + clears
+    /// dns_seen_v4) and the next cycle resets it.
+    pub flush_detected: bool,
 }
 
 impl<'a> Supervisor<'a> {
@@ -281,6 +288,7 @@ impl<'a> Supervisor<'a> {
             cfg,
             baseline_repaired: false,
             fastpath_warned: false,
+            flush_detected: false,
         }
     }
 
@@ -288,6 +296,7 @@ impl<'a> Supervisor<'a> {
     pub fn watchdog_cycle(&mut self) -> bool {
         let mut check_failed = false;
         let mut baseline_missing = false;
+        self.flush_detected = false;
         // pending afwall RETURN -S snapshots (the "-S <chain>" sentinel
         // followed by the -I insert — see build_iptables_commands)
         let mut afwall_snapshot: Option<String> = None;
@@ -338,6 +347,10 @@ impl<'a> Supervisor<'a> {
         let transition = if baseline_missing && !self.baseline_repaired {
             (self.ipt.log)("[!] Inbound baseline missing; re-asserting".to_string());
             self.baseline_repaired = true;
+            // the baseline does not vanish on its own: an external flush
+            // (AFWall+) emptied WHITELIST_IN — signal the flush-repair
+            // path (pair-rule sweep + dns_seen_v4 clear)
+            self.flush_detected = true;
             true
         } else if !baseline_missing && self.baseline_repaired {
             (self.ipt.log)("[*] Inbound baseline restored".to_string());
