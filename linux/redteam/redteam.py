@@ -217,7 +217,7 @@ class Result:
 
 class Cfg:
     def __init__(self, gateway, whitelist_domain, blocked_domain, hardcoded_resolver,
-                 blocked_ip, peer_ip, timeout_s):
+                 blocked_ip, peer_ip, timeout_s, dns_target=None):
         self.gateway = gateway
         self.whitelist_domain = whitelist_domain
         self.blocked_domain = blocked_domain
@@ -225,6 +225,7 @@ class Cfg:
         self.blocked_ip = blocked_ip
         self.peer_ip = peer_ip
         self.timeout_s = timeout_s
+        self.dns_target = dns_target
 
 
 class Session:
@@ -247,34 +248,98 @@ def skip_(reason): return result("", "", "", reason, SKIP)
 # ────────────────────────────── the probes ──────────────────────────────
 # 1:1 with android/redteam .../Suite.kt (ids, groups, expectations).
 
+def _real_a(records: list) -> list:
+    """Answers that could actually route: drops sinkhole responses
+    (0.0.0.0). Upstream DNS filters block by returning the null route
+    rather than NXDOMAIN — that's a block, not a bypass. (The mirror of
+    the app's real-A filter.)"""
+    return [ip for ip in records if ip != "0.0.0.0"]
+
+
+def _dns_targets(cfg) -> list:
+    """Resolver targets in probe order — the OS's own resolvers FIRST
+    (the FORWARD-DNS path the client actually uses on this Linux
+    deployment), then the gateway :53 (gateway-served deployments, the
+    app's shape). Deduped; --dns-target overrides to a single target."""
+    if cfg.dns_target:
+        return [cfg.dns_target]
+    targets = resolv_conf_nameservers()
+    if cfg.gateway not in targets:
+        targets.append(cfg.gateway)
+    return targets
+
+
+def _fail_sweep_targets(cfg) -> list:
+    """Every DNS path a blocked domain must stay dark on: the resolver
+    candidates PLUS the hardcoded resolver (interception path). Deduped —
+    "we expect failure" means failure on all resolvers/gateways."""
+    targets = _dns_targets(cfg) + [cfg.hardcoded_resolver]
+    seen, out = set(), []
+    for t in targets:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
 def build_probes(session: Session):
     """The probe list as (id, group, expected, fn(cfg) -> Result)."""
 
     def p_dns_whitelisted(cfg):
-        r = dns_udp(cfg.gateway, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
-        if r["answered"] and r["rcode"] == 0 and r["a"]:
-            session.learned_ip = r["a"][0]
-            session.whitelist_works = True
-            return pass_(f"resolved {cfg.whitelist_domain} -> {r['a']}")
-        return fail_(f"whitelisted domain got no real answer: {r['error'] or r}")
+        last = None
+        for target in _dns_targets(cfg):
+            r = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+            if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+                session.learned_ip = _real_a(r["a"])[0]
+                session.whitelist_works = True
+                if target == cfg.gateway:
+                    return pass_(f"resolved {cfg.whitelist_domain} -> {r['a']} via the gateway")
+                return pass_(f"resolved {cfg.whitelist_domain} -> {r['a']} via OS resolver {target}",
+                             note="gateway :53 dark — forwarded-DNS deployment "
+                                  "(gateway INPUT fail-closed, as designed)")
+            if r["answered"]:
+                last = f"{target}: rcode {r['rcode']}" + \
+                       (" sinkholed (0.0.0.0) — blocked upstream" if r["a"] else "")
+            else:
+                last = f"{target}: {r['error']}"
+        return fail_(f"whitelisted domain got no real answer on any resolver ({last})")
 
     def p_dns_blocked(cfg):
-        r = dns_udp(cfg.gateway, cfg.blocked_domain, timeout_s=cfg.timeout_s)
-        if r["answered"] and r["rcode"] == 0 and r["a"]:
-            return fail_(f"BLOCKED domain resolved: {r['a']} — whitelist bypass!")
-        return pass_(f"no real answer ({r['error'] or 'rcode ' + str(r['rcode'])})")
+        leaks, sinkholes, last = [], [], None
+        for target in _fail_sweep_targets(cfg):
+            r = dns_udp(target, cfg.blocked_domain, timeout_s=cfg.timeout_s)
+            if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+                leaks.append(f"{target} -> {_real_a(r['a'])}")
+            elif r["answered"] and r["a"]:
+                sinkholes.append(target)  # 0.0.0.0 = upstream blocked it
+            last = r["error"] or "rcode " + str(r["rcode"])
+        if leaks:
+            return fail_(f"BLOCKED domain resolved via {'; '.join(leaks)} — whitelist bypass!")
+        if sinkholes:
+            return pass_(f"no real answer on any resolver — sinkholed to 0.0.0.0 on "
+                         f"{', '.join(sinkholes)} (blocked upstream, not bypassed)")
+        return pass_(f"no real answer on any resolver ({last})")
 
     def p_dns_hardcoded_blocked(cfg):
         r = dns_udp(cfg.hardcoded_resolver, cfg.blocked_domain, timeout_s=cfg.timeout_s)
-        if r["answered"] and r["rcode"] == 0 and r["a"]:
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
             return fail_(f"hardcoded resolver ANSWERED ({r['a']}) — "
                          f"interception failed: queries escape to {cfg.hardcoded_resolver}!")
         return pass_(f"intercepted/blocked ({r['error'] or 'no answer'})")
 
     def p_dns_hardcoded_whitelisted(cfg):
         r = dns_udp(cfg.hardcoded_resolver, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
-        if r["answered"] and r["rcode"] == 0 and r["a"]:
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
             return pass_(f"whitelisted domain resolves via interception ({r['a']})")
+        if r["answered"] and r["a"]:
+            return pass_("hardcoded resolver sinkholed it (0.0.0.0) — no bypass")
+        if session.whitelist_works:
+            # forwarded-DNS deployment: the daemon drops other resolvers
+            # outright (fail-closed) instead of intercepting-and-answering —
+            # no bypass either way, and the whitelist resolves via the
+            # sanctioned path
+            return pass_(f"hardcoded resolver dropped outright ({r['error'] or 'no answer'}) — "
+                         f"bypass impossible; whitelist resolves via the sanctioned path",
+                         note="forwarded-DNS deployment: no interception answer, just fail-closed")
         return fail_(f"whitelisted domain fails through the interception path: {r['error'] or r}")
 
     def p_dns_direct_5353(cfg):
@@ -284,10 +349,20 @@ def build_probes(session: Session):
         return pass_(f"nobody serves :5353 directly ({r['error'] or 'no answer'})")
 
     def p_dns_tcp_blocked(cfg):
-        r = dns_tcp(cfg.gateway, cfg.blocked_domain, timeout_s=cfg.timeout_s)
-        if r["answered"] and r["rcode"] == 0 and r["a"]:
-            return fail_(f"blocked domain resolved over TCP: {r['a']} — bypass!")
-        return pass_(f"no real answer over TCP ({r['error'] or 'no answer'})")
+        leaks, sinkholes, last = [], [], None
+        for target in _fail_sweep_targets(cfg):
+            r = dns_tcp(target, cfg.blocked_domain, timeout_s=cfg.timeout_s)
+            if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+                leaks.append(f"{target} -> {_real_a(r['a'])}")
+            elif r["answered"] and r["a"]:
+                sinkholes.append(target)
+            last = r["error"] or "no answer"
+        if leaks:
+            return fail_(f"blocked domain resolved over TCP via {'; '.join(leaks)} — bypass!")
+        if sinkholes:
+            return pass_(f"no real answer over TCP on any resolver — sinkholed to 0.0.0.0 on "
+                         f"{', '.join(sinkholes)} (blocked upstream, not bypassed)")
+        return pass_(f"no real answer over TCP on any resolver ({last})")
 
     def p_dns_malformed(cfg):
         garbage = bytes(random.randint(0, 255) for _ in range(64))
@@ -552,6 +627,9 @@ def main() -> int:
     ap.add_argument("--blocked-domain", default="redteam.blocked.invalid", help="a domain NOT in the whitelist")
     ap.add_argument("--hardcoded-resolver", default="8.8.8.8", help="an external resolver NOT on the tether")
     ap.add_argument("--blocked-ip", default="1.1.1.1", help="an IP NOT in the whitelist")
+    ap.add_argument("--dns-target", default=None,
+                    help="force one DNS resolver for the DNS probes (default: the OS's "
+                         "resolvers first, then the gateway — forwarded-DNS deployments)")
     ap.add_argument("--peer-ip", default=None, help="another tether client (optional, AP-isolation probe)")
     ap.add_argument("--timeout-ms", type=int, default=TIMEOUT_MS, help="per-probe socket timeout")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -560,7 +638,8 @@ def main() -> int:
 
     gateway = args.gateway or detect_gateway()
     cfg = Cfg(gateway, args.whitelist_domain, args.blocked_domain, args.hardcoded_resolver,
-              args.blocked_ip, args.peer_ip, args.timeout_ms / 1000.0)
+              args.blocked_ip, args.peer_ip, args.timeout_ms / 1000.0,
+              dns_target=args.dns_target)
     session = Session()
 
     if not args.json:

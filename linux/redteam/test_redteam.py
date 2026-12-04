@@ -8,6 +8,7 @@ here too)."""
 import struct
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -214,6 +215,65 @@ class GatewayTest(unittest.TestCase):
             "eth0\t195C7364\t00000000\t0001\t0\t0\t0\tFFFFFFFC\t0\t0\t0",
             "eth0\t00000000\t195C7364\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
         self.assertEqual(gw, "100.115.92.25")
+
+
+class RealAnswerTest(unittest.TestCase):
+    """0.0.0.0 is a sinkhole (upstream filter blocks by null route), not
+    a bypass answer — the suite must not count it as resolution."""
+
+    def test_sinkhole_filtered(self):
+        self.assertEqual(redteam._real_a(["0.0.0.0"]), [])
+        self.assertEqual(redteam._real_a(["0.0.0.0", "140.82.113.4"]), ["140.82.113.4"])
+
+    def test_real_ips_kept(self):
+        self.assertEqual(redteam._real_a(["140.82.113.4"]), ["140.82.113.4"])
+        self.assertEqual(redteam._real_a([]), [])
+
+
+class DnsTargetsTest(unittest.TestCase):
+    """DNS probe target selection: OS resolvers first (the forwarded-DNS
+    path this Linux deployment actually uses), gateway :53 last, deduped;
+    expected-FAILURE probes sweep every path incl. the hardcoded resolver;
+    --dns-target overrides to one deterministic target."""
+
+    def cfg(self, gateway="100.115.92.25", dns_target=None, hardcoded="8.8.8.8"):
+        return redteam.Cfg(gateway, "github.com", "bad.invalid", hardcoded,
+                           "1.1.1.1", None, 5.0, dns_target=dns_target)
+
+    def test_os_resolvers_first_gateway_last(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61"]):
+            self.assertEqual(redteam._dns_targets(self.cfg()),
+                             ["10.15.241.61", "100.115.92.25"])
+
+    def test_gateway_deduped_when_it_is_the_os_resolver(self):
+        # gateway-served deployments (the app's shape): one target only
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["192.168.43.1"]):
+            self.assertEqual(redteam._dns_targets(self.cfg(gateway="192.168.43.1")),
+                             ["192.168.43.1"])
+
+    def test_dns_target_overrides_everything(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61"]):
+            self.assertEqual(redteam._dns_targets(self.cfg(dns_target="9.9.9.9")),
+                             ["9.9.9.9"])
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg(dns_target="9.9.9.9")),
+                             ["9.9.9.9", "8.8.8.8"])
+
+    def test_fail_sweep_adds_hardcoded_resolver_deduped(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61", "8.8.8.8"]):
+            # 8.8.8.8 as OS resolver AND hardcoded: appears once, at its
+            # first-seen (OS) position; the gateway rides at the end
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             ["10.15.241.61", "8.8.8.8", "100.115.92.25"])
+
+    def test_fail_sweep_appends_hardcoded_when_not_an_os_resolver(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61"]):
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             ["10.15.241.61", "100.115.92.25", "8.8.8.8"])
 
 
 class ProbeListTest(unittest.TestCase):

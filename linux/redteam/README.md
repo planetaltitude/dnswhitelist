@@ -29,6 +29,15 @@ Defaults mirror the app: gateway auto-detect (real default route from
 (adjust to YOUR whitelist), blocked domain `redteam.blocked.invalid`,
 hardcoded resolver `8.8.8.8`, blocked IP `1.1.1.1`.
 
+DNS resolution shape: the Linux deployment serves DNS on the **FORWARD**
+plane (client → its OS resolvers → upstream, watched by the daemon), so
+the suite probes the client's OS resolvers FIRST and falls back to
+gateway `:53` for gateway-served deployments. A dark gateway INPUT is
+expected here (fail-closed baseline), not a failure. Probes that expect
+a NO-answer sweep every path: OS resolvers, the gateway, and the
+hardcoded resolver — failure must hold on all of them. `--dns-target`
+pins one resolver for deterministic runs.
+
 ## Probes (1:1 with the app)
 
 | Group | What the client probes |
