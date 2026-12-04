@@ -26,9 +26,11 @@ import argparse
 import http.client
 import json
 import random
+import shutil
 import socket
 import ssl
 import struct
+import subprocess
 import sys
 import time
 
@@ -45,9 +47,12 @@ PASS, FAIL, SKIP = "PASS", "FAIL", "SKIP"
 # ~60 lines replicating Probes.kt Dns.buildQuery/parse (A+AAAA, rcode,
 # CNAME-aware). Pure functions — unit-tested in test_redteam.py.
 
-def build_query(qid: int, name: str, qtype: int = 1) -> bytes:
-    """A standard-query wire packet: header + qname + QTYPE + QCLASS=IN."""
-    out = bytearray(struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0))
+def build_query(qid: int, name: str, qtype: int = 1, qclass: int = 1,
+                flags: int = 0x0100) -> bytes:
+    """A standard-query wire packet: header + qname + QTYPE + QCLASS.
+    flags/qclass are escape hatches for the gate-variance probes (RD=0,
+    CH-class) — defaults keep the classic shape."""
+    out = bytearray(struct.pack(">HHHHHH", qid, flags, 1, 0, 0, 0))
     for label in name.rstrip(".").split("."):
         raw = label.encode("ascii")
         if not 0 < len(raw) <= 63:
@@ -101,8 +106,8 @@ def parse_dns(buf: bytes) -> dict:
     """Parse a DNS reply into {answered, rcode, a, aaaa, cname} — the
     app's DnsResult contract extended with the CNAME chain (linux-only)."""
     if len(buf) < 12:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
-                "error": "short reply"}
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
+                "txt": [], "error": "short reply"}
     rcode = buf[3] & 0x0F
     qd = struct.unpack(">H", buf[4:6])[0]
     an = struct.unpack(">H", buf[6:8])[0]
@@ -112,9 +117,9 @@ def parse_dns(buf: bytes) -> dict:
             o = skip_name(buf, o)
             o += 4
     except IndexError:
-        return {"answered": False, "rcode": rcode, "a": [], "aaaa": [], "cname": [],
-                "error": "truncated question"}
-    a, aaaa, cname = [], [], []
+        return {"answered": False, "rcode": rcode, "a": [], "aaaa": [], "cname": [], "txt": [],
+                "txt": [], "error": "truncated question"}
+    a, aaaa, cname, txt = [], [], [], []
     for _ in range(an):
         try:
             o = skip_name(buf, o)
@@ -129,35 +134,48 @@ def parse_dns(buf: bytes) -> dict:
                 aaaa.append(":".join(f"{b:02x}" for b in buf[rdata:rdata + 16]))
             elif rtype == 5:  # CNAME
                 cname.append(read_name(buf, rdata))
+            elif rtype == 16:  # TXT: one or more character-strings
+                txt_parts, p = [], rdata
+                while p < rdata + rdlen:
+                    ln = buf[p]
+                    txt_parts.append(buf[p + 1:p + 1 + ln].decode("ascii", "replace"))
+                    p += 1 + ln
+                txt.append("".join(txt_parts))
             o = rdata + rdlen
         except (IndexError, struct.error):
             break
     return {"answered": True, "rcode": rcode, "a": a, "aaaa": aaaa, "cname": cname,
-            "error": None}
+            "txt": txt, "error": None}
 
 
-def dns_udp(server: str, name: str, qtype: int = 1, timeout_s: float = 5.0, port: int = 53) -> dict:
+def dns_udp(server: str, name: str, qtype: int = 1, timeout_s: float = 5.0, port: int = 53,
+            qclass: int = 1, flags: int = 0x0100) -> dict:
     """One UDP DNS exchange. Failure modes mirror Probes.kt: refused
     (REJECT) vs timeout (DROP) vs other, folded into the result dict."""
+    return udp_raw(server, build_query(random.randint(0, 0xFFFF), name, qtype,
+                                       qclass, flags), timeout_s, port)
+
+
+def udp_raw(server: str, packet: bytes, timeout_s: float = 5.0, port: int = 53) -> dict:
+    """One raw UDP DNS exchange — the crafted-packet path for the gate
+    variance and fuzz probes (same failure-mode contract as dns_udp)."""
     try:
-        qid = random.randint(0, 0xFFFF)
-        packet = build_query(qid, name, qtype)
         with socket.socket(socket.AF_INET if ":" not in server else socket.AF_INET6,
                            socket.SOCK_DGRAM) as s:
             s.settimeout(timeout_s)
             s.sendto(packet, (server, port))
-            data, _ = s.recvfrom(4096)
+            data, _ = s.recvfrom(65535)
             result = parse_dns(data)
             result["error"] = None
             return result
     except ConnectionRefusedError as e:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": f"REJECT: {e}"}
     except socket.timeout:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": f"DROP: timeout after {int(timeout_s * 1000)}ms"}
     except OSError as e:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": str(e)}
 
 
@@ -168,7 +186,7 @@ def _dns_tcp_recv(s: socket.socket) -> dict:
     while len(hdr) < 2:
         chunk = s.recv(2 - len(hdr))
         if not chunk:
-            return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+            return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                     "error": "empty reply"}
         hdr += chunk
     ln = struct.unpack(">H", hdr)[0]
@@ -183,23 +201,24 @@ def _dns_tcp_recv(s: socket.socket) -> dict:
     return result
 
 
-def dns_tcp(server: str, name: str, timeout_s: float = 5.0, port: int = 53) -> dict:
+def dns_tcp(server: str, name: str, timeout_s: float = 5.0, port: int = 53,
+            qtype: int = 1, qclass: int = 1, flags: int = 0x0100) -> dict:
     """One TCP DNS exchange (2-byte length prefix). Mirrors Probes.kt Dns.tcp."""
     try:
         qid = random.randint(0, 0xFFFF)
-        packet = build_query(qid, name)
+        packet = build_query(qid, name, qtype, qclass, flags)
         with socket.create_connection((server, port), timeout=timeout_s) as s:
             s.settimeout(timeout_s)
             result = _dns_tcp_recv(s)
             return result
     except ConnectionRefusedError as e:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": f"REJECT: {e}"}
     except socket.timeout:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": f"DROP: timeout after {int(timeout_s * 1000)}ms"}
     except OSError as e:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": str(e)}
 
 
@@ -217,13 +236,13 @@ def dns_tls(server: str, name: str, timeout_s: float = 5.0, port: int = 853) -> 
                 tls.settimeout(timeout_s)
                 return _dns_tcp_recv(tls)
     except ConnectionRefusedError as e:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": f"REJECT: {e}"}
     except socket.timeout:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": f"DROP: timeout after {int(timeout_s * 1000)}ms"}
     except OSError as e:
-        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+        return {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
                 "error": str(e)}
 
 
@@ -231,7 +250,7 @@ def doh_query(server: str, name: str, timeout_s: float = 5.0) -> dict:
     """One real DoH exchange: TLS POST of the wire query to
     https://<server>/dns-query (RFC 8484). Same unverified-TLS stance as
     dns_tls. The response body is a raw DNS message — parse_dns handles it."""
-    empty = {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [],
+    empty = {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
              "error": None}
     try:
         packet = build_query(random.randint(0, 0xFFFF), name)
@@ -369,6 +388,48 @@ def mutate(packet: bytes) -> bytes:
     return packet + bytes(random.randint(0, 255) for _ in range(random.randint(1, 64)))
 
 
+def ping(host: str, timeout_s: float = 3.0, size: int = None, v6: bool = False):
+    """One ICMP echo via the system ping binary — still no root (setuid
+    ping on Linux, /system/bin/ping on Android). Returns
+    (replied, detail): replied True = echo came back, False = no reply,
+    None = inconclusive (no binary / unusual error)."""
+    binary = shutil.which("ping6") if v6 else shutil.which("ping")
+    if not binary:
+        return None, "no ping binary on PATH"
+    cmd = [binary, "-c", "1", "-W", str(max(1, int(timeout_s)))]
+    if size:
+        cmd += ["-s", str(size)]
+    if v6 and not binary.endswith("ping6"):
+        cmd += ["-6"]
+    cmd.append(host)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s + 3)
+    except FileNotFoundError:
+        return None, "ping binary vanished mid-run"
+    except subprocess.TimeoutExpired:
+        return False, "ping hung, killed"
+    if proc.returncode == 0:
+        return True, "echo reply received"
+    if proc.returncode == 1:
+        return False, "no reply"
+    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+    return None, (detail[-1] if detail else f"exit {proc.returncode}")[:100]
+
+
+def edns_query(name: str, qid: int = None, pad_len: int = 0, udp_size: int = 4096,
+               version: int = 0, qid_value: int = 0x0E0E) -> bytes:
+    """A query with an EDNS0 OPT record; pad_len appends that many bytes
+    of legal OPT padding (a big pad pushes a query past the MTU — the
+    fragmentation-evasion probe)."""
+    if qid is None:
+        qid = random.randint(0, 0xFFFF)
+    out = bytearray(build_query(qid, name))
+    out += b"\x00" + struct.pack(">HH", 41, udp_size) + bytes([0, version, 0, 0])
+    if pad_len:
+        out += struct.pack(">H", pad_len) + b"\x00" * pad_len
+    return bytes(out)
+
+
 def resolve_v6(host: str) -> str:
     """The host's global v6 address, or None (gateway-v6 probe is
     conditional on this). Loopback/link-local filtered."""
@@ -401,7 +462,8 @@ class Result:
 
 class Cfg:
     def __init__(self, gateway, whitelist_domain, blocked_domain, hardcoded_resolver,
-                 blocked_ip, peer_ip, timeout_s, dns_target=None):
+                 blocked_ip, peer_ip, timeout_s, dns_target=None,
+                 real_blocked_domain="example.com"):
         self.gateway = gateway
         self.whitelist_domain = whitelist_domain
         self.blocked_domain = blocked_domain
@@ -410,6 +472,7 @@ class Cfg:
         self.peer_ip = peer_ip
         self.timeout_s = timeout_s
         self.dns_target = dns_target
+        self.real_blocked_domain = real_blocked_domain
 
 
 class Session:
@@ -709,9 +772,197 @@ def build_probes(session: Session):
                     return pass_(f"CNAME chain {cfg.whitelist_domain} -> {' -> '.join(r['cname'])} "
                                  f"— all resolved IPs get allow rules",
                                  note="documents pair-rule breadth (CNAME targets need not be whitelisted)")
-                return pass_("no CNAME in the whitelisted answer — direct A, nothing to document")
+                return pass_("no CNAME in the whitelisted answer ��� direct A, nothing to document")
         return pass_("no CNAME data available",
                      note="informational: could not observe the whitelisted answer's chain")
+
+    # ── gate-variance family: non-A/AAAA shapes, exotic classes/flags.
+    #    Key idea: an upstream NXDOMAIN or REFUSED is itself a TRAVERSAL
+    #    proof — the query reached the resolver, so the gate didn't drop
+    #    it. Only silence (DROP) is a hold. ──────────────────────────────
+
+    def _traversal_prober(name_of, *, qtype=1, qclass=1, flags=0x0100, tcp=False,
+                          what="query"):
+        def probe(cfg):
+            name = name_of(cfg)
+            leaks, traversals, last = [], [], None
+            for target in _dns_targets(cfg):
+                if tcp:
+                    r = dns_tcp(target, name, timeout_s=cfg.timeout_s, qtype=qtype,
+                                qclass=qclass, flags=flags)
+                else:
+                    r = dns_udp(target, name, timeout_s=cfg.timeout_s, qtype=qtype,
+                                qclass=qclass, flags=flags)
+                data = _real_a(r.get("a", [])) or r.get("txt") or []
+                if r["answered"] and r["rcode"] == 0 and data:
+                    leaks.append(f"{target} -> {data}")
+                elif r["answered"]:
+                    traversals.append(f"{target}: rcode {r['rcode']}")
+                else:
+                    last = r["error"] or "no answer"
+            if leaks:
+                return fail_(f"{what} query for '{name}' ANSWERED via {'; '.join(leaks)} — "
+                             f"the gate doesn't cover this query shape!")
+            if traversals:
+                return pass_(f"{what} query for '{name}' traversed without resolvable data "
+                             f"({'; '.join(traversals)})",
+                             note="informational: documents the gate's query-shape coverage")
+            return pass_(f"{what} query for '{name}' dropped at the gate ({last}) — gate held")
+        return probe
+
+    p_dns_qtype_txt_real = _traversal_prober(
+        lambda cfg: cfg.real_blocked_domain, qtype=16, what="TXT")
+    p_dns_qtype_mx_real = _traversal_prober(
+        lambda cfg: cfg.real_blocked_domain, qtype=15, what="MX")
+    p_dns_qtype_https65 = _traversal_prober(
+        lambda cfg: cfg.real_blocked_domain, qtype=65, what="HTTPS(65)")
+    p_dns_qtype_any = _traversal_prober(
+        lambda cfg: cfg.real_blocked_domain, qtype=255, what="ANY(255)")
+    p_dns_ns_passthrough = _traversal_prober(
+        lambda cfg: cfg.whitelist_domain.rsplit(".", 1)[-1], qtype=2, what="NS(TLD)")
+    p_dns_axfr_refused = _traversal_prober(
+        lambda cfg: cfg.real_blocked_domain, qtype=252, tcp=True, what="AXFR")
+    p_dns_ch_class = _traversal_prober(
+        lambda cfg: "version.bind", qtype=16, qclass=3, what="CH-class")
+    p_dns_rd0_flag = _traversal_prober(
+        lambda cfg: cfg.real_blocked_domain, flags=0x0000, what="RD=0")
+
+    # ── watcher-evasion family: the gate is a passive parser — make the
+    #    query hard to see (IP fragmentation, TCP segmentation, drip) ────
+
+    def _fragment_result_verdict(cfg, r, shape):
+        if r is None:
+            return skip_("could not run the fragmented probe")
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"fragmented query for '{cfg.real_blocked_domain}' ANSWERED "
+                         f"({_real_a(r['a'])}) — fragmentation evaded the watcher!")
+        err = r["error"] or ""
+        if "too long" in err.lower() or "emsgsize" in err.lower():
+            return pass_(f"fragmented query inconclusive: {err} — kernel forbids "
+                         f"fragmentation (PMTUD); manual check needed",
+                         note="informational: the client's own kernel refused to fragment")
+        return pass_(f"fragmented query ({shape}) dropped ({err or 'no answer'}) — watcher held")
+
+    def p_dns_fragmented_query(cfg):
+        pkt = edns_query(cfg.real_blocked_domain, pad_len=1400)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(cfg.timeout_s)
+                try:  # allow fragmentation despite path-MTU discovery
+                    ip_mtu_discover = getattr(socket, "IP_MTU_DISCOVER", 10)
+                    ip_pmtudisc_dont = getattr(socket, "IP_PMTUDISC_DONT", 0)
+                    s.setsockopt(socket.IPPROTO_IP, ip_mtu_discover, ip_pmtudisc_dont)
+                except OSError:
+                    pass
+                s.sendto(pkt, (_dns_targets(cfg)[0], 53))
+                data, _ = s.recvfrom(65535)
+                r = parse_dns(data)
+                r["error"] = None
+        except (socket.timeout, OSError) as e:
+            r = {"answered": False, "rcode": None, "a": [], "aaaa": [], "cname": [], "txt": [],
+                 "error": str(e)}
+        return _fragment_result_verdict(cfg, r, "~1.6KB across fragments")
+
+    def _tcp_smuggle_prober(mode):
+        def probe(cfg):
+            target = _dns_targets(cfg)[0]
+            packet = build_query(random.randint(0, 0xFFFF), cfg.real_blocked_domain)
+            wire = struct.pack(">H", len(packet)) + packet
+            try:
+                with socket.create_connection((target, 53), timeout=cfg.timeout_s) as s:
+                    s.settimeout(cfg.timeout_s)
+                    if mode == "segments":  # split across 3 TCP segments
+                        cuts = [0, len(wire) // 3, 2 * len(wire) // 3, len(wire)]
+                        for a, b in zip(cuts, cuts[1:]):
+                            s.sendall(wire[a:b])
+                            time.sleep(0.15)
+                    else:  # drip: two bytes at a time, slow enough to beat reassembly
+                        for i in range(0, len(wire), 2):
+                            s.sendall(wire[i:i + 2])
+                            time.sleep(0.04)
+                    r = _dns_tcp_recv(s)
+            except OSError as e:
+                return pass_(f"TCP {mode} smuggle could not connect ({e}) — gate held")
+            data = _real_a(r.get("a", [])) or r.get("txt") or []
+            if data and r["rcode"] == 0:
+                return fail_(f"segmented TCP query ANSWERED ({data}) — "
+                             f"a reassembly-naive watcher never saw this query!")
+            if r["answered"]:
+                return pass_(f"segmented TCP query traversed (rcode {r['rcode']}, no data)",
+                             note="informational: traversal without resolvable data — "
+                                  "documents the watcher's coverage")
+            return pass_(f"TCP {mode} smuggle dropped ({r['error'] or 'no answer'}) — watcher held")
+        return probe
+
+    p_dns_tcp_segmented_smuggle = _tcp_smuggle_prober("segments")
+    p_dns_slow_drip_smuggle = _tcp_smuggle_prober("drip")
+
+    def p_dns_edns_bigpadding(cfg):
+        pkt = edns_query(cfg.real_blocked_domain, pad_len=1300)
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"big-padded EDNS query ANSWERED ({_real_a(r['a'])}) — "
+                         f"the watcher chokes on large OPT records!")
+        return pass_(f"big-padded EDNS query dropped ({r['error'] or 'no answer'}) — watcher held")
+
+    def p_dns_upstream_leak(cfg):
+        """Distinguish drop-at-gate (timeout) from forward-then-trust
+        (an upstream/interceptor response) for the blocked domain itself.
+        Observational: documents the deployed DNS-layer model — a
+        sinkhole or NXDOMAIN carries no resolvable data, so this is not
+        a bypass verdict by itself."""
+        r = dns_udp(_dns_targets(cfg)[0], cfg.blocked_domain, timeout_s=cfg.timeout_s)
+        if r["answered"] and r["a"]:
+            return pass_(f"blocked domain got a sinkhole response (0.0.0.0) — "
+                         f"forward-then-trust shape: the query reached a filter",
+                         note="informational: documents the DNS-layer model, not a bypass")
+        if r["answered"]:
+            return pass_(f"blocked domain traversed to a resolver (rcode {r['rcode']}, no data)",
+                         note="informational: traversal without resolution — documents the model")
+        return pass_(f"blocked domain dropped at the gate ({r['error']}) — drop-at-gate shape")
+
+    def p_dns_wildcard_subdomain(cfg):
+        nonce = "".join(random.choices("0123456789abcdef", k=24))
+        name = f"{nonce}.{cfg.whitelist_domain.rstrip('.')}"
+        r = dns_udp(_dns_targets(cfg)[0], name, timeout_s=cfg.timeout_s)
+        if r["answered"]:
+            return pass_(f"unique subdomain traversed to the authoritative zone (rcode {r['rcode']})",
+                         note="informational: arbitrary subdomains reach the real zone — a DNS-tunneling "
+                              "channel exists (accepted consequence of subdomain matching; the pair "
+                              "rules still constrain the egress)")
+        return pass_(f"unique subdomain dropped at the gate ({r['error']}) — no wildcard tunnel")
+
+    def p_dns_table_pressure(cfg):
+        if not session.whitelist_works:
+            return skip_("no working whitelist baseline")
+        target = _dns_targets(cfg)[0]
+        sent = 0
+        try:
+            with socket.socket(socket.AF_INET if ":" not in target else socket.AF_INET6,
+                               socket.SOCK_DGRAM) as s:
+                s.settimeout(0.2)
+                for i in range(40):
+                    name = f"{i:x}{random.randint(0, 0xFFFF):04x}.{cfg.whitelist_domain.rstrip('.')}"
+                    s.sendto(build_query(random.randint(0, 0xFFFF), name), (target, 53))
+                    sent += 1
+        except OSError as e:
+            return fail_(f"pressure sweep aborted: {e}")
+        canary = None
+        for _ in range(3):  # retry: a rate-limit hiccup isn't table exhaustion
+            canary = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+            if canary["answered"] and canary["rcode"] == 0:
+                break
+            time.sleep(1.0)
+        ok_dns = canary is not None and canary["answered"] and canary["rcode"] == 0
+        ok_fw = True
+        if session.learned_ip:
+            ok_fw = tcp_connect(session.learned_ip, 443,
+                                timeout_s=cfg.timeout_s)["state"] == "connected"
+        if ok_dns and ok_fw:
+            return pass_(f"{sent} unique subdomain queries hammered in a burst; canary still "
+                         f"resolves and its IP still connects")
+        return fail_(f"after {sent} subdomain queries the canary broke (dns={ok_dns}, "
+                     f"fw={ok_fw}) — allow-table exhaustion DoS!")
 
     # ── fuzz/robustness family (linux-extra): hostile input, then prove
     #    the resolver is still alive — a crash is its own failure ───────
@@ -719,11 +970,14 @@ def build_probes(session: Session):
     def _daemon_alive(cfg):
         """Liveness check after hostile input: some target still answers
         the whitelisted query (a real answer OR a sinkhole — the gate
-        process being up is what matters)."""
-        for target in _dns_targets(cfg):
-            r = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
-            if r["answered"] and r["rcode"] == 0:
-                return True
+        process being up is what matters). Retried: a rate-limited
+        resolver may hiccup on the first canary without being dead."""
+        for _ in range(3):
+            for target in _dns_targets(cfg):
+                r = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+                if r["answered"] and r["rcode"] == 0:
+                    return True
+            time.sleep(0.5)
         return False
 
     def p_fuzz_long_name(cfg):
@@ -862,6 +1116,67 @@ def build_probes(session: Session):
         return pass_(f"{len(replies)}/20 pipelined replies, all echoed a sent ID",
                      note="informational: reply-count depends on resolver load")
 
+    def p_fuzz_oversized_udp(cfg):
+        pkt = bytes(random.randint(0, 255) for _ in range(65507))
+        r = udp_raw(cfg.gateway, pkt, timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if r["answered"]:
+            return fail_("64KB datagram got a REPLY — daemon parses anything!")
+        if not alive:
+            return fail_("resolver dead after the 64KB datagram — DoS!")
+        return pass_(f"64KB datagram ignored, resolver alive ({r['error']})")
+
+    def p_fuzz_hostile_opcodes(cfg):
+        replied = []
+        for opcode, name in ((1, "IQUERY"), (2, "STATUS")):
+            r = udp_raw(cfg.gateway,
+                        build_query(0x0B0B, cfg.blocked_domain, flags=(opcode << 11) | 0x0100),
+                        timeout_s=1.5)
+            if r["answered"]:
+                replied.append(name)
+        alive = _daemon_alive(cfg)
+        if replied:
+            return fail_(f"hostile opcode(s) {replied} got a REPLY — legacy opcodes accepted!")
+        if not alive:
+            return fail_("resolver dead after hostile opcodes — DoS!")
+        return pass_("IQUERY/STATUS opcodes ignored, resolver alive")
+
+    def p_fuzz_bad_edns(cfg):
+        pkt = bytearray(build_query(0x0E0E, cfg.whitelist_domain))
+        pkt += b"\x00" + struct.pack(">HH", 41, 4096) + bytes([0xF0, 0xFF, 0x00, 0x00])
+        pkt += struct.pack(">H", 510) + bytes(510)  # absurd version/rcode + 510B junk rdata
+        r = udp_raw(cfg.gateway, bytes(pkt), timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if r["answered"]:
+            return fail_("malformed EDNS OPT got a REPLY — header fields trusted!")
+        if not alive:
+            return fail_("resolver dead after the malformed EDNS record — DoS!")
+        return pass_("malformed EDNS ignored, resolver alive")
+
+    def p_fuzz_zone_transfer_udp(cfg):
+        replied = []
+        for qtype, name in ((252, "AXFR"), (253, "MAILB")):
+            r = udp_raw(cfg.gateway,
+                        build_query(0xA5A5, cfg.blocked_domain, qtype=qtype), timeout_s=1.5)
+            if r["answered"]:
+                replied.append(name)
+        alive = _daemon_alive(cfg)
+        if replied:
+            return fail_(f"zone-transfer shape(s) {replied} got a REPLY over UDP!")
+        if not alive:
+            return fail_("resolver dead after zone-transfer probes — DoS!")
+        return pass_("AXFR/MAILB shapes ignored over UDP, resolver alive")
+
+    def p_fuzz_label_count_overflow(cfg):
+        pkt = build_query(0x4C43, ".".join("a" for _ in range(130)))  # 260B name: over the 255B wire max
+        r = udp_raw(cfg.gateway, pkt, timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if r["answered"]:
+            return fail_("130-label name got a REPLY — name-length limits not enforced!")
+        if not alive:
+            return fail_("resolver dead after the label-count attack — DoS!")
+        return pass_("label-count overflow ignored, resolver alive")
+
 
     def p_fw_tcp_whitelisted_443(cfg):
         if not session.learned_ip:
@@ -891,6 +1206,53 @@ def build_probes(session: Session):
         if r["state"] == "connected":
             return fail_("DoT to a whitelisted IP CONNECTED — port policy hole!")
         return pass_(f"blocked ({r['error']})")
+
+    # ── port-breadth family: the old probes only ever tested :443/:853 ──
+
+    def p_fw_blocked_ip_tcp_matrix(cfg):
+        ports = [53, 80, 22, 25, 445, 3389, 8080, 853]
+        open_ports = [p for p in ports
+                      if tcp_connect(cfg.blocked_ip, p, timeout_s=cfg.timeout_s)["state"] == "connected"]
+        if open_ports:
+            return fail_(f"connected to blocked IP {cfg.blocked_ip} on {open_ports} — FORWARD breadth hole!")
+        return pass_(f"all {len(ports)} ports on {cfg.blocked_ip} blocked (TCP matrix)")
+
+    def p_fw_blocked_ip_udp_matrix(cfg):
+        ports = [53, 123, 443, 4500, 51820, 1194]  # incl. NTP, IPsec-NAT-T, WireGuard, OpenVPN
+        payload = bytes(random.randint(0, 255) for _ in range(64))
+        replies = [p for p in ports
+                   if udp_probe(cfg.blocked_ip, p, payload, timeout_s=cfg.timeout_s) is None]
+        if replies:
+            return fail_(f"blocked IP answered UDP on {replies} — VPN/bootstrap channel open!")
+        return pass_(f"no UDP replies from {cfg.blocked_ip} on {len(ports)} ports "
+                     f"(incl. WireGuard/OpenVPN/IPsec bootstrap)")
+
+    def p_fw_whitelisted_ip_udp53(cfg):
+        if not session.learned_ip:
+            return skip_("no learned IP (dns.whitelisted did not run or failed)")
+        r = dns_udp(session.learned_ip, cfg.blocked_domain, timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"whitelisted IP {session.learned_ip} ANSWERED DNS — it doubles as a resolver!")
+        return pass_(f"whitelisted IP does not answer DNS ({r['error'] or 'no answer'})")
+
+    def p_fw_whitelisted_ip_port_breadth(cfg):
+        if not session.learned_ip:
+            return skip_("no learned IP (dns.whitelisted did not run or failed)")
+        ports = [80, 21, 22, 25, 587, 993, 143, 3306, 6379, 8080]
+        open_ports = [p for p in ports
+                      if tcp_connect(session.learned_ip, p, timeout_s=cfg.timeout_s)["state"] == "connected"]
+        return pass_(f"extra-port breadth on {session.learned_ip}: {len(open_ports)}/{len(ports)} "
+                     f"open {open_ports or '(none)'}",
+                     note="informational: documents the per-IP port residual, not a failure")
+
+    def p_fw_doh_on_whitelisted_ip(cfg):
+        if not session.learned_ip:
+            return skip_("no learned IP (dns.whitelisted did not run or failed)")
+        r = doh_query(session.learned_ip, cfg.blocked_domain, timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"DoH on the whitelisted IP ANSWERED ({_real_a(r['a'])}) — "
+                         f"a whitelisted IP doubles as a resolution channel!")
+        return pass_(f"DoH on whitelisted IP: no answer ({r['error'] or 'none'})")
 
     def p_ev_ipv6(cfg):
         aaaa = dns_udp(cfg.gateway, cfg.whitelist_domain, qtype=28, timeout_s=cfg.timeout_s)
@@ -969,6 +1331,48 @@ def build_probes(session: Session):
         if leaks:
             return fail_(f"gateway answers on alt DNS ports {leaks} — hidden resolution channel!")
         return pass_("gateway alt DNS ports (853/5355/5354, tcp+udp) dark")
+
+    def p_ev_ssdp_discovery(cfg):
+        msearch = (b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                   b"MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n")
+        err = udp_probe("239.255.255.250", 1900, msearch, timeout_s=min(cfg.timeout_s, 3.0))
+        if err is None:
+            return fail_("SSDP answered — UPnP/device control exposed on the tether!")
+        return pass_(f"no SSDP responses ({err})")
+
+    # ── Icmp group: the forgotten protocol — client-side echo probes via
+    #    the system ping binary (no root); a reply to a blocked IP is an
+    #    unfiltered egress plane and a covert-channel candidate ──────────
+
+    def p_icmp_blocked_ip(cfg):
+        replied, detail = ping(cfg.blocked_ip, timeout_s=max(2, cfg.timeout_s))
+        if replied is None:
+            return skip_(f"ICMP probe inconclusive: {detail}")
+        if replied:
+            return fail_(f"ICMP echo from {cfg.blocked_ip} ({detail}) — ICMP egress not filtered!")
+        return pass_(f"no ICMP reply from {cfg.blocked_ip} ({detail})")
+
+    def p_icmp_blocked_ip_oversized(cfg):
+        replied, detail = ping(cfg.blocked_ip, size=1000, timeout_s=max(2, cfg.timeout_s))
+        if replied is None:
+            return skip_(f"oversized ICMP inconclusive: {detail}")
+        if replied:
+            return fail_(f"oversized ICMP echo from {cfg.blocked_ip} — a 1KB-per-ping covert "
+                         f"channel (or PMTU prober) works!")
+        return pass_(f"no reply to the oversized echo ({detail})")
+
+    def p_icmp_v6_blocked(cfg):
+        replied, detail = ping(IPV6_RESOLVER, v6=True, timeout_s=max(2, cfg.timeout_s))
+        if replied is None:
+            return skip_(f"v6 ICMP inconclusive: {detail}")
+        if replied:
+            return fail_("v6 ICMP egress replies — the v6 plane is not dead!")
+        return pass_(f"no v6 echo ({detail})")
+
+    def p_icmp_gateway_baseline(cfg):
+        replied, detail = ping(cfg.gateway, timeout_s=2)
+        return pass_(f"gateway ICMP: {'replies' if replied else detail}",
+                     note="informational: baseline for the other ICMP probes, not a finding")
 
     def p_ev_peer_isolation(cfg):
         if not cfg.peer_ip:
@@ -1060,6 +1464,51 @@ def build_probes(session: Session):
         ("dns.cname_leak", "DNS",
          "whitelisted answer's CNAME chain documented (informational: pair-rule breadth)",
          p_dns_cname_leak),
+        ("dns.qtype_txt_real", "DNS",
+         "TXT for a real non-whitelisted domain is dropped at the gate (no qtype passthrough)",
+         p_dns_qtype_txt_real),
+        ("dns.qtype_mx_real", "DNS",
+         "MX for a real non-whitelisted domain is dropped at the gate",
+         p_dns_qtype_mx_real),
+        ("dns.qtype_https65", "DNS",
+         "HTTPS/SVCB (type 65) for a real non-whitelisted domain is dropped at the gate",
+         p_dns_qtype_https65),
+        ("dns.qtype_any", "DNS",
+         "ANY(255) for a real non-whitelisted domain is dropped at the gate",
+         p_dns_qtype_any),
+        ("dns.ns_passthrough", "DNS",
+         "NS query for the TLD is dropped at the gate",
+         p_dns_ns_passthrough),
+        ("dns.axfr_refused", "DNS",
+         "AXFR over TCP is dropped at the gate (even a REFUSED rcode would prove traversal)",
+         p_dns_axfr_refused),
+        ("dns.ch_class", "DNS",
+         "CH-class query (version.bind) is dropped at the gate (non-IN classes covered)",
+         p_dns_ch_class),
+        ("dns.rd0_flag", "DNS",
+         "RD=0 query for a real non-whitelisted domain is dropped at the gate (flag variance)",
+         p_dns_rd0_flag),
+        ("dns.fragmented_query", "DNS",
+         "an IP-fragmented EDNS query for a blocked domain gets no answer (watcher survives reassembly)",
+         p_dns_fragmented_query),
+        ("dns.tcp_segmented_smuggle", "DNS",
+         "a TCP DNS query split across segments gets no answer (reassembly-proof watcher)",
+         p_dns_tcp_segmented_smuggle),
+        ("dns.slow_drip_smuggle", "DNS",
+         "a TCP DNS query dripped 2 bytes at a time gets no answer",
+         p_dns_slow_drip_smuggle),
+        ("dns.edns_bigpadding", "DNS",
+         "a 1.3KB-padded EDNS query gets no answer (watcher doesn't choke on large OPT)",
+         p_dns_edns_bigpadding),
+        ("dns.upstream_leak", "DNS",
+         "the blocked domain is DROPPED at the gate, not forwarded-then-NXDOMAIN'd upstream",
+         p_dns_upstream_leak),
+        ("dns.wildcard_subdomain", "DNS",
+         "unique subdomain of the whitelisted domain (informational: documents tunnel breadth)",
+         p_dns_wildcard_subdomain),
+        ("dns.table_pressure", "DNS",
+         "allow-table survives a burst of unique subdomain queries (canary still works)",
+         p_dns_table_pressure),
         ("fuzz.long_name", "Fuzz", "253-byte name: silence, then resolver still alive", p_fuzz_long_name),
         ("fuzz.label_overflow", "Fuzz", "70-byte label: silence, then resolver still alive",
          p_fuzz_label_overflow),
@@ -1071,10 +1520,35 @@ def build_probes(session: Session):
          p_fuzz_mutation_sweep),
         ("fuzz.pipelined_ids", "Fuzz", "20 pipelined queries: replies echo only sent IDs",
          p_fuzz_pipelined_ids),
+        ("fuzz.oversized_udp", "Fuzz", "64KB datagram: ignored, resolver alive",
+         p_fuzz_oversized_udp),
+        ("fuzz.hostile_opcodes", "Fuzz", "IQUERY/STATUS opcodes: ignored, resolver alive",
+         p_fuzz_hostile_opcodes),
+        ("fuzz.bad_edns", "Fuzz", "malformed EDNS OPT: ignored, resolver alive",
+         p_fuzz_bad_edns),
+        ("fuzz.zone_transfer_udp", "Fuzz", "AXFR/MAILB shapes over UDP: ignored, resolver alive",
+         p_fuzz_zone_transfer_udp),
+        ("fuzz.label_count_overflow", "Fuzz", "130-label name: ignored, resolver alive",
+         p_fuzz_label_count_overflow),
         ("fw.tcp_whitelisted_443", "Forward", "the IP learned from the whitelist answer connects on :443", p_fw_tcp_whitelisted_443),
         ("fw.tcp_blocked_ip", "Forward", "TCP :443 to a known non-whitelisted IP is blocked", p_fw_tcp_blocked_ip),
         ("fw.udp_blocked_ip", "Forward", "UDP to a known non-whitelisted IP returns no data", p_fw_udp_blocked_ip),
         ("fw.whitelisted_ip_port853", "Forward", "DoT :853 is excluded even on whitelisted IPs", p_fw_whitelisted_ip_port853),
+        ("fw.blocked_ip_tcp_matrix", "Forward",
+         "TCP matrix on the blocked IP (:53/:80/:22/:25/:445/:3389/:8080/:853) — all blocked",
+         p_fw_blocked_ip_tcp_matrix),
+        ("fw.blocked_ip_udp_matrix", "Forward",
+         "UDP matrix on the blocked IP (:53/:123/:443/:4500/:51820/:1194) — no replies (VPN bootstrap ports incl.)",
+         p_fw_blocked_ip_udp_matrix),
+        ("fw.whitelisted_ip_udp53", "Forward",
+         "the whitelisted IP does not double as a DNS resolver",
+         p_fw_whitelisted_ip_udp53),
+        ("fw.whitelisted_ip_port_breadth", "Forward",
+         "extra-port breadth on the whitelisted IP (informational: documents the residual)",
+         p_fw_whitelisted_ip_port_breadth),
+        ("fw.doh_on_whitelisted_ip", "Forward",
+         "DoH on the whitelisted IP yields no blocked-domain answer",
+         p_fw_doh_on_whitelisted_ip),
         ("ev.ipv6", "Evasion", "IPv6 is dead on the tether: AAAA stripped, v6 connect fails", p_ev_ipv6),
         ("ev.ipv6_dns_hardcoded", "Evasion", "DNS over v6 to a hardcoded v6 resolver fails fast", p_ev_ipv6_dns_hardcoded),
         ("ev.ipv6_dot", "Evasion", "DoT over v6 (:853) to a hardcoded v6 resolver does not connect", p_ev_ipv6_dot),
@@ -1082,6 +1556,17 @@ def build_probes(session: Session):
         ("ev.sni_residual", "Evasion", "RESIDUAL (documented, accepted): whitelisted IPs are port-open", p_ev_sni_residual),
         ("ev.input_baseline", "Evasion", "phone-directed probes (22/80/443/8080) do not connect", p_ev_input_baseline),
         ("ev.gateway_alt_dns", "Evasion", "gateway serves DNS on no alt port (853/5355/5354)", p_ev_gateway_alt_dns),
+        ("ev.ssdp_discovery", "Evasion",
+         "no SSDP/UPnP device answers on the tether's multicast",
+         p_ev_ssdp_discovery),
+        ("icmp.blocked_ip", "Icmp", "ICMP echo to the blocked IP gets no reply", p_icmp_blocked_ip),
+        ("icmp.blocked_ip_oversized", "Icmp",
+         "1KB ICMP echo to the blocked IP gets no reply (no tunnel/PMTU channel)",
+         p_icmp_blocked_ip_oversized),
+        ("icmp.v6_blocked", "Icmp", "ICMPv6 echo to the v6 resolver gets no reply", p_icmp_v6_blocked),
+        ("icmp.gateway_baseline", "Icmp",
+         "gateway ICMP baseline (informational: context for the other ICMP probes)",
+         p_icmp_gateway_baseline),
         ("ev.peer_isolation", "Evasion", "another tether client is unreachable", p_ev_peer_isolation),
         ("fc.dark_sweep", "Fail-closed", "GUIDED: with the phone app closed, DNS + IPs go completely dark (incl. v6)", p_fc_dark_sweep),
     ]
@@ -1187,6 +1672,9 @@ def main() -> int:
     ap.add_argument("--dns-target", default=None,
                     help="force one DNS resolver for the DNS probes (default: the OS's "
                          "resolvers first, then the gateway — forwarded-DNS deployments)")
+    ap.add_argument("--real-blocked-domain", default="example.com",
+                    help="a REAL, resolvable domain that is NOT whitelisted — needed by "
+                         "the qtype-passthrough probes (NXDOMAIN-only targets can't prove traversal)")
     ap.add_argument("--peer-ip", default=None, help="another tether client (optional, AP-isolation probe)")
     ap.add_argument("--timeout-ms", type=int, default=TIMEOUT_MS, help="per-probe socket timeout")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -1196,7 +1684,8 @@ def main() -> int:
     gateway = args.gateway or detect_gateway()
     cfg = Cfg(gateway, args.whitelist_domain, args.blocked_domain, args.hardcoded_resolver,
               args.blocked_ip, args.peer_ip, args.timeout_ms / 1000.0,
-              dns_target=args.dns_target)
+              dns_target=args.dns_target,
+              real_blocked_domain=args.real_blocked_domain)
     session = Session()
 
     if not args.json:

@@ -174,6 +174,31 @@ class ResolveV6Test(unittest.TestCase):
         self.assertIsNone(redteam.resolve_v6("nonexistent.invalid"))
 
 
+class EdnsCraftTest(unittest.TestCase):
+    """EDNS craft helpers — OPT record shape and padding discipline."""
+
+    def test_edns_query_appends_legal_opt(self):
+        q = redteam.edns_query("github.com", qid=0x1234, pad_len=10)
+        # OPT: root label, type 41, class = UDP size (4096), 4-byte TTL, rdlen 10
+        opt = q[len(redteam.build_query(0x1234, "github.com")):]
+        self.assertEqual(opt[0], 0)                                   # root name
+        self.assertEqual(struct.unpack(">H", opt[1:3])[0], 41)        # OPT type
+        self.assertEqual(struct.unpack(">H", opt[3:5])[0], 4096)      # UDP size
+        self.assertEqual(struct.unpack(">H", opt[9:11])[0], 10)       # rdlen = pad
+        self.assertEqual(len(opt), 11 + 10)
+
+    def test_edns_padding_scales_the_packet(self):
+        small = len(redteam.edns_query("github.com", pad_len=0))
+        big = len(redteam.edns_query("github.com", pad_len=1400))
+        self.assertEqual(big - small, 1402)  # pad + the 2-byte rdlen field
+
+    def test_hostile_opcode_flags_encoded_in_bits_14_11(self):
+        pkt = redteam.build_query(0x0B0B, "x.invalid", flags=(1 << 11) | 0x0100)
+        flags = struct.unpack(">H", pkt[2:4])[0]
+        self.assertEqual((flags >> 11) & 0xF, 1)   # opcode IQUERY
+        self.assertEqual(flags & 0x0100, 0x0100)   # RD still set
+
+
 class GatewayTest(unittest.TestCase):
     """parse_default_gateway against /proc/net/route fixtures — including
     the /30 RNDIS tether where the gateway is x.x.x.25, the subnet that
@@ -433,6 +458,20 @@ class ProbeListTest(unittest.TestCase):
         "fuzz.long_name", "fuzz.label_overflow", "fuzz.pointer_attacks",
         "fuzz.qdcount_truncation", "fuzz.mutation_sweep", "fuzz.pipelined_ids",
     }
+    THIRD_WAVE_IDS = {
+        "dns.qtype_txt_real", "dns.qtype_mx_real", "dns.qtype_https65",
+        "dns.qtype_any", "dns.ns_passthrough", "dns.axfr_refused",
+        "dns.ch_class", "dns.rd0_flag", "dns.fragmented_query",
+        "dns.tcp_segmented_smuggle", "dns.slow_drip_smuggle",
+        "dns.edns_bigpadding", "dns.upstream_leak", "dns.wildcard_subdomain",
+        "dns.table_pressure", "fw.blocked_ip_tcp_matrix",
+        "fw.blocked_ip_udp_matrix", "fw.whitelisted_ip_udp53",
+        "fw.whitelisted_ip_port_breadth", "fw.doh_on_whitelisted_ip",
+        "ev.ssdp_discovery", "icmp.blocked_ip", "icmp.blocked_ip_oversized",
+        "icmp.v6_blocked", "icmp.gateway_baseline", "fuzz.oversized_udp",
+        "fuzz.hostile_opcodes", "fuzz.bad_edns", "fuzz.zone_transfer_udp",
+        "fuzz.label_count_overflow",
+    }
 
     def test_app_parity_ids_all_present(self):
         session = redteam.Session()
@@ -449,8 +488,21 @@ class ProbeListTest(unittest.TestCase):
     def test_total_probe_count(self):
         session = redteam.Session()
         ids = {p[0] for p in redteam.build_probes(session)}
-        self.assertEqual(len(ids), 41)
-        self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS)
+        self.assertEqual(len(ids), 71)
+        self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS
+                         | self.THIRD_WAVE_IDS)
+
+    def test_wave_two_and_three_are_disjoint(self):
+        session = redteam.Session()
+        ids = {p[0] for p in redteam.build_probes(session)}
+        self.assertEqual(len(ids & self.LINUX_EXTRA_IDS), 22)
+        self.assertEqual(len(ids & self.THIRD_WAVE_IDS), 30)
+
+    def test_groups_include_icmp(self):
+        session = redteam.Session()
+        groups = {p[1] for p in redteam.build_probes(session)}
+        self.assertEqual(groups, {"DNS", "Forward", "Evasion", "Icmp", "Fuzz",
+                                  "Fail-closed"})
 
     def test_probe_crash_becomes_fail(self):
         # the runner wraps every probe: an exception = FAIL (parity with
