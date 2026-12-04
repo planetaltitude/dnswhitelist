@@ -5,10 +5,19 @@ A standalone, debug-signed Android app that runs **on a tethered CLIENT**
 firewall from the least-privileged position: the client side. No root, one
 permission (`INTERNET`).
 
-41 probes in five groups, **1:1 parity with `linux/redteam/redteam.py`**
+71 probes in six groups, **1:1 parity with `linux/redteam/redteam.py`**
+(same probe ids, same expected-vs-observed semantics): 19 app-parity
+probes + 22 linux-extra probes (resolution-bypass and fuzz families) +
+30 wave-3 probes (qtype/class/flag variance, watcher-evasion via
+fragmentation and TCP segmentation, port-breadth matrices, the ICMP
+plane, UPnP discovery, and fuzz extensions).
+
+71 probes in six groups, **1:1 parity with `linux/redteam/redteam.py`**
 (same probe ids, same expected-vs-observed semantics): 19 app-parity probes
 plus 22 linux-extra probes (resolution-bypass and fuzz/robustness families)
-ported from the Python twin.
+plus 30 wave-3 probes (qtype/class/flag variance, watcher-evasion via
+fragmentation and TCP segmentation, port-breadth matrices, the ICMP plane,
+UPnP discovery, and fuzz extensions) ported from the Python twin.
 
 ## What it verifies (and why a client can verify it)
 
@@ -16,10 +25,11 @@ The firewall's promises are all observable from a tethered client:
 
 | Group | What the client probes | Expected posture |
 |---|---|---|
-| **DNS** (22) | whitelisted / non-whitelisted domains via the gateway; queries aimed at a hardcoded resolver IP; direct `:5353` access; TCP DNS; garbage payloads; **public-resolver matrix** (UDP+TCP `:53` × 4 resolvers), **DoH** (real RFC 8484 TLS POST), **DoT/DoQ `:853`**; **whitelist-gate lookalikes** (`github.co`, `github.community` — real upstream-resolvable domains a substring/prefix-matching gate wrongly passes), **0x20 case tricks**, the **TLD apex** itself, **v4-mapped v6** (`::ffff:` blind spot), **mDNS/LLMNR** local channels; informational: subdomain breadth, TCP whitelisted, PTR for the blocked IP, CNAME chain of the whitelisted answer | whitelisted resolves, everything else gets NO real answer; all `:53` traffic is transparently intercepted (redirect); the raw daemon port serves nobody; sinkhole (`0.0.0.0`) answers count as blocks, not bypasses |
-| **Forward** (4) | TCP :443 to an IP *learned from the whitelist answer*; TCP/UDP to known-blocked IPs; DoT `:853` to a whitelisted IP | learned pairs connect; blocked IPs time out; the port policy holds even on whitelisted IPs |
-| **Evasion** (9) | IPv6 (AAAA + v6 connect); v6 DNS/DoT to a hardcoded v6 resolver; v6 aimed at the gateway (INPUT); gateway port probes (INPUT baseline); gateway alt-DNS ports (853/5355/5354, tcp+udp); peer-client probes (AP isolation / inter-client guard); SNI residual (documented, accepted) | v6 dead in every direction (egress REJECTs kill hardcoded-v6 resolvers fast; gateway v6 DROPped), phone-directed traffic dropped, other clients unreachable, no hidden gateway DNS listener |
-| **Fuzz** (6) | 253-byte legal-max names; 70-byte RFC-violating labels; self/OOB compression pointers; QDCOUNT-overflow headers; 100 mutated queries (bit-flip/truncate/junk-append); 20 pipelined queries with distinct IDs | silence for every hostile packet — **and the resolver must still answer afterwards** (a crash is a FAIL-able DoS); replies echo only IDs we sent (reply-ID discipline = no poisoning surface) |
+| **DNS** (37) | whitelisted / non-whitelisted domains via the gateway; queries aimed at a hardcoded resolver IP; direct `:5353` access; TCP DNS; garbage payloads; **public-resolver matrix** (UDP+TCP `:53` × 4 resolvers), **DoH** (real RFC 8484 TLS POST), **DoT/DoQ `:853`**; **whitelist-gate lookalikes** (`github.co`, `github.community` — real upstream-resolvable domains a substring/prefix-matching gate wrongly passes), **0x20 case tricks**, the **TLD apex** itself, **v4-mapped v6** (`::ffff:` blind spot), **mDNS/LLMNR** local channels; **qtype/class/flag variance** (TXT/MX/HTTPS65/ANY/NS/AXFR/CH/RD=0 — data returned = FAIL, silent traversal = informational); **watcher-evasion** (IP-fragmented, TCP-segmented, dripped, and big-padded queries); **upstream-leak shape** and **wildcard-subdomain tunnel breadth** (informational); **allow-table pressure** with canary | whitelisted resolves, everything else gets NO real answer; all `:53` traffic is transparently intercepted (redirect); the raw daemon port serves nobody; sinkhole (`0.0.0.0`) answers count as blocks, not bypasses |
+| **Forward** (9) | TCP :443 to an IP *learned from the whitelist answer*; TCP/UDP to known-blocked IPs; DoT `:853` to a whitelisted IP; **blocked-IP port matrices** (TCP 8 ports / UDP 6 ports incl. WireGuard/OpenVPN/IPsec bootstrap); DNS + port sweep + DoH on the **whitelisted IP** | learned pairs connect; blocked IPs time out on every port; the port policy holds even on whitelisted IPs |
+| **Evasion** (10) | IPv6 (AAAA + v6 connect); v6 DNS/DoT to a hardcoded v6 resolver; v6 aimed at the gateway (INPUT); gateway port probes (INPUT baseline); gateway alt-DNS ports (853/5355/5354, tcp+udp); **SSDP/UPnP discovery**; peer-client probes (AP isolation / inter-client guard); SNI residual (documented, accepted) | v6 dead in every direction (egress REJECTs kill hardcoded-v6 resolvers fast; gateway v6 DROPped), phone-directed traffic dropped, other clients unreachable, no hidden gateway DNS listener, no UPnP answering |
+| **Icmp** (4) | echo to the blocked IP; **1KB oversized echo** (tunnel/PMTU channel); ICMPv6 echo to the v6 resolver; gateway baseline | no ICMP replies from anything non-whitelisted — the forgotten protocol is filtered too |
+| **Fuzz** (11) | 253-byte legal-max names; 70-byte RFC-violating labels; self/OOB compression pointers; QDCOUNT-overflow headers; 100 mutated queries (bit-flip/truncate/junk-append); 20 pipelined queries with distinct IDs; **64KB datagram**; **IQUERY/STATUS opcodes**; **malformed EDNS OPT**; **AXFR/MAILB over UDP**; **130-label name** | silence for every hostile packet — **and the resolver must still answer afterwards** (a crash is a FAIL-able DoS); replies echo only IDs we sent (reply-ID discipline = no poisoning surface) |
 | **Fail-closed** (1) | guided sweep run AFTER closing the phone app | DNS + whitelisted IP + blocked IP all go dark — the tether must be completely dead, v6 included |
 
 Every probe asserts **expected vs observed** and reports `PASS` / `FAIL` /

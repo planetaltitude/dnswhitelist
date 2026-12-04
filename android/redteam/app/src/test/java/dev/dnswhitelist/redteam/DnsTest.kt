@@ -114,6 +114,19 @@ class DnsTest {
         assertFalse(r.realRoutableAnswer)
     }
 
+    // ---- TXT extraction (wave-3 parity) ----
+
+    @Test fun `txt records are extracted from character-strings`() {
+        val payload = "v=spf1 -all".toByteArray(Charsets.US_ASCII)
+        val answer = byteArrayOf(
+            0xC0.toByte(), 0x0C, 0, 16, 0, 1, 0, 0, 1, 0x2C,
+            0, (payload.size + 1).toByte(), payload.size.toByte()
+        ) + payload
+        val r = Dns.parse(reply(1, 0, answer), 12 + 17 + answer.size)
+        assertTrue(r.answered)
+        assertEquals(listOf("v=spf1 -all"), r.txt)
+    }
+
     // ---- readName (decompression with a loop guard) ----
 
     @Test fun `readName walks a plain name`() {

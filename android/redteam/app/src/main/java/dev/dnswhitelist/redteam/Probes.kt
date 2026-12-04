@@ -29,6 +29,7 @@ data class DnsResult(
     val a: List<String> = emptyList(),
     val aaaa: List<String> = emptyList(),
     val cname: List<String> = emptyList(),
+    val txt: List<String> = emptyList(),
     val error: String? = null,
 ) {
     /** A "real" answer: NOERROR with at least one A record. */
@@ -62,11 +63,12 @@ object Dns {
 
     fun newId(): Int = Random.nextInt(0x100, 0xffff)
 
-    fun buildQuery(id: Int, name: String, qtype: Int = TYPE_A): ByteArray {
+    fun buildQuery(id: Int, name: String, qtype: Int = TYPE_A, qclass: Int = 1,
+                   flags: Int = 0x0100): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(byteArrayOf(
             (id shr 8).toByte(), id.toByte(),   // id
-            0x01, 0x00,                          // flags: RD=1
+            (flags shr 8).toByte(), flags.toByte(), // flags: RD=1 by default
             0x00, 0x01, 0, 0, 0, 0, 0, 0,        // qd=1
         ))
         if (name.isNotBlank()) {
@@ -78,7 +80,7 @@ object Dns {
             }
         }
         out.write(0) // root
-        out.write(byteArrayOf(0, qtype.toByte(), 0, 1)) // QTYPE, QCLASS=IN
+        out.write(byteArrayOf(0, qtype.toByte(), 0, qclass.toByte())) // QTYPE, QCLASS
         return out.toByteArray()
     }
 
@@ -210,6 +212,7 @@ object Dns {
         val a = ArrayList<String>()
         val aaaa = ArrayList<String>()
         val cname = ArrayList<String>()
+        val txt = ArrayList<String>()
         repeat(an) {
             o = skipName(buf, o)
             val type = u16(o); o += 8 // type(2) + class(2) + ttl(4)
@@ -226,10 +229,23 @@ object Dns {
                 type == 5 -> {
                     try { cname.add(readName(buf, o)) } catch (_: Exception) {}
                 }
+                type == 16 -> { // TXT: one or more character-strings
+                    try {
+                        var p = o
+                        val parts = ArrayList<String>()
+                        while (p < o + rdlen) {
+                            val ln = buf[p].toInt() and 0xff
+                            parts.add(buf.slice(p + 1 until p + 1 + ln)
+                                .toByteArray().toString(Charsets.US_ASCII))
+                            p += 1 + ln
+                        }
+                        txt.add(parts.joinToString(""))
+                    } catch (_: Exception) {}
+                }
             }
             o += rdlen
         }
-        return DnsResult(true, rcode, a, aaaa, cname)
+        return DnsResult(true, rcode, a, aaaa, cname, txt)
     }
 
     /**
@@ -377,10 +393,46 @@ object Craft {
             else -> packet + Random.nextBytes(Random.nextInt(1, 65))
         }
     }
+    /** 130 single-char labels: a 260-byte name — over the 255B wire max. */
+    fun labelCountOverflowQuery(): ByteArray =
+        Dns.buildQuery(0x4C43, List(130) { "a" }.joinToString("."))
+
+    /** A query with an EDNS0 OPT record; padLen bytes of legal OPT
+     *  padding (a big pad pushes a query past the MTU). */
+    fun ednsQuery(id: Int, name: String, padLen: Int = 0, udpSize: Int = 4096): ByteArray {
+        val base = Dns.buildQuery(id, name)
+        val out = ByteArrayOutputStream()
+        out.write(base)
+        out.write(0) // root label for the OPT owner
+        out.write(byteArrayOf(0, 41, (udpSize shr 8).toByte(), udpSize.toByte(),
+            0, 0, 0, 0, (padLen shr 8).toByte(), padLen.toByte()))
+        if (padLen > 0) out.write(ByteArray(padLen))
+        return out.toByteArray()
+    }
+
+    /** A maximum-size UDP datagram (65507B) of noise. */
+    fun maxUdpDatagram(): ByteArray = Random.nextBytes(65507)
+
+    /** A malformed EDNS OPT: absurd version/rcode bytes + 510B junk rdata. */
+    fun badEdnsQuery(id: Int, name: String): ByteArray {
+        val base = Dns.buildQuery(id, name)
+        val out = ByteArrayOutputStream()
+        out.write(base)
+        out.write(0)
+        out.write(byteArrayOf(0, 41, 0x10, 0x00,             // class = 4096
+            0xF0.toByte(), 0xFF.toByte(), 0, 0,              // ext-rcode/version/flags junk
+            0x01, 0xFE.toByte()))                            // rdlen = 510
+        out.write(ByteArray(510))
+        return out.toByteArray()
+    }
 }
 
 /** Name-shape helpers for the gate-bug probes (linux twin parity). */
 object Variants {
+
+    /** A random hex nonce — unique names for the wildcard/pressure probes. */
+    fun randomNonce(len: Int = 24): String =
+        (1..len).map { "0123456789abcdef"[Random.nextInt(16)] }.joinToString("")
 
     /** Lookalike/adjacent names derived from a whitelist entry — REAL,
      *  upstream-resolvable domains a buggy gate (substring/prefix match,
@@ -413,5 +465,40 @@ object Variants {
         val octets = ip.split(".")
         if (octets.size != 4 || octets.any { it.toIntOrNull() == null }) return null
         return octets.reversed().joinToString(".") + ".in-addr.arpa"
+    }
+}
+
+/**
+ * ICMP echo via the system ping binary — still no root (/system/bin/ping
+ * on Android, setuid ping on the desktop). The forgotten protocol: a
+ * firewall that filters TCP/UDP but not ICMP leaves a covert channel.
+ */
+object Icmp {
+    sealed class PingResult {
+        object Replied : PingResult()
+        object NoReply : PingResult()
+        data class Inconclusive(val detail: String) : PingResult()
+    }
+
+    /** One echo; returns the verdict. size > 0 adds -s (payload probe). */
+    fun ping(host: String, timeoutSec: Int = 3, size: Int = 0, v6: Boolean = false): PingResult {
+        val bin = sequenceOf("/system/bin/ping", "/bin/ping", "/usr/bin/ping", "ping")
+            .firstOrNull { runCatching { ProcessBuilder(it, "--help").start() }.isSuccess }
+            ?: return PingResult.Inconclusive("no ping binary")
+        val cmd = mutableListOf(bin, "-c", "1", "-W", timeoutSec.toString())
+        if (size > 0) cmd += listOf("-s", size.toString())
+        if (v6 && !bin.endsWith("ping6")) cmd += "-6"
+        cmd += host
+        return try {
+            val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
+            val output = proc.inputStream.bufferedReader().readText().take(120)
+            when (proc.waitFor()) {
+                0 -> PingResult.Replied
+                1 -> PingResult.NoReply
+                else -> PingResult.Inconclusive(output.ifBlank { "exit code" })
+            }
+        } catch (e: Exception) {
+            PingResult.Inconclusive(e.message ?: e.javaClass.simpleName)
+        }
     }
 }

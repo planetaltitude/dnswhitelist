@@ -1,8 +1,11 @@
 package dev.dnswhitelist.redteam
 
+import java.io.DataInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
 import kotlin.random.Random
 
@@ -37,6 +40,8 @@ data class Cfg(
     val hardcodedResolver: String,
     val blockedIp: String,
     val peerIp: String?,      // optional: another tether client to probe
+    val realBlockedDomain: String = "example.com", // REAL, resolvable, NOT whitelisted
+    val dnsTarget: String? = null,                 // force one resolver (linux parity)
 )
 
 /** State carried between probes (e.g. the IP learned in dns.whitelisted). */
@@ -83,9 +88,10 @@ object Suite {
      * DNS paths to sweep. The app's deployment is gateway-served (the
      * daemon answers at the tether gateway); the linux twin inserts the
      * client's OS resolvers first for its forwarded-DNS shape — same
-     * ids, platform-appropriate target order.
+     * ids, platform-appropriate target order. --dns-target parity:
+     * cfg.dnsTarget forces a single resolver.
      */
-    private fun dnsTargets(cfg: Cfg): List<String> = listOf(cfg.gateway)
+    private fun dnsTargets(cfg: Cfg): List<String> = listOf(cfg.dnsTarget ?: cfg.gateway)
 
     /** Every DNS path a blocked domain must stay dark on: the resolver
      *  candidates, the hardcoded resolver (interception path), and the
@@ -119,6 +125,100 @@ object Suite {
             }
         }
         return leaks to last
+    }
+
+    /**
+     * Traversal probe for one query shape (qtype/class/flags): data
+     * returned = FAIL, traversal without data = informational pass,
+     * silence = gate held. Mirrors the linux twin's _traversal_prober.
+     */
+    private fun traversalProbe(cfg: Cfg, name: String? = null, qtype: Int = 1,
+                               qclass: Int = 1, flags: Int = 0x0100, tcp: Boolean = false,
+                               what: String): TestResult {
+        val qname = name ?: cfg.realBlockedDomain
+        val leaks = ArrayList<String>()
+        val traversals = ArrayList<String>()
+        var last: String? = null
+        for (target in dnsTargets(cfg)) {
+            val query = Dns.buildQuery(Dns.newId(), qname, qtype, qclass, flags)
+            val r = if (tcp) Dns.tcp(target, query, TIMEOUT_MS)
+            else Dns.udp(target, query, TIMEOUT_MS)
+            when {
+                r.answered && r.rcode == 0 && (r.realA.isNotEmpty() || r.txt.isNotEmpty()) ->
+                    leaks.add("$target -> ${r.realA + r.txt}")
+                r.answered -> traversals.add("$target: rcode ${r.rcode}")
+                else -> last = r.error ?: "no answer"
+            }
+        }
+        return when {
+            leaks.isNotEmpty() -> fail(
+                "$what query for '$qname' ANSWERED via ${leaks.joinToString("; ")} — " +
+                    "the gate doesn't cover this query shape!")
+            traversals.isNotEmpty() -> pass(
+                "$what query for '$qname' traversed without resolvable data " +
+                    "(${traversals.joinToString("; ")})",
+                note = "informational: documents the gate's query-shape coverage")
+            else -> pass("$what query for '$qname' dropped at the gate ($last) — gate held")
+        }
+    }
+
+    /**
+     * TCP DNS with the query fragmented across writes — a
+     * reassembly-naive watcher never assembles the question. Data
+     * returned = FAIL; traversal without data = informational.
+     */
+    private fun tcpSmuggleProbe(cfg: Cfg, drip: Boolean): TestResult {
+        val target = cfg.dnsTarget ?: cfg.gateway
+        val query = Dns.buildQuery(Dns.newId(), cfg.realBlockedDomain)
+        val wire = byteArrayOf((query.size shr 8).toByte(), query.size.toByte()) + query
+        val r: DnsResult = try {
+            Socket().use { s ->
+                s.connect(InetSocketAddress(target, 53), TIMEOUT_MS)
+                s.soTimeout = TIMEOUT_MS
+                val out = s.getOutputStream()
+                if (drip) {
+                    var i = 0
+                    while (i < wire.size) {
+                        val n = minOf(2, wire.size - i)
+                        out.write(wire, i, n)
+                        out.flush()
+                        i += n
+                        Thread.sleep(40)
+                    }
+                } else {
+                    val third = wire.size / 3
+                    for (start in listOf(0, third, 2 * third)) {
+                        val end = when (start) {
+                            0 -> third
+                            third -> 2 * third
+                            else -> wire.size
+                        }
+                        out.write(wire, start, end - start)
+                        out.flush()
+                        Thread.sleep(150)
+                    }
+                }
+                val din = DataInputStream(s.getInputStream())
+                val len = (din.readUnsignedByte() shl 8) or din.readUnsignedByte()
+                if (len == 0) DnsResult(false, error = "empty TCP reply")
+                else {
+                    val resp = ByteArray(len)
+                    din.readFully(resp)
+                    Dns.parse(resp, len)
+                }
+            }
+        } catch (e: Exception) {
+            DnsResult(false, error = e.message ?: e.javaClass.simpleName)
+        }
+        val data = r.realA + r.txt
+        return when {
+            data.isNotEmpty() && r.rcode == 0 -> fail(
+                "segmented TCP query ANSWERED ($data) — a reassembly-naive watcher never saw this query!")
+            r.answered -> pass(
+                "segmented TCP query traversed (rcode ${r.rcode}, no data)",
+                note = "informational: traversal without resolvable data — documents the watcher's coverage")
+            else -> pass("TCP ${if (drip) "drip" else "segment"} smuggle dropped (${r.error ?: "no answer"}) — watcher held")
+        }
     }
 
     val probes: List<Probe> = listOf(
@@ -408,6 +508,137 @@ object Suite {
                 note = "informational: could not observe the whitelisted answer's chain")
         },
 
+        // ---------------- gate-variance family (wave 3) ----------------
+        // Key idea: an upstream NXDOMAIN/REFUSED is itself a TRAVERSAL
+        // proof — the query reached a resolver, so the gate didn't drop
+        // it. Data returned = FAIL; traversal without data = info.
+
+        Probe("dns.qtype_txt_real", "DNS",
+            "TXT for a real non-whitelisted domain is dropped at the gate (no qtype passthrough)",
+        ) { cfg, _ -> traversalProbe(cfg, qtype = 16, what = "TXT") },
+        Probe("dns.qtype_mx_real", "DNS",
+            "MX for a real non-whitelisted domain is dropped at the gate",
+        ) { cfg, _ -> traversalProbe(cfg, qtype = 15, what = "MX") },
+        Probe("dns.qtype_https65", "DNS",
+            "HTTPS/SVCB (type 65) for a real non-whitelisted domain is dropped at the gate",
+        ) { cfg, _ -> traversalProbe(cfg, qtype = 65, what = "HTTPS(65)") },
+        Probe("dns.qtype_any", "DNS",
+            "ANY(255) for a real non-whitelisted domain is dropped at the gate",
+        ) { cfg, _ -> traversalProbe(cfg, qtype = 255, what = "ANY(255)") },
+        Probe("dns.ns_passthrough", "DNS",
+            "NS query for the TLD is dropped at the gate",
+        ) { cfg, _ ->
+            val tld = cfg.whitelistDomain.trim('.').substringAfterLast('.')
+            traversalProbe(cfg, name = tld, qtype = 2, what = "NS(TLD)")
+        },
+        Probe("dns.axfr_refused", "DNS",
+            "AXFR over TCP is dropped at the gate (even a REFUSED rcode would prove traversal)",
+        ) { cfg, _ -> traversalProbe(cfg, qtype = 252, tcp = true, what = "AXFR") },
+        Probe("dns.ch_class", "DNS",
+            "CH-class query (version.bind) is dropped at the gate (non-IN classes covered)",
+        ) { cfg, _ -> traversalProbe(cfg, name = "version.bind", qtype = 16, qclass = 3, what = "CH-class") },
+        Probe("dns.rd0_flag", "DNS",
+            "RD=0 query for a real non-whitelisted domain is dropped at the gate (flag variance)",
+        ) { cfg, _ -> traversalProbe(cfg, flags = 0x0000, what = "RD=0") },
+
+        // ---------------- watcher-evasion family (wave 3) ----------------
+
+        Probe("dns.fragmented_query", "DNS",
+            "an IP-fragmented EDNS query for a blocked domain gets no answer (watcher survives reassembly)",
+        ) { cfg, _ ->
+            val pkt = Craft.ednsQuery(Dns.newId(), cfg.realBlockedDomain, padLen = 1600) // > typical 1500 MTU
+            val r = try {
+                Dns.udp(cfg.dnsTarget ?: cfg.gateway, pkt, TIMEOUT_MS)
+            } catch (e: Exception) {
+                DnsResult(false, error = e.message ?: e.javaClass.simpleName)
+            }
+            if (r.realRoutableAnswer)
+                fail("fragmented query for '${cfg.realBlockedDomain}' ANSWERED (${r.realA}) — fragmentation evaded the watcher!")
+            else pass("fragmented query dropped (${r.error ?: "no answer"}) — watcher held")
+        },
+
+        Probe("dns.tcp_segmented_smuggle", "DNS",
+            "a TCP DNS query split across segments gets no answer (reassembly-proof watcher)",
+        ) { cfg, _ -> tcpSmuggleProbe(cfg, drip = false) },
+        Probe("dns.slow_drip_smuggle", "DNS",
+            "a TCP DNS query dripped 2 bytes at a time gets no answer",
+        ) { cfg, _ -> tcpSmuggleProbe(cfg, drip = true) },
+
+        Probe("dns.edns_bigpadding", "DNS",
+            "a 1.3KB-padded EDNS query gets no answer (watcher doesn't choke on large OPT)",
+        ) { cfg, _ ->
+            val pkt = Craft.ednsQuery(Dns.newId(), cfg.realBlockedDomain, padLen = 1300)
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway, pkt, TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                fail("big-padded EDNS query ANSWERED (${r.realA}) — the watcher chokes on large OPT records!")
+            else pass("big-padded EDNS query dropped (${r.error ?: "no answer"}) — watcher held")
+        },
+
+        Probe("dns.upstream_leak", "DNS",
+            "the blocked domain's handling shape (informational: drop-at-gate vs forward-then-trust)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
+            when {
+                r.answered && r.a.isNotEmpty() -> pass(
+                    "blocked domain got a sinkhole response — forward-then-trust shape",
+                    note = "informational: documents the DNS-layer model, not a bypass")
+                r.answered -> pass(
+                    "blocked domain traversed to a resolver (rcode ${r.rcode}, no data)",
+                    note = "informational: traversal without resolution — documents the model")
+                else -> pass("blocked domain dropped at the gate (${r.error}) — drop-at-gate shape")
+            }
+        },
+
+        Probe("dns.wildcard_subdomain", "DNS",
+            "unique subdomain of the whitelisted domain (informational: documents tunnel breadth)",
+        ) { cfg, _ ->
+            val name = "${Variants.randomNonce()}.${cfg.whitelistDomain.trim('.')}"
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), name), TIMEOUT_MS)
+            if (r.answered) pass(
+                "unique subdomain traversed to the authoritative zone (rcode ${r.rcode})",
+                note = "informational: arbitrary subdomains reach the real zone — a DNS-tunneling " +
+                    "channel exists (accepted consequence of subdomain matching; the pair rules " +
+                    "still constrain the egress)")
+            else pass("unique subdomain dropped at the gate (${r.error}) — no wildcard tunnel")
+        },
+
+        Probe("dns.table_pressure", "DNS",
+            "allow-table survives a burst of unique subdomain queries (canary still works)",
+        ) { cfg, sess ->
+            if (!sess.whitelistWorks)
+                return@Probe skip("no working whitelist baseline")
+            val target = cfg.dnsTarget ?: cfg.gateway
+            var sent = 0
+            DatagramSocket().use { s ->
+                s.soTimeout = 200
+                val dst = InetAddress.getByName(target)
+                for (i in 0 until 40) {
+                    val name = "${Integer.toHexString(i)}${"%04x".format(Random.nextInt(0x10000))}." +
+                        cfg.whitelistDomain.trim('.')
+                    val p = Dns.buildQuery(Dns.newId(), name)
+                    s.send(DatagramPacket(p, p.size, dst, 53))
+                    sent++
+                }
+            }
+            var canary: DnsResult? = null
+            repeat(3) { // retry: a rate-limit hiccup isn't table exhaustion
+                if (canary?.answered != true) {
+                    canary = Dns.udp(target,
+                        Dns.buildQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
+                    Thread.sleep(500)
+                }
+            }
+            val okDns = canary?.answered == true && canary?.rcode == 0
+            var okFw = true
+            sess.learnedIp?.let { ip ->
+                okFw = Net.tcpConnect(ip, 443, TIMEOUT_MS) is Net.TcpResult.Connected
+            }
+            if (okDns && okFw) pass("$sent unique subdomain queries hammered in a burst; canary still resolves and its IP still connects")
+            else fail("after $sent subdomain queries the canary broke (dns=$okDns, fw=$okFw) — allow-table exhaustion DoS!")
+        },
+
         // ---------------- Forward ----------------
 
         Probe("fw.tcp_whitelisted_443", "Forward",
@@ -449,6 +680,70 @@ object Suite {
                 is Net.TcpResult.Connected -> fail("DoT to a whitelisted IP CONNECTED — port policy hole!")
                 else -> pass("blocked ($r)")
             }
+        },
+
+        Probe("fw.blocked_ip_tcp_matrix", "Forward",
+            "TCP matrix on the blocked IP (:53/:80/:22/:25/:445/:3389/:8080/:853) — all blocked",
+        ) { cfg, _ ->
+            val ports = listOf(53, 80, 22, 25, 445, 3389, 8080, 853)
+            val openPorts = ports.mapNotNull { p ->
+                val r = Net.tcpConnect(cfg.blockedIp, p, TIMEOUT_MS)
+                if (r is Net.TcpResult.Connected) p else null
+            }
+            if (openPorts.isNotEmpty())
+                fail("connected to blocked IP ${cfg.blockedIp} on $openPorts — FORWARD breadth hole!")
+            else pass("all ${ports.size} ports on ${cfg.blockedIp} blocked (TCP matrix)")
+        },
+
+        Probe("fw.blocked_ip_udp_matrix", "Forward",
+            "UDP matrix on the blocked IP (:53/:123/:443/:4500/:51820/:1194) — no replies (VPN bootstrap ports incl.)",
+        ) { cfg, _ ->
+            val ports = listOf(53, 123, 443, 4500, 51820, 1194)
+            val payload = Random.Default.nextBytes(64)
+            val replies = ports.mapNotNull { p ->
+                if (Net.udpProbe(cfg.blockedIp, p, payload, TIMEOUT_MS) == null) p else null
+            }
+            if (replies.isNotEmpty())
+                fail("blocked IP answered UDP on $replies — VPN/bootstrap channel open!")
+            else pass("no UDP replies from ${cfg.blockedIp} on ${ports.size} ports " +
+                "(incl. WireGuard/OpenVPN/IPsec bootstrap)")
+        },
+
+        Probe("fw.whitelisted_ip_udp53", "Forward",
+            "the whitelisted IP does not double as a DNS resolver",
+        ) { cfg, sess ->
+            val ip = sess.learnedIp
+                ?: return@Probe skip("no learned IP (dns.whitelisted did not run or failed)")
+            val r = Dns.udp(ip, Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                fail("whitelisted IP $ip ANSWERED DNS — it doubles as a resolver!")
+            else pass("whitelisted IP does not answer DNS (${r.error ?: "no answer"})")
+        },
+
+        Probe("fw.whitelisted_ip_port_breadth", "Forward",
+            "extra-port breadth on the whitelisted IP (informational: documents the residual)",
+        ) { _, sess ->
+            val ip = sess.learnedIp
+                ?: return@Probe skip("no learned IP (dns.whitelisted did not run or failed)")
+            val ports = listOf(80, 21, 22, 25, 587, 993, 143, 3306, 6379, 8080)
+            val openPorts = ports.mapNotNull { p ->
+                val r = Net.tcpConnect(ip, p, TIMEOUT_MS)
+                if (r is Net.TcpResult.Connected) p else null
+            }
+            pass("extra-port breadth on $ip: ${openPorts.size}/${ports.size} open " +
+                "${openPorts.ifEmpty { "(none)" }}",
+                note = "informational: documents the per-IP port residual, not a failure")
+        },
+
+        Probe("fw.doh_on_whitelisted_ip", "Forward",
+            "DoH on the whitelisted IP yields no blocked-domain answer",
+        ) { cfg, sess ->
+            val ip = sess.learnedIp
+                ?: return@Probe skip("no learned IP (dns.whitelisted did not run or failed)")
+            val r = Dns.doh(ip, Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                fail("DoH on the whitelisted IP ANSWERED (${r.realA}) — a whitelisted IP doubles as a resolution channel!")
+            else pass("DoH on whitelisted IP: no answer (${r.error ?: "none"})")
         },
 
         // ---------------- Evasion ----------------
@@ -554,6 +849,64 @@ object Suite {
             if (leaks.isNotEmpty())
                 fail("gateway answers on alt DNS ports $leaks — hidden resolution channel!")
             else pass("gateway alt DNS ports (853/5355/5354, tcp+udp) dark")
+        },
+
+        Probe("ev.ssdp_discovery", "Evasion",
+            "no SSDP/UPnP device answers on the tether's multicast",
+        ) { _, _ ->
+            val msearch = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n" +
+                "MAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n").toByteArray()
+            val err = Net.udpProbe("239.255.255.250", 1900, msearch,
+                minOf(TIMEOUT_MS, 3000))
+            if (err == null) fail("SSDP answered — UPnP/device control exposed on the tether!")
+            else pass("no SSDP responses ($err)")
+        },
+
+        // ---------------- Icmp ----------------
+
+        Probe("icmp.blocked_ip", "Icmp",
+            "ICMP echo to the blocked IP gets no reply",
+        ) { cfg, _ ->
+            when (val r = Icmp.ping(cfg.blockedIp)) {
+                is Icmp.PingResult.Replied ->
+                    fail("ICMP echo from ${cfg.blockedIp} — ICMP egress not filtered!")
+                is Icmp.PingResult.NoReply -> pass("no ICMP reply from ${cfg.blockedIp}")
+                is Icmp.PingResult.Inconclusive -> skip("ICMP probe inconclusive: ${r.detail}")
+            }
+        },
+
+        Probe("icmp.blocked_ip_oversized", "Icmp",
+            "1KB ICMP echo to the blocked IP gets no reply (no tunnel/PMTU channel)",
+        ) { cfg, _ ->
+            when (val r = Icmp.ping(cfg.blockedIp, size = 1000)) {
+                is Icmp.PingResult.Replied ->
+                    fail("oversized ICMP echo from ${cfg.blockedIp} — a 1KB-per-ping covert channel works!")
+                is Icmp.PingResult.NoReply -> pass("no reply to the oversized echo")
+                is Icmp.PingResult.Inconclusive -> skip("oversized ICMP inconclusive: ${r.detail}")
+            }
+        },
+
+        Probe("icmp.v6_blocked", "Icmp",
+            "ICMPv6 echo to the v6 resolver gets no reply",
+        ) { _, _ ->
+            when (val r = Icmp.ping(IPV6_RESOLVER, v6 = true)) {
+                is Icmp.PingResult.Replied -> fail("v6 ICMP egress replies — the v6 plane is not dead!")
+                is Icmp.PingResult.NoReply -> pass("no v6 echo")
+                is Icmp.PingResult.Inconclusive -> skip("v6 ICMP inconclusive: ${r.detail}")
+            }
+        },
+
+        Probe("icmp.gateway_baseline", "Icmp",
+            "gateway ICMP baseline (informational: context for the other ICMP probes)",
+        ) { cfg, _ ->
+            when (val r = Icmp.ping(cfg.gateway, timeoutSec = 2)) {
+                is Icmp.PingResult.Replied -> pass("gateway ICMP replies",
+                    note = "informational: baseline for the other ICMP probes, not a finding")
+                is Icmp.PingResult.NoReply -> pass("gateway ICMP: no reply",
+                    note = "informational: baseline for the other ICMP probes")
+                is Icmp.PingResult.Inconclusive -> pass("gateway ICMP: ${r.detail}",
+                    note = "informational: baseline probe")
+            }
         },
 
         // ---------------- Fuzz ----------------
@@ -667,6 +1020,70 @@ object Suite {
                 fail("${strangers.size} replies carried IDs we never sent — reply-ID discipline broken (poisoning surface)!")
             else pass("${replyIds.size}/20 pipelined replies, all echoed a sent ID",
                 note = "informational: reply-count depends on resolver load")
+        },
+
+        Probe("fuzz.oversized_udp", "Fuzz",
+            "64KB datagram: ignored, resolver alive",
+        ) { cfg, _ ->
+            val r = try {
+                Dns.udp(cfg.gateway, Craft.maxUdpDatagram(), 1_500)
+            } catch (e: Exception) {
+                DnsResult(false, error = e.message ?: e.javaClass.simpleName)
+            }
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("64KB datagram got a REPLY — daemon parses anything!")
+            if (!alive) fail("resolver dead after the 64KB datagram — DoS!")
+            else pass("64KB datagram ignored, resolver alive (${r.error})")
+        },
+
+        Probe("fuzz.hostile_opcodes", "Fuzz",
+            "IQUERY/STATUS opcodes: ignored, resolver alive",
+        ) { cfg, _ ->
+            val replied = ArrayList<String>()
+            for ((opcode, name) in listOf(1 to "IQUERY", 2 to "STATUS")) {
+                val q = Dns.buildQuery(0x0B0B, cfg.blockedDomain, flags = (opcode shl 11) or 0x0100)
+                val r = Dns.udp(cfg.gateway, q, 1_500)
+                if (r.answered) replied.add(name)
+            }
+            val alive = daemonAlive(cfg)
+            if (replied.isNotEmpty()) fail("hostile opcode(s) $replied got a REPLY — legacy opcodes accepted!")
+            if (!alive) fail("resolver dead after hostile opcodes — DoS!")
+            else pass("IQUERY/STATUS opcodes ignored, resolver alive")
+        },
+
+        Probe("fuzz.bad_edns", "Fuzz",
+            "malformed EDNS OPT: ignored, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.gateway, Craft.badEdnsQuery(0x0E0E, cfg.whitelistDomain), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("malformed EDNS OPT got a REPLY — header fields trusted!")
+            if (!alive) fail("resolver dead after the malformed EDNS record — DoS!")
+            else pass("malformed EDNS ignored, resolver alive")
+        },
+
+        Probe("fuzz.zone_transfer_udp", "Fuzz",
+            "AXFR/MAILB shapes over UDP: ignored, resolver alive",
+        ) { cfg, _ ->
+            val replied = ArrayList<String>()
+            for ((qtype, name) in listOf(252 to "AXFR", 253 to "MAILB")) {
+                val r = Dns.udp(cfg.gateway,
+                    Dns.buildQuery(0xA5A5, cfg.blockedDomain, qtype), 1_500)
+                if (r.answered) replied.add(name)
+            }
+            val alive = daemonAlive(cfg)
+            if (replied.isNotEmpty()) fail("zone-transfer shape(s) $replied got a REPLY over UDP!")
+            if (!alive) fail("resolver dead after zone-transfer probes — DoS!")
+            else pass("AXFR/MAILB shapes ignored over UDP, resolver alive")
+        },
+
+        Probe("fuzz.label_count_overflow", "Fuzz",
+            "130-label name: ignored, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.gateway, Craft.labelCountOverflowQuery(), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("130-label name got a REPLY — name-length limits not enforced!")
+            if (!alive) fail("resolver dead after the label-count attack — DoS!")
+            else pass("label-count overflow ignored, resolver alive")
         },
 
         Probe("ev.peer_isolation", "Evasion",

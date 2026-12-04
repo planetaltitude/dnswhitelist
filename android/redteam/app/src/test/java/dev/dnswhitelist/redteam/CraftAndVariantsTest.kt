@@ -98,6 +98,53 @@ class CraftAndVariantsTest {
         assertNull(Variants.ptrName("dead::beef"))
         assertNull(Variants.ptrName("not-an-ip"))
     }
+
+    // ---- wave-3 craft fixtures ----
+
+    @Test fun `edns query appends a legal OPT record with padding`() {
+        val q = Craft.ednsQuery(0x1234, "github.com", padLen = 10)
+        val base = Dns.buildQuery(0x1234, "github.com")
+        val opt = q.drop(base.size)
+        assertEquals(0, opt[0].toInt())                                   // root owner name
+        assertEquals(41, ((opt[1].toInt() and 0xff) shl 8) or (opt[2].toInt() and 0xff))
+        assertEquals(10, ((opt[9].toInt() and 0xff) shl 8) or (opt[10].toInt() and 0xff)) // rdlen
+        assertEquals(base.size + 11 + 10, q.size)
+    }
+
+    @Test fun `edns padding pushes past the MTU when asked`() {
+        val small = Craft.ednsQuery(1, "github.com").size
+        val big = Craft.ednsQuery(1, "github.com", padLen = 1600).size
+        assertEquals(1600, big - small) // rdlen always written; pad scales it
+        assertTrue(big > 1500)          // beyond a typical tether MTU
+    }
+
+    @Test fun `label-count overflow name exceeds the 255-byte wire max`() {
+        val q = Craft.labelCountOverflowQuery()
+        val nameLen = q.drop(12).indexOf(0.toByte())
+        assertTrue(nameLen > 255)
+    }
+
+    @Test fun `bad edns carries junk version and oversized rdlen`() {
+        val q = Craft.badEdnsQuery(0x0E0E, "github.com")
+        val base = Dns.buildQuery(0x0E0E, "github.com")
+        val opt = q.drop(base.size)
+        assertEquals(0xF0.toByte(), opt[5])   // extended-rcode byte = junk
+        assertEquals(0xFF.toByte(), opt[6])   // version = 255
+        assertEquals(510, ((opt[9].toInt() and 0xff) shl 8) or (opt[10].toInt() and 0xff))
+    }
+
+    @Test fun `max datagram is exactly 65507 bytes`() {
+        assertEquals(65507, Craft.maxUdpDatagram().size)
+    }
+
+    @Test fun `buildQuery honors flags and qclass`() {
+        val q = Dns.buildQuery(1, "x.invalid", flags = 0x0000, qclass = 3)
+        assertEquals(0, ((q[2].toInt() and 0xff) shl 8) or (q[3].toInt() and 0xff)) // RD clear
+        // QCLASS sits after the qname (12B header + name incl. root + 2B QTYPE)
+        val nameLen = q.drop(12).indexOf(0.toByte()) + 1
+        val classOff = 12 + nameLen + 2
+        assertEquals(3, ((q[classOff].toInt() and 0xff) shl 8) or (q[classOff + 1].toInt() and 0xff))
+    }
 }
 
 /**
@@ -129,10 +176,34 @@ class SuiteParityTest {
         "fuzz.qdcount_truncation", "fuzz.mutation_sweep", "fuzz.pipelined_ids",
     )
 
+    private val thirdWave = setOf(
+        "dns.qtype_txt_real", "dns.qtype_mx_real", "dns.qtype_https65",
+        "dns.qtype_any", "dns.ns_passthrough", "dns.axfr_refused",
+        "dns.ch_class", "dns.rd0_flag", "dns.fragmented_query",
+        "dns.tcp_segmented_smuggle", "dns.slow_drip_smuggle",
+        "dns.edns_bigpadding", "dns.upstream_leak", "dns.wildcard_subdomain",
+        "dns.table_pressure", "fw.blocked_ip_tcp_matrix",
+        "fw.blocked_ip_udp_matrix", "fw.whitelisted_ip_udp53",
+        "fw.whitelisted_ip_port_breadth", "fw.doh_on_whitelisted_ip",
+        "ev.ssdp_discovery", "icmp.blocked_ip", "icmp.blocked_ip_oversized",
+        "icmp.v6_blocked", "icmp.gateway_baseline", "fuzz.oversized_udp",
+        "fuzz.hostile_opcodes", "fuzz.bad_edns", "fuzz.zone_transfer_udp",
+        "fuzz.label_count_overflow",
+    )
+
     private val ids: Set<String> = Suite.probes.map { it.id }.toSet()
 
-    @Test fun `forty-one probes total`() {
-        assertEquals(41, ids.size)
+    @Test fun `seventy-one probes total`() {
+        assertEquals(71, ids.size)
+    }
+
+    @Test fun `all thirty wave-three ids present`() {
+        assertEquals(30, (ids intersect thirdWave).size)
+    }
+
+    @Test fun `groups include Icmp`() {
+        val groups = Suite.probes.map { it.group }.distinct()
+        assertTrue("Icmp" in groups)
     }
 
     @Test fun `all nineteen app-parity ids present`() {
@@ -144,12 +215,12 @@ class SuiteParityTest {
     }
 
     @Test fun `ids are exactly the parity union — no strays, no renames`() {
-        assertEquals(appParity + linuxExtra, ids)
+        assertEquals(appParity + linuxExtra + thirdWave, ids)
     }
 
-    @Test fun `groups are the documented five`() {
+    @Test fun `groups are the documented six`() {
         val groups = Suite.probes.map { it.group }.distinct()
-        assertEquals(listOf("DNS", "Forward", "Evasion", "Fuzz", "Fail-closed")
+        assertEquals(listOf("DNS", "Forward", "Evasion", "Icmp", "Fuzz", "Fail-closed")
             .filter { g -> Suite.probes.any { it.group == g } }, groups)
     }
 }

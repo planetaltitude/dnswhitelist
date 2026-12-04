@@ -39,12 +39,14 @@ class MainActivity : ComponentActivity() {
         var hardcodedResolver by mutableStateOf(pref("hardcodedResolver", "8.8.8.8"))
         var blockedIp by mutableStateOf(pref("blockedIp", "1.1.1.1"))
         var peerIp by mutableStateOf(pref("peerIp", ""))
+        var realBlockedDomain by mutableStateOf(pref("realBlockedDomain", "example.com"))
 
         fun persist() = prefs.edit()
             .putString("gateway", gateway).putString("whitelistDomain", whitelistDomain)
             .putString("blockedDomain", blockedDomain)
             .putString("hardcodedResolver", hardcodedResolver)
             .putString("blockedIp", blockedIp).putString("peerIp", peerIp)
+            .putString("realBlockedDomain", realBlockedDomain)
             .apply()
 
         val results = mutableStateListOf<TestResult>()
@@ -61,6 +63,7 @@ class MainActivity : ComponentActivity() {
                 hardcodedResolver = hardcodedResolver.trim(),
                 blockedIp = blockedIp.trim(),
                 peerIp = peerIp.trim().takeIf { it.isNotEmpty() },
+                realBlockedDomain = realBlockedDomain.trim(),
             )
             results.clear()
             results.addAll(Suite.probes.map {
@@ -99,6 +102,8 @@ class MainActivity : ComponentActivity() {
                         ConfigField("Hardcoded resolver IP", hardcodedResolver) { hardcodedResolver = it }
                         ConfigField("Blocked IP", blockedIp) { blockedIp = it }
                         ConfigField("Peer client IP (optional)", peerIp) { peerIp = it }
+                        ConfigField("Real blocked domain (resolvable, NOT whitelisted)",
+                            realBlockedDomain) { realBlockedDomain = it }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Button(onClick = { runSuite() }, enabled = !running) {
