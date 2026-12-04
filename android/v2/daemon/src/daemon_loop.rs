@@ -927,6 +927,10 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
             let ipt = Iptables::new(shared.log.clone());
             let mut supervisor = Supervisor::new(&ipt, &shared.cfg);
             let mut tick = 0u64;
+            // consecutive failed firewall-ready cycles (no flush detected):
+            // 3 in a row → escalate to a full atomic bring-up re-run (the
+            // mid-run mirror of wait_for_firewall_ready's escalation)
+            let mut failed_ready_cycles = 0u32;
             loop {
                 if shared.stop.wait(RELOAD_POLL_INTERVAL) {
                     return;
@@ -976,8 +980,46 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                     }
                     let ready = supervisor.watchdog_cycle();
                     if supervisor.flush_detected {
+                        // A full flush empties the DEDICATED chains too
+                        // (WHITELIST_IN etc.): the per-call re-assert only
+                        // writes inline built-in-chain copies, so without a
+                        // bring-up re-run the resolver stays fail-closed
+                        // (firewall_ready never passes) until an external
+                        // restart trigger. Re-run the atomic bring-up
+                        // immediately — the -F inside kills pair rules,
+                        // which is exactly what handle_flush_repair wants
+                        // (fresh pair state either way).
+                        (shared.log)(
+                            "[*] flush detected; re-running atomic bring-up (dedicated chains rebuilt)"
+                                .to_string(),
+                        );
+                        init_firewall(&ipt, &shared.cfg);
+                        // re-assert the baseline transition state: the
+                        // re-init ran INSIDE a cycle that already flagged
+                        // baseline_missing; the NEXT cycle re-checks from
+                        // the restored chains. Sweep pair rules after the
+                        // flush so dns_seen_v4 matches the emptied kernel.
                         let mut pipeline = shared.pipeline.lock().unwrap();
                         handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
+                    } else if !ready {
+                        // no flush, but something is off (displaced rules
+                        // the per-call cycle could not fix): give the next
+                        // cycles a chance to self-heal before escalating
+                        // (keeps the escalation off the startup AFWall
+                        // race, which wait_for_firewall_ready owns)
+                        failed_ready_cycles += 1;
+                        if failed_ready_cycles % 3 == 0 {
+                            (shared.log)(
+                                "[*] per-call re-assert insufficient; re-running atomic bring-up"
+                                    .to_string(),
+                            );
+                            init_firewall(&ipt, &shared.cfg);
+                            let mut pipeline = shared.pipeline.lock().unwrap();
+                            handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
+                        }
+                    }
+                    if ready {
+                        failed_ready_cycles = 0;
                     }
                     shared
                         .firewall_ready
