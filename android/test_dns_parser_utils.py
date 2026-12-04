@@ -170,6 +170,24 @@ class ResponseBuilderTests(unittest.TestCase):
     def test_blocked_response_invalid_name(self):
         self.assertIsNone(build_blocked_response(1, "a" * 64 + ".example", TYPE_A))
 
+    def test_blocked_response_aaaa_question_is_nodata(self):
+        response = build_blocked_response(0x1234, "blocked.example", TYPE_AAAA)
+        # NODATA contract: no injected record of any type — the client
+        # gets NOERROR with an empty answer section (matches the deployed
+        # daemon; no AAAA :: sinkhole record)
+        self.assertEqual(struct.unpack_from("!H", response, 6)[0], 0)  # ancount 0
+        self.assertEqual(struct.unpack_from("!H", response, 2)[0] & 0xF, 0)  # NOERROR
+        self.assertEqual(extract_valid_ips_from_wire(response), [])
+
+    def test_blocked_response_non_address_question_is_nodata(self):
+        for qtype in (16, 15, 255):  # TXT, MX, ANY
+            response = build_blocked_response(0x1234, "blocked.example", qtype)
+            self.assertEqual(struct.unpack_from("!H", response, 6)[0], 0)  # ancount 0
+            self.assertEqual(struct.unpack_from("!H", response, 2)[0] & 0xF, 0)  # NOERROR
+            # the question is echoed with the original qtype
+            qtype_off = 12 + len(_encode_name("blocked.example"))
+            self.assertEqual(struct.unpack_from("!H", response, qtype_off)[0], qtype)
+
     def test_servfail_has_no_answers_and_rcode_2(self):
         response = build_servfail(0x1234, "down.example", TYPE_A)
         self.assertEqual(extract_valid_ips_from_wire(response), [])

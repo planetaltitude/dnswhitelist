@@ -309,6 +309,28 @@ fn test_blocked_response_nodata_for_aaaa() {
 }
 
 #[test]
+fn test_blocked_response_aaaa_question_is_nodata() {
+    let response = build_blocked_response(0x1234, "blocked.example", TYPE_AAAA).unwrap();
+    // NODATA contract: no injected record of any type — the client gets
+    // NOERROR with an empty answer section (matches the deployed daemon)
+    assert_eq!(be16_at(&response, 6), 0); // ancount 0
+    assert_eq!(be16_at(&response, 2) & 0xF, 0); // NOERROR
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
+}
+
+#[test]
+fn test_blocked_response_non_address_question_is_nodata() {
+    for qtype in [16u16, 15, 255] { // TXT, MX, ANY
+        let response = build_blocked_response(0x1234, "blocked.example", qtype).unwrap();
+        assert_eq!(be16_at(&response, 6), 0); // ancount 0
+        assert_eq!(be16_at(&response, 2) & 0xF, 0); // NOERROR
+        // the question echoes the original qtype
+        let qtype_off = 12 + (1 + 7 + 1 + 7 + 1);
+        assert_eq!(be16_at(&response, qtype_off), qtype);
+    }
+}
+
+#[test]
 fn test_servfail_has_no_answers_and_rcode_2() {
     let response = build_servfail(0x1234, "down.example", TYPE_A).unwrap();
     assert!(extract_valid_ips_from_wire(&response).is_empty());
