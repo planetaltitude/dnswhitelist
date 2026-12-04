@@ -75,4 +75,66 @@ class DnsTest {
         }
         assertTrue(threw)
     }
+
+    // ---- CNAME extraction (linux-extra parity) ----
+
+    private fun cnameReply(): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(byteArrayOf(0x12, 0x34, 0x81.toByte(), 0x80.toByte(), 0, 1, 0, 2, 0, 0, 0, 0))
+        val q = Dns.buildQuery(0x1234, "github.com")
+        out.write(q, 12, q.size - 12) // echo the question section
+        // CNAME record: rdata is a compression pointer back to the question (rdlen=2)
+        out.write(byteArrayOf(0xC0.toByte(), 0x0C, 0, 5, 0, 1, 0, 0, 1, 0x2C, 0, 2, 0xC0.toByte(), 0x0C))
+        // A record
+        out.write(byteArrayOf(0xC0.toByte(), 0x0C, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4, 1, 2, 3, 4))
+        return out.toByteArray()
+    }
+
+    @Test fun `cname chain is extracted from compressed rdata`() {
+        val buf = cnameReply()
+        val r = Dns.parse(buf, buf.size)
+        assertEquals(listOf("github.com"), r.cname)  // compressed -> question name
+        assertEquals(listOf("1.2.3.4"), r.a)
+        assertTrue(r.realRoutableAnswer)
+    }
+
+    @Test fun `error-path results carry an empty cname chain`() {
+        val r = Dns.parse(byteArrayOf(1, 2, 3), 3)
+        assertEquals(emptyList<String>(), r.cname)
+        assertEquals(emptyList<String>(), Dns.parse(ByteArray(12), 12).cname)
+    }
+
+    // ---- sinkhole semantics (linux-extra parity) ----
+
+    @Test fun `sinkhole answer is not routable`() {
+        val answer = byteArrayOf(0xC0.toByte(), 0x0C, 0, 1, 0, 1, 0, 0, 1, 0x2C, 0, 4, 0, 0, 0, 0)
+        val r = Dns.parse(reply(1, 0, answer), 12 + 17 + 16)
+        assertTrue(r.realAnswer)                       // the old contract: an answer
+        assertEquals(emptyList<String>(), r.realA)     // ...but 0.0.0.0 is a block, not a route
+        assertFalse(r.realRoutableAnswer)
+    }
+
+    // ---- readName (decompression with a loop guard) ----
+
+    @Test fun `readName walks a plain name`() {
+        val buf = byteArrayOf(7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(),
+            'm'.code.toByte(), 'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+            3, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(), 0, 0, 0)
+        assertEquals("example.com", Dns.readName(buf, 0))
+    }
+
+    @Test fun `readName follows a pointer back to the question`() {
+        val buf = byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            7, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(), 'm'.code.toByte(),
+            'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(), 3, 'c'.code.toByte(),
+            'o'.code.toByte(), 'm'.code.toByte(), 0, 0xC0.toByte(), 0x0C, 0, 0)
+        assertEquals("example.com", Dns.readName(buf, 25))
+    }
+
+    @Test fun `readName terminates on a self-pointing pointer`() {
+        val buf = byteArrayOf(0xC0.toByte(), 0x00, 0, 0)
+        var threw = false
+        try { Dns.readName(buf, 0) } catch (_: IndexOutOfBoundsException) { threw = true }
+        assertTrue(threw)
+    }
 }
