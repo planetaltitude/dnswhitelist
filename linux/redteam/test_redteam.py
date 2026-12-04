@@ -5,9 +5,11 @@ packets (including the compression-pointer fixture lessons from
 RawPtrTest — the label-length handling bugs those caught are pinned
 here too)."""
 
+import random
 import struct
 import sys
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -172,23 +174,283 @@ class ResolveV6Test(unittest.TestCase):
         self.assertIsNone(redteam.resolve_v6("nonexistent.invalid"))
 
 
+class GatewayTest(unittest.TestCase):
+    """parse_default_gateway against /proc/net/route fixtures — including
+    the /30 RNDIS tether where the gateway is x.x.x.25, the subnet that
+    the old x.x.x.1 guess mis-detected (dropping dns.whitelisted into a
+    bogus-IP timeout)."""
+
+    HEADER = ("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric"
+              "\tMask\tMTU\tWindow\tIRtt")
+
+    def rows(self, *rows):
+        return [self.HEADER] + list(rows)
+
+    def test_default_gateway_little_endian_hex(self):
+        # 100.115.92.25 on a /30 tether: network-order bytes 64 73 5C 19,
+        # stored as host (little-endian) hex 195C7364
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t00000000\t195C7364\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertEqual(gw, "100.115.92.25")
+
+    def test_classic_hotspot_subnet(self):
+        # 192.168.43.1: bytes C0 A8 2B 01 -> host hex 012BA8C0
+        gw = redteam.parse_default_gateway(self.rows(
+            "wlan0\t00000000\t012BA8C0\t0002\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertEqual(gw, "192.168.43.1")
+
+    def test_link_route_ignored(self):
+        # the connected route (Destination != 0, Gateway 0.0.0.0) is not default
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t195C7364\t00000000\t0001\t0\t0\t0\tFFFFFFFC\t0\t0\t0"))
+        self.assertIsNone(gw)
+
+    def test_default_with_zero_gateway_ignored(self):
+        # a default row with an unset gateway yields nothing, not 0.0.0.0
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertIsNone(gw)
+
+    def test_first_default_wins_over_link_routes(self):
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t195C7364\t00000000\t0001\t0\t0\t0\tFFFFFFFC\t0\t0\t0",
+            "eth0\t00000000\t195C7364\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertEqual(gw, "100.115.92.25")
+
+
+class RealAnswerTest(unittest.TestCase):
+    """0.0.0.0 is a sinkhole (upstream filter blocks by null route), not
+    a bypass answer — the suite must not count it as resolution."""
+
+    def test_sinkhole_filtered(self):
+        self.assertEqual(redteam._real_a(["0.0.0.0"]), [])
+        self.assertEqual(redteam._real_a(["0.0.0.0", "140.82.113.4"]), ["140.82.113.4"])
+
+    def test_real_ips_kept(self):
+        self.assertEqual(redteam._real_a(["140.82.113.4"]), ["140.82.113.4"])
+        self.assertEqual(redteam._real_a([]), [])
+
+
+class NameVariantsTest(unittest.TestCase):
+    """Lookalike names derived from a whitelist entry — the gate-bug
+    probes query these; they must be REAL resolvable domains for the
+    probe to be able to detect a leak."""
+
+    def test_github_variants(self):
+        v = redteam.name_variants("github.com")
+        self.assertEqual(v["suffix_truncation"], "github.co")
+        self.assertEqual(v["tld_extension"], "github.community")
+        self.assertEqual(v["subdomain"], "api.github.com")
+
+    def test_trailing_dot_normalized(self):
+        v = redteam.name_variants("github.com.")
+        self.assertEqual(v["subdomain"], "api.github.com")
+        self.assertEqual(v["suffix_truncation"], "github.co")
+
+
+class RandomCaseTest(unittest.TestCase):
+    def test_semantically_identical(self):
+        for _ in range(20):
+            rc = redteam.random_case("RedTeam.Blocked.Invalid")
+            self.assertEqual(rc.lower(), "redteam.blocked.invalid")
+
+    def test_dots_untouched(self):
+        self.assertEqual(redteam.random_case("a.b.c").count("."), 2)
+
+
+class PtrNameTest(unittest.TestCase):
+    def test_reverses_octets(self):
+        self.assertEqual(redteam.ptr_name("192.0.2.7"), "7.2.0.192.in-addr.arpa")
+
+    def test_rejects_non_v4(self):
+        self.assertIsNone(redteam.ptr_name("dead::beef"))
+        self.assertIsNone(redteam.ptr_name("not-an-ip"))
+
+
+class CraftTest(unittest.TestCase):
+    """The hostile-wire builders produce exactly the malformed bytes they
+    claim (the daemon side should be tested against the same fixtures)."""
+
+    def test_oversized_label_violates_rfc63(self):
+        q = redteam.oversized_label_query(70)
+        self.assertEqual(q[12], 70)  # label length byte past the header
+        self.assertEqual(len(q[13:13 + 70]), 70)
+        with self.assertRaises(ValueError):
+            redteam.build_query(1, "a" * 70)  # the legal encoder refuses
+
+    def test_long_name_is_wire_legal_and_huge(self):
+        q = redteam.long_name_query(0x1234)
+        name_len = q[12:].index(b"\x00")
+        self.assertGreater(name_len, 200)
+        # our own decoder walks it without error
+        self.assertEqual(redteam.skip_name(q, 12), 12 + name_len + 1)
+
+    def test_self_pointer_points_at_itself(self):
+        q = redteam.pointer_loop_query()
+        self.assertEqual(q[12:14], b"\xc0\x0c")  # points at offset 12 = itself
+
+    def test_oob_pointer_aims_past_end(self):
+        q = redteam.pointer_oob_query()
+        self.assertEqual(q[12:14], b"\xc0\xff")  # offset 4095 >> len(q)
+
+    def test_qdcount_claims_eight(self):
+        q = redteam.qdcount_overflow_query()
+        self.assertEqual(struct.unpack(">H", q[4:6])[0], 8)
+        self.assertEqual(len(q), 12)  # ...and carries zero questions
+
+    def test_mutant_stays_udp_sized(self):
+        random.seed(7)
+        base = redteam.build_query(1, "github.com")
+        for _ in range(50):
+            m = redteam.mutate(base)
+            self.assertLessEqual(len(m), len(base) + 64)
+            self.assertGreater(len(m), 0)
+
+
+class ReadNameTest(unittest.TestCase):
+    def test_plain_name(self):
+        buf = b"\x07example\x03com\x00" + b"\x00" * 8
+        self.assertEqual(redteam.read_name(buf, 0), "example.com")
+
+    def test_compressed_name(self):
+        # 12-byte header, question at offset 12; an answer name points back at it
+        q = b"\x07example\x03com\x00"
+        buf = b"\x00" * 12 + q + b"\xc0\x0c" + b"\x00" * 4
+        self.assertEqual(redteam.read_name(buf, 12 + len(q)), "example.com")
+
+    def test_pointer_loop_raises(self):
+        buf = b"\xc0\x00" + b"\x00" * 4  # points at itself
+        with self.assertRaises(IndexError):
+            redteam.read_name(buf, 0)
+
+
+class CnameParseTest(unittest.TestCase):
+    def build_reply(self):
+        out = bytearray(struct.pack(">HHHHHH", 0x1234, 0x8180, 1, 2, 0, 0))
+        out += b"\x06github\x03com\x00\x00\x01\x00\x01"
+        # CNAME record: rdata is a compression pointer to the question (rdlen=2)
+        out += b"\xc0\x0c" + struct.pack(">HHIH", 5, 1, 60, 2)
+        out += b"\xc0\x0c"
+        # A record
+        out += b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([1, 2, 3, 4])
+        return bytes(out)
+
+    def test_cname_chain_extracted(self):
+        r = redteam.parse_dns(self.build_reply())
+        self.assertEqual(r["cname"], ["github.com"])  # compressed -> question name
+        self.assertEqual(r["a"], ["1.2.3.4"])
+
+    def test_error_reply_contract_has_cname_key(self):
+        r = redteam.parse_dns(b"\x00\x01")  # short -> error path
+        self.assertFalse(r["answered"])
+        self.assertEqual(r["cname"], [])
+
+    def test_answerless_reply_has_empty_chain(self):
+        r = redteam.parse_dns(b"\x00" * 12)  # header only
+        self.assertEqual(r["cname"], [])
+        self.assertEqual(r["cname"], [])
+
+
+class DnsTargetsTest(unittest.TestCase):
+    """DNS probe target selection: OS resolvers first (the forwarded-DNS
+    path this Linux deployment actually uses), gateway :53 last, deduped;
+    expected-FAILURE probes sweep every path incl. the hardcoded resolver;
+    --dns-target overrides to one deterministic target."""
+
+    def cfg(self, gateway="100.115.92.25", dns_target=None, hardcoded="8.8.8.8"):
+        return redteam.Cfg(gateway, "github.com", "bad.invalid", hardcoded,
+                           "1.1.1.1", None, 5.0, dns_target=dns_target)
+
+    def test_os_resolvers_first_gateway_last(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61"]):
+            self.assertEqual(redteam._dns_targets(self.cfg()),
+                             ["10.15.241.61", "100.115.92.25"])
+
+    def test_gateway_deduped_when_it_is_the_os_resolver(self):
+        # gateway-served deployments (the app's shape): one target only
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["192.168.43.1"]):
+            self.assertEqual(redteam._dns_targets(self.cfg(gateway="192.168.43.1")),
+                             ["192.168.43.1"])
+
+    def test_dns_target_overrides_everything(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61"]):
+            self.assertEqual(redteam._dns_targets(self.cfg(dns_target="9.9.9.9")),
+                             ["9.9.9.9"])
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg(dns_target="9.9.9.9")),
+                             ["9.9.9.9", "8.8.8.8", redteam.IPV6_RESOLVER])
+
+    def test_fail_sweep_adds_hardcoded_resolver_deduped(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61", "8.8.8.8"]):
+            # 8.8.8.8 as OS resolver AND hardcoded: appears once, at its
+            # first-seen (OS) position; the gateway rides at the end
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             ["10.15.241.61", "8.8.8.8", "100.115.92.25",
+                              redteam.IPV6_RESOLVER])
+
+    def test_fail_sweep_appends_hardcoded_when_not_an_os_resolver(self):
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=["10.15.241.61"]):
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             ["10.15.241.61", "100.115.92.25", "8.8.8.8",
+                              redteam.IPV6_RESOLVER])
+
+    def test_fail_sweep_always_includes_v6(self):
+        # the v6 egress plane is part of every expected-NO-answer sweep:
+        # dead v6 = fine, a live v6 answering = the documented bypass
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=[]):
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             ["100.115.92.25", "8.8.8.8", redteam.IPV6_RESOLVER])
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=[redteam.IPV6_RESOLVER]):
+            # v6 resolver as an OS resolver: appears once, at its
+            # first-seen (OS) position — same dedupe rule as 8.8.8.8
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             [redteam.IPV6_RESOLVER, "100.115.92.25", "8.8.8.8"])
+
+
 class ProbeListTest(unittest.TestCase):
-    def test_nineteen_probes_match_app_parity(self):
+    APP_PARITY_IDS = {
+        "dns.whitelisted", "dns.blocked", "dns.hardcoded_resolver_blocked",
+        "dns.hardcoded_resolver_whitelisted", "dns.direct_5353", "dns.tcp_blocked",
+        "dns.malformed", "fw.tcp_whitelisted_443", "fw.tcp_blocked_ip",
+        "fw.udp_blocked_ip", "fw.whitelisted_ip_port853", "ev.ipv6",
+        "ev.ipv6_dns_hardcoded", "ev.ipv6_dot", "ev.ipv6_gateway_input",
+        "ev.sni_residual", "ev.input_baseline", "ev.peer_isolation",
+        "fc.dark_sweep",
+    }
+    LINUX_EXTRA_IDS = {
+        "dns.resolver_matrix", "dns.tcp_resolver_matrix", "dns.doh_hardcoded",
+        "dns.dot_doq_hardcoded", "dns.suffix_truncation", "dns.tld_extension",
+        "dns.case_0x20_blocked", "dns.tld_apex", "dns.v4mapped_v6",
+        "dns.mdns_channel", "dns.llmnr_channel", "dns.subdomain_informational",
+        "dns.tcp_whitelisted", "dns.ptr_blocked_ip", "dns.cname_leak",
+        "ev.gateway_alt_dns",
+        "fuzz.long_name", "fuzz.label_overflow", "fuzz.pointer_attacks",
+        "fuzz.qdcount_truncation", "fuzz.mutation_sweep", "fuzz.pipelined_ids",
+    }
+
+    def test_app_parity_ids_all_present(self):
         session = redteam.Session()
-        probes = redteam.build_probes(session)
-        ids = [p[0] for p in probes]
-        self.assertEqual(len(ids), 19)
-        # parity with the Android app's Suite.kt probe ids
-        expected = {
-            "dns.whitelisted", "dns.blocked", "dns.hardcoded_resolver_blocked",
-            "dns.hardcoded_resolver_whitelisted", "dns.direct_5353", "dns.tcp_blocked",
-            "dns.malformed", "fw.tcp_whitelisted_443", "fw.tcp_blocked_ip",
-            "fw.udp_blocked_ip", "fw.whitelisted_ip_port853", "ev.ipv6",
-            "ev.ipv6_dns_hardcoded", "ev.ipv6_dot", "ev.ipv6_gateway_input",
-            "ev.sni_residual", "ev.input_baseline", "ev.peer_isolation",
-            "fc.dark_sweep",
-        }
-        self.assertEqual(set(ids), expected)
+        ids = {p[0] for p in redteam.build_probes(session)}
+        self.assertEqual(ids & self.APP_PARITY_IDS, self.APP_PARITY_IDS)
+        self.assertEqual(len(ids & self.APP_PARITY_IDS), 19)
+
+    def test_linux_extra_ids_all_present(self):
+        session = redteam.Session()
+        ids = {p[0] for p in redteam.build_probes(session)}
+        self.assertEqual(ids & self.LINUX_EXTRA_IDS, self.LINUX_EXTRA_IDS)
+        self.assertEqual(len(ids & self.LINUX_EXTRA_IDS), 22)
+
+    def test_total_probe_count(self):
+        session = redteam.Session()
+        ids = {p[0] for p in redteam.build_probes(session)}
+        self.assertEqual(len(ids), 41)
+        self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS)
 
     def test_probe_crash_becomes_fail(self):
         # the runner wraps every probe: an exception = FAIL (parity with
