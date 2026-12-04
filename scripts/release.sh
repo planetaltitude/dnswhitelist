@@ -37,7 +37,10 @@ APP_DIR="$V2_DIR/app"
 UNSIGNED="$APP_DIR/app/build/outputs/apk/release/app-release-unsigned.apk"
 JNILIBS_SO="$APP_DIR/app/src/main/jniLibs/arm64-v8a/libdnsdaemon.so"
 DIST_ROOT="$REPO_ROOT/dist"
+# Strip a leading 'v' so both "v1.2.0" and "1.2.0" work (TAG re-adds it);
+# passing "v1.2.0" used to produce the double-prefixed dist/vv1.2.0 dir.
 VERSION="${2:-${RELEASE_VERSION:-1.1.0}}"
+VERSION="${VERSION#v}"
 TAG="v$VERSION"
 STAGE="$DIST_ROOT/$TAG"
 
@@ -91,18 +94,18 @@ cmd_build() {
   # device-install artifact) is the primary release artifact. Without
   # it only the debug build is staged.
   if [ -f "$V2_DIR/app-release-signed.apk" ]; then
-    cp "$V2_DIR/app-release-signed.apk" "$STAGE/dnswhitelist-$VERSION-release.apk"
-    rm -f "$STAGE/dnswhitelist-$VERSION-release.apk.asc"
-    verify_packaged_daemon "$STAGE/dnswhitelist-$VERSION-release.apk"
+    cp "$V2_DIR/app-release-signed.apk" "$STAGE/dnswhitelist-$TAG-release.apk"
+    rm -f "$STAGE/dnswhitelist-$TAG-release.apk.asc"
+    verify_packaged_daemon "$STAGE/dnswhitelist-$TAG-release.apk"
   else
     echo "[!] no hardware-signed release APK — not staged (cd android/v2 && ./sign.sh, then re-run build)"
   fi
-  cp "$DEBUG_APK" "$STAGE/dnswhitelist-$VERSION-debug.apk"
+  cp "$DEBUG_APK" "$STAGE/dnswhitelist-$TAG-debug.apk"
   # The UNSIGNED release is NOT a published artifact — it only exists as
   # the gradle intermediate sign.sh consumes. RELEASE_STAGE_UNSIGNED=1
   # opts back into staging it (the legacy "sign on another machine" flow).
   if [ "${RELEASE_STAGE_UNSIGNED:-0}" = "1" ]; then
-    cp "$UNSIGNED" "$STAGE/dnswhitelist-$VERSION-release-unsigned.apk"
+    cp "$UNSIGNED" "$STAGE/dnswhitelist-$TAG-release-unsigned.apk"
   fi
   if [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
     cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
@@ -154,9 +157,9 @@ Everything since v1.0.0 (34 commits — the app + daemon only).
 - Version 1.1.0 (versionCode 2).
 
 ### Artifacts
-- \`dnswhitelist-$VERSION-release.apk\` — signed with the hardware
+- \`dnswhitelist-$TAG-release.apk\` — signed with the hardware
   security key (YubiKey PKCS11) — the device-install artifact
-- \`dnswhitelist-$VERSION-debug.apk\` — debug build, dev/test installs
+- \`dnswhitelist-$TAG-debug.apk\` — debug build, dev/test installs
 - \`*.asc\` — detached armored GPG signatures over each APK; verify:
   \`gpg --verify <file>.asc <file>\`
 - \`SHA256SUMS.txt\` — sha256 of every artifact
@@ -179,7 +182,7 @@ NOTES
 cmd_sign() {
   require_stage
   local found=0
-  for apk in "$STAGE"/dnswhitelist-"$VERSION"-*.apk; do
+  for apk in "$STAGE"/dnswhitelist-"$TAG"-*.apk; do
     [ -f "$apk" ] || continue
     found=1
     local sig="$apk.asc" tmp="$apk.asc.tmp"
@@ -208,7 +211,7 @@ cmd_sign() {
 cmd_verify() {
   require_stage
   local found=0
-  for apk in "$STAGE"/dnswhitelist-"$VERSION"-*.apk; do
+  for apk in "$STAGE"/dnswhitelist-"$TAG"-*.apk; do
     [ -f "$apk" ] || continue
     found=1
     echo "== $(basename "$apk")"
@@ -226,7 +229,7 @@ cmd_verify() {
 
 cmd_publish() {
   require_stage
-  for apk in "$STAGE"/dnswhitelist-"$VERSION"-*.apk; do
+  for apk in "$STAGE"/dnswhitelist-"$TAG"-*.apk; do
     [ -f "$apk" ] || continue
     [ -s "$apk.asc" ] || die "$(basename "$apk") missing or empty signature — run: scripts/release.sh sign $VERSION"
   done
