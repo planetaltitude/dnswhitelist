@@ -83,25 +83,208 @@ object LogParser {
  * InetAddress.getByName(ip).hostName returns THE IP ITSELF when no PTR
  * record exists — the Stage 5 bug where that echo displayed as a
  * "resolved name" in the destination slot.
+ *
+ * The ip-echo is AMBIGUOUS: a genuine NXDOMAIN (no PTR — the correct
+ * NoPtr verdict) and a resolver failure returning no answer (bionic
+ * then also echoes the IP) are indistinguishable at this layer. The
+ * Dec-2026 incident: the app process's reverse lookups return no-answer
+ * for IPs that HAVE PTR records (confirmed live: 34.202.253.6 →
+ * ec2-34-202-253-6.compute-1.amazonaws.com resolves via gethostbyaddr
+ * from Termux AND via a raw wire query, while the app shows "no PTR
+ * record" even after a process restart — a fresh-cache discriminator
+ * that rules out cache poisoning as the sole cause). [classify]'s
+ * [rawPtrVerify] hook resolves the ambiguity with ground truth: the
+ * caller supplies a raw in-addr.arpa wire query ([RawPtr]), and the
+ * wire answer beats bionic.
  */
 object PtrResolver {
     sealed class Result {
         data class Name(val hostname: String) : Result()
-        object NoPtr : Result()
-        object Failed : Result()
+        /** [verified] = a raw wire query confirmed the no-PTR verdict
+         *  (rcode 3 / no answers). false = the raw verify path was
+         *  unavailable — the verdict is bionic's echo alone. */
+        data class NoPtr(val verified: Boolean) : Result()
+        data class Failed(val error: String) : Result()
     }
 
-    /** Classify a lookup outcome; [lookup] returns null on exception. */
-    fun classify(ip: String, lookup: (String) -> String?): Result =
+    /** Classify a lookup outcome; [lookup] returns null on exception.
+     *  [rawPtrVerify] is called ONLY when bionic echoed the IP (the
+     *  ambiguous branch). Its contract: null = verify unavailable (the
+     *  caller treats it as an UNVERIFIED NoPtr); "NXDOMAIN" = the wire
+     *  query confirmed no PTR; any other non-blank string = the PTR
+     *  name from the wire (bionic's failure is overridden); blank =
+     *  the wire query itself failed (caller decides Failed vs NoPtr —
+     *  classify maps it to Failed, never to a silent no-PTR). */
+    fun classify(
+        ip: String,
+        lookup: (String) -> String?,
+        rawPtrVerify: ((ip: String) -> String?)? = null,
+    ): Result =
         try {
             when (val name = lookup(ip)) {
-                null -> Result.Failed
-                ip -> Result.NoPtr // Android echoes the IP when no PTR
-                else -> if (name.isBlank()) Result.Failed else Result.Name(name)
+                null -> Result.Failed("system lookup threw")
+                ip -> {
+                    val verified = rawPtrVerify?.invoke(ip)
+                    when {
+                        verified == null -> Result.NoPtr(verified = false)
+                        verified == "NXDOMAIN" -> Result.NoPtr(verified = true)
+                        verified.isBlank() -> Result.Failed("raw PTR query failed")
+                        else -> Result.Name(verified)
+                    }
+                }
+                else -> if (name.isBlank()) Result.Failed("empty hostname") else Result.Name(name)
             }
-        } catch (_: Exception) {
-            Result.Failed
+        } catch (e: Exception) {
+            Result.Failed(e.message ?: e.javaClass.simpleName)
         }
+}
+
+/**
+ * Local-address classification for the IPs page: dsts in these ranges
+ * have no PTR BY DESIGN (gateway, loopback, CGNAT, link-local) — the
+ * row badge says so instead of firing a lookup that would (correctly)
+ * come back empty and read as a broken feature. Testable pure logic.
+ */
+object IpUtil {
+    /** True when [ip] is loopback, RFC1918 private, CGNAT 100.64/10,
+     *  link-local 169.254/16, or (v6) ::1 / fe80::/10. Returns false
+     *  for unparseable input (treat as public: lookups still fire). */
+    fun isLocalDst(ip: String): Boolean {
+        val v4 = ip.split('.').mapNotNull { it.toIntOrNull() }
+        if (v4.size == 4 && v4.all { it in 0..255 }) {
+            val (a, b) = listOf(v4[0], v4[1])
+            return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168)
+                || a == 127 || (a == 100 && b in 64..127) || (a == 169 && b == 254)
+        }
+        val low = ip.lowercase()
+        if (low == "::1" || low == "::") return true
+        return low.startsWith("fe80:") || low.startsWith("::ffff:127.")
+    }
+}
+
+/**
+ * Raw in-addr.arpa PTR wire query — the ground-truth path when bionic's
+ * reverse lookup is untrustworthy (see PtrResolver's doc). Self-contained
+ * DNS-over-UDP client: 12-byte header + qname + QTYPE=12 (PTR), response
+ * decoded with compression-pointer-aware name parsing. Resolvers:
+ * 1.1.1.1 then 8.8.8.8 — DIRECT public resolvers, NOT the gateway (the
+ * daemon intercepts gateway :53 and serves whitelist-only answers) and
+ * NOT the carrier (its resolver times out on PTR — observed live). The
+ * phone's own egress is unfiltered: the whitelist governs the tether
+ * plane, not the phone. Pure testable pieces: [queryFor] builds the wire
+ * bytes, [parsePtr] decodes the answer — [verify] is the I/O wrapper.
+ */
+object RawPtr {
+    /** Wire verdict contract (mirrors the classify hook's expectations):
+     *  "NXDOMAIN" = no PTR (rcode 3, or rcode 0 with zero answers);
+     *  a non-blank name = the PTR target; "" = transport failure. */
+    fun verify(ip: String, timeoutMs: Int = 3_000): String {
+        val query = queryFor(ip) ?: return ""
+        for (resolver in RESOLVERS) {
+            try {
+                java.net.DatagramSocket().use { s ->
+                    s.soTimeout = timeoutMs
+                    s.send(java.net.DatagramPacket(
+                        query, query.size,
+                        java.net.InetAddress.getByName(resolver), 53))
+                    val buf = ByteArray(4096)
+                    val pkt = java.net.DatagramPacket(buf, buf.size)
+                    s.receive(pkt)
+                    val parsed = parsePtr(buf, pkt.length)
+                    if (parsed != null) return parsed
+                }
+            } catch (_: Exception) {
+                // try the next resolver; if all fail, fall out to ""
+            }
+        }
+        return ""
+    }
+
+    /** The in-addr.arpa PTR wire query for a dotted-quad IPv4, or null
+     *  for non-v4 input (v6 dsts use ip6.arpa — out of scope: the app's
+     *  AAAA stripping means v6 dsts never appear in raw-block rows). */
+    fun queryFor(ip: String): ByteArray? {
+        val labels = ip.split('.')
+        if (labels.size != 4 || labels.any { it.toIntOrNull() !in 0..255 }) return null
+        val out = java.io.ByteArrayOutputStream()
+        out.write(byteArrayOf(0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)) // header: RD=1, QDCOUNT=1
+        for (label in labels.reversed()) {
+            out.write(label.length); out.write(label.toByteArray(Charsets.US_ASCII))
+        }
+        out.write(7); out.write("in-addr".toByteArray())
+        out.write(4); out.write("arpa".toByteArray())
+        out.write(0) // root
+        out.write(byteArrayOf(0, 12, 0, 1)) // QTYPE=PTR, QCLASS=IN
+        return out.toByteArray()
+    }
+
+    /** Decode the PTR answer. Returns "NXDOMAIN" for rcode 3 (and for
+     *  rcode 0 with zero answers), the first PTR name when present
+     *  (compression pointers followed), "" when the packet is unusable. */
+    fun parsePtr(buf: ByteArray, len: Int): String? {
+        if (len < 12) return ""
+        val rcode = buf[3].toInt() and 0x0f
+        val ancount = ((buf[6].toInt() and 0xff) shl 8) or (buf[7].toInt() and 0xff)
+        if (rcode == 3) return "NXDOMAIN"
+        if (rcode != 0) return ""
+        if (ancount == 0) return "NXDOMAIN" // NOERROR/NODATA = no PTR
+        var o = 12
+        // skip the question section
+        o = skipName(buf, o) + 4
+        // first answer record
+        o = skipName(buf, o)
+        if (o + 10 > len) return ""
+        val rdtype = ((buf[o].toInt() and 0xff) shl 8) or (buf[o + 1].toInt() and 0xff)
+        val rdlen = ((buf[o + 8].toInt() and 0xff) shl 8) or (buf[o + 9].toInt() and 0xff)
+        if (rdtype != 12) return ""
+        val rdata = o + 10
+        if (rdata + rdlen > len) return ""
+        return readName(buf, rdata)
+    }
+
+    /** Skip a (possibly compressed) name; returns the offset after it. */
+    private fun skipName(buf: ByteArray, start: Int): Int {
+        var o = start
+        while (true) {
+            if (o >= buf.size) return o
+            val b = buf[o].toInt() and 0xff
+            if (b == 0) return o + 1
+            if (b and 0xc0 == 0xc0) return o + 2
+            o += 1 + b
+        }
+    }
+
+    /** Read a (possibly compressed) name starting at [start], following
+     *  compression pointers (bounded jump count against loops). */
+    private fun readName(buf: ByteArray, start: Int): String {
+        val parts = ArrayList<String>()
+        var o = start
+        var jumps = 0
+        var next: Int = -1 // the offset to resume at after the first jump
+        while (o < buf.size && jumps <= 16) {
+            val b = buf[o].toInt() and 0xff
+            when {
+                b == 0 -> break
+                b and 0xc0 == 0xc0 -> {
+                    if (o + 1 >= buf.size) break
+                    val ptr = ((b and 0x3f) shl 8) or (buf[o + 1].toInt() and 0xff)
+                    if (next < 0) next = o + 2 // resume AFTER this pointer once
+                    o = ptr
+                    jumps += 1
+                }
+                else -> {
+                    val len = minOf(b, buf.size - o - 1)
+                    if (len <= 0) break
+                    parts.add(String(buf, o + 1, len, Charsets.US_ASCII))
+                    if (next < 0) next = o + 1 + len // first label boundary
+                    o += 1 + len
+                }
+            }
+        }
+        return if (parts.isEmpty()) "" else parts.joinToString(".")
+    }
+
+    private val RESOLVERS = arrayOf("1.1.1.1", "8.8.8.8")
 }
 
 /**
@@ -121,7 +304,9 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     // instead of a bare "no raw blocks"; that mismatch is exactly how
     // the Nov-2026 format regression hid for weeks)
     var seenRaw by remember { mutableStateOf(0) }
-    var ptrCache by remember { mutableStateOf(mapOf<String, PtrResolver.Result>()) }
+    // last LIVE verdict per dst IP (not a cache: every expand re-fires
+    // the lookup; this only holds the current row's display state)
+    var ptrResult by remember { mutableStateOf(mapOf<String, PtrResolver.Result>()) }
     var message by remember { mutableStateOf<String?>(null) }
     var chosenProto by remember { mutableStateOf("both") }
 
@@ -183,32 +368,50 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                             // logs (raw53 = pre-DNS drop, tail = whitelist-
                             // tail reject, in = INPUT baseline, dot853 = DoT)
                             val tapSuffix = obs.tap?.let { " · $it" } ?: ""
-                            Text(
-                                when (val r = ptrCache[obs.dst]) {
-                                    is PtrResolver.Result.Name ->
-                                        r.hostname + " → " + obs.dst + tapSuffix
-                                    PtrResolver.Result.NoPtr ->
-                                        "no PTR record (→ " + obs.dst + ")" + tapSuffix
-                                    PtrResolver.Result.Failed ->
-                                        "lookup failed (→ " + obs.dst + ")" + tapSuffix
-                                    null -> "→ " + obs.dst + tapSuffix
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+                            // local dsts have no PTR by design — say so
+                            // instead of firing a lookup that would (correctly)
+                            // come back empty and read as a broken feature
+                            if (IpUtil.isLocalDst(obs.dst)) {
+                                Text(
+                                    "local dst — no PTR by design (→ " + obs.dst + ")" + tapSuffix,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            } else {
+                                Text(
+                                    when (val r = ptrResult[obs.dst]) {
+                                        is PtrResolver.Result.Name ->
+                                            r.hostname + " → " + obs.dst + tapSuffix
+                                        is PtrResolver.Result.NoPtr -> {
+                                            val suffix = if (r.verified) "" else " (unverified — tap PTR to retry)"
+                                            "no PTR record$suffix (→ " + obs.dst + ")" + tapSuffix
+                                        }
+                                        is PtrResolver.Result.Failed ->
+                                            "lookup failed: ${r.error} (→ " + obs.dst + ")" + tapSuffix
+                                        null -> "→ " + obs.dst + tapSuffix
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
                         }
                         TextButton(onClick = {
                             expanded = !expanded
-                            // auto-lookup on expand: skip when a result is
-                            // already cached (incl. Failed — user can't
-                            // accidentally re-fire a slow timeout)
-                            if (expanded && ptrCache[obs.dst] == null) {
+                            // no result cache — every expand re-fires the
+                            // lookup live (bionic system path, then the raw
+                            // wire query on ip-echo). Lookups are cheap
+                            // (one UDP round-trip) and always fresh; the
+                            // Dec-2026 poisoned-cache incident (NoPtr cached
+                            // for the process lifetime) is structurally
+                            // impossible without a cache.
+                            if (expanded && !IpUtil.isLocalDst(obs.dst)) {
                                 scope.launch {
                                     val result = withContext(Dispatchers.IO) {
-                                        PtrResolver.classify(obs.dst) { ip ->
-                                            java.net.InetAddress.getByName(ip).hostName
-                                        }
+                                        PtrResolver.classify(
+                                            obs.dst,
+                                            lookup = { ip -> java.net.InetAddress.getByName(ip).hostName },
+                                            rawPtrVerify = { ip -> RawPtr.verify(ip) },
+                                        )
                                     }
-                                    ptrCache = ptrCache + (obs.dst to result)
+                                    ptrResult = ptrResult + (obs.dst to result)
                                 }
                             }
                         }) { Text("PTR") }
