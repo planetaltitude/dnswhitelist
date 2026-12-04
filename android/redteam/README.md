@@ -13,12 +13,32 @@ The firewall's promises are all observable from a tethered client:
 |---|---|---|
 | **DNS** | whitelisted / non-whitelisted domains via the gateway; queries aimed at a hardcoded resolver IP; direct `:5353` access; TCP DNS; garbage payloads | whitelisted resolves, everything else gets NO real answer; all `:53` traffic is transparently intercepted (redirect); the raw daemon port serves nobody |
 | **Forward** | TCP :443 to an IP *learned from the whitelist answer*; TCP/UDP to known-blocked IPs; DoT `:853` to a whitelisted IP | learned pairs connect; blocked IPs time out; the port policy holds even on whitelisted IPs |
-| **Evasion** | IPv6 (AAAA + v6 connect); gateway port probes (INPUT baseline); peer-client probes (AP isolation / inter-client guard); SNI residual (documented, accepted) | v6 dead, phone-directed traffic dropped, other clients unreachable |
-| **Fail-closed** | guided sweep run AFTER closing the phone app | DNS + whitelisted IP + blocked IP all go dark — the tether must be completely dead |
+| **Evasion** | IPv6 (AAAA + v6 connect); v6 DNS/DoT to a hardcoded v6 resolver; v6 aimed at the gateway (INPUT); gateway port probes (INPUT baseline); peer-client probes (AP isolation / inter-client guard); SNI residual (documented, accepted) | v6 dead in every direction (egress REJECTs kill hardcoded-v6 resolvers fast; gateway v6 DROPped), phone-directed traffic dropped, other clients unreachable |
+| **Fail-closed** | guided sweep run AFTER closing the phone app | DNS + whitelisted IP + blocked IP all go dark — the tether must be completely dead, v6 included |
 
 Every probe asserts **expected vs observed** and reports `PASS` / `FAIL` /
 `SKIP` (preconditions missing) / the documented `sni_residual` (an accepted
 residual risk, not a failure).
+
+### v6 probes and the fast-fail vs slow-fail distinction
+
+The daemon's v6 posture is REJECT (`icmp6-port-unreachable`) for client
+egress DNS/DoT and all forwarded v6, DROP for client→gateway v6 INPUT. The
+probes distinguish the two via the failure mode: `PortUnreachableException`
+/ connection-refused = REJECT (fast, correct); timeout = DROP (blocked, but
+ICMPv6 feedback is being swallowed somewhere in the path — reported as an
+informational note, not a failure, since a timeout can also mean the
+client's own network eats ICMPv6).
+
+### Do NOT run the suite on the phone itself
+
+The probes are meaningful **only from a tethered client**. Running the app
+on the phone (the gateway) exercises the phone's own OUTPUT path — which
+is not the threat plane and can be confounded by the phone's own VPN
+(observed: Mullvad with a `::/0` tunnel routes the phone's v6 probes
+around the tether-plane rules entirely, making correct REJECTs look like
+bypasses). The tether plane is FORWARD/INPUT; a client is the only honest
+vantage point.
 
 ## Running it
 

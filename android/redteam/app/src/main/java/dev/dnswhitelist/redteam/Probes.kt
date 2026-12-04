@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.PortUnreachableException
@@ -184,6 +185,18 @@ object Net {
             "timeout after ${timeoutMs}ms (DROP)"
         } catch (e: Exception) {
             e.message ?: e.javaClass.simpleName
+        }
+    }
+
+    /** The host's global IPv6 address, or null when it has none (the
+     *  gateway-v6 probe is conditional on this). */
+    fun resolveV6(host: String): String? {
+        return try {
+            InetAddress.getAllByName(host)
+                .firstOrNull { it is Inet6Address && it.isSiteLocalAddress.not() && !it.isLoopbackAddress }
+                ?.hostAddress
+        } catch (e: Exception) {
+            null
         }
     }
 }

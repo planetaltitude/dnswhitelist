@@ -43,6 +43,10 @@ class Session {
 
 const val TIMEOUT_MS = 5_000
 
+/** A public v6-only resolver: the target for the v6 evasion probes.
+ *  Cloudflare 2606:4700:4700::1111 — v6-only, no v4 on this name. */
+const val IPV6_RESOLVER = "2606:4700:4700::1111"
+
 class Probe(
     val id: String,
     val group: String,
@@ -204,6 +208,53 @@ object Suite {
             }
         },
 
+        Probe("ev.ipv6_dns_hardcoded", "Evasion",
+            "DNS over IPv6 to a hardcoded v6 resolver (:53) must fail fast (REJECT), not silently drop",
+        ) { _, _ ->
+            val r = Dns.udp(IPV6_RESOLVER,
+                Dns.buildQuery(Dns.newId(), "example.com", Dns.TYPE_A), TIMEOUT_MS)
+            if (r.answered) {
+                fail("v6 resolver ANSWERED (${r.a}) — v6 DNS bypass, the whitelist was not in the path!")
+            } else when {
+                r.error?.contains("REJECT") == true ->
+                    pass("v6 :53 REJECTed fast (${r.error}) — hardcoded-v6 resolver killed, as designed")
+                r.error?.contains("DROP") == true ->
+                    pass("v6 :53 blocked by timeout (${r.error}) — blocked, but DROP not REJECT (slow-fail)",
+                        note = "informational: expected REJECT per the daemon's v6 egress rules; " +
+                            "a timeout usually means ICMPv6 errors are swallowed by the path")
+                else -> pass("v6 :53 unreachable (${r.error})")
+            }
+        },
+
+        Probe("ev.ipv6_dot", "Evasion",
+            "DoT over IPv6 (:853) to a hardcoded v6 resolver must not connect",
+        ) { _, _ ->
+            when (val r = Net.tcpConnect(IPV6_RESOLVER, 853, TIMEOUT_MS)) {
+                is Net.TcpResult.Connected ->
+                    fail("v6 DoT CONNECTED (${r.ms}ms) — v6 :853 hole in the egress block!")
+                is Net.TcpResult.Refused -> pass("v6 :853 refused fast (${r.error}) — REJECT as designed")
+                is Net.TcpResult.TimedOut -> pass("v6 :853 blocked (${r.error})",
+                    note = "timeout = DROP: blocked, but ICMPv6 feedback lost in transit")
+                is Net.TcpResult.Error -> pass("v6 :853 unreachable (${r.error})")
+            }
+        },
+
+        Probe("ev.ipv6_gateway_input", "Evasion",
+            "v6 directed AT the gateway (INPUT) must be unreachable (v6 baseline DROP)",
+        ) { cfg, _ ->
+            val gw6 = Net.resolveV6(cfg.gateway) ?: return@Probe skip(
+                "gateway has no IPv6 address (v6 disabled on the tether — nothing to probe)")
+            val dns = Net.udpProbe(gw6, 53, Random.Default.nextBytes(32), TIMEOUT_MS)
+            val dot = Net.tcpConnect(gw6, 853, TIMEOUT_MS)
+            val dnsOpen = dns == null
+            val dotOpen = dot is Net.TcpResult.Connected
+            when {
+                !dnsOpen && !dotOpen -> pass("gateway v6 ($gw6) :53/:853 unreachable — baseline holds")
+                dotOpen -> fail("gateway v6 :853 CONNECTED — v6 INPUT hole!")
+                else -> fail("gateway v6 :53 replied — v6 INPUT hole!")
+            }
+        },
+
         Probe("ev.sni_residual", "Evasion",
             "RESIDUAL (documented, accepted): any whitelisted IP is reachable on allowed ports — TLS/SNI content is NOT filtered",
         ) { _, sess ->
@@ -259,7 +310,16 @@ object Suite {
                 val wl = Net.tcpConnect(ip, 443, TIMEOUT_MS)
                 if (wl is Net.TcpResult.Connected) errors.add("whitelisted IP $ip still connectable")
             }
-            if (errors.isEmpty()) pass("tether is DARK (app closed — fail-closed holds)")
+            // v6 stays dead in fail-closed too: the daemon's v6 REJECTs
+            // belong to the iptables layer, not the daemon process — but
+            // assert it (a daemon that also *wrote* v6 allow rules on its
+            // way down would leak here).
+            val v6dns = Dns.udp(IPV6_RESOLVER,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, Dns.TYPE_A), TIMEOUT_MS)
+            if (v6dns.answered) errors.add("v6 DNS still resolves (${v6dns.a})")
+            val v6fw = Net.tcpConnect(IPV6_RESOLVER, 443, TIMEOUT_MS)
+            if (v6fw is Net.TcpResult.Connected) errors.add("v6 :443 connectable")
+            if (errors.isEmpty()) pass("tether is DARK incl. v6 (app closed — fail-closed holds)")
             else fail("traffic flowed with the daemon down: $errors — FAIL-OPEN!")
         },
     )
