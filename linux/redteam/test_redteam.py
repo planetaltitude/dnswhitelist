@@ -190,7 +190,7 @@ class EdnsCraftTest(unittest.TestCase):
     def test_edns_padding_scales_the_packet(self):
         small = len(redteam.edns_query("github.com", pad_len=0))
         big = len(redteam.edns_query("github.com", pad_len=1400))
-        self.assertEqual(big - small, 1402)  # pad + the 2-byte rdlen field
+        self.assertEqual(big - small, 1400)  # rdlen always written; pad scales it
 
     def test_hostile_opcode_flags_encoded_in_bits_14_11(self):
         pkt = redteam.build_query(0x0B0B, "x.invalid", flags=(1 << 11) | 0x0100)

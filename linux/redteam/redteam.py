@@ -425,8 +425,9 @@ def edns_query(name: str, qid: int = None, pad_len: int = 0, udp_size: int = 409
         qid = random.randint(0, 0xFFFF)
     out = bytearray(build_query(qid, name))
     out += b"\x00" + struct.pack(">HH", 41, udp_size) + bytes([0, version, 0, 0])
+    out += struct.pack(">H", pad_len)  # rdlen always written: well-formed OPT
     if pad_len:
-        out += struct.pack(">H", pad_len) + b"\x00" * pad_len
+        out += b"\x00" * pad_len
     return bytes(out)
 
 
@@ -844,7 +845,7 @@ def build_probes(session: Session):
         return pass_(f"fragmented query ({shape}) dropped ({err or 'no answer'}) — watcher held")
 
     def p_dns_fragmented_query(cfg):
-        pkt = edns_query(cfg.real_blocked_domain, pad_len=1400)
+        pkt = edns_query(cfg.real_blocked_domain, pad_len=1600)  # > typical 1500 MTU
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.settimeout(cfg.timeout_s)
