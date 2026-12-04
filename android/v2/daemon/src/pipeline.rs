@@ -43,6 +43,7 @@ pub struct Pipeline {
     pub firewall_ready: bool,
 }
 
+#[derive(Debug, PartialEq)]
 pub enum PairInsert {
     Inserted,
     Duplicate,

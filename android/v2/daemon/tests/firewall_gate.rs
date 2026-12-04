@@ -31,34 +31,43 @@ mod fake {
     /// test is family-agnostic.
     pub const FAKE_IPTABLES: &str = r#"#!/bin/sh
 # fake iptables: stateful emulation for the firewall-gate tests.
+#
+# State lines (one per rule): "<table> RULE <chain> <sorted tokens>" —
+# tokens stored PRE-SORTED so -C is a single grep -Fxq while still
+# matching structurally (the real kernel normalizes module order; an
+# exact-argv compare misses marked rules whose -C argv order differs
+# from the insert order). -S reconstructs the "-A CHAIN ..." listing
+# from the same lines; no consumer depends on intra-chain order (the
+# jump position checks identify the jump by its target chain name).
 STATE="${FAKE_STATE:?}"
 shift 2  # drop -w 5 (the lock-wait the real binary gets)
 table=filter
 if [ "$1" = "-t" ]; then table=$2; shift 2; fi
 op=$1; shift
 chain=$1; shift
+sorted=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
 case "$op" in
   -N)
     grep -Fxq "$table CHAIN $chain" "$STATE" 2>/dev/null \
       || echo "$table CHAIN $chain" >> "$STATE"
     exit 0 ;;
   -F)
-    # iptables -F: drop the chain's rules, keep the chain
-    grep -Fv "$table RULE $chain|" "$STATE" > "$STATE.tmp" \
+    grep -Fv "$table RULE $chain " "$STATE" > "$STATE.tmp" \
       && mv "$STATE.tmp" "$STATE"
     exit 0 ;;
-  -A)
-    echo "$table RULE $chain|$*" >> "$STATE"; exit 0 ;;
-  -I)
-    # optional position number (-I CHAIN 1 ...)
+  -A|-I)
+    # strip the optional position number (-I CHAIN 1 ...): the kernel
+    # does not list it in -S output and it must not enter the KEY
     case "$1" in ''|*[!0-9]*) ;; *) shift ;; esac
-    echo "$table RULE $chain|$*" >> "$STATE"; exit 0 ;;
+    sorted=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+    echo "$table RULE $chain $sorted" >> "$STATE"
+    exit 0 ;;
   -C)
-    grep -Fxq "$table RULE $chain|$*" "$STATE" && exit 0
+    grep -Fxq "$table RULE $chain $sorted" "$STATE" && exit 0
     echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
     exit 1 ;;
   -D)
-    line="$table RULE $chain|$*"
+    line="$table RULE $chain $sorted"
     if grep -Fxq "$line" "$STATE"; then
       grep -Fvx "$line" "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
       exit 0
@@ -66,8 +75,8 @@ case "$op" in
     echo "iptables: No chain/target/match by that name." >&2
     exit 1 ;;
   -S)
-    grep "^$table RULE $chain|" "$STATE" 2>/dev/null \
-      | sed "s/^$table RULE $chain|/-A $chain /"
+    grep "^$table RULE $chain " "$STATE" 2>/dev/null \
+      | sed "s/^$table RULE $chain /-A $chain /" | sed 's/ $//'
     exit 0 ;;
   *)
     exit 0 ;;
@@ -88,14 +97,16 @@ while IFS= read -r line; do
       case "$op" in
         -A)
           chain=${rest%% *}; args=${rest#* }
-          echo "$table RULE $chain|$args" >> "$STATE" ;;
+          sorted=$(printf '%s\n' $(printf '%s\n' "$args" | tr ' ' '\n') | sort | tr '\n' ' ')
+          echo "$table RULE $chain $sorted" >> "$STATE" ;;
         -I)
           chain=${rest%% *}; rest=${rest#* }
           # strip the optional position number (a leading "<n> ")
           case "$rest" in
             [0-9]*' '*) rest=${rest#* } ;;
           esac
-          echo "$table RULE $chain|$rest" >> "$STATE" ;;
+          sorted=$(printf '%s\n' $(printf '%s\n' "$rest" | tr ' ' '\n') | sort | tr '\n' ' ')
+          echo "$table RULE $chain $sorted" >> "$STATE" ;;
         -N)
           echo "$table CHAIN $rest" >> "$STATE" ;;
       esac ;;
@@ -157,10 +168,10 @@ exit 0
             let kept: Vec<&str> = current
                 .lines()
                 .filter(|l| {
-                    !(l.contains(" RULE FORWARD|")
-                        || l.contains(" RULE INPUT|")
-                        || l.contains("nat RULE PREROUTING|")
-                        || l.contains("raw RULE PREROUTING|"))
+                    !(l.contains(" RULE FORWARD ")
+                        || l.contains(" RULE INPUT ")
+                        || l.contains("nat RULE PREROUTING ")
+                        || l.contains("raw RULE PREROUTING "))
                 })
                 .collect();
             let mut out = kept.join("\n");
@@ -231,6 +242,11 @@ mod tests {
     use dns_whitelist_daemon::listeners::StopFlag;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+
+
+
+
 
     fn bring_up(env: &FakeEnv) {
         // mirror the real startup: init via the atomic bring-up path
@@ -393,5 +409,132 @@ mod tests {
     struct NoopSink;
     impl dns_whitelist_daemon::pipeline::PairSink for NoopSink {
         fn insert_pair(&mut self, _client: &str, _ip: &str) {}
+    }
+}
+
+// === Flush-repair integration (direct detection) ===
+//
+// The baseline_repaired false→true transition IS the flush signature;
+// handle_flush_repair sweeps the marked pair rules out of WHITELIST and
+// clears dns_seen_v4 so the next DNS answer re-learns.
+
+#[cfg(unix)]
+mod flush_repair {
+    use super::fake::*;
+    use dns_whitelist_daemon::config::Config;
+    use dns_whitelist_daemon::daemon_loop::{handle_flush_repair, init_firewall};
+    use dns_whitelist_daemon::executor::{Iptables, Supervisor};
+    use dns_whitelist_daemon::pipeline::{PairInsert, Pipeline};
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+
+    struct CountingSink {
+        inserts: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    impl dns_whitelist_daemon::pipeline::PairSink for CountingSink {
+        fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) {
+            self.inserts.lock().unwrap().push((client_ip.into(), resolved_ip.into()));
+        }
+    }
+
+    fn bring_up_marked(env: &FakeEnv, cfg: &Config) {
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        init_firewall(&ipt, cfg);
+    }
+
+
+
+
+    /// Full flush with learned pairs: after the watchdog cycle repairs
+    /// the baseline, handle_flush_repair must clear dns_seen_v4.
+    #[test]
+    fn flush_clears_learned_pairs_and_kernel_rules() {
+        let env = FakeEnv::new();
+        let mut cfg = make_cfg();
+        cfg.comment_mark = true;
+        bring_up_marked(&env, &cfg);
+
+        let (log, lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg);
+        assert!(sup.watchdog_cycle(), "ready after bring-up");
+        // warm-up cycle: the first cycle after bring-up re-asserts the
+        // inline INPUT baseline copies (the atomic stream puts the
+        // baseline in WHITELIST_IN only) — that expected transition is
+        // NOT a flush; from cycle 2 on, a missing baseline = real flush
+        sup.watchdog_cycle();
+        assert!(!sup.flush_detected, "no flush yet");
+
+        // learn two pairs (marked inserts land in the fake's WHITELIST)
+        let mut pipeline = Pipeline::new(HashSet::new(), 500);
+        let inserts = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut sink = CountingSink { inserts: inserts.clone() };
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4"), PairInsert::Inserted);
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "5.6.7.8"), PairInsert::Inserted);
+        }
+        assert_eq!(pipeline.dns_seen_v4.len(), 2);
+        assert_eq!(inserts.lock().unwrap().len(), 2);
+
+        // AFWall-style full flush
+        env.flush_all();
+        assert!(!sup.watchdog_cycle(), "gate fails right after flush");
+        assert!(sup.flush_detected, "baseline-missing transition = flush signal");
+
+        // the repair: sweep kernel rules + clear the learned set
+        handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
+        assert!(
+            pipeline.dns_seen_v4.is_empty(),
+            "learned pairs must be cleared"
+        );
+        // the marked pair rules are gone from the fake's state
+        let state = env.state();
+        assert!(!state.contains("1.2.3.4"), "pair rule residue: {}", state);
+        assert!(!state.contains("5.6.7.8"), "pair rule residue: {}", state);
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(joined.contains("flush detected"), "repair not logged: {}", joined);
+        let _ = &inserts;
+    }
+
+    /// Nothing learned: the repair is a no-op (no -S, no churn).
+    #[test]
+    fn flush_repair_noop_when_nothing_learned() {
+        let env = FakeEnv::new();
+        let mut cfg = make_cfg();
+        cfg.comment_mark = true;
+        bring_up_marked(&env, &cfg);
+        let (log, lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut pipeline = Pipeline::new(HashSet::new(), 500);
+        handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
+        assert!(pipeline.dns_seen_v4.is_empty());
+        let joined = lines.lock().unwrap().join("\n");
+        assert!(!joined.contains("flush detected"), "no-op must not log");
+    }
+
+    /// Re-learning after repair: the next allow_pair inserts fresh.
+    #[test]
+    fn relearn_after_repair() {
+        let env = FakeEnv::new();
+        let mut cfg = make_cfg();
+        cfg.comment_mark = true;
+        bring_up_marked(&env, &cfg);
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut pipeline = Pipeline::new(HashSet::new(), 500);
+        let inserts = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut sink = CountingSink { inserts: inserts.clone() };
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4"), PairInsert::Inserted);
+        }
+        handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
+        assert!(pipeline.dns_seen_v4.is_empty());
+        {
+            let mut sink = CountingSink { inserts: inserts.clone() };
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4"), PairInsert::Inserted);
+        }
+        assert_eq!(pipeline.dns_seen_v4.len(), 1);
+        assert_eq!(inserts.lock().unwrap().len(), 2, "re-learn re-inserted");
     }
 }

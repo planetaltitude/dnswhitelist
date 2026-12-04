@@ -470,6 +470,60 @@ fn dedup_existing(ipt: &Iptables, cfg: &Config) {
     }
 }
 
+/// Flush repair (direct detection): the supervisor's baseline_repaired
+/// false→true transition is the AFWall-flush signature — a flush
+/// empties WHITELIST_IN so the -C INPUT baseline check fails. The
+/// watchdog's -C-gated cycle re-asserts every baseline shape, but pair
+/// rules are NOT in that path (they exist only as learned state): after
+/// a flush, dns_seen_v4 still holds every pair while the kernel holds
+/// none — every match logs "[.] Matched" and inserts nothing, the
+/// REJECT tail blocks everything (the "Matched without Rules inserted"
+/// stall).
+///
+/// Recovery: sweep the MARKED pair rules out of WHITELIST (exact -D on
+/// the -S lines; marked = provably ours) and clear dns_seen_v4, so the
+/// next whitelisted DNS answer re-learns and re-inserts through the
+/// normal allow_pair path (≤10s self-heal, no re-insert sweep).
+pub fn handle_flush_repair(
+    ipt: &Iptables,
+    cfg: &Config,
+    pipeline: &mut Pipeline,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    if pipeline.dns_seen_v4.is_empty() {
+        return; // nothing learned yet: the flush took nothing we own
+    }
+    let snapshot = ipt.run_capture(&(
+        "v4",
+        vec!["-S".into(), cfg.whitelist_chain.clone()],
+    ));
+    if snapshot.is_empty() {
+        // capture failed: cannot sweep — clear the memory anyway (the
+        // kernel side re-learns from fresh answers; stale rules are
+        // inert copies of what allow_pair would re-insert)
+        let n = pipeline.dns_seen_v4.drain().count();
+        (log)(format!(
+            "[-] flush detected; -S capture failed, cleared {} learned pair(s) (re-learning from DNS)",
+            n
+        ));
+        return;
+    }
+    let deletes = crate::iptables::build_pair_sweep(&snapshot);
+    let mut done = 0usize;
+    for argv in &deletes {
+        if ipt.run_gated(&("v4", argv.clone())) {
+            done += 1;
+        }
+    }
+    let n = pipeline.dns_seen_v4.drain().count();
+    (log)(format!(
+        "[-] flush detected; swept {}/{} pair rule(s) from WHITELIST, cleared {} learned pair(s) — re-learning from DNS",
+        done,
+        deletes.len(),
+        n
+    ));
+}
+
 /// Load the signed handoff files (whitelist + ipsets) at startup. Unpaired
 /// or invalid => EMPTY state (fail-closed); the poller keeps retrying on
 /// the watchdog cadence so late handoff writes are picked up.
@@ -921,6 +975,10 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                         return;
                     }
                     let ready = supervisor.watchdog_cycle();
+                    if supervisor.flush_detected {
+                        let mut pipeline = shared.pipeline.lock().unwrap();
+                        handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
+                    }
                     shared
                         .firewall_ready
                         .store(ready, Ordering::Relaxed);
