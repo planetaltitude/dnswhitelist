@@ -37,6 +37,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     val prefs = remember { context.getSharedPreferences("settings", 0) }
 
     var mode by remember { mutableStateOf(prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") }
+    // fail_open is the one policy that REMOVES enforcement on app close —
+    // switching to it requires an explicit confirm dialog before the
+    // Gatekeeper prompt (two-step: warn, then authenticate)
+    var confirmFailOpen by remember { mutableStateOf<String?>(null) } // pending mode awaiting confirm
     var message by remember { mutableStateOf<String?>(null) }
     var newDevice by remember { mutableStateOf("") }
     var newServer by remember { mutableStateOf("") }
@@ -59,7 +63,18 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 FilterChip(
                     selected = mode == m,
                     onClick = {
+                        val previous = mode
                         mode = m
+                        if (m == "fail_open" && previous != "fail_open") {
+                            // hold the switch until the confirm dialog:
+                            // keep the chip on the previous mode until
+                            // confirmed (visual honesty — the policy is
+                            // not in effect until signed anyway, but the
+                            // UI must not imply it switched)
+                            mode = previous
+                            confirmFailOpen = m
+                            return@FilterChip
+                        }
                         prefs.edit().putString("teardown_policy", m).apply()
                         val act = activity ?: return@FilterChip
                         // Config change = signed + screenlock-gated (the
@@ -114,11 +129,72 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Text(
             when (mode) {
                 "fail_closed" -> "Fail-closed: all subnet traffic blocked until the app reopens."
-                "fail_open" -> "Fail-open: traffic follows afwall/vpnhotspot rules."
+                "fail_open" -> "Fail-open: closing the app removes ALL whitelist enforcement — tethered clients follow only afwall/vpnhotspot rules."
                 else -> "Keep alive: daemon keeps running with the whitelist enforced; a notification reopens the app if it dies."
             },
             style = MaterialTheme.typography.bodySmall,
         )
+        if (confirmFailOpen != null) {
+            // The one policy that WIDENS the network on close: switching
+            // to it is gated by an explicit warn+confirm before the
+            // Gatekeeper crypto prompt. Cancel = no change at all.
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { confirmFailOpen = null },
+                title = { Text("Allow all when closed?") },
+                text = {
+                    Text(
+                        "With fail-open, closing the app removes ALL " +
+                            "whitelist enforcement — tethered clients " +
+                            "follow only afwall/vpnhotspot rules (everything " +
+                            "not blocked there passes, whitelisted or not). " +
+                            "Continue?"
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val m = confirmFailOpen ?: return@TextButton
+                        confirmFailOpen = null
+                        mode = m
+                        prefs.edit().putString("teardown_policy", m).apply()
+                        val act = activity ?: return@TextButton
+                        // the SAME signed-write flow as the other modes
+                        dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                            act,
+                            title = "Config change",
+                            subtitle = "teardown policy: $m",
+                            onSuccess = {
+                                val store = dev.dnswhitelist.app.store.HandoffStore(
+                                    context,
+                                    dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                                )
+                                val body = dev.dnswhitelist.app.store.DeviceStore
+                                    .daemonConfigBody(context, m)
+                                    ?: return@authenticate
+                                val entry = store.writeSigned(
+                                    "config",
+                                    body,
+                                ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                                dev.dnswhitelist.app.store.WhitelistRepo(
+                                    dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                    listOf(
+                                        dev.dnswhitelist.app.store.DeviceStore
+                                            .serverRepoPath(
+                                                dev.dnswhitelist.app.store.DeviceStore
+                                                    .activeServer(context)
+                                            ) + "/config",
+                                    ),
+                                ).commit("config v${entry.version} teardown=$m")
+                                message = "config v${entry.version} signed ($m applies on next app close)"
+                            },
+                            onError = { message = "config change failed: $it" },
+                        )
+                    }) { Text("Allow all") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmFailOpen = null }) { Text("Cancel") }
+                },
+            )
+        }
         Spacer(Modifier.height(16.dp))
 
         // --- AP isolation (inter-client guard) ---
