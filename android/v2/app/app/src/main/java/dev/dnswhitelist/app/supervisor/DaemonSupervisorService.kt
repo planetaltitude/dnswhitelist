@@ -60,6 +60,28 @@ class DaemonSupervisorService : Service() {
         return if (keepAlive) START_STICKY else START_NOT_STICKY
     }
 
+    /**
+     * Swipe-away / task dismissal: the activity's onDestroy gate only
+     * fires on a true finish() (isFinishing=true) — a swipe from
+     * recents destroys the activity with isFinishing=false and NEVER
+     * reached this service, so the daemon kept serving with full rules
+     * regardless of the teardown policy (observed: "Block all" did not
+     * cut requests on manual close). Honor the policy here:
+     * keep_alive keeps enforcing headless (its documented semantics);
+     * every other policy tears down exactly like ACTION_STOP.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val mode = getSharedPreferences("settings", 0)
+            .getString("teardown_policy", "fail_closed") ?: "fail_closed"
+        if (mode != "keep_alive") {
+            stopping = true
+            stopDaemon() // idempotent: daemonPid-null guard + SIGTERM grace
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     /** Rotate the device log at MAX_LOG_BYTES: daemon.log → daemon-<n>.log,
      *  keep 3 generations. Called on graceful stop (single live file,
      *  bounded history). Root-owned dir (client IPs + visited domains). */
