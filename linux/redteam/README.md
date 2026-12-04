@@ -34,9 +34,11 @@ plane (client → its OS resolvers → upstream, watched by the daemon), so
 the suite probes the client's OS resolvers FIRST and falls back to
 gateway `:53` for gateway-served deployments. A dark gateway INPUT is
 expected here (fail-closed baseline), not a failure. Probes that expect
-a NO-answer sweep every path: OS resolvers, the gateway, and the
-hardcoded resolver — failure must hold on all of them. `--dns-target`
-pins one resolver for deterministic runs.
+a NO-answer sweep every path — OS resolvers, the gateway, the hardcoded
+resolver, and the v6 resolver (`2606:4700:4700::1111`): failure must
+hold on all of them, v4 and v6 (a live v6 egress answering is the
+documented bypass). `--dns-target` pins one resolver for deterministic
+runs.
 
 ## Probes (1:1 with the app)
 

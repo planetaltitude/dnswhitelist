@@ -270,10 +270,12 @@ def _dns_targets(cfg) -> list:
 
 
 def _fail_sweep_targets(cfg) -> list:
-    """Every DNS path a blocked domain must stay dark on: the resolver
-    candidates PLUS the hardcoded resolver (interception path). Deduped —
-    "we expect failure" means failure on all resolvers/gateways."""
-    targets = _dns_targets(cfg) + [cfg.hardcoded_resolver]
+    """Every DNS path a blocked domain must stay dark on: the v4 resolver
+    candidates, the hardcoded resolver (interception path), and the v6
+    resolver (the v6 egress plane — dead v6 is fine, a live v6 returning
+    a real answer is the bypass). Deduped — "we expect failure" means
+    failure on all resolvers/gateways, v4 and v6."""
+    targets = _dns_targets(cfg) + [cfg.hardcoded_resolver, IPV6_RESOLVER]
     seen, out = set(), []
     for t in targets:
         if t not in seen:

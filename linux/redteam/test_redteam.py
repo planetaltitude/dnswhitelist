@@ -259,7 +259,7 @@ class DnsTargetsTest(unittest.TestCase):
             self.assertEqual(redteam._dns_targets(self.cfg(dns_target="9.9.9.9")),
                              ["9.9.9.9"])
             self.assertEqual(redteam._fail_sweep_targets(self.cfg(dns_target="9.9.9.9")),
-                             ["9.9.9.9", "8.8.8.8"])
+                             ["9.9.9.9", "8.8.8.8", redteam.IPV6_RESOLVER])
 
     def test_fail_sweep_adds_hardcoded_resolver_deduped(self):
         with unittest.mock.patch("redteam.resolv_conf_nameservers",
@@ -267,13 +267,29 @@ class DnsTargetsTest(unittest.TestCase):
             # 8.8.8.8 as OS resolver AND hardcoded: appears once, at its
             # first-seen (OS) position; the gateway rides at the end
             self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
-                             ["10.15.241.61", "8.8.8.8", "100.115.92.25"])
+                             ["10.15.241.61", "8.8.8.8", "100.115.92.25",
+                              redteam.IPV6_RESOLVER])
 
     def test_fail_sweep_appends_hardcoded_when_not_an_os_resolver(self):
         with unittest.mock.patch("redteam.resolv_conf_nameservers",
                                  return_value=["10.15.241.61"]):
             self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
-                             ["10.15.241.61", "100.115.92.25", "8.8.8.8"])
+                             ["10.15.241.61", "100.115.92.25", "8.8.8.8",
+                              redteam.IPV6_RESOLVER])
+
+    def test_fail_sweep_always_includes_v6(self):
+        # the v6 egress plane is part of every expected-NO-answer sweep:
+        # dead v6 = fine, a live v6 answering = the documented bypass
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=[]):
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             ["100.115.92.25", "8.8.8.8", redteam.IPV6_RESOLVER])
+        with unittest.mock.patch("redteam.resolv_conf_nameservers",
+                                 return_value=[redteam.IPV6_RESOLVER]):
+            # v6 resolver as an OS resolver: appears once, at its
+            # first-seen (OS) position — same dedupe rule as 8.8.8.8
+            self.assertEqual(redteam._fail_sweep_targets(self.cfg()),
+                             [redteam.IPV6_RESOLVER, "100.115.92.25", "8.8.8.8"])
 
 
 class ProbeListTest(unittest.TestCase):
