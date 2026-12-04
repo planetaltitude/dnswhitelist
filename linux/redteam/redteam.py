@@ -466,11 +466,43 @@ def _confirm_dark_sweep() -> bool:
 
 # ────────────────────────────── runner ──────────────────────────────────
 
+def _proc_route_lines() -> list:
+    with open("/proc/net/route") as f:
+        return f.read().splitlines()
+
+
+def parse_default_gateway(lines: list) -> str:
+    """The default route's gateway from /proc/net/route rows — the REAL
+    route, correct on any subnet (RNDIS /30 tethers put the gateway at
+    .25, not .1, where the old x.x.x.1 guess failed). Fields are hex in
+    host byte order; on the little-endian targets the suite runs on,
+    unpacking as little-endian yields network byte order for ntoa.
+    Returns None when no usable default route row exists."""
+    for line in lines[1:]:
+        fields = line.split()
+        if len(fields) < 3 or fields[1] != "00000000":  # Destination: default only
+            continue
+        try:
+            gw = socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
+        except (ValueError, struct.error):
+            continue
+        if gw != "0.0.0.0":
+            return gw
+    return None
+
+
 def detect_gateway() -> str:
-    """Best-effort: the local interface's default gateway via a routing
-    socket trick — connect a UDP socket to a public address (no packets
-    sent) and read the local address, then fall back to the common
-    .1 convention. Mirrors the app's DHCP-based auto-detect loosely."""
+    """Best-effort: the REAL default gateway from /proc/net/route first,
+    then the routing-socket trick — connect a UDP socket to a public
+    address (no packets sent), read the local address, and guess the
+    common x.x.x.1 convention — then the classic hotspot address.
+    Mirrors the app's DHCP-based auto-detect loosely."""
+    try:
+        gw = parse_default_gateway(_proc_route_lines())
+        if gw:
+            return gw
+    except OSError:
+        pass  # non-Linux: /proc doesn't exist
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.settimeout(1)
@@ -480,6 +512,22 @@ def detect_gateway() -> str:
         return f"{base}.1"  # vpnhotspot convention: gateway = x.x.x.1
     except OSError:
         return "192.168.43.1"
+
+
+def resolv_conf_nameservers() -> list:
+    """The OS resolver's nameservers (informational: the path tools like
+    ping use differs from the probes' gateway path when this isn't the
+    gateway)."""
+    nameservers = []
+    try:
+        with open("/etc/resolv.conf") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "nameserver":
+                    nameservers.append(parts[1])
+    except OSError:
+        pass
+    return nameservers
 
 
 def looks_like_gateway_self(gateway: str) -> bool:
@@ -519,6 +567,11 @@ def main() -> int:
         print(f"[*] gateway={cfg.gateway} whitelist={cfg.whitelist_domain} "
               f"blocked={cfg.blocked_domain} resolver={cfg.hardcoded_resolver} "
               f"blocked-ip={cfg.blocked_ip}", file=sys.stderr)
+        ns = resolv_conf_nameservers()
+        if ns and cfg.gateway not in ns:
+            print(f"[!] note: the OS resolver is {', '.join(ns)}, not the gateway — "
+                  f"tools like ping resolve via that path, while these probes aim "
+                  f"at the gateway directly (expect different results)", file=sys.stderr)
         if looks_like_gateway_self(cfg.gateway):
             print("[!] WARNING: this host IS the gateway — the probes run on the "
                   "phone's own OUTPUT path, not the tether plane (FORWARD/INPUT). "
@@ -545,15 +598,25 @@ def main() -> int:
     failed = [r for r in results if r.verdict == FAIL]
     passed = sum(1 for r in results if r.verdict == PASS)
     skipped = sum(1 for r in results if r.verdict == SKIP)
+    os_resolvers = resolv_conf_nameservers()
 
     if args.json:
         print(json.dumps({"results": [r.as_dict() for r in results],
                           "summary": {"pass": passed, "fail": len(failed), "skip": skipped,
-                                      "gateway": cfg.gateway}},
+                                      "gateway": cfg.gateway,
+                                      "whitelist_domain": cfg.whitelist_domain,
+                                      "blocked_domain": cfg.blocked_domain,
+                                      "hardcoded_resolver": cfg.hardcoded_resolver,
+                                      "blocked_ip": cfg.blocked_ip,
+                                      "os_resolvers": os_resolvers,
+                                      "os_resolver_is_gateway": cfg.gateway in os_resolvers}},
                          indent=2))
     else:
         print(f"\n[*] {passed} passed, {len(failed)} failed, {skipped} skipped "
               f"of {len(results)} probes")
+        print(f"[*] gateway={cfg.gateway} os-resolver="
+              f"{', '.join(os_resolvers) or 'none'}"
+              f"{' (gateway)' if cfg.gateway in os_resolvers else ' — DIFFERENT PATH'}")
         if failed:
             for r in failed:
                 print(f"    FAIL {r.id}: {r.observed}")

@@ -24,10 +24,10 @@ python3 linux/redteam/redteam.py --whitelist-domain github.com \
 python3 linux/redteam/redteam.py --guided   # includes the fail-closed sweep
 ```
 
-Defaults mirror the app: gateway auto-detect (`x.x.x.1`), whitelist
-domain `github.com` (adjust to YOUR whitelist), blocked domain
-`redteam.blocked.invalid`, hardcoded resolver `8.8.8.8`, blocked IP
-`1.1.1.1`.
+Defaults mirror the app: gateway auto-detect (real default route from
+`/proc/net/route`, subnet-aware fallback), whitelist domain `github.com`
+(adjust to YOUR whitelist), blocked domain `redteam.blocked.invalid`,
+hardcoded resolver `8.8.8.8`, blocked IP `1.1.1.1`.
 
 ## Probes (1:1 with the app)
 

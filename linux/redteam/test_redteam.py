@@ -172,6 +172,50 @@ class ResolveV6Test(unittest.TestCase):
         self.assertIsNone(redteam.resolve_v6("nonexistent.invalid"))
 
 
+class GatewayTest(unittest.TestCase):
+    """parse_default_gateway against /proc/net/route fixtures — including
+    the /30 RNDIS tether where the gateway is x.x.x.25, the subnet that
+    the old x.x.x.1 guess mis-detected (dropping dns.whitelisted into a
+    bogus-IP timeout)."""
+
+    HEADER = ("Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric"
+              "\tMask\tMTU\tWindow\tIRtt")
+
+    def rows(self, *rows):
+        return [self.HEADER] + list(rows)
+
+    def test_default_gateway_little_endian_hex(self):
+        # 100.115.92.25 on a /30 tether: network-order bytes 64 73 5C 19,
+        # stored as host (little-endian) hex 195C7364
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t00000000\t195C7364\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertEqual(gw, "100.115.92.25")
+
+    def test_classic_hotspot_subnet(self):
+        # 192.168.43.1: bytes C0 A8 2B 01 -> host hex 012BA8C0
+        gw = redteam.parse_default_gateway(self.rows(
+            "wlan0\t00000000\t012BA8C0\t0002\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertEqual(gw, "192.168.43.1")
+
+    def test_link_route_ignored(self):
+        # the connected route (Destination != 0, Gateway 0.0.0.0) is not default
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t195C7364\t00000000\t0001\t0\t0\t0\tFFFFFFFC\t0\t0\t0"))
+        self.assertIsNone(gw)
+
+    def test_default_with_zero_gateway_ignored(self):
+        # a default row with an unset gateway yields nothing, not 0.0.0.0
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertIsNone(gw)
+
+    def test_first_default_wins_over_link_routes(self):
+        gw = redteam.parse_default_gateway(self.rows(
+            "eth0\t195C7364\t00000000\t0001\t0\t0\t0\tFFFFFFFC\t0\t0\t0",
+            "eth0\t00000000\t195C7364\t0003\t0\t0\t0\t00000000\t0\t0\t0"))
+        self.assertEqual(gw, "100.115.92.25")
+
+
 class ProbeListTest(unittest.TestCase):
     def test_nineteen_probes_match_app_parity(self):
         session = redteam.Session()
