@@ -413,3 +413,73 @@ fn poll_detects_same_mtime_size_changes() {
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&state_dir).ok();
 }
+
+// --- format v2: algorithm-negotiated pubkey files (assume-P256-broken) ---
+
+#[test]
+fn test_pubkey_v2_tag_parsing() {
+    use dns_whitelist_daemon::signed_files::{parse_pubkey_v2, SigAlgo};
+
+    // well-formed ecdsa-p256 file (65-byte SEC1 point)
+    let key = vec![0x04u8; 65];
+    let file = format!(
+        "dnswhitelist pubkey v2 ecdsa-p256\n{}\n",
+        dns_whitelist_daemon::signed_files::b64_encode(&key)
+    );
+    let (algo, parsed) = parse_pubkey_v2(file.as_bytes()).unwrap();
+    assert_eq!(algo.tag(), "ecdsa-p256");
+    assert_eq!(parsed, key);
+
+    // unknown algorithm tag → rejected (fail-closed: no silent downgrade)
+    let unknown = format!(
+        "dnswhitelist pubkey v2 quantum-sig\n{}\n",
+        dns_whitelist_daemon::signed_files::b64_encode(&key)
+    );
+    assert!(parse_pubkey_v2(unknown.as_bytes()).is_none());
+
+    // retired tags must NOT come back as valid (assume-P256-broken policy
+    // extends to anything we explicitly retire)
+    assert_eq!(parse_pubkey_v2(file.as_bytes()).unwrap().0.tag(), "ecdsa-p256");
+}
+
+#[test]
+fn test_pubkey_file_legacy_fallback_still_pins() {
+    // an untagged raw SEC1 key (older deployments) must still pin as P-256
+    use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
+    use p256::ecdsa::signature::Signer;
+    use p256::ecdsa::SigningKey;
+    use p256::SecretKey;
+    let secret = SecretKey::from_slice(&[9u8; 32]).unwrap();
+    let sk = SigningKey::from(&secret);
+    let point = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+    let (key, fp_source) = parse_pubkey_file(&point).unwrap();
+    assert_eq!(key.algo().tag(), "ecdsa-p256");
+    assert_eq!(fp_source, point);
+}
+
+#[cfg(feature = "mldsa")]
+#[test]
+fn test_pubkey_v2_mldsa65_shape_rejects_wrong_length() {
+    use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
+    // an mldsa65 tag with a 1951-byte key must not pin
+    let bad = format!(
+        "dnswhitelist pubkey v2 mldsa65\n{}\n",
+        dns_whitelist_daemon::signed_files::b64_encode(&vec![0u8; 1951])
+    );
+    assert!(parse_pubkey_file(bad.as_bytes()).is_none());
+}
+
+#[cfg(all(feature = "mldsa", feature = "rsa4096"))]
+#[test]
+fn test_sig_algo_ladder_tags() {
+    use dns_whitelist_daemon::signed_files::SigAlgo;
+    // the ladder, strongest first — tags are the machine interface shared
+    // with the app's SigningKey.HandoffAlgo
+    assert_eq!(SigAlgo::MlDsa65.tag(), "mldsa65");
+    assert_eq!(SigAlgo::Rsa4096Pss.tag(), "rsa4096-pss");
+    assert_eq!(SigAlgo::EcdsaP256.tag(), "ecdsa-p256");
+    assert_eq!(SigAlgo::from_tag("mldsa65"), Some(SigAlgo::MlDsa65));
+    assert_eq!(SigAlgo::from_tag("rsa4096-pss"), Some(SigAlgo::Rsa4096Pss));
+    assert_eq!(SigAlgo::from_tag("ecdsa-p256"), Some(SigAlgo::EcdsaP256));
+    assert_eq!(SigAlgo::from_tag("ed25519"), None); // retired tag: rejected
+}

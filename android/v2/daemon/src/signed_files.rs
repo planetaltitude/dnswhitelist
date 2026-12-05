@@ -16,9 +16,115 @@
 
 use crate::grammar;
 use p256::ecdsa::{Signature, VerifyingKey};
+#[cfg(feature = "rsa4096")]
+use rsa::RsaPublicKey;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
+
+/// Signature algorithms for the handoff trust root (format v2). The tag
+/// is written into the pubkey file and stays pinned with the key.
+/// Assume-P256-broken policy: new pairings pick the strongest supported
+/// algorithm; P-256 remains verify-only for un-migrated deployments.
+///
+/// Ladder rationale:
+/// - mldsa65: post-quantum (KeyMint 4 devices)
+/// - rsa4096-pss: Keystore-native since API 23, and its Rust verifier
+///   (rsa 0.9, num-bigint-dig) is INDEPENDENT of the crypto-bigint chain
+///   flagged by RUSTSEC-2026-0387 — unlike P-384 (p384 0.13 = the same
+///   crypto-bigint 0.5.5)
+/// - ecdsa-p256: legacy devices only, warned in the pairing record
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SigAlgo {
+    #[cfg(feature = "mldsa")]
+    MlDsa65,
+    #[cfg(feature = "rsa4096")]
+    Rsa4096Pss,
+    EcdsaP256,
+}
+
+impl SigAlgo {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "mldsa")]
+            SigAlgo::MlDsa65 => "mldsa65",
+            #[cfg(feature = "rsa4096")]
+            SigAlgo::Rsa4096Pss => "rsa4096-pss",
+            SigAlgo::EcdsaP256 => "ecdsa-p256",
+        }
+    }
+    pub fn from_tag(tag: &str) -> Option<SigAlgo> {
+        match tag {
+            #[cfg(feature = "mldsa")]
+            "mldsa65" => Some(SigAlgo::MlDsa65),
+            #[cfg(feature = "rsa4096")]
+            "rsa4096-pss" => Some(SigAlgo::Rsa4096Pss),
+            "ecdsa-p256" => Some(SigAlgo::EcdsaP256),
+            _ => None,
+        }
+    }
+    pub fn hardware_required_note(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "mldsa")]
+            SigAlgo::MlDsa65 => "KeyMint 4+ hardware key (post-quantum)",
+            #[cfg(feature = "rsa4096")]
+            SigAlgo::Rsa4096Pss => "Keystore RSA-4096, RSASSA-PSS/SHA-384",
+            SigAlgo::EcdsaP256 => "legacy (KeyMint < 4 device): ECDSA P-256",
+        }
+    }
+}
+
+/// The pinned trust root: algorithm + parsed public key.
+#[derive(Clone)]
+pub enum PinnedKey {
+    #[cfg(feature = "mldsa")]
+    MlDsa65(ml_dsa::VerifyingKey<ml_dsa::MlDsa65>),
+    #[cfg(feature = "rsa4096")]
+    Rsa4096Pss(RsaPublicKey),
+    EcdsaP256(VerifyingKey),
+}
+
+impl PinnedKey {
+    pub fn algo(&self) -> SigAlgo {
+        match self {
+            #[cfg(feature = "mldsa")]
+            PinnedKey::MlDsa65(_) => SigAlgo::MlDsa65,
+            #[cfg(feature = "rsa4096")]
+            PinnedKey::Rsa4096Pss(_) => SigAlgo::Rsa4096Pss,
+            PinnedKey::EcdsaP256(_) => SigAlgo::EcdsaP256,
+        }
+    }
+
+    /// Verify `version_le64 || content` against the pinned key.
+    /// ML-DSA/RSA-PSS verify the pure message; P-256 is DER/ECDSA.
+    fn verify(&self, message: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+        match self {
+            PinnedKey::EcdsaP256(vk) => {
+                let sig = Signature::from_der(sig_bytes)
+                    .map_err(|e| format!("DER: {}", e))?;
+                use p256::ecdsa::signature::Verifier;
+                vk.verify(message, &sig).map_err(|e| format!("ECDSA: {}", e))
+            }
+            #[cfg(feature = "rsa4096")]
+            PinnedKey::Rsa4096Pss(vk) => {
+                use rsa::pss::VerifyingKey;
+                use rsa::signature::Verifier;
+                let sig = rsa::pss::Signature::try_from(sig_bytes)
+                    .map_err(|e| format!("PSS sig: {}", e))?;
+                let vk = VerifyingKey::<rsa::sha2::Sha384>::new(vk.clone());
+                vk.verify(message, &sig).map_err(|e| format!("RSA-PSS: {}", e))
+            }
+            #[cfg(feature = "mldsa")]
+            PinnedKey::MlDsa65(vk) => {
+                use ml_dsa::{Signature, Size};
+                let arr: [u8; <MlDsa65 as Size>::SIG_LEN] = sig_bytes.try_into()
+                    .map_err(|_| format!("sig len {} != ML-DSA-65 sig len", sig_bytes.len()))?;
+                let sig = Signature::<MlDsa65>::from_bytes(&arr);
+                vk.verify(message, &sig).map_err(|e| format!("mldsa: {}", e))
+            }
+        }
+    }
+}
 
 pub struct SignedFileState {
     pub mtime: Option<SystemTime>,
@@ -34,7 +140,7 @@ pub struct SignedFileState {
 pub struct Poller {
     pub handoff_dir: PathBuf,
     pub state_dir: PathBuf,
-    pub pinned_key: Mutex<Option<VerifyingKey>>,
+    pub pinned_key: Mutex<Option<PinnedKey>>,
     pub log: Arc<dyn Fn(String) + Send + Sync>,
     /// Last-seen handoff (mtime, size) fast-path baseline. The Poller is
     /// shared across threads (Arc), so Mutex not RefCell.
@@ -122,9 +228,13 @@ impl Poller {
         // previous run; otherwise the first pubkey file pins + persists.
         let persisted = poller.state_dir.join("pubkey");
         if let Ok(raw) = std::fs::read(&persisted) {
-            if let Some(key) = parse_pubkey(&raw) {
+            if let Some((key, _)) = parse_pubkey_file(&raw) {
+                let algo = key.algo().tag().to_string();
                 *poller.pinned_key.lock().unwrap() = Some(key);
-                (poller.log)("[*] pinned pubkey loaded from state dir".to_string());
+                (poller.log)(format!(
+                    "[*] pinned pubkey loaded from state dir ({})",
+                    algo
+                ));
             }
         }
         poller
@@ -135,26 +245,27 @@ impl Poller {
     }
 
     /// TOFU pinning: if no key pinned, accept the handoff pubkey and
-    /// persist it to the root state dir.
-    fn ensure_pinned(&self) -> Result<VerifyingKey, String> {
+    /// persist it to the root state dir. The file is persisted VERBATIM
+    /// (the algorithm tag travels with the key).
+    fn ensure_pinned(&self) -> Result<PinnedKey, String> {
         if let Some(k) = self.pinned_key.lock().unwrap().clone() {
             return Ok(k);
         }
         let file = std::fs::read(self.pubkey_path())
             .map_err(|_| "no pubkey file (unpaired)".to_string())?;
-        // Wire format: base64(SEC1) (doc above + app HandoffStore). Fall
-        // back to raw SEC1 for pins persisted by older builds (Stage 5:
-        // raw-vs-base64 contract mismatch would have broken fresh pins).
-        let raw = b64_decode(&String::from_utf8_lossy(&file).trim())
-            .unwrap_or(file);
-        let key = parse_pubkey(&raw).ok_or_else(|| "pubkey unparseable".to_string())?;
-        let fingerprint = sha256_fingerprint(&raw);
-        (self.log)(format!("[*] pinning pubkey (TOFU), sha256={}", fingerprint));
-        // persist to the root state dir
+        let (key, key_material) = parse_pubkey_file(&file)
+            .ok_or_else(|| "pubkey unparseable (unknown algorithm?)".to_string())?;
+        let fingerprint = sha256_fingerprint(&key_material);
+        (self.log)(format!(
+            "[*] pinning pubkey (TOFU), algo={}, sha256={}",
+            key.algo().tag(),
+            fingerprint
+        ));
+        // persist to the root state dir — verbatim, tag included
         if !self.state_dir.as_os_str().is_empty() {
             let _ = std::fs::create_dir_all(&self.state_dir);
             let tmp = self.state_dir.join("pubkey.tmp");
-            if std::fs::write(&tmp, &raw).is_ok() {
+            if std::fs::write(&tmp, &file).is_ok() {
                 let _ = std::fs::rename(&tmp, self.state_dir.join("pubkey"));
             }
         }
@@ -210,20 +321,15 @@ impl Poller {
             Some(b) => b,
             None => return (LoadOutcome::Rejected(format!("{}.sig not base64", base)), None),
         };
-        let sig = match Signature::from_der(&sig_bytes) {
-            Ok(s) => s,
-            Err(_) => return (LoadOutcome::Rejected(format!("{}.sig not DER", base)), None),
-        };
         // version = first 8 bytes LE
         if content.len() < 8 {
             return (LoadOutcome::Rejected(format!("{} too short for version", base)), None);
         }
         let version = u64::from_le_bytes(content[..8].try_into().unwrap());
-        let body = &content[8..];
-        use p256::ecdsa::signature::Verifier;
-        if let Err(e) = key.verify(&content, &sig) {
+        if let Err(e) = key.verify(&content, &sig_bytes) {
             return (LoadOutcome::Rejected(format!("{} bad signature: {}", base, e)), None);
         }
+        let body = &content[8..];
         // version monotonicity (rollback protection) — per-file counter,
         // floored at the persisted counter (survives daemon restarts)
         let floor = state.as_ref().map(|s| s.version).unwrap_or(0).max(self.persisted_version(base));
@@ -282,6 +388,102 @@ impl Poller {
         let _ = std::fs::remove_file(self.state_dir.join("pubkey"));
         (self.log)("[*] unpaired (re-enroll): pinned pubkey cleared".to_string());
     }
+}
+
+/// Format-v2 pubkey file: `dnswhitelist pubkey v2 <algo>` header line +
+/// base64 key material on the following lines. Returns (algo, key bytes).
+/// Legacy files (no v2 header) fall back to the P-256 paths.
+///
+/// Key material per algorithm:
+/// - mldsa65:      raw 1952-byte verification key (SPKI BIT STRING payload)
+/// - rsa4096-pss:  X.509 SubjectPublicKeyInfo (DER) of the RSA-4096 key
+/// - ecdsa-p256:   SEC1 uncompressed point (65B) or SPKI
+pub fn parse_pubkey_v2(raw: &[u8]) -> Option<(SigAlgo, Vec<u8>)> {
+    let text = String::from_utf8_lossy(raw);
+    let mut lines = text.lines();
+    let header = lines.next()?.trim();
+    let rest = header.strip_prefix("dnswhitelist pubkey v2 ")?;
+    let algo = SigAlgo::from_tag(rest.trim())?;
+    let b64: String = lines
+        .next()?
+        .trim()
+        .chars()
+        .filter(|c| *c != '=' && *c != '\n' && *c != '\r')
+        .collect();
+    let key = b64_decode(&b64)?;
+    // per-algorithm length/shape validation happens at key-parse time
+    Some((algo, key))
+}
+
+/// Parse a pubkey file in either format: v2 tagged (preferred) or legacy
+/// (raw/base64 SEC1 = P-256, from older deployments). Returns the key and
+/// the key-material bytes (the fingerprint source).
+pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
+    if let Some((algo, key)) = parse_pubkey_v2(raw) {
+        return match algo {
+            SigAlgo::EcdsaP256 => Some((PinnedKey::EcdsaP256(parse_pubkey(&key)?), key)),
+            #[cfg(feature = "rsa4096")]
+            SigAlgo::Rsa4096Pss => Some((PinnedKey::Rsa4096Pss(
+                RsaPublicKey::from_public_key_der(&key).ok()?,
+            ), key)),
+            #[cfg(feature = "mldsa")]
+            SigAlgo::MlDsa65 => {
+                use ml_dsa::{MlDsa65, VerifyingKey};
+                let raw_bits = spki_raw_key(&key)?;
+                let arr: [u8; 1952] = raw_bits.clone().try_into().ok()?;
+                Some((PinnedKey::MlDsa65(VerifyingKey::<MlDsa65>::from_bytes(&arr).ok()?), raw_bits))
+            }
+        };
+    }
+    // legacy: raw SEC1 or base64 SEC1 or SPKI-wrapped — P-256 only
+    let raw = b64_decode(&String::from_utf8_lossy(raw).trim()).unwrap_or_else(|| raw.to_vec());
+    let point = find_sec1_point(&raw)?;
+    let vk = parse_pubkey(&point)?;
+    Some((PinnedKey::EcdsaP256(vk), point))
+}
+
+/// Find the 65-byte uncompressed SEC1 point inside a key blob (raw point
+/// or SPKI-wrapped). Mirrors parse_pubkey's scanning.
+fn find_sec1_point(raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.len() == 65 && raw[0] == 0x04 {
+        return Some(raw.to_vec());
+    }
+    let max = raw.len().saturating_sub(65);
+    for i in 0..=max {
+        if raw[i] == 0x04 {
+            if parse_pubkey(&raw[i..i + 65]).is_some() {
+                return Some(raw[i..i + 65].to_vec());
+            }
+        }
+    }
+    None
+}
+
+/// Walk a DER SubjectPublicKeyInfo down to the BIT STRING payload (the
+/// raw key bits): SEQUENCE { SEQUENCE {algid}, BITSTRING }.
+fn spki_raw_key(spki: &[u8]) -> Option<Vec<u8>> {
+    fn read_len(data: &[u8], off: &mut usize) -> Option<usize> {
+        let first = *data.get(*off)?; *off += 1;
+        if first & 0x80 == 0 { return Some(first as usize); }
+        let n = (first & 0x7F) as usize;
+        if n == 0 || n > 4 { return None; }
+        let mut len = 0usize;
+        for _ in 0..n {
+            len = (len << 8) | *data.get(*off)? as usize; *off += 1;
+        }
+        Some(len)
+    }
+    let mut o = 0usize;
+    if spki.get(o)? != &0x30 { return None; } o += 1;
+    let _seq_len = read_len(spki, &mut o)?;
+    if spki.get(o)? != &0x30 { return None; } o += 1;
+    let alg_len = read_len(spki, &mut o)?;
+    o += alg_len;
+    if spki.get(o)? != &0x03 { return None; } o += 1;
+    let bit_len = read_len(spki, &mut o)?;
+    if bit_len == 0 || *spki.get(o)? != 0 { return None; } o += 1;
+    let bits = bit_len.saturating_sub(1);
+    Some(spki.get(o..o + bits)?.to_vec())
 }
 
 /// Parse AndroidKeyStore public key: accept raw SEC1 uncompressed (65 bytes,

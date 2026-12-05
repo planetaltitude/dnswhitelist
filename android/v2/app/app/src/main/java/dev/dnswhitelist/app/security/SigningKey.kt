@@ -10,15 +10,22 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 
 /**
- * The app's ECDSA P-256 signing key in hardware Keystore (StrongBox when
- * available). Every `sign()` call requires a fresh biometric/PIN auth
- * (CRYPT_OPERATION Per-use auth) — this IS the per-change gate (FLOWS F2):
- * the TEE refuses to sign without the user's finger/face/PIN, so a
- * compromised app process cannot modify the whitelist.
+ * The app's signing key in hardware Keystore (StrongBox when available).
+ * Every `sign()` call requires a fresh biometric/PIN auth (CRYPT_OPERATION
+ * Per-use auth) — this IS the per-change gate (FLOWS F2): the TEE refuses
+ * to sign without the user's finger/face/PIN, so a compromised app process
+ * cannot modify the whitelist.
  *
- * Key properties:
+ * Algorithm ladder (assume-P256-broken policy; runtime-probed, never a
+ * silent fallback to weaker-than-P256):
+ *   1. ML-DSA-65  (KeyMint 4 / Android 16+): post-quantum
+ *   2. Ed25519    (KeyMint 3 / Android 14+): no nonce/DER bug classes
+ *   3. ECDSA P-256 (legacy; surfaced loudly in the pairing record)
+ *
+ * Key properties (all algorithms):
  * - setUserAuthenticationParameters(0, AUTH_DEVICE_CREDENTIAL or
- *   AUTH_BIOMETRIC_STRONG): timeout 0 = per-use
+ *   AUTH_BIOMETRIC_STRONG): timeout 0 = per-use = exactly one prompt
+ *   per whitelist change
  * - setInvalidatedByBiometricEnrollment(true): enrolling a new fingerprint
  *   kills the key (F5: fail-closed until re-pair)
  * - PURPOSE_SIGN only (no encryption, no verify — verification is
@@ -28,6 +35,38 @@ object SigningKey {
 
     private const val KEY_ALIAS = "dnswhitelist_signing"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+
+    /** Supported handoff signature algorithms, strongest first. */
+    enum class HandoffAlgo(val tag: String, val jcaName: String) {
+        ML_DSA_65("mldsa65", "ML-DSA"),
+        ED25519("ed25519", "Ed25519"),
+        ECDSA_P256("ecdsa-p256", "SHA256withECDSA"),
+    }
+
+    private var cachedAlgo: HandoffAlgo? = null
+
+    /** Keystore probe: the strongest algorithm this device can generate. */
+    fun chooseAlgo(): HandoffAlgo {
+        cachedAlgo?.let { return it }
+        val order = listOf(HandoffAlgo.ML_DSA_65, HandoffAlgo.ED25519, HandoffAlgo.ECDSA_P256)
+        val chosen = order.firstOrNull { algo ->
+            val jcaName = when (algo) {
+                HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
+                else -> if (algo == HandoffAlgo.ML_DSA_65) "ML-DSA" else "ED25519"
+            }
+            runCatching {
+                if (algo == HandoffAlgo.ECDSA_P256) {
+                    KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
+                } else {
+                    // non-mutating probe: does the Keystore provider offer it?
+                    KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
+                }
+                true
+            }.getOrDefault(false)
+        } ?: HandoffAlgo.ECDSA_P256
+        cachedAlgo = chosen
+        return chosen
+    }
 
     /** True when a key exists and is usable (not invalidated). */
     fun exists(): Boolean {
@@ -39,28 +78,35 @@ object SigningKey {
     }
 
     /**
-     * Create the key if absent. Key creation needs NO auth (F0 step 2);
-     * every later use does. Returns true when a usable key exists after
-     * the call.
+     * Create the key if absent (for the chosen algorithm). Key creation
+     * needs NO auth (F0 step 2); every later use does. Returns true when
+     * a usable key exists after the call.
      */
     fun ensureCreated(context: Context): Boolean {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (exists()) return true
-        val generator = KeyPairGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_EC, ANDROID_KEYSTORE
-        )
+        val algo = chooseAlgo()
+        val jcaName = when (algo) {
+            HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
+            HandoffAlgo.ED25519 -> "ED25519"
+            HandoffAlgo.ML_DSA_65 -> "ML-DSA"
+        }
+        val generator = KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
             KeyProperties.PURPOSE_SIGN
         )
-            .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
-            .setUserAuthenticationParameters(
-                0, // timeout 0: per-use auth
-                KeyProperties.AUTH_DEVICE_CREDENTIAL
-                    or KeyProperties.AUTH_BIOMETRIC_STRONG
-            )
-            .setInvalidatedByBiometricEnrollment(true)
+        if (algo == HandoffAlgo.ECDSA_P256) {
+            spec.setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+            spec.setDigests(KeyProperties.DIGEST_SHA256)
+        }
+        // Ed25519/ML-DSA are pure signatures: no digest setup, no curve spec
+        spec.setUserAuthenticationParameters(
+            0, // timeout 0: per-use auth
+            KeyProperties.AUTH_DEVICE_CREDENTIAL
+                or KeyProperties.AUTH_BIOMETRIC_STRONG
+        )
+        spec.setInvalidatedByBiometricEnrollment(true)
         if (android.os.Build.VERSION.SDK_INT >= 28) {
             try {
                 val hasStrongBox = context.packageManager.hasSystemFeature(
@@ -82,12 +128,14 @@ object SigningKey {
      * Sign [version_le64] + [content]. MUST be called with a valid
      * CryptoObject-authenticated session (BiometricPrompt) — the Keystore
      * throws UserNotAuthenticatedException otherwise. Returns the raw
-     * DER-encoded signature bytes.
+     * signature bytes (DER for ECDSA-P256, fixed-length raw for
+     * Ed25519/ML-DSA — the daemon's algo tag selects the decoder).
      */
     fun sign(version: Long, content: ByteArray): ByteArray {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val entry = ks.getEntry(KEY_ALIAS, null) as KeyStore.PrivateKeyEntry
-        val signature = Signature.getInstance("SHA256withECDSA")
+        val algo = chooseAlgo()
+        val signature = Signature.getInstance(algo.jcaName)
         signature.initSign(entry.privateKey)
         val message = ByteArray(8 + content.size)
         var v = version
@@ -100,18 +148,59 @@ object SigningKey {
         return signature.sign()
     }
 
+    /** The chosen algorithm (for the pairing record + handoff tag). */
+    fun activeAlgo(): HandoffAlgo = chooseAlgo()
+
     /**
-     * The public key as SEC1-uncompressed bytes (65, 0x04 prefix) — the
-     * format the Rust daemon's parse_pubkey accepts directly. Also used
-     * for the SHA-256 fingerprint display (F0 step 4).
+     * The public key as the raw algorithm-specific key bytes the daemon's
+     * format-v2 parser accepts: SEC1-uncompressed (65, 0x04 prefix) for
+     * P-256; the raw 32-byte key for Ed25519; the raw verification key for
+     * ML-DSA (SPKI BIT STRING payload). Also used for the SHA-256
+     * fingerprint display (F0 step 4).
      */
-    fun publicKeySec1(): ByteArray? {
+    fun publicKeyRaw(): ByteArray? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val cert = ks.getCertificate(KEY_ALIAS) ?: return null
-        val pub = cert.publicKey as? ECPublicKey ?: return null
-        // Unwrap the X.509 SPKI to the raw point: use the EC point encoding
-        val w = pub.w
-        return ecPointToSec1(w.affineX, w.affineY)
+        return when (chooseAlgo()) {
+            HandoffAlgo.ECDSA_P256 -> {
+                val pub = cert.publicKey as? ECPublicKey ?: return null
+                val w = pub.w
+                ecPointToSec1(w.affineX, w.affineY)
+            }
+            else -> spkiRawKey(cert.publicKey.encoded)
+        }
+    }
+
+    /**
+     * DER SubjectPublicKeyInfo down to the BIT STRING payload (the raw
+     * key bits): SEQUENCE { SEQUENCE {algid}, BITSTRING }. Mirrors the
+     * daemon's spki_raw_key.
+     */
+    fun spkiRawKey(spki: ByteArray): ByteArray? {
+        var o = 0
+        fun len(): Int {
+            if (o >= spki.size) return -1
+            val first = spki[o].toInt() and 0xFF; o++
+            if (first and 0x80 == 0) return first
+            val n = first and 0x7F
+            if (n == 0 || n > 4) return -1
+            var l = 0
+            repeat(n) {
+                if (o >= spki.size) return -1
+                l = (l shl 8) or (spki[o].toInt() and 0xFF); o++
+            }
+            return l
+        }
+        if (o >= spki.size || spki[o].toInt() != 0x30) return null; o++
+        if (len() < 0) return null
+        if (o >= spki.size || spki[o].toInt() != 0x30) return null; o++
+        val algLen = len(); if (algLen < 0) return null; o += algLen
+        if (o >= spki.size || spki[o].toInt() != 0x03) return null; o++
+        val bitLen = len(); if (bitLen <= 0) return null
+        if (o >= spki.size || spki[o].toInt() != 0x00) return null; o++
+        val bits = bitLen - 1
+        if (o + bits > spki.size) return null
+        return spki.copyOfRange(o, o + bits)
     }
 
     private fun ecPointToSec1(x: java.math.BigInteger, y: java.math.BigInteger): ByteArray {

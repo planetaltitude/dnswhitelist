@@ -18,11 +18,12 @@ object KeyRecord {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    /** The user-visible record line (copyable to a password manager). */
-    fun displayRecord(pubSec1: ByteArray): String {
-        val b64 = Base64.getEncoder().encodeToString(pubSec1)
-        return "dnswhitelist pubkey v1 (ECDSA P-256, SEC1-uncompressed)\n" +
-            "sha256: ${sha256Fingerprint(pubSec1)}\n" +
+    /** The user-visible record line (copyable to a password manager).
+     *  Format v2: the algorithm is part of the record. */
+    fun displayRecord(tag: String, keyBytes: ByteArray): String {
+        val b64 = Base64.getEncoder().encodeToString(keyBytes)
+        return "dnswhitelist pubkey v2 ($tag)\n" +
+            "sha256: ${sha256Fingerprint(keyBytes)}\n" +
             "base64: $b64"
     }
 

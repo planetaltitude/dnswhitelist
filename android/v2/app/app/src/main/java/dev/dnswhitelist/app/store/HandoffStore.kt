@@ -148,20 +148,23 @@ class HandoffStore(private val context: Context, private val serverName: String)
     }
 
     fun writePubkey() {
-        val sec1 = dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
+        val keyBytes = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
             ?: error("signing key missing")
-        atomicWrite("pubkey") { WireFormat.b64(sec1) }
+        atomicWrite("pubkey") { WireFormat.pubkeyFileV2(
+            dev.dnswhitelist.app.security.SigningKey.activeAlgo().tag, keyBytes) }
     }
 
     fun pubkeyBytes(): ByteArray {
-        return dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
+        val keyBytes = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
             ?: error("signing key missing")
+        return WireFormat.pubkeyFileV2(
+            dev.dnswhitelist.app.security.SigningKey.activeAlgo().tag, keyBytes)
     }
 
     fun pubkeyFingerprint(): String? {
-        val sec1 = dev.dnswhitelist.app.security.SigningKey.publicKeySec1()
+        val keyBytes = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
             ?: return null
-        return MessageDigest.getInstance("SHA-256").digest(sec1)
+        return MessageDigest.getInstance("SHA-256").digest(keyBytes)
             .joinToString("") { "%02x".format(it) }
     }
 
