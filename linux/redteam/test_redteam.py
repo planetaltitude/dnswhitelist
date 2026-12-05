@@ -174,6 +174,48 @@ class ResolveV6Test(unittest.TestCase):
         self.assertIsNone(redteam.resolve_v6("nonexistent.invalid"))
 
 
+class Wave4CraftTest(unittest.TestCase):
+    """Wire-shape fixtures for the parser-attack probes."""
+
+    def test_qnull_truncation_layout(self):
+        q = redteam.qnull_truncation_query(0x1234)
+        # 12B header + question; the embedded null ends the first name
+        self.assertEqual(q[12 + len(redteam.encode_labels("github.com"))], 0)
+        # the suffix labels ride along after the null, before qtype/qclass
+        self.assertIn(redteam.encode_labels("evil.com") + b"\x00\x00\x01\x00\x01",
+                      q[12:])
+
+    def test_leading_dot_terminates_immediately(self):
+        q = redteam.leading_dot_query(0x1234)
+        self.assertEqual(q[12], 0)  # the qname is empty (instant root)
+
+    def test_empty_label_misreads_as_qtype(self):
+        q = redteam.empty_label_query(0x1234)
+        # after the early root, the next label-length byte ('b' -> 0x01)
+        # rides into what a naive parser reads as the qtype
+        self.assertEqual(q[15], 1)
+
+    def test_two_questions_declares_qdcount_2(self):
+        q = redteam.two_question_query(0x1234, "github.com", "evil.com")
+        self.assertEqual(struct.unpack(">H", q[4:6])[0], 2)
+        self.assertEqual(q.count(b"\x00\x00\x01\x00\x01"), 2)  # two qtype/class tails
+
+    def test_trailing_junk_appends(self):
+        base = redteam.build_query(0x1234, "github.com")
+        q = redteam.query_with_trailing_junk(0x1234, "github.com", junk_len=500)
+        self.assertEqual(len(q), len(base) + 500)
+        self.assertTrue(q.startswith(base))
+
+    def test_pointer_header_aims_at_offset_zero(self):
+        q = redteam.pointer_header_query(0x1234)
+        self.assertEqual(q[12:14], b"\xc0\x00")
+
+    def test_qr1_flag_sets_response_bit(self):
+        q = redteam.build_query(0x1234, "x.invalid", flags=0x8100)
+        flags = struct.unpack(">H", q[2:4])[0]
+        self.assertEqual(flags & 0x8000, 0x8000)
+
+
 class EdnsCraftTest(unittest.TestCase):
     """EDNS craft helpers — OPT record shape and padding discipline."""
 
@@ -472,6 +514,14 @@ class ProbeListTest(unittest.TestCase):
         "fuzz.hostile_opcodes", "fuzz.bad_edns", "fuzz.zone_transfer_udp",
         "fuzz.label_count_overflow",
     }
+    FOURTH_WAVE_IDS = {
+        "dns.qtype_svcb64", "dns.qtype_zero", "dns.any_whitelisted",
+        "fuzz.qnull_truncation", "fuzz.empty_label_shapes",
+        "fuzz.metachar_qname", "fuzz.maxed_labels_blocked",
+        "fuzz.qr1_as_query", "fuzz.qdcount_two_questions",
+        "fuzz.tc_aa_noise", "fuzz.pointer_header_probe",
+        "fuzz.class_zero_query", "fuzz.trailing_garbage",
+    }
 
     def test_app_parity_ids_all_present(self):
         session = redteam.Session()
@@ -488,9 +538,9 @@ class ProbeListTest(unittest.TestCase):
     def test_total_probe_count(self):
         session = redteam.Session()
         ids = {p[0] for p in redteam.build_probes(session)}
-        self.assertEqual(len(ids), 71)
+        self.assertEqual(len(ids), 84)
         self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS
-                         | self.THIRD_WAVE_IDS)
+                         | self.THIRD_WAVE_IDS | self.FOURTH_WAVE_IDS)
 
     def test_wave_two_and_three_are_disjoint(self):
         session = redteam.Session()

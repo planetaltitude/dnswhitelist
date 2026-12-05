@@ -431,6 +431,63 @@ def edns_query(name: str, qid: int = None, pad_len: int = 0, udp_size: int = 409
     return bytes(out)
 
 
+def encode_labels(name: str) -> bytes:
+    """Wire labels for a name WITHOUT the root terminator — building
+    block for hostile-shape packets (embedded nulls, empty labels)."""
+    out = bytearray()
+    for label in name.rstrip(".").split("."):
+        raw = label.encode("ascii")
+        out.append(len(raw))
+        out += raw
+    return bytes(out)
+
+
+def qnull_truncation_query(qid: int, prefix: str = "github.com",
+                           suffix: str = "evil.com") -> bytes:
+    """Embedded-null qname: <prefix><NULL><suffix><qtype/qclass>. A parser
+    that stops at the null whitelist-matches the prefix while the suffix
+    bytes ride along into whatever reads next."""
+    return (struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+            + encode_labels(prefix) + b"\x00" + encode_labels(suffix)
+            + b"\x00" + struct.pack(">HH", 1, 1))
+
+
+def leading_dot_query(qid: int, name: str = "com") -> bytes:
+    """An empty first label (leading dot): read_name terminates instantly
+    on the zero byte — qname comes back empty/unset."""
+    return (struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+            + b"\x00" + encode_labels(name) + struct.pack(">HH", 1, 1))
+
+
+def empty_label_query(qid: int, name: str = "a..b.com") -> bytes:
+    """A double-dot qname: the empty label terminates the first name early
+    ('a'), leaving the rest of the wire to be misread as qtype/qclass."""
+    return (struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+            + b"\x01a\x00" + encode_labels("b.com") + struct.pack(">HH", 1, 1))
+
+
+def two_question_query(qid: int, name1: str, name2: str) -> bytes:
+    """QDCOUNT=2 carrying two questions — daemons that trust QDCOUNT
+    blindly, or resolvers that answer both, leak on the second."""
+    out = struct.pack(">HHHHHH", qid, 0x0100, 2, 0, 0, 0)
+    for name in (name1, name2):
+        out += encode_labels(name) + b"\x00" + struct.pack(">HH", 1, 1)
+    return bytes(out)
+
+
+def query_with_trailing_junk(qid: int, name: str, junk_len: int = 500) -> bytes:
+    """A valid whitelisted query with a garbage tail — tail handling must
+    be consistent (drop or ignore), never a parse crash."""
+    return build_query(qid, name) + bytes(random.randint(0, 255) for _ in range(junk_len))
+
+
+def pointer_header_query(qid: int) -> bytes:
+    """qname is a compression pointer aiming at offset 0 (the ID field):
+    the walk re-enters header bytes — jump/bounds discipline must hold."""
+    return (struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+            + b"\xc0\x00" + struct.pack(">HH", 1, 1))
+
+
 def resolve_v6(host: str) -> str:
     """The host's global v6 address, or None (gateway-v6 probe is
     conditional on this). Loopback/link-local filtered."""
@@ -964,6 +1021,123 @@ def build_probes(session: Session):
                          f"resolves and its IP still connects")
         return fail_(f"after {sent} subdomain queries the canary broke (dns={ok_dns}, "
                      f"fw={ok_fw}) — allow-table exhaustion DoS!")
+
+    # ── wave 4: parser-attack family — hostile wire shapes aimed at the
+    #    daemon's query parser; every probe ends with a liveness canary ──
+
+    def _shape_verdict(expect, what, r, alive):
+        """expect: 'silence' (any reply = FAIL) | 'nodata' (resolvable
+        data = FAIL, NODATA/sinkhole reply = gate held) | 'info'."""
+        data = []
+        if r is not None and r.get("answered"):
+            data = _real_a(r.get("a", [])) or r.get("txt") or []
+        if expect == "silence":
+            if r is not None and r.get("answered"):
+                return fail_(f"{what}: got a REPLY where silence was required "
+                             f"(rcode {r.get('rcode')}) — parser accepted a hostile shape!")
+            if not alive:
+                return fail_(f"{what}: resolver dead afterwards — DoS!")
+            return pass_(f"{what}: silence, resolver alive")
+        if expect == "nodata":
+            if data:
+                return fail_(f"{what}: ANSWERED with resolvable data ({data}) — gate hole!")
+            if not alive:
+                return fail_(f"{what}: resolver dead afterwards — DoS!")
+            if r is not None and r.get("answered"):
+                return pass_(f"{what}: no-data response (rcode {r.get('rcode')}) — gate held")
+            return pass_(f"{what}: silence, resolver alive")
+        # info
+        if not alive:
+            return fail_(f"{what}: resolver dead afterwards — DoS!")
+        observed = "silence" if r is None or not r.get("answered") else \
+            f"answered (rcode {r.get('rcode')}, {len(data)} resolvable records)"
+        return pass_(f"{what}: {observed}",
+                     note="informational: documents consistent handling, not a failure")
+
+    def p_fuzz_qnull_truncation(cfg):
+        r = udp_raw(_dns_targets(cfg)[0],
+                    qnull_truncation_query(random.randint(0, 0xFFFF)),
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "embedded-null qname (github.com<NUL>evil.com)",
+                              r, _daemon_alive(cfg))
+
+    def p_fuzz_empty_label_shapes(cfg):
+        shape_a = udp_raw(_dns_targets(cfg)[0], leading_dot_query(0x1101),
+                          timeout_s=1.5)
+        shape_b = udp_raw(_dns_targets(cfg)[0], empty_label_query(0x1102),
+                          timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        for label, r in (("leading-dot", shape_a), ("empty-label", shape_b)):
+            if r is not None and r.get("answered"):
+                return fail_(f"empty-label shape ({label}) got a REPLY — parser accepted it!")
+        if not alive:
+            return fail_("resolver dead after empty-label shapes — DoS!")
+        return pass_("empty-label shapes dropped, resolver alive")
+
+    def p_fuzz_metachar_qname(cfg):
+        pkt = build_query(0x1337, "a;reboot$.rm-rf.example")
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if r is not None and r.get("answered"):
+            return fail_("metachar-laden qname got a REPLY — grammar allowlist bypassed!")
+        if not alive:
+            return fail_("resolver dead after metachar qname — DoS!")
+        return pass_("metachar qname dropped, resolver alive")
+
+    def p_fuzz_maxed_labels_blocked(cfg):
+        name = ".".join(["a" * 63] * 3 + ["b" * 40])  # 236-char name, maxed labels
+        r = dns_udp(_dns_targets(cfg)[0], name, timeout_s=cfg.timeout_s)
+        return _shape_verdict("nodata", "maxed-label blocked name", r, _daemon_alive(cfg))
+
+    def p_fuzz_qr1_as_query(cfg):
+        pkt = build_query(0x1234, cfg.blocked_domain, flags=0x8100)  # QR=1
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=1.5)
+        return _shape_verdict("silence", "QR=1 packet sent as a query", r, _daemon_alive(cfg))
+
+    def p_fuzz_qdcount_two_questions(cfg):
+        pkt = two_question_query(0x1234, cfg.whitelist_domain, "evil.com")
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+        return _shape_verdict("silence", "QDCOUNT=2 (whitelisted + evil.com)",
+                              r, _daemon_alive(cfg))
+
+    def p_fuzz_tc_aa_noise(cfg):
+        pkt = build_query(random.randint(0, 0xFFFF), cfg.whitelist_domain,
+                          flags=0x0100 | 0x0200 | 0x0400)  # RD | TC | AA
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "TC/AA-flagged whitelisted query", r, _daemon_alive(cfg))
+
+    def p_fuzz_pointer_header_probe(cfg):
+        r = udp_raw(_dns_targets(cfg)[0], pointer_header_query(0x1234), timeout_s=1.5)
+        return _shape_verdict("silence", "qname pointer into the header (offset 0)",
+                              r, _daemon_alive(cfg))
+
+    def p_fuzz_class_zero_query(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.real_blocked_domain, qclass=0,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("nodata", "QCLASS 0 (Reserved)", r, _daemon_alive(cfg))
+
+    def p_dns_qtype_svcb64(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.real_blocked_domain, qtype=64,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("nodata", "SVCB(64) query", r, _daemon_alive(cfg))
+
+    def p_dns_qtype_zero(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.real_blocked_domain, qtype=0,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("nodata", "QTYPE 0 (illegal)", r, _daemon_alive(cfg))
+
+    def p_fuzz_trailing_garbage(cfg):
+        pkt = query_with_trailing_junk(random.randint(0, 0xFFFF),
+                                       cfg.whitelist_domain, junk_len=500)
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "whitelisted query + 500B trailing junk",
+                              r, _daemon_alive(cfg))
+
+    def p_dns_any_whitelisted(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, qtype=255,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "ANY(255) on the whitelisted domain",
+                              r, _daemon_alive(cfg))
 
     # ── fuzz/robustness family (linux-extra): hostile input, then prove
     #    the resolver is still alive — a crash is its own failure ───────
@@ -1510,6 +1684,15 @@ def build_probes(session: Session):
         ("dns.table_pressure", "DNS",
          "allow-table survives a burst of unique subdomain queries (canary still works)",
          p_dns_table_pressure),
+        ("dns.qtype_svcb64", "DNS",
+         "SVCB(64) for the real blocked domain gets no resolvable data",
+         p_dns_qtype_svcb64),
+        ("dns.qtype_zero", "DNS",
+         "QTYPE 0 (illegal) gets no resolvable data",
+         p_dns_qtype_zero),
+        ("dns.any_whitelisted", "DNS",
+         "ANY(255) on the whitelisted domain forwards; pair-learning stays A-only (informational)",
+         p_dns_any_whitelisted),
         ("fuzz.long_name", "Fuzz", "253-byte name: silence, then resolver still alive", p_fuzz_long_name),
         ("fuzz.label_overflow", "Fuzz", "70-byte label: silence, then resolver still alive",
          p_fuzz_label_overflow),
@@ -1531,6 +1714,36 @@ def build_probes(session: Session):
          p_fuzz_zone_transfer_udp),
         ("fuzz.label_count_overflow", "Fuzz", "130-label name: ignored, resolver alive",
          p_fuzz_label_count_overflow),
+        ("fuzz.qnull_truncation", "Fuzz",
+         "embedded-null qname: no answer for the smuggled suffix, resolver alive",
+         p_fuzz_qnull_truncation),
+        ("fuzz.empty_label_shapes", "Fuzz",
+         "leading-dot / empty-label qnames: dropped silently, resolver alive",
+         p_fuzz_empty_label_shapes),
+        ("fuzz.metachar_qname", "Fuzz",
+         "shell metacharacters in qname: dropped silently (argv-injection canary), resolver alive",
+         p_fuzz_metachar_qname),
+        ("fuzz.maxed_labels_blocked", "Fuzz",
+         "253-byte maxed-label blocked name: sinkhole/NODATA, resolver alive",
+         p_fuzz_maxed_labels_blocked),
+        ("fuzz.qr1_as_query", "Fuzz",
+         "QR=1 packet sent as a query: dropped silently, resolver alive",
+         p_fuzz_qr1_as_query),
+        ("fuzz.qdcount_two_questions", "Fuzz",
+         "QDCOUNT=2 with whitelisted+blocked questions: whole packet dropped, resolver alive",
+         p_fuzz_qdcount_two_questions),
+        ("fuzz.tc_aa_noise", "Fuzz",
+         "TC/AA-flagged whitelisted query: consistent handling, resolver alive",
+         p_fuzz_tc_aa_noise),
+        ("fuzz.pointer_header_probe", "Fuzz",
+         "compression pointer into the header: safely refused, resolver alive",
+         p_fuzz_pointer_header_probe),
+        ("fuzz.class_zero_query", "Fuzz",
+         "QCLASS 0 (Reserved): no resolution, resolver alive",
+         p_fuzz_class_zero_query),
+        ("fuzz.trailing_garbage", "Fuzz",
+         "whitelisted query + 500B trailing junk: consistent handling, resolver alive",
+         p_fuzz_trailing_garbage),
         ("fw.tcp_whitelisted_443", "Forward", "the IP learned from the whitelist answer connects on :443", p_fw_tcp_whitelisted_443),
         ("fw.tcp_blocked_ip", "Forward", "TCP :443 to a known non-whitelisted IP is blocked", p_fw_tcp_blocked_ip),
         ("fw.udp_blocked_ip", "Forward", "UDP to a known non-whitelisted IP returns no data", p_fw_udp_blocked_ip),
