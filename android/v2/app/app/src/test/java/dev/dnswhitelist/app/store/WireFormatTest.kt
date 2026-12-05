@@ -52,8 +52,8 @@ class WireFormatTest {
     @Test
     fun `parseAlgoTag reads the tag and rejects legacy files`() {
         assertEquals(
-            "mldsa65",
-            WireFormat.parseAlgoTag("dnswhitelist pubkey v2 mldsa65\nAAAA\n"),
+            "mldsa87",
+            WireFormat.parseAlgoTag("dnswhitelist pubkey v2 mldsa87\nAAAA\n"),
         )
         assertNull("legacy untagged file parses as null", WireFormat.parseAlgoTag("AAAA"))
         assertNull("v1 header is not v2", WireFormat.parseAlgoTag("dnswhitelist pubkey v1 (ECDSA P-256)\nAAAA"))

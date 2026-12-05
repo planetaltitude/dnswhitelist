@@ -459,14 +459,21 @@ fn test_pubkey_file_legacy_fallback_still_pins() {
 
 #[cfg(feature = "mldsa")]
 #[test]
-fn test_pubkey_v2_mldsa65_shape_rejects_wrong_length() {
+fn test_pubkey_v2_mldsa87_shape_rejects_wrong_length() {
     use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
-    // an mldsa65 tag with a 1951-byte key must not pin
+    // an mldsa87 tag with a 2591-byte key must not pin (2592 expected)
     let bad = format!(
-        "dnswhitelist pubkey v2 mldsa65\n{}\n",
-        dns_whitelist_daemon::signed_files::b64_encode(&vec![0u8; 1951])
+        "dnswhitelist pubkey v2 mldsa87\n{}\n",
+        dns_whitelist_daemon::signed_files::b64_encode(&vec![0u8; 2591])
     );
     assert!(parse_pubkey_file(bad.as_bytes()).is_none());
+    // the RETIRED mldsa65 tag must reject (fail-closed tag swap: 65 was
+    // never deployable — KeyMint v4 HALs implement the mandatory 87 only)
+    let legacy = format!(
+        "dnswhitelist pubkey v2 mldsa65\n{}\n",
+        dns_whitelist_daemon::signed_files::b64_encode(&vec![0u8; 1952])
+    );
+    assert!(parse_pubkey_file(legacy.as_bytes()).is_none());
 }
 
 #[cfg(all(feature = "mldsa", feature = "rsa4096"))]
@@ -475,10 +482,11 @@ fn test_sig_algo_ladder_tags() {
     use dns_whitelist_daemon::signed_files::SigAlgo;
     // the ladder, strongest first — tags are the machine interface shared
     // with the app's SigningKey.HandoffAlgo
-    assert_eq!(SigAlgo::MlDsa65.tag(), "mldsa65");
+    assert_eq!(SigAlgo::MlDsa87.tag(), "mldsa87");
     assert_eq!(SigAlgo::Rsa4096Pss.tag(), "rsa4096-pss");
     assert_eq!(SigAlgo::EcdsaP256.tag(), "ecdsa-p256");
-    assert_eq!(SigAlgo::from_tag("mldsa65"), Some(SigAlgo::MlDsa65));
+    assert_eq!(SigAlgo::from_tag("mldsa87"), Some(SigAlgo::MlDsa87));
+    assert_eq!(SigAlgo::from_tag("mldsa65"), None); // retired tag: rejected
     assert_eq!(SigAlgo::from_tag("rsa4096-pss"), Some(SigAlgo::Rsa4096Pss));
     assert_eq!(SigAlgo::from_tag("ecdsa-p256"), Some(SigAlgo::EcdsaP256));
     assert_eq!(SigAlgo::from_tag("ed25519"), None); // retired tag: rejected

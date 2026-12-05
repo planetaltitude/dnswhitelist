@@ -23,7 +23,7 @@ class SigningKeyTest {
             SigningKey.algoFromCertAlgorithm("RSA"),
         )
         assertEquals(
-            SigningKey.HandoffAlgo.ML_DSA_65,
+            SigningKey.HandoffAlgo.ML_DSA_87,
             SigningKey.algoFromCertAlgorithm("ML-DSA"),
         )
     }
@@ -36,7 +36,7 @@ class SigningKeyTest {
 
     @Test
     fun `tags match the daemon's SigAlgo contract exactly`() {
-        assertEquals("mldsa65", SigningKey.HandoffAlgo.ML_DSA_65.tag)
+        assertEquals("mldsa87", SigningKey.HandoffAlgo.ML_DSA_87.tag)
         assertEquals("rsa4096-pss", SigningKey.HandoffAlgo.RSA4096_PSS.tag)
         assertEquals("ecdsa-p256", SigningKey.HandoffAlgo.ECDSA_P256.tag)
     }
@@ -44,7 +44,7 @@ class SigningKeyTest {
     @Test
     fun `ladder order is strongest first`() {
         val order = listOf(
-            SigningKey.HandoffAlgo.ML_DSA_65,
+            SigningKey.HandoffAlgo.ML_DSA_87,
             SigningKey.HandoffAlgo.RSA4096_PSS,
             SigningKey.HandoffAlgo.ECDSA_P256,
         )
