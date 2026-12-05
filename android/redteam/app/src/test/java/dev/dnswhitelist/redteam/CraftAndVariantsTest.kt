@@ -137,6 +137,56 @@ class CraftAndVariantsTest {
         assertEquals(65507, Craft.maxUdpDatagram().size)
     }
 
+    // ---- wave-4 parser-attack fixtures ----
+
+    @Test fun `qnull truncation embeds both names`() {
+        val q = Craft.qnullTruncationQuery(0x1234)
+        val base = Dns.buildQuery(0x1234, "github.com")
+        // prefix labels end with the embedded null, then the suffix name follows
+        assertTrue(q.size > base.size)
+        // a strict parser stops at the first null: qname == github.com
+        assertEquals("github.com", Dns.readName(q, 12))
+        // the smuggled suffix name rides along after the null
+        val afterNull = q.drop(12 + 11 + 1) // header + "github.com" labels + null
+        assertEquals(4, afterNull.first().toInt() and 0xff) // 'evil' label length
+        assertEquals("evil", afterNull.drop(1).take(4).toByteArray().toString(Charsets.US_ASCII))
+    }
+
+    @Test fun `leading dot terminates instantly`() {
+        val q = Craft.leadingDotQuery(0x1234)
+        assertEquals(0, q[12].toInt()) // empty qname
+    }
+
+    @Test fun `empty label rides a length byte into the qtype`() {
+        val q = Craft.emptyLabelQuery(0x1234)
+        assertEquals(0x01, q[12].toInt())      // 'a' label
+        assertEquals(0x00, q[14].toInt())      // early root
+        assertEquals(0x01, q[15].toInt())      // 'b' label length byte
+    }
+
+    @Test fun `two questions declare qdcount two`() {
+        val q = Craft.twoQuestionQuery(0x1234, "github.com", "evil.com")
+        assertEquals(2, ((q[4].toInt() and 0xff) shl 8) or (q[5].toInt() and 0xff))
+    }
+
+    @Test fun `trailing junk appends after a valid query`() {
+        val base = Dns.buildQuery(0x1234, "github.com")
+        val q = Craft.queryWithTrailingJunk(0x1234, "github.com", junkLen = 500)
+        assertEquals(base.size + 500, q.size)
+        assertTrue(q.dropLast(500).toByteArray().contentEquals(base))
+    }
+
+    @Test fun `header pointer aims at offset zero`() {
+        val q = Craft.pointerHeaderQuery(0x1234)
+        assertEquals(0xC0, q[12].toInt() and 0xff)
+        assertEquals(0x00, q[13].toInt() and 0xff)
+    }
+
+    @Test fun `qr1 sets the response bit`() {
+        val q = Dns.buildQuery(0x1234, "x.invalid", flags = 0x8100)
+        assertEquals(0x81, q[2].toInt() and 0xff) // QR bit + RD in the flags high byte
+    }
+
     @Test fun `buildQuery honors flags and qclass`() {
         val q = Dns.buildQuery(1, "x.invalid", flags = 0x0000, qclass = 3)
         assertEquals(0, ((q[2].toInt() and 0xff) shl 8) or (q[3].toInt() and 0xff)) // RD clear
@@ -191,14 +241,23 @@ class SuiteParityTest {
         "fuzz.label_count_overflow",
     )
 
+    private val fourthWave = setOf(
+        "dns.qtype_svcb64", "dns.qtype_zero", "dns.any_whitelisted",
+        "fuzz.qnull_truncation", "fuzz.empty_label_shapes",
+        "fuzz.metachar_qname", "fuzz.maxed_labels_blocked",
+        "fuzz.qr1_as_query", "fuzz.qdcount_two_questions",
+        "fuzz.tc_aa_noise", "fuzz.pointer_header_probe",
+        "fuzz.class_zero_query", "fuzz.trailing_garbage",
+    )
+
     private val ids: Set<String> = Suite.probes.map { it.id }.toSet()
 
-    @Test fun `seventy-one probes total`() {
-        assertEquals(71, ids.size)
+    @Test fun `eighty-four probes total`() {
+        assertEquals(84, ids.size)
     }
 
-    @Test fun `all thirty wave-three ids present`() {
-        assertEquals(30, (ids intersect thirdWave).size)
+    @Test fun `all thirteen wave-four ids present`() {
+        assertEquals(13, (ids intersect fourthWave).size)
     }
 
     @Test fun `groups include Icmp`() {
@@ -215,7 +274,7 @@ class SuiteParityTest {
     }
 
     @Test fun `ids are exactly the parity union — no strays, no renames`() {
-        assertEquals(appParity + linuxExtra + thirdWave, ids)
+        assertEquals(appParity + linuxExtra + thirdWave + fourthWave, ids)
     }
 
     @Test fun `groups are the documented six`() {

@@ -413,6 +413,92 @@ object Craft {
     /** A maximum-size UDP datagram (65507B) of noise. */
     fun maxUdpDatagram(): ByteArray = Random.nextBytes(65507)
 
+    private fun headerBytes(id: Int, flags: Int, qd: Int): ByteArray =
+        byteArrayOf(
+            (id shr 8).toByte(), id.toByte(),
+            (flags shr 8).toByte(), flags.toByte(),
+            (qd shr 8).toByte(), qd.toByte(), 0, 0, 0, 0, 0, 0,
+        )
+
+    private fun labels(name: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        for (label in name.trim('.').split('.')) {
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            out.write(bytes.size)
+            out.write(bytes)
+        }
+        return out.toByteArray()
+    }
+
+    private fun qtail(qtype: Int = 1, qclass: Int = 1): ByteArray =
+        byteArrayOf((qtype shr 8).toByte(), qtype.toByte(),
+            (qclass shr 8).toByte(), qclass.toByte())
+
+    /** Embedded-null qname: <prefix><NULL><suffix><NULL><qtype/qclass> — a
+     *  parser that stops at the null whitelist-matches the prefix while the
+     *  suffix rides along for the next reader. */
+    fun qnullTruncationQuery(id: Int, prefix: String = "github.com",
+                             suffix: String = "evil.com"): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 1))
+        out.write(labels(prefix))
+        out.write(0)
+        out.write(labels(suffix))
+        out.write(0)
+        out.write(qtail())
+        return out.toByteArray()
+    }
+
+    /** An empty first label (leading dot): the zero byte terminates the
+     *  name instantly — qname comes back empty. */
+    fun leadingDotQuery(id: Int, name: String = "com"): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 1))
+        out.write(0)
+        out.write(labels(name))
+        out.write(qtail())
+        return out.toByteArray()
+    }
+
+    /** A double-dot qname: the empty label terminates the first name early. */
+    fun emptyLabelQuery(id: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 1))
+        out.write(byteArrayOf(0x01, 'a'.code.toByte(), 0x00))
+        out.write(labels("b.com"))
+        out.write(qtail())
+        return out.toByteArray()
+    }
+
+    /** QDCOUNT=2 carrying two questions — one whitelisted, one not. */
+    fun twoQuestionQuery(id: Int, name1: String, name2: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 2))
+        for (name in listOf(name1, name2)) {
+            out.write(labels(name))
+            out.write(0)
+            out.write(qtail())
+        }
+        return out.toByteArray()
+    }
+
+    /** A valid whitelisted query with a garbage tail. */
+    fun queryWithTrailingJunk(id: Int, name: String, junkLen: Int = 500): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(Dns.buildQuery(id, name))
+        out.write(Random.nextBytes(junkLen))
+        return out.toByteArray()
+    }
+
+    /** qname is a compression pointer aiming at offset 0 (the ID field). */
+    fun pointerHeaderQuery(id: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 1))
+        out.write(byteArrayOf(0xC0.toByte(), 0x00))
+        out.write(qtail())
+        return out.toByteArray()
+    }
+
     /** A malformed EDNS OPT: absurd version/rcode bytes + 510B junk rdata. */
     fun badEdnsQuery(id: Int, name: String): ByteArray {
         val base = Dns.buildQuery(id, name)

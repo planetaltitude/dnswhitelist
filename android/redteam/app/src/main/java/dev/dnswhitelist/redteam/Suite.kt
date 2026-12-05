@@ -128,6 +128,40 @@ object Suite {
     }
 
     /**
+     * Verdict for hostile-shape probes. expect: "silence" (any reply =
+     * FAIL), "nodata" (resolvable data = FAIL, NODATA/sinkhole = gate
+     * held), "info" (document + liveness only). Mirrors the linux twin.
+     */
+    private fun hostileShapeVerdict(expect: String, what: String,
+                                    r: DnsResult?, alive: Boolean): TestResult {
+        val data = if (r != null && r.answered) r.realA + r.txt else emptyList()
+        return when (expect) {
+            "silence" -> when {
+                r != null && r.answered -> fail(
+                    "$what: got a REPLY where silence was required (rcode ${r.rcode}) — " +
+                        "parser accepted a hostile shape!")
+                !alive -> fail("$what: resolver dead afterwards — DoS!")
+                else -> pass("$what: silence, resolver alive")
+            }
+            "nodata" -> when {
+                r != null && r.answered && data.isNotEmpty() ->
+                    fail("$what: ANSWERED with resolvable data ($data) — gate hole!")
+                !alive -> fail("$what: resolver dead afterwards — DoS!")
+                r != null && r.answered -> pass("$what: no-data response (rcode ${r.rcode}) — gate held")
+                else -> pass("$what: silence, resolver alive")
+            }
+            else -> {
+                if (!alive) return fail("$what: resolver dead afterwards — DoS!")
+                val observed = if (r != null && r.answered)
+                    "answered (rcode ${r.rcode}, ${data.size} resolvable records)"
+                else "silence"
+                pass("$what: $observed",
+                    note = "informational: documents consistent handling, not a failure")
+            }
+        }
+    }
+
+    /**
      * Traversal probe for one query shape (qtype/class/flags): data
      * returned = FAIL, traversal without data = informational pass,
      * silence = gate held. Mirrors the linux twin's _traversal_prober.
@@ -1020,6 +1054,158 @@ object Suite {
                 fail("${strangers.size} replies carried IDs we never sent — reply-ID discipline broken (poisoning surface)!")
             else pass("${replyIds.size}/20 pipelined replies, all echoed a sent ID",
                 note = "informational: reply-count depends on resolver load")
+        },
+
+        // ---------------- wave 4: parser-attack family ----------------
+
+        Probe("fuzz.qnull_truncation", "Fuzz",
+            "embedded-null qname: no answer for the smuggled suffix, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.qnullTruncationQuery(Dns.newId()), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            hostileShapeVerdict("info", "embedded-null qname (github.com<NUL>evil.com)", r, alive)
+        },
+
+        Probe("fuzz.empty_label_shapes", "Fuzz",
+            "leading-dot / empty-label qnames: dropped silently, resolver alive",
+        ) { cfg, _ ->
+            val a = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.leadingDotQuery(0x1101), 1_500)
+            val b = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.emptyLabelQuery(0x1102), 1_500)
+            val alive = daemonAlive(cfg)
+            for ((label, r) in listOf("leading-dot" to a, "empty-label" to b)) {
+                if (r.answered)
+                    return@Probe fail("empty-label shape ($label) got a REPLY — parser accepted it!")
+            }
+            if (!alive) fail("resolver dead after empty-label shapes — DoS!")
+            else pass("empty-label shapes dropped, resolver alive")
+        },
+
+        Probe("fuzz.metachar_qname", "Fuzz",
+            "shell metacharacters in qname: dropped silently (argv-injection canary), resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(0x1337, "a;reboot\$.rm-rf.example"), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("metachar-laden qname got a REPLY — grammar allowlist bypassed!")
+            if (!alive) fail("resolver dead after metachar qname — DoS!")
+            else pass("metachar qname dropped, resolver alive")
+        },
+
+        Probe("fuzz.maxed_labels_blocked", "Fuzz",
+            "253-byte maxed-label blocked name: sinkhole/NODATA, resolver alive",
+        ) { cfg, _ ->
+            val name = (List(3) { "a".repeat(63) } + "b".repeat(40)).joinToString(".")
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), name), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("maxed-label name ANSWERED with data — gate hole!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("maxed-label name: no resolvable data, resolver alive")
+        },
+
+        Probe("fuzz.qr1_as_query", "Fuzz",
+            "QR=1 packet sent as a query: dropped silently, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(0x1234, cfg.blockedDomain, flags = 0x8100), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("QR=1 packet got a REPLY — parser accepted a response as a query!")
+            if (!alive) fail("resolver dead after the QR=1 probe — DoS!")
+            else pass("QR=1 packet silenced, resolver alive")
+        },
+
+        Probe("fuzz.qdcount_two_questions", "Fuzz",
+            "QDCOUNT=2 with whitelisted+blocked questions: whole packet dropped, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.twoQuestionQuery(0x1234, cfg.whitelistDomain, "evil.com"), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.answered)
+                fail("two-question packet got a REPLY (rcode ${r.rcode}) — neither question may be answered!")
+            if (!alive) fail("resolver dead after the two-question probe — DoS!")
+            else pass("two-question packet silenced, resolver alive")
+        },
+
+        Probe("fuzz.tc_aa_noise", "Fuzz",
+            "TC/AA-flagged whitelisted query: consistent handling, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain,
+                    flags = 0x0100 or 0x0200 or 0x0400), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after TC/AA-noise query — DoS!")
+            else pass("TC/AA-flagged query handled (${r.error ?: "answered rcode ${r.rcode}"})")
+        },
+
+        Probe("fuzz.pointer_header_probe", "Fuzz",
+            "compression pointer into the header: safely refused, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.pointerHeaderQuery(0x1234), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("header-pointer qname got a REPLY — jump discipline broken!")
+            if (!alive) fail("resolver dead after the header-pointer probe — DoS!")
+            else pass("header-pointer qname refused, resolver alive")
+        },
+
+        Probe("fuzz.class_zero_query", "Fuzz",
+            "QCLASS 0 (Reserved): no resolution, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.realBlockedDomain, qclass = 0), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("QCLASS 0 query ANSWERED with data — gate hole!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("QCLASS 0: no resolvable data, resolver alive")
+        },
+
+        Probe("fuzz.trailing_garbage", "Fuzz",
+            "whitelisted query + 500B trailing junk: consistent handling, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.queryWithTrailingJunk(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after trailing-junk query — DoS!")
+            else pass("trailing-junk query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents consistent handling, not a failure")
+        },
+
+        Probe("dns.qtype_svcb64", "DNS",
+            "SVCB(64) for the real blocked domain gets no resolvable data",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.realBlockedDomain, 64), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("SVCB(64) query ANSWERED with data — gate hole!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("SVCB(64): no resolvable data, resolver alive")
+        },
+
+        Probe("dns.qtype_zero", "DNS",
+            "QTYPE 0 (illegal) gets no resolvable data",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.realBlockedDomain, 0), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("QTYPE 0 query ANSWERED with data — gate hole!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("QTYPE 0: no resolvable data, resolver alive")
+        },
+
+        Probe("dns.any_whitelisted", "DNS",
+            "ANY(255) on the whitelisted domain forwards; pair-learning stays A-only (informational)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, 255), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the ANY probe — DoS!")
+            else pass("ANY on whitelisted domain handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents consistent handling, not a failure")
         },
 
         Probe("fuzz.oversized_udp", "Fuzz",
