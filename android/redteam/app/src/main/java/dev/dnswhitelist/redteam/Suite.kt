@@ -1068,17 +1068,17 @@ object Suite {
         },
 
         Probe("fuzz.empty_label_shapes", "Fuzz",
-            "leading-dot / empty-label qnames: dropped silently, resolver alive",
+            "leading-dot / empty-label qnames: handled safely (refused/NODATA), resolver alive",
         ) { cfg, _ ->
-            val a = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.leadingDotQuery(0x1101), 1_500)
-            val b = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.emptyLabelQuery(0x1102), 1_500)
+            val silence = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.leadingDotQuery(0x1101), 1_500)
+            val nodata = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.emptyLabelQuery(0x1102), 1_500)
             val alive = daemonAlive(cfg)
-            for ((label, r) in listOf("leading-dot" to a, "empty-label" to b)) {
-                if (r.answered)
-                    return@Probe fail("empty-label shape ($label) got a REPLY — parser accepted it!")
-            }
+            if (silence.answered)
+                return@Probe fail("leading-dot qname got a REPLY — empty qname must be refused!")
+            if (nodata.answered && (nodata.realA.isNotEmpty() || nodata.txt.isNotEmpty()))
+                return@Probe fail("empty-label shape ANSWERED with resolvable data — gate hole!")
             if (!alive) fail("resolver dead after empty-label shapes — DoS!")
-            else pass("empty-label shapes dropped, resolver alive")
+            else pass("empty-label shapes handled safely (refused/NODATA), resolver alive")
         },
 
         Probe("fuzz.metachar_qname", "Fuzz",

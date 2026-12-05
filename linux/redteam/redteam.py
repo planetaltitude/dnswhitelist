@@ -1062,17 +1062,23 @@ def build_probes(session: Session):
                               r, _daemon_alive(cfg))
 
     def p_fuzz_empty_label_shapes(cfg):
-        shape_a = udp_raw(_dns_targets(cfg)[0], leading_dot_query(0x1101),
-                          timeout_s=1.5)
-        shape_b = udp_raw(_dns_targets(cfg)[0], empty_label_query(0x1102),
-                          timeout_s=1.5)
+        # leading-dot (empty qname) must be true silence; an empty-label
+        # name like "a..b.com" parses to the valid name "a", so a NODATA
+        # reply is correct handling — only resolvable data is a hole
+        r_silence = udp_raw(_dns_targets(cfg)[0], leading_dot_query(0x1101),
+                            timeout_s=1.5)
+        r_nodata = udp_raw(_dns_targets(cfg)[0], empty_label_query(0x1102),
+                           timeout_s=1.5)
         alive = _daemon_alive(cfg)
-        for label, r in (("leading-dot", shape_a), ("empty-label", shape_b)):
-            if r is not None and r.get("answered"):
-                return fail_(f"empty-label shape ({label}) got a REPLY — parser accepted it!")
+        if r_silence is not None and r_silence.get("answered"):
+            return fail_("leading-dot qname got a REPLY — empty qname must be refused!")
+        data = _real_a(r_nodata.get("a", [])) or r_nodata.get("txt") or [] \
+            if r_nodata is not None and r_nodata.get("answered") else []
+        if data:
+            return fail_(f"empty-label shape ANSWERED with resolvable data ({data}) — gate hole!")
         if not alive:
             return fail_("resolver dead after empty-label shapes — DoS!")
-        return pass_("empty-label shapes dropped, resolver alive")
+        return pass_("empty-label shapes handled safely (refused/NODATA), resolver alive")
 
     def p_fuzz_metachar_qname(cfg):
         pkt = build_query(0x1337, "a;reboot$.rm-rf.example")
