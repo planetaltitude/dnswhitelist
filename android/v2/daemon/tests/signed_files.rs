@@ -489,20 +489,14 @@ fn test_sig_algo_ladder_tags() {
     // the ladder, strongest first — tags are the machine interface shared
     // with the app's SigningKey.HandoffAlgo
     assert_eq!(SigAlgo::MlDsa87.tag(), "mldsa87");
+    assert_eq!(SigAlgo::Rsa2048Pss.tag(), "rsa2048-pss");
     assert_eq!(SigAlgo::Rsa4096Pss.tag(), "rsa4096-pss");
     assert_eq!(SigAlgo::EcdsaP256.tag(), "ecdsa-p256");
     assert_eq!(SigAlgo::from_tag("mldsa87"), Some(SigAlgo::MlDsa87));
     assert_eq!(SigAlgo::from_tag("mldsa65"), None); // retired tag: rejected
+    assert_eq!(SigAlgo::from_tag("rsa2048-pss"), Some(SigAlgo::Rsa2048Pss));
     assert_eq!(SigAlgo::from_tag("rsa4096-pss"), Some(SigAlgo::Rsa4096Pss));
     assert_eq!(SigAlgo::from_tag("ecdsa-p256"), Some(SigAlgo::EcdsaP256));
     assert_eq!(SigAlgo::from_tag("ed25519"), None); // retired tag: rejected
 }
 
-#[test]
-fn tmp_probe_live_pubkey() {
-    use dns_whitelist_daemon::signed_files::parse_pubkey_file;
-    let raw = std::fs::read("/data/data/com.termux/files/home/pk_test").unwrap();
-    println!("len={}", raw.len());
-    println!("v2={:?}", dns_whitelist_daemon::signed_files::parse_pubkey_v2(&raw).map(|(a,_)| a.tag()));
-    println!("file={:?}", parse_pubkey_file(&raw).map(|(k,_)| k.algo().tag()));
-}

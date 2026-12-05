@@ -19,7 +19,7 @@ class SigningKeyTest {
             SigningKey.algoFromCertAlgorithm("EC"),
         )
         assertEquals(
-            SigningKey.HandoffAlgo.RSA4096_PSS,
+            SigningKey.HandoffAlgo.RSA2048_PSS,
             SigningKey.algoFromCertAlgorithm("RSA"),
         )
         assertEquals(
@@ -37,16 +37,19 @@ class SigningKeyTest {
     @Test
     fun `tags match the daemon's SigAlgo contract exactly`() {
         assertEquals("mldsa87", SigningKey.HandoffAlgo.ML_DSA_87.tag)
+        assertEquals("rsa2048-pss", SigningKey.HandoffAlgo.RSA2048_PSS.tag)
         assertEquals("rsa4096-pss", SigningKey.HandoffAlgo.RSA4096_PSS.tag)
         assertEquals("ecdsa-p256", SigningKey.HandoffAlgo.ECDSA_P256.tag)
     }
 
     @Test
-    fun `default keygen target is RSA-4096-PSS`() {
+    fun `default keygen target is RSA-2048-PSS (StrongBox-mandated size)`() {
         // The single keygen target (no probes, no ladder): StrongBox
-        // RSA — keygen proven on this device; the v1 generation bug
-        // (missing padding authorization) is fixed in applyAlgoSpec.
-        assertEquals("rsa4096-pss", SigningKey.DEFAULT_ALGO.tag)
-        assertEquals(SigningKey.HandoffAlgo.RSA4096_PSS, SigningKey.DEFAULT_ALGO)
+        // RSA-2048 — the ONLY RSA size the KeyMint spec requires
+        // StrongBox to support; 3072/4096 rejected live with
+        // UNSUPPORTED_KEY_SIZE. Padding authorization (the v1 bug) is
+        // fixed in applyAlgoSpec.
+        assertEquals("rsa2048-pss", SigningKey.DEFAULT_ALGO.tag)
+        assertEquals(SigningKey.HandoffAlgo.RSA2048_PSS, SigningKey.DEFAULT_ALGO)
     }
 }

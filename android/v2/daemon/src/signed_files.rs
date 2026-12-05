@@ -29,15 +29,22 @@ use std::time::SystemTime;
 ///
 /// Ladder rationale:
 /// - mldsa87: post-quantum (KeyMint 4 devices)
-/// - rsa4096-pss: Keystore-native since API 23, and its Rust verifier
-///   (rsa 0.9, num-bigint-dig) is INDEPENDENT of the crypto-bigint chain
-///   flagged by RUSTSEC-2026-0387 — unlike P-384 (p384 0.13 = the same
-///   crypto-bigint 0.5.5)
+/// - rsa2048-pss: the ONLY RSA size StrongBox (citadel/Titan M) must
+///   support per the KeyMint HAL spec ("STRONGBOX IKeyMintDevices must
+///   support 2048-bit keys") — live-tested: 3072/4096 rejected with
+///   UNSUPPORTED_KEY_SIZE. Keystore-native since API 23; its Rust
+///   verifier (rsa 0.9, num-bigint-dig) is INDEPENDENT of the
+///   crypto-bigint chain flagged by RUSTSEC-2026-0387 — unlike P-384
+///   (p384 0.13 = the same crypto-bigint 0.5.5)
+/// - rsa4096-pss: kept verify-capable (TEE-generated RSA-4096 keys;
+///   the verifier is key-size-agnostic)
 /// - ecdsa-p256: legacy devices only, warned in the pairing record
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SigAlgo {
     #[cfg(feature = "mldsa")]
     MlDsa87,
+    #[cfg(feature = "rsa4096")]
+    Rsa2048Pss,
     #[cfg(feature = "rsa4096")]
     Rsa4096Pss,
     EcdsaP256,
@@ -49,6 +56,8 @@ impl SigAlgo {
             #[cfg(feature = "mldsa")]
             SigAlgo::MlDsa87 => "mldsa87",
             #[cfg(feature = "rsa4096")]
+            SigAlgo::Rsa2048Pss => "rsa2048-pss",
+            #[cfg(feature = "rsa4096")]
             SigAlgo::Rsa4096Pss => "rsa4096-pss",
             SigAlgo::EcdsaP256 => "ecdsa-p256",
         }
@@ -57,6 +66,8 @@ impl SigAlgo {
         match tag {
             #[cfg(feature = "mldsa")]
             "mldsa87" => Some(SigAlgo::MlDsa87),
+            #[cfg(feature = "rsa4096")]
+            "rsa2048-pss" => Some(SigAlgo::Rsa2048Pss),
             #[cfg(feature = "rsa4096")]
             "rsa4096-pss" => Some(SigAlgo::Rsa4096Pss),
             "ecdsa-p256" => Some(SigAlgo::EcdsaP256),
@@ -67,6 +78,8 @@ impl SigAlgo {
         match self {
             #[cfg(feature = "mldsa")]
             SigAlgo::MlDsa87 => "KeyMint 4+ hardware key (post-quantum, mandatory ML-DSA-87 variant)",
+            #[cfg(feature = "rsa4096")]
+            SigAlgo::Rsa2048Pss => "Keystore RSA-2048 (StrongBox-mandated size), RSASSA-PSS/SHA-384",
             #[cfg(feature = "rsa4096")]
             SigAlgo::Rsa4096Pss => "Keystore RSA-4096, RSASSA-PSS/SHA-384",
             SigAlgo::EcdsaP256 => "legacy (KeyMint < 4 device): ECDSA P-256",
@@ -80,15 +93,30 @@ pub enum PinnedKey {
     #[cfg(feature = "mldsa")]
     MlDsa87(ml_dsa::VerifyingKey<ml_dsa::MlDsa87>),
     #[cfg(feature = "rsa4096")]
+    Rsa2048Pss(RsaPublicKey),
+    #[cfg(feature = "rsa4096")]
     Rsa4096Pss(RsaPublicKey),
     EcdsaP256(VerifyingKey),
 }
 
 impl PinnedKey {
+    /// Construct the RSA variant matching the algo (2048/4096 share the
+    /// same key type; the variant only preserves the tag for algo()).
+    #[cfg(feature = "rsa4096")]
+    fn new_rsa(algo: SigAlgo, key: RsaPublicKey) -> Self {
+        match algo {
+            SigAlgo::Rsa2048Pss => PinnedKey::Rsa2048Pss(key),
+            SigAlgo::Rsa4096Pss => PinnedKey::Rsa4096Pss(key),
+            _ => unreachable!("new_rsa called with a non-RSA algo"),
+        }
+    }
+
     pub fn algo(&self) -> SigAlgo {
         match self {
             #[cfg(feature = "mldsa")]
             PinnedKey::MlDsa87(_) => SigAlgo::MlDsa87,
+            #[cfg(feature = "rsa4096")]
+            PinnedKey::Rsa2048Pss(_) => SigAlgo::Rsa2048Pss,
             #[cfg(feature = "rsa4096")]
             PinnedKey::Rsa4096Pss(_) => SigAlgo::Rsa4096Pss,
             PinnedKey::EcdsaP256(_) => SigAlgo::EcdsaP256,
@@ -106,7 +134,9 @@ impl PinnedKey {
                 vk.verify(message, &sig).map_err(|e| format!("ECDSA: {}", e))
             }
             #[cfg(feature = "rsa4096")]
-            PinnedKey::Rsa4096Pss(vk) => {
+            PinnedKey::Rsa2048Pss(vk) | PinnedKey::Rsa4096Pss(vk) => {
+                // Key-size-agnostic: the verifier (PSS/SHA-384 over the
+                // SPKI-parsed key) works for 2048 and 4096 alike.
                 use rsa::pss::VerifyingKey;
                 use rsa::signature::Verifier;
                 let sig = rsa::pss::Signature::try_from(sig_bytes)
@@ -398,6 +428,7 @@ impl Poller {
 ///
 /// Key material per algorithm:
 /// - mldsa87:      raw 2592-byte verification key (SPKI BIT STRING payload)
+/// - rsa2048-pss:  X.509 SubjectPublicKeyInfo (DER) of the RSA-2048 key
 /// - rsa4096-pss:  X.509 SubjectPublicKeyInfo (DER) of the RSA-4096 key
 /// - ecdsa-p256:   SEC1 uncompressed point (65B) or SPKI
 pub fn parse_pubkey_v2(raw: &[u8]) -> Option<(SigAlgo, Vec<u8>)> {
@@ -425,7 +456,8 @@ pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
         return match algo {
             SigAlgo::EcdsaP256 => Some((PinnedKey::EcdsaP256(parse_pubkey(&key)?), key)),
             #[cfg(feature = "rsa4096")]
-            SigAlgo::Rsa4096Pss => Some((PinnedKey::Rsa4096Pss(
+            SigAlgo::Rsa2048Pss | SigAlgo::Rsa4096Pss => Some((PinnedKey::new_rsa(
+                algo,
                 <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&key).ok()?,
             ), key)),
             #[cfg(feature = "mldsa")]
