@@ -1712,21 +1712,35 @@ def build_probes(session: Session):
         return pass_("Z-flag query: no resolvable data (" + (r["error"] or ("rcode " + str(r["rcode"]))) + ") - gate held")
 
     def p_fuzz_pointer_chain_boundary(cfg):
-        # 64-hop pointer chain: read_name's jump guard must refuse before
-        # the bound; a chain within the bound must parse normally
-        chain = bytearray(raw_header(0x1234, 0x0100, 1))
-        hops = 64
-        for i in range(hops):
-            nxt = 12 + (i + 1) * 2
-            chain += struct.pack(">H", 0xC000 | (nxt & 0x3FFF) if nxt < 0x4000 else 0xC000)
-        chain += encode_labels("github.com") + b"\x00" + struct.pack(">HH", 1, 1)
-        r = udp_raw(_dns_targets(cfg)[0], bytes(chain), timeout_s=1.5)
+        # pointer-chain handling: a chain WITHIN the jump bound that
+        # decodes to a blocked name must be BLOCKED (whitelist runs on the
+        # decoded name); a chain EXCEEDING the bound must be refused
+        def chain_query(hops, tail_name):
+            chain = bytearray(raw_header(0x1234, 0x0100, 1))
+            for i in range(hops):
+                nxt = 12 + (i + 1) * 2
+                chain += struct.pack(">H", 0xC000 | (nxt & 0x3FFF))
+            chain += encode_labels(tail_name) + b"\x00" + struct.pack(">HH", 1, 1)
+            return bytes(chain)
+
+        # within the bound (64 hops): decodes to the BLOCKED domain
+        in_bound = udp_raw(_dns_targets(cfg)[0],
+                           chain_query(40, cfg.blocked_domain), timeout_s=1.5)
+        # beyond the bound (200 hops): must be refused outright
+        over_bound = udp_raw(_dns_targets(cfg)[0],
+                             chain_query(200, cfg.blocked_domain), timeout_s=1.5)
         alive = _daemon_alive(cfg)
-        if r is not None and r.get("answered"):
-            return fail_("64-hop pointer chain got a REPLY — jump bound missing (CVE-2000-class)!")
+        if in_bound is not None and in_bound.get("answered") and \
+                (_real_a(in_bound.get("a", [])) or in_bound.get("txt")):
+            return fail_("pointer-chain query decoded to a BLOCKED name and was ANSWERED "
+                         "with data — the whitelist ran on the wrong name!")
+        if over_bound is not None and over_bound.get("answered"):
+            return fail_("pointer chain beyond the jump bound got a REPLY — "
+                         "CPU-DoS bound missing (CVE-2000-class)!")
         if not alive:
             return fail_("resolver dead after the pointer-chain attack — DoS!")
-        return pass_("64-hop pointer chain refused, resolver alive")
+        return pass_("pointer chains: in-bound chain blocked correctly, over-bound "
+                     "chain refused, resolver alive")
 
     def p_fuzz_rcode_bits_in_query(cfg):
         r = udp_raw(_dns_targets(cfg)[0],
