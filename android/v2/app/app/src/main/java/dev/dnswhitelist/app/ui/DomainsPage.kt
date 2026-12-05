@@ -65,8 +65,12 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                         try {
                             SigningKey.ensureCreated(context)
                             if (state.restore()) {
-                                // existing data: re-sign in place + re-pin
-                                state.reenroll({ v, c -> WhitelistSigner.sign(v, c) }, context)
+                                // re-sign EVERY server's files under the
+                                // new key (this repo is single-device) +
+                                // re-pin via daemon restart
+                                val n = WhitelistState.reenrollAll(
+                                    { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                )
                                 context.startForegroundService(
                                     android.content.Intent(
                                         context,
@@ -75,7 +79,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                                         dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
                                     )
                                 )
-                                message = "screen lock enrolled — signing key ready"
+                                message = "screen lock enrolled — $n server(s) re-signed"
                             } else {
                                 // fresh install: first import pins TOFU live
                                 message = "screen lock enrolled — import your whitelist"

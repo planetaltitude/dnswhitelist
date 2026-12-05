@@ -185,8 +185,21 @@ object DeviceStore {
      * falls back to embedded defaults when the config is missing/
      * rejected (fail-closed, identical values).
      */
-    fun daemonConfigBody(context: Context, teardownPolicy: String): String? {
-        val server = activeServer(context)
+    fun daemonConfigBody(context: Context, teardownPolicy: String): String? =
+        daemonConfigBodyFor(context, activeServer(context), teardownPolicy)
+
+    /**
+     * Config body for a SPECIFIC server: the handoff dir baked into the
+     * body is THAT server's (the daemon spawns pointing at one server's
+     * dir; a per-server signed config must name its own). The re-enroll
+     * flow re-signs every server's config, so it needs this variant —
+     * daemonConfigBody (active-server convenience) delegates here.
+     */
+    fun daemonConfigBodyFor(
+        context: Context,
+        server: String,
+        teardownPolicy: String,
+    ): String? {
         val handoff = serverDir(context, server)
         val apIsolate = context.getSharedPreferences("settings", 0)
             .getBoolean("ap_isolate", true)

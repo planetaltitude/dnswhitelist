@@ -74,7 +74,7 @@ class WhitelistRepo(private val repoDir: File, private val filePatterns: List<St
  * One repo, three files, one commit per change with auto-messages
  * `v17: +example.com (2026-10-27T14:02)` (FLOWS F2).
  */
-class WhitelistState(private val handoff: HandoffStore, private val serverName: String) {
+class WhitelistState(internal val handoff: HandoffStore, private val serverName: String) {
 
     // Per-server folder in the shared repo (linux shape, singular heads):
     //   server/<id>/whitelist.txt, udp/whitelist_cidrs, tcp/whitelist_cidrs
@@ -131,23 +131,30 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
     /**
      * Re-enroll (algorithm upgrade / screen-lock re-enrollment, F5):
      * republish ALL handoff files — pubkey (v2 file with the NEW algo
-     * tag) + whitelist + both cidrs — under the just-upgraded key, each
-     * with a fresh version. Content is UNCHANGED: restore() first so
-     * the in-memory sets are guaranteed to mirror the repo files even
-     * when the caller's instance never restored (frozen-key startup
-     * path) — publishing from empty memory would wipe the whitelist.
-     * The caller must have upgraded the key FIRST
+     * tag) + whitelist + both cidrs + config — under the just-upgraded
+     * key, each with a fresh version. Content is UNCHANGED: restore()
+     * first so the in-memory sets are guaranteed to mirror the repo
+     * files even when the caller's instance never restored (frozen-key
+     * startup path) — publishing from empty memory would wipe the
+     * whitelist. The caller must have upgraded the key FIRST
      * (SigningKey.upgradeToStrongest / ensureCreated) and be inside a
      * Gatekeeper-authenticated session (signFn needs it).
+     * [server] overrides the store's server (used by reenrollAll, which
+     * iterates all servers through fresh per-server instances — there
+     * the override is redundant but kept for explicitness).
      * Returns false when there is nothing on disk to re-sign (fresh
      * install — the first import handles pinning instead).
      */
-    fun reenroll(signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context): Boolean {
+    fun reenroll(
+        signFn: (Long, ByteArray) -> ByteArray,
+        context: android.content.Context,
+        server: String = serverName,
+    ): Boolean {
         if (!restore()) return false
         val algo = SigningKey.activeAlgo().tag
         val v = handoff.currentVersion() + 1
         commit("v$v: re-enroll ($algo) (server: $serverName)")
-        publish(signFn, context)
+        publish(signFn, context, server)
         return true
     }
 
@@ -212,12 +219,16 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
      *  stale sig (old key) would fail → embedded defaults (teardown
      *  policy silently reverted). Callers must pass a context for the
      *  prefs read (teardown_policy, ap_isolate). */
-    fun publish(signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
+    fun publish(
+        signFn: (Long, ByteArray) -> ByteArray,
+        context: android.content.Context,
+        server: String = serverName,
+    ) {
         handoff.writePubkey()
         handoff.writeSigned("whitelist", Canonicalizer.domains(domains), signFn)
         handoff.writeSigned("tcp/whitelist_cidrs", Canonicalizer.ipEntries(ipsTcp), signFn)
         handoff.writeSigned("udp/whitelist_cidrs", Canonicalizer.ipEntries(ipsUdp), signFn)
-        writeSignedConfig(signFn, context)
+        writeSignedConfig(signFn, context, server)
     }
 
     /**
@@ -226,10 +237,16 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
      * writer (the Settings toggle and the re-enroll flows) so the body,
      * signing, and audit commit can't drift.
      */
-    fun writeSignedConfig(signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context): HandoffStore.Entry {
+    fun writeSignedConfig(
+        signFn: (Long, ByteArray) -> ByteArray,
+        context: android.content.Context,
+        server: String = serverName,
+    ): HandoffStore.Entry {
         val prefs = context.getSharedPreferences("settings", 0)
         val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
-        val body = DeviceStore.daemonConfigBody(context, policy)
+        // per-server config: the HANDOFF_DIR baked into the body must be
+        // THAT server's dir (the daemon spawns pointing at one server)
+        val body = DeviceStore.daemonConfigBodyFor(context, server, policy)
             ?: error("config body unavailable (teardown=$policy)")
         val entry = handoff.writeSigned("config", body, signFn)
         commit(
@@ -250,6 +267,35 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
                 .filter { it.isNotEmpty() && !it.startsWith("#") }
                 .toSet()
         }.getOrDefault(emptySet())
+
+        /**
+         * Re-enroll EVERY server (one key change covers the whole repo):
+         * per-server full re-sign for servers with data (whitelist.txt
+         * present — restore() is the data guard), pubkey-only v2 rewrite
+         * for empty ones. Each server gains a signed config (the current
+         * prefs policy; the HANDOFF_DIR baked into the body is that
+         * server's). Legacy pre-v2 pubkey files are upgraded to v2 by
+         * the same pass. Single-device repo: no other-device re-pair
+         * concern. Returns the count of servers fully re-signed.
+         * MUST run inside a Gatekeeper-authenticated session (signFn).
+         */
+        fun reenrollAll(
+            signFn: (Long, ByteArray) -> ByteArray,
+            context: android.content.Context,
+        ): Int {
+            var n = 0
+            for (server in DeviceStore.listServers(context)) {
+                val st = WhitelistState(HandoffStore(context, server), server)
+                if (st.reenroll(signFn, context, server)) {
+                    n += 1
+                } else {
+                    // nothing to re-sign (fresh/empty server): still make
+                    // the pin file v2 with the new algo tag
+                    st.handoff.writePubkey()
+                }
+            }
+            return n
+        }
     }
 }
 

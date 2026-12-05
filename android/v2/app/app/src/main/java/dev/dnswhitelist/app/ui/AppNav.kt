@@ -109,13 +109,14 @@ fun AppNav() {
                     onSuccess = {
                         try {
                             val newAlgo = dev.dnswhitelist.app.security.SigningKey.upgradeToStrongest(context)
-                            // re-sign the EXISTING server files under the
-                            // new key (restore-first inside reenroll); a
-                            // fresh install has nothing to re-sign
-                            if (state.reenroll({ v, c ->
-                                    dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c)
-                                }, context)
-                            ) {
+                            // re-sign EVERY server's files under the new
+                            // key (restore-first per server); a repo with
+                            // no data anywhere re-signs nothing
+                            val n = dev.dnswhitelist.app.store.WhitelistState.reenrollAll(
+                                { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) },
+                                context,
+                            )
+                            if (n > 0) {
                                 // the running daemon holds the OLD pin:
                                 // restart so it loads the new pubkey file
                                 context.startForegroundService(
