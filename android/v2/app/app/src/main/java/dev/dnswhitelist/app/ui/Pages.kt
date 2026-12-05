@@ -165,7 +165,9 @@ fun LogsPage(handoff: dev.dnswhitelist.app.store.HandoffStore, state: WhitelistS
                                     onSuccess = {
                                         state.addDomain(
                                             blocked.qname,
-                                        ) { v, c -> WhitelistSigner.sign(v, c) }
+                                            { v, c -> WhitelistSigner.sign(v, c) },
+                                            context,
+                                        )
                                         message = "added ${blocked.qname}"
                                     },
                                     onError = { message = "add failed: $it" },

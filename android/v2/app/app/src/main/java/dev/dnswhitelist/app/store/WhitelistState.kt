@@ -101,6 +101,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
                 "$serverRepoPath/whitelist.txt",
                 "$serverRepoPath/udp/whitelist_cidrs",
                 "$serverRepoPath/tcp/whitelist_cidrs",
+                "$serverRepoPath/config",
             ),
         ).commit(message)
     }
@@ -116,7 +117,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
     }
 
     /** Import (F0 step 5): replaces state, commit, new signature. */
-    fun import(domainsIn: Set<String>, tcpIn: Set<String>, udpIn: Set<String>, signFn: (Long, ByteArray) -> ByteArray) {
+    fun import(domainsIn: Set<String>, tcpIn: Set<String>, udpIn: Set<String>, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         domains = domainsIn
         ipsTcp = tcpIn
         ipsUdp = udpIn
@@ -124,7 +125,7 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
         val n = domains.size + ipsTcp.size + ipsUdp.size
         val v = handoff.currentVersion() + 1
         commit("v$v: import ($n entries) (server: $serverName)")
-        publish(signFn)
+        publish(signFn, context)
     }
 
     /**
@@ -141,12 +142,12 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
      * Returns false when there is nothing on disk to re-sign (fresh
      * install — the first import handles pinning instead).
      */
-    fun reenroll(signFn: (Long, ByteArray) -> ByteArray): Boolean {
+    fun reenroll(signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context): Boolean {
         if (!restore()) return false
         val algo = SigningKey.activeAlgo().tag
         val v = handoff.currentVersion() + 1
         commit("v$v: re-enroll ($algo) (server: $serverName)")
-        publish(signFn)
+        publish(signFn, context)
         return true
     }
 
@@ -166,23 +167,23 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
     }
 
     /** Gated change (F2): edit → commit → sign → handoff. */
-    fun addDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray) {
+    fun addDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         domains = domains + domain.trim().lowercase().trimEnd('.')
         writeRepoFiles()
         val v = handoff.currentVersion() + 1
         commit("v$v: +$domain (${now()}) (server: $serverName)")
-        publish(signFn)
+        publish(signFn, context)
     }
 
-    fun removeDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray) {
+    fun removeDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         domains = domains - domain.trim().lowercase().trimEnd('.')
         writeRepoFiles()
         val v = handoff.currentVersion() + 1
         commit("v$v: -$domain (${now()}) (server: $serverName)")
-        publish(signFn)
+        publish(signFn, context)
     }
 
-    fun addIp(network: String, proto: String, signFn: (Long, ByteArray) -> ByteArray) {
+    fun addIp(network: String, proto: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         when (proto) {
             "tcp" -> ipsTcp = ipsTcp + network
             "udp" -> ipsUdp = ipsUdp + network
@@ -191,26 +192,50 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
         writeRepoFiles()
         val v = handoff.currentVersion() + 1
         commit("v$v: +ip $network ($proto) (${now()}) (server: $serverName)")
-        publish(signFn)
+        publish(signFn, context)
     }
 
-    fun removeIp(network: String, proto: String, signFn: (Long, ByteArray) -> ByteArray) {
+    fun removeIp(network: String, proto: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         ipsTcp = ipsTcp - network
         ipsUdp = ipsUdp - network
         writeRepoFiles()
         val v = handoff.currentVersion() + 1
         commit("v$v: -ip $network ($proto) (${now()}) (server: $serverName)")
-        publish(signFn)
+        publish(signFn, context)
     }
 
     /** Sign + write all three handoff files (each file carries its own
      *  version counter; only changed files get new versions — the daemon
-     *  polls mtimes per file). */
-    private fun publish(signFn: (Long, ByteArray) -> ByteArray) {
+     *  polls mtimes per file), plus the signed config for the CURRENT
+     *  teardown policy. Config MUST be re-signed together with the rest
+     *  after a key change: the daemon verifies it against the pin, and a
+     *  stale sig (old key) would fail → embedded defaults (teardown
+     *  policy silently reverted). Callers must pass a context for the
+     *  prefs read (teardown_policy, ap_isolate). */
+    fun publish(signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         handoff.writePubkey()
         handoff.writeSigned("whitelist", Canonicalizer.domains(domains), signFn)
         handoff.writeSigned("tcp/whitelist_cidrs", Canonicalizer.ipEntries(ipsTcp), signFn)
         handoff.writeSigned("udp/whitelist_cidrs", Canonicalizer.ipEntries(ipsUdp), signFn)
+        writeSignedConfig(signFn, context)
+    }
+
+    /**
+     * Sign + write `config` for the CURRENT settings (teardown policy +
+     * AP isolation read from prefs at call time). Shared by every config
+     * writer (the Settings toggle and the re-enroll flows) so the body,
+     * signing, and audit commit can't drift.
+     */
+    fun writeSignedConfig(signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context): HandoffStore.Entry {
+        val prefs = context.getSharedPreferences("settings", 0)
+        val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
+        val body = DeviceStore.daemonConfigBody(context, policy)
+            ?: error("config body unavailable (teardown=$policy)")
+        val entry = handoff.writeSigned("config", body, signFn)
+        commit(
+            "config v${entry.version} teardown=$policy (server: $serverName)",
+        )
+        return entry
     }
 
     private fun now(): String =

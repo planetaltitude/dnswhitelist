@@ -112,9 +112,9 @@ fun AppNav() {
                             // re-sign the EXISTING server files under the
                             // new key (restore-first inside reenroll); a
                             // fresh install has nothing to re-sign
-                            if (state.reenroll { v, c ->
+                            if (state.reenroll({ v, c ->
                                     dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c)
-                                }
+                                }, context)
                             ) {
                                 // the running daemon holds the OLD pin:
                                 // restart so it loads the new pubkey file

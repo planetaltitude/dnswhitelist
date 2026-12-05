@@ -546,7 +546,10 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                                     onSuccess = {
                                         state.addIp(
                                             obs.src, chosenProto,
-                                        ) { v, c -> WhitelistSigner.sign(v, c) }
+                                            { v, c -> WhitelistSigner.sign(v, c) },
+                                            context,
+                                        )
+
                                         message = "added ${obs.src} ($chosenProto)"
                                     },
                                     onError = { message = "add failed: $it" },

@@ -85,30 +85,25 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             title = "Config change",
                             subtitle = "teardown policy: $m",
                             onSuccess = {
-                                val store = dev.dnswhitelist.app.store.HandoffStore(
-                                    context,
-                                    dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
-                                )
-                                val body = dev.dnswhitelist.app.store.DeviceStore
-                                    .daemonConfigBody(context, m)
-                                    ?: return@authenticate
-                                val entry = store.writeSigned(
-                                    "config",
-                                    body,
-                                ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
-                                // audit history (version = commit count, monotonic
-                                // by construction — same as the whitelist files)
-                                dev.dnswhitelist.app.store.WhitelistRepo(
-                                    dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
-                                    listOf(
-                                        dev.dnswhitelist.app.store.DeviceStore
-                                            .serverRepoPath(
-                                                dev.dnswhitelist.app.store.DeviceStore
-                                                    .activeServer(context)
-                                            ) + "/config",
+                                // Shared helper: body + sign + audit commit
+                                // (same path the re-enroll flows use, so
+                                // config can't drift from the other files).
+                                // NOTE: overrides the prefs value with `m`
+                                // first — the toggle IS the policy change.
+                                context.getSharedPreferences("settings", 0)
+                                    .edit().putString("teardown_policy", m).apply()
+                                dev.dnswhitelist.app.store.WhitelistState(
+                                    dev.dnswhitelist.app.store.HandoffStore(
+                                        context,
+                                        dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
                                     ),
-                                ).commit("config v${entry.version} teardown=$m")
-                                message = "config v${entry.version} signed ($m applies on next app close)"
+                                    dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                                ).writeSignedConfig(
+                                    { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) },
+                                    context,
+                                ).let { entry ->
+                                    message = "config v${entry.version} signed ($m applies on next app close)"
+                                }
                             },
                             onError = { message = "config change failed: $it" },
                         )

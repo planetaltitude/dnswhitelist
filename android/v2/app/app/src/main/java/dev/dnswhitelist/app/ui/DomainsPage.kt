@@ -66,7 +66,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                             SigningKey.ensureCreated(context)
                             if (state.restore()) {
                                 // existing data: re-sign in place + re-pin
-                                state.reenroll { v, c -> WhitelistSigner.sign(v, c) }
+                                state.reenroll({ v, c -> WhitelistSigner.sign(v, c) }, context)
                                 context.startForegroundService(
                                     android.content.Intent(
                                         context,
@@ -108,7 +108,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                     title = "Add domain",
                     subtitle = d,
                     onSuccess = {
-                        state.addDomain(d, { v, c -> WhitelistSigner.sign(v, c) })
+                        state.addDomain(d, { v, c -> WhitelistSigner.sign(v, c) }, context)
                         newDomain = ""
                         message = "added $d (handoff written)"
                     },
@@ -134,7 +134,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                             title = "Remove domain",
                             subtitle = d,
                             onSuccess = {
-                                state.removeDomain(d, { v, c -> WhitelistSigner.sign(v, c) })
+                                state.removeDomain(d, { v, c -> WhitelistSigner.sign(v, c) }, context)
                                 message = "removed $d"
                             },
                             onError = { message = "remove failed: $it" },
@@ -171,7 +171,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                     title = "Import whitelist",
                     subtitle = "${parsed.size} domains",
                     onSuccess = {
-                        state.import(parsed, emptySet(), emptySet(), { v, c -> WhitelistSigner.sign(v, c) })
+                        state.import(parsed, emptySet(), emptySet(), { v, c -> WhitelistSigner.sign(v, c) }, context)
                         message = "imported ${parsed.size} domains"
                         showImport = false
                     },
