@@ -39,7 +39,7 @@ flag targets the TEE.
 | ML-DSA-87 | ❌ `TRANSACTION_FAILED` | ✅ **works** | 20:33 + 21:32 enrolls; 6 servers pinned `mldsa87`, daemon verified v363 |
 | RSA-4096-PSS/SHA-384 | ❌ `UNSUPPORTED_KEY_SIZE` | ✅ **works** | 23:09 rejection; 23:12 one-shot success — 684-char b64 = 512-byte PSS sigs, 6 servers pinned `rsa4096-pss`, daemon verified v379 (118 entries) |
 | RSA-3072-PSS | ❌ `UNSUPPORTED_KEY_SIZE` | ✅ spec-mandated | 23:10 rejection |
-| RSA-2048 | presumed ✅ (spec-mandated) | ✅ spec-mandated | the 20:33-era "successful 4.3 s citadel keygen" was likely RSA-2048 or EC from the old ensureCreated path |
+| RSA-2048-PSS/SHA-384 | ✅ **works** | ✅ spec-mandated | 00:05 one-shot: 6 servers pinned `rsa2048-pss`, daemon verified v391 (118 entries). Took TWO runs — see the auth-token finding below |
 
 ## Spec citations (KeyMint HAL `IKeyMintDevice.aidl`, v3 era)
 
@@ -75,29 +75,39 @@ wrong; the hardware routing was.
 
 ## Operational conclusions for this app
 
-1. **Omit `setIsStrongBoxBacked(true)`.** The original code enabled it
-   whenever the feature existed, silently routing ML-DSA and RSA-4096
-   keygens to citadel → guaranteed failure. StrongBox's only value for
-   this app would be P-256/RSA-2048 ultra-assurance keys — not our use
-   case; the TEE is hardware-backed, non-exportable, and covers every
-   algorithm we need.
-2. Current state (as of this note): trust root = **RSA-4096-PSS on the
-   TEE**, all 6 servers re-signed (`f9407c6`-era tags), daemon verified
-   v379. The ML-DSA-87 key was destroyed by the one-shot replace; the
-   daemon can still verify `mldsa87` pins if they ever appear.
+1. **`setIsStrongBoxBacked(true)` is now CORRECT for the default algo**
+   (RSA-2048 is the one size citadel must support). The original code's
+   mistake was enabling it for EVERYTHING: ML-DSA and RSA-4096 keygens
+   routed to citadel → guaranteed failure. The rule: route by capability
+   — StrongBox only for algorithms its spec set covers (P-256, RSA-2048),
+   TEE for everything else (ML-DSA-87, RSA-4096, P-384+). The TEE is
+   hardware-backed, non-exportable, and covers every algorithm we need.
+2. Current state (as of this note): trust root = **RSA-2048-PSS on
+   StrongBox**, all 6 servers re-signed, daemon verified v391. The
+   RSA-4096 and ML-DSA-87 keys were destroyed by the one-shot
+   replaces; the daemon can still verify `rsa4096-pss`/`mldsa87` pins
+   if they ever appear.
 3. Keygen under an existing alias **replaces** (destroys) the old key —
    used deliberately by the one-shot flow. Deleting a Keystore key from
    a root shell is impossible (TEE-resident); `pm clear` wipes the
    whitelist repo + version floors — never acceptable.
-4. Per-use auth tokens (`setUserAuthenticationParameters(0, ...)`) are
-   valid ~10 s hardware-side: long sign chains must start promptly
-   after the biometric prompt. Our ~30-op re-enroll (~3–5 s RSA on TEE)
-   fits; a StrongBox-paced chain would not.
-5. `KeyStore.getEntry()` on an invalidated key can still succeed
-   (entry-present ≠ usable) — `exists()` was true while the key was
-   unusable for signing. If validity checking is ever needed, use
-   `KeyInfo.isInvalidatedByBiometricEnrollment()` (API 30+) instead of
-   entry presence.
+ 4. Per-use auth tokens (`setUserAuthenticationParameters(0, ...)`) are
+    valid ~10 s hardware-side: long sign chains must start promptly
+    after the biometric prompt. **Proven live**: the StrongBox RSA-2048
+    re-enroll (keygen ~1–2 s + ~30 signs at ~200–300 ms each via
+    citadel RPC) exceeded the window — the first run completed only
+    server_default before `KEY_USER_NOT_AUTHENTICATED` killed the
+    chain. The fix that worked: make the retry **keygen-conditional**
+    (skip `regenerateOnce` when `existingAlgo() == DEFAULT_ALGO`) —
+    each re-armed run then spends the whole token window on signing
+    and completes. The flow is idempotent (versions just bump), so
+    partial runs are harmless; expect one extra run for StrongBox-
+    paced chains.
+ 5. `KeyStore.getEntry()` on an invalidated key can still succeed
+    (entry-present ≠ usable) — `exists()` was true while the key was
+    unusable for signing. If validity checking is ever needed, use
+    `KeyInfo.isInvalidatedByBiometricEnrollment()` (API 30+) instead of
+    entry presence.
 
 ## Timeline (2026-12-04 session)
 
@@ -116,6 +126,11 @@ wrong; the hardware routing was.
   mldsa87 → rsa4096-pss: StrongBox RSA-4096/3072 rejected, TEE
   RSA-4096 worked.
 - StrongBox P-384 probe: rejected ("Supported: 256").
+- RSA-2048 era: `3ccff3c` adds `rsa2048-pss` (the spec-mandated
+  StrongBox size); the throwaway one-shot (uncommitted, reverted)
+  moved the pin rsa4096-pss → rsa2048-pss on StrongBox — run 1
+  partial (auth-token expiry), run 2 with keygen-conditional retry
+  completed all 6 servers (see finding 4 above).
 
 ## Commit references
 
@@ -123,6 +138,7 @@ wrong; the hardware routing was.
 (mldsa87-only daemon+app) · `7138e0c` (RSA keygen spec fix + full-SPKI
 export + alias bump v2) · `4efb06d` (double-strip parse fix + ANR fix)
 · `3b47084` (single-touch RSA init; probes/ladder/auto-upgrade deleted)
+· `3ccff3c` (rsa2048-pss default, StrongBox)
 
 ## Appendix: how to re-test after OS updates
 
