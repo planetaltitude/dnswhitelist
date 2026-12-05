@@ -116,10 +116,12 @@ impl PinnedKey {
             }
             #[cfg(feature = "mldsa")]
             PinnedKey::MlDsa65(vk) => {
-                use ml_dsa::{Signature, Size};
-                let arr: [u8; <MlDsa65 as Size>::SIG_LEN] = sig_bytes.try_into()
+                use ml_dsa::Signature;
+                // ml-dsa 0.1.x API: Signature: TryFrom<&[u8]> (length +
+                // decode validated internally); Verifier on the key.
+                let sig = Signature::<ml_dsa::MlDsa65>::try_from(sig_bytes)
                     .map_err(|_| format!("sig len {} != ML-DSA-65 sig len", sig_bytes.len()))?;
-                let sig = Signature::<MlDsa65>::from_bytes(&arr);
+                use ml_dsa::Verifier;
                 vk.verify(message, &sig).map_err(|e| format!("mldsa: {}", e))
             }
         }
@@ -424,14 +426,19 @@ pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
             SigAlgo::EcdsaP256 => Some((PinnedKey::EcdsaP256(parse_pubkey(&key)?), key)),
             #[cfg(feature = "rsa4096")]
             SigAlgo::Rsa4096Pss => Some((PinnedKey::Rsa4096Pss(
-                RsaPublicKey::from_public_key_der(&key).ok()?,
+                <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&key).ok()?,
             ), key)),
             #[cfg(feature = "mldsa")]
             SigAlgo::MlDsa65 => {
-                use ml_dsa::{MlDsa65, VerifyingKey};
+                use ml_dsa::{EncodedVerifyingKey, MlDsa65, VerifyingKey};
                 let raw_bits = spki_raw_key(&key)?;
-                let arr: [u8; 1952] = raw_bits.clone().try_into().ok()?;
-                Some((PinnedKey::MlDsa65(VerifyingKey::<MlDsa65>::from_bytes(&arr).ok()?), raw_bits))
+                // ml-dsa 0.1.x API: VerifyingKey::decode(&EncodedVerifyingKey);
+                // the encoded vk for MlDsa65 is exactly 1952 bytes (FIPS 204).
+                let enc = <EncodedVerifyingKey<MlDsa65> as TryFrom<&[u8]>>::try_from(
+                    raw_bits.as_slice(),
+                )
+                .ok()?;
+                Some((PinnedKey::MlDsa65(VerifyingKey::<MlDsa65>::decode(&enc)), raw_bits))
             }
         };
     }
