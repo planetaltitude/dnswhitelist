@@ -50,10 +50,44 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
         Spacer(Modifier.height(8.dp))
 
         if (!keyReady) {
+            // Frozen key (new screen lock invalidated it) or fresh
+            // install: generate the strongest working key, then RE-SIGN
+            // the existing server files (never start from scratch) and
+            // restart the daemon so it re-pins the new trust root. The
+            // repo files keep their content — only the signatures move.
             Button(onClick = {
-                keyReady = SigningKey.ensureCreated(context)
-                message = if (keyReady) "signing key created" else "key creation failed"
-            }) { Text("Create security key") }
+                if (activity == null) return@Button
+                Gatekeeper.authenticate(
+                    activity,
+                    title = "Enroll screen lock",
+                    subtitle = "re-signs the existing whitelist under the new key",
+                    onSuccess = {
+                        try {
+                            SigningKey.ensureCreated(context)
+                            if (state.restore()) {
+                                // existing data: re-sign in place + re-pin
+                                state.reenroll { v, c -> WhitelistSigner.sign(v, c) }
+                                context.startForegroundService(
+                                    android.content.Intent(
+                                        context,
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                    ).setAction(
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                                    )
+                                )
+                                message = "screen lock enrolled — signing key ready"
+                            } else {
+                                // fresh install: first import pins TOFU live
+                                message = "screen lock enrolled — import your whitelist"
+                            }
+                        } catch (e: Exception) {
+                            message = "enroll failed: ${e.message}"
+                        }
+                        keyReady = SigningKey.exists()
+                    },
+                    onError = { message = "enroll canceled: $it" },
+                )
+            }) { Text("Enroll screen lock") }
             Spacer(Modifier.height(8.dp))
         }
 

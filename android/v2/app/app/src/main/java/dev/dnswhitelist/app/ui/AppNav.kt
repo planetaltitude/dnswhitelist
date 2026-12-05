@@ -69,12 +69,75 @@ fun AppNav() {
                 dev.dnswhitelist.app.store.DeviceStore.migrateLegacyIfNeeded(
                     context, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_SERVER,
                 )
+                // restore ALWAYS: the in-memory sets must mirror the repo
+                // files even when the key is frozen (new screen lock
+                // invalidated it — setInvalidatedByBiometricEnrollment).
+                // Without this, the first gated edit after re-enrollment
+                // would publish from EMPTY memory and wipe the whitelist.
+                state.restore()
+                // re-presenting old bytes + old sigs needs the old key's
+                // files to still verify — gated on a usable key.
                 if (dev.dnswhitelist.app.security.SigningKey.exists()) {
-                    state.restore()
                     handoff.republishAll()
                 }
             }.onFailure { e ->
                 android.util.Log.w("AppNav", "state restore failed", e)
+            }
+        }
+        // One-shot algorithm upgrade (F5 re-enroll): fire exactly once,
+        // on the first startup where the existing key is weaker than the
+        // strongest the device supports. The prompt is the auto-upgrade —
+        // Keystore signing is per-use gated, so the "automatic" run is
+        // one biometric confirmation at startup, then the ENTIRE flow
+        // (new key → re-sign whitelist + cidrs + write the v2 pubkey with
+        // the new algo tag, all data together) runs inside onSuccess, and
+        // the daemon restarts so it re-pins the new trust root. Consumed
+        // on ANY outcome (success or cancel): this window only.
+        val prefs = context.getSharedPreferences("security", 0)
+        if (dev.dnswhitelist.app.security.SigningKey.exists() &&
+            dev.dnswhitelist.app.security.SigningKey.upgradeAvailable() &&
+            !prefs.getBoolean("algo_upgraded", false)
+        ) {
+            val activity = context as? androidx.fragment.app.FragmentActivity
+            if (activity != null &&
+                dev.dnswhitelist.app.security.Gatekeeper.canAuthenticate(activity)
+            ) {
+                dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                    activity,
+                    title = "Upgrade signature algorithm",
+                    subtitle = "re-enrolls the whitelist trust root (strongest supported)",
+                    onSuccess = {
+                        try {
+                            val newAlgo = dev.dnswhitelist.app.security.SigningKey.upgradeToStrongest(context)
+                            // re-sign the EXISTING server files under the
+                            // new key (restore-first inside reenroll); a
+                            // fresh install has nothing to re-sign
+                            if (state.reenroll { v, c ->
+                                    dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c)
+                                }
+                            ) {
+                                // the running daemon holds the OLD pin:
+                                // restart so it loads the new pubkey file
+                                context.startForegroundService(
+                                    android.content.Intent(
+                                        context,
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                    ).setAction(
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                                    )
+                                )
+                            }
+                            prefs.edit().putBoolean("algo_upgraded", true).putString("algo", newAlgo.tag).apply()
+                        } catch (e: Exception) {
+                            android.util.Log.w("AppNav", "algo upgrade failed", e)
+                        }
+                    },
+                    onError = { e ->
+                        // consumed either way: this window only
+                        prefs.edit().putBoolean("algo_upgraded", true).apply()
+                        android.util.Log.w("AppNav", "algo upgrade prompt: $e")
+                    },
+                )
             }
         }
     }

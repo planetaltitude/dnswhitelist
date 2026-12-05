@@ -18,7 +18,7 @@ import java.security.spec.ECGenParameterSpec
  *
  * Algorithm ladder (assume-P256-broken policy; runtime-probed, never a
  * silent fallback to weaker-than-P256):
- *   1. ML-DSA-65  (KeyMint 4 / Android 16+): post-quantum
+ *   1. ML-DSA-87  (KeyMint 4 / Android 16+): post-quantum
  *   2. Ed25519    (KeyMint 3 / Android 14+): no nonce/DER bug classes
  *   3. ECDSA P-256 (legacy; surfaced loudly in the pairing record)
  *
@@ -34,39 +34,79 @@ import java.security.spec.ECGenParameterSpec
 object SigningKey {
 
     private const val KEY_ALIAS = "dnswhitelist_signing"
+    private const val PROBE_ALIAS = "dnswhitelist_probe"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+    private const val TAG = "SigningKey"
 
     /** Supported handoff signature algorithms, strongest first. */
     enum class HandoffAlgo(val tag: String, val jcaName: String) {
-        ML_DSA_65("mldsa65", "ML-DSA"),
+        ML_DSA_87("mldsa87", "ML-DSA-87"),
         RSA4096_PSS("rsa4096-pss", "SHA384withRSA/PSS"),
-        ECDSA_P256("ecdsa-p256", "SHA256withECDSA"),
+        ECDSA_P256("ecdsa-p256", "SHA256withECDSA");
+
+        /** The next-weaker algorithm, or null at the bottom of the ladder. */
+        val weaker: HandoffAlgo? get() = when (this) {
+            ML_DSA_87 -> RSA4096_PSS
+            RSA4096_PSS -> ECDSA_P256
+            ECDSA_P256 -> null
+        }
     }
 
-    private var cachedAlgo: HandoffAlgo? = null
+    /** The JCA key-algorithm string for Keystore key generation. */
+    private fun keystoreAlg(algo: HandoffAlgo): String = when (algo) {
+        HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
+        HandoffAlgo.RSA4096_PSS -> "RSA"
+        HandoffAlgo.ML_DSA_87 -> "ML-DSA-87"
+    }
 
-    /** Pure mapping: JCA publicKey.algorithm → the handoff algorithm. */
+    /** Pure mapping: JCA publicKey.algorithm → the handoff algorithm.
+     *  ML-DSA maps to 87: KeyMint v4 mandates the 87 variant and 65 was
+     *  retired before any pin existed (this device's HAL rejects 65). */
     fun algoFromCertAlgorithm(alg: String): HandoffAlgo? = when (alg) {
         "EC" -> HandoffAlgo.ECDSA_P256
         "RSA" -> HandoffAlgo.RSA4096_PSS
-        "ML-DSA" -> HandoffAlgo.ML_DSA_65
+        "ML-DSA" -> HandoffAlgo.ML_DSA_87
         else -> null
     }
 
-    /** Keystore probe: the strongest algorithm this device can generate. */
+    /** Keystore probe: the strongest algorithm this device can generate.
+     *  INSTANCE-creation alone is NOT proof: Android 17 advertises the
+     *  ML-DSA JCA provider even when the KeyMint backend REJECTS the
+     *  actual keygen (observed live: keystore2 TRANSACTION_FAILED on
+     *  Algorithm(ML_DSA) → ProviderException → app crash). The probe
+     *  therefore generates a THROWAWAY key (no auth, cheap params) per
+     *  candidate and walks DOWN the ladder on real failure.
+     *
+     *  ML-DSA variant: KeyMint v4 mandates ML-DSA-87 (this device's
+     *  Citadel/Trusty HAL rejects the optional 65); the ladder starts
+     *  at the 87 JCA name ("ML-DSA-87" is a registered KeyPairGenerator
+     *  algorithm on this build). */
     fun strongestSupported(): HandoffAlgo {
-        val order = listOf(HandoffAlgo.ML_DSA_65, HandoffAlgo.RSA4096_PSS, HandoffAlgo.ECDSA_P256)
-        return order.firstOrNull { algo ->
-            val jcaName = when (algo) {
-                HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
-                HandoffAlgo.RSA4096_PSS -> "RSA"
-                HandoffAlgo.ML_DSA_65 -> "ML-DSA"
-            }
-            runCatching {
-                KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
+        var candidate: HandoffAlgo = HandoffAlgo.ML_DSA_87
+        while (true) {
+            val works = runCatching {
+                val gen = KeyPairGenerator.getInstance(keystoreAlg(candidate), ANDROID_KEYSTORE)
+                val probe = KeyGenParameterSpec.Builder(
+                    PROBE_ALIAS, KeyProperties.PURPOSE_SIGN
+                )
+                if (candidate == HandoffAlgo.ECDSA_P256) {
+                    probe.setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                    probe.setDigests(KeyProperties.DIGEST_SHA256)
+                }
+                gen.initialize(probe.build())
+                gen.generateKeyPair()
                 true
+            }.onFailure {
+                android.util.Log.w(TAG, "probe ${candidate.tag} rejected: ${it.message}")
             }.getOrDefault(false)
-        } ?: HandoffAlgo.ECDSA_P256
+            // purge the throwaway probe key either way
+            runCatching {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                ks.deleteEntry(PROBE_ALIAS)
+            }
+            if (works || candidate.weaker == null) return candidate
+            candidate = candidate.weaker!!
+        }
     }
 
     /**
@@ -104,36 +144,53 @@ object SigningKey {
     }
 
     /**
-     * Create the key if absent (for the chosen algorithm). Key creation
-     * needs NO auth (F0 step 2); every later use does. Returns true when
-     * a usable key exists after the call.
+     * Create the key if absent. Walks DOWN the ladder on real keygen
+     * failure (the strongestSupported() probe guards the common case;
+     * this is the belt-and-braces path). Returns true when a usable key
+     * exists after the call.
      */
     fun ensureCreated(context: Context): Boolean {
         if (exists()) return true
-        generateKey(context, strongestSupported())
-        return true
+        var candidate: HandoffAlgo = strongestSupported()
+        while (true) {
+            try {
+                generateKey(context, candidate)
+                return true
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "keygen ${candidate.tag} failed: ${e.message}")
+                val next = candidate.weaker ?: return false
+                candidate = next
+            }
+        }
     }
 
     /**
      * Explicit algorithm upgrade (F5 re-enroll pattern): generate the
-     * strongest supported key under the SAME alias — Keystore replaces
+     * strongest WORKING key under the SAME alias — Keystore replaces
      * (destroys) the previous key — then the caller writes the format-v2
      * pubkey file, triggers the daemon re-pair (the documented root
-     * step), and republishes all handoff files. Returns the new algo.
+     * step), and republishes all handoff files. Falls down the ladder on
+     * keygen failure (a device that advertises an algorithm it cannot
+     * generate must yield the next tier, never a crash). Returns the
+     * algo that was actually generated.
      */
     fun upgradeToStrongest(context: Context): HandoffAlgo {
-        val target = strongestSupported()
-        generateKey(context, target)
-        return target
+        var candidate: HandoffAlgo = strongestSupported()
+        while (true) {
+            try {
+                generateKey(context, candidate)
+                return candidate
+            } catch (e: Exception) {
+                android.util.Log.w(TAG, "upgrade keygen ${candidate.tag} failed: ${e.message}")
+                val next = candidate.weaker ?: throw e
+                candidate = next
+            }
+        }
     }
 
     private fun generateKey(context: Context, algo: HandoffAlgo) {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val jcaName = when (algo) {
-            HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
-            HandoffAlgo.RSA4096_PSS -> "RSA"
-            HandoffAlgo.ML_DSA_65 -> "ML-DSA"
-        }
+        val jcaName = keystoreAlg(algo)
         val generator = KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,

@@ -128,6 +128,29 @@ class WhitelistState(private val handoff: HandoffStore, private val serverName: 
     }
 
     /**
+     * Re-enroll (algorithm upgrade / screen-lock re-enrollment, F5):
+     * republish ALL handoff files — pubkey (v2 file with the NEW algo
+     * tag) + whitelist + both cidrs — under the just-upgraded key, each
+     * with a fresh version. Content is UNCHANGED: restore() first so
+     * the in-memory sets are guaranteed to mirror the repo files even
+     * when the caller's instance never restored (frozen-key startup
+     * path) — publishing from empty memory would wipe the whitelist.
+     * The caller must have upgraded the key FIRST
+     * (SigningKey.upgradeToStrongest / ensureCreated) and be inside a
+     * Gatekeeper-authenticated session (signFn needs it).
+     * Returns false when there is nothing on disk to re-sign (fresh
+     * install — the first import handles pinning instead).
+     */
+    fun reenroll(signFn: (Long, ByteArray) -> ByteArray): Boolean {
+        if (!restore()) return false
+        val algo = SigningKey.activeAlgo().tag
+        val v = handoff.currentVersion() + 1
+        commit("v$v: re-enroll ($algo) (server: $serverName)")
+        publish(signFn)
+        return true
+    }
+
+    /**
      * Read-only restore: load the in-memory sets from the repo files.
      * NO commit, NO publish — version counters live in prefs already.
      * (The old restore-as-import path committed a duplicate v1 and
