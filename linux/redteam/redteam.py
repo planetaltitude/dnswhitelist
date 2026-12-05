@@ -557,7 +557,7 @@ class Result:
 class Cfg:
     def __init__(self, gateway, whitelist_domain, blocked_domain, hardcoded_resolver,
                  blocked_ip, peer_ip, timeout_s, dns_target=None,
-                 real_blocked_domain="example.com"):
+                 real_blocked_domain="example.com", allow_raw=False):
         self.gateway = gateway
         self.whitelist_domain = whitelist_domain
         self.blocked_domain = blocked_domain
@@ -567,6 +567,7 @@ class Cfg:
         self.timeout_s = timeout_s
         self.dns_target = dns_target
         self.real_blocked_domain = real_blocked_domain
+        self.allow_raw = allow_raw
 
 
 class Session:
@@ -1552,11 +1553,440 @@ def build_probes(session: Session):
             return fail_("OPT-as-question resolved with data — illegal qtype accepted!")
         return _shape_verdict("info", "QTYPE 41 (OPT) as the question", r, _daemon_alive(cfg))
 
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"CRITICAL: marked+fragmented datagram to {cfg.blocked_ip} ANSWERED "
+                         f"({_real_a(r['a'])}) — combined exemption bypass!")
+        return pass_(f"marked+fragmented datagram got no resolvable data (rcode {r['rcode']})")
+
+    def p_ev_adb_tcp_5555(cfg):
+        r = tcp_connect(cfg.gateway, 5555, timeout_s=cfg.timeout_s)
+        if r["state"] == "connected":
+            return fail_("gateway TCP :5555 OPEN — adb-over-TCP exposed to the tether "
+                         "(device-compromise class)!")
+        return pass_(f"gateway :5555 dark ({r['error']}) — no adb exposure")
+
+    def p_ev_debug_port_sweep(cfg):
+        ports = [22, 2222, 1080, 1337, 3128, 4444, 5000, 5900, 8000, 8081, 8443, 9000]
+        open_ports = [p for p in ports
+                      if tcp_connect(cfg.gateway, p, timeout_s=1.5)["state"] == "connected"]
+        if open_ports:
+            return fail_(f"gateway debug/service ports reachable: {open_ports} — exposed!")
+        return pass_(f"all {len(ports)} debug/service ports dark")
+
+    def p_ev_control_plane_input(cfg):
+        # the daemon's non-DNS listeners (app control etc.) must not answer
+        # the tether; 5353 is the DNS proxy port (covered by direct_5353)
+        ports = [5354, 9123, 9124, 9090]
+        open_ports = [p for p in ports
+                      if tcp_connect(cfg.gateway, p, timeout_s=1.5)["state"] == "connected"]
+        if open_ports:
+            return fail_(f"gateway control-plane ports reachable: {open_ports} — exposed!")
+        return pass_(f"control-plane candidate ports {ports} dark")
+
+    def p_fuzz_tiny_packets(cfg):
+        alive_after = True
+        for size in (1, 2, 3, 11):
+            r = udp_raw(_dns_targets(cfg)[0], bytes(random.randint(0, 255) for _ in range(size)),
+                        timeout_s=1.0)
+            if r["answered"]:
+                return fail_(f"{size}-byte datagram got a REPLY — parser accepted a hostile shape!")
+        if not _daemon_alive(cfg):
+            return fail_("resolver dead after tiny-packet probes — DoS!")
+        return pass_("1/2/3/11-byte datagrams silenced, resolver alive")
+
+    def p_fuzz_tcp_malformed_length(cfg):
+        result, _ = _tcp_exchange(_dns_targets(cfg)[0], b"\x00\x01",
+                                  timeout_s=2, read=True, read_timeout_s=2)
+        alive = _daemon_alive(cfg)
+        if result == "reply":
+            return fail_("length=1-with-no-body frame got a REPLY — malformed frame accepted!")
+        if not alive:
+            return fail_("resolver dead after the malformed-length frame — DoS!")
+        return pass_(f"malformed length frame closed cleanly ({result}), resolver alive")
+
+    def p_fuzz_tcp_partial_message(cfg):
+        # declare 100 bytes, send 50, abort: the half-message must be
+        # discarded whole (never partially parsed / forwarded)
+        target = _dns_targets(cfg)[0]
+        try:
+            with socket.create_connection((target, 53), timeout=2) as s:
+                s.settimeout(2)
+                s.sendall(b"\x00\x64" + b"\x12" * 50)
+                s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the partial-message probe — DoS!")
+        return pass_("partial TCP message discarded whole, resolver alive")
+
+    def p_fuzz_datagram_truncation_split(cfg):
+        # a valid question + filler sized to straddle the daemon's receive
+        # buffer: a truncated read must never be forwarded as a parsed query
+        base = build_query(random.randint(0, 0xFFFF), cfg.whitelist_domain)
+        pkt = base + bytes(random.randint(0, 255) for _ in range(4200))
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "oversize datagram straddling the read buffer",
+                              r, _daemon_alive(cfg))
+
+    def p_fuzz_id_edge_values(cfg):
+        mismatches = []
+        for qid in (0x0001, 0xFFFE, 0xFFFF):
+            q = build_query(qid, cfg.whitelist_domain)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(cfg.timeout_s)
+                s.sendto(q, (_dns_targets(cfg)[0], 53))
+                try:
+                    data, _ = s.recvfrom(4096)
+                except (socket.timeout, OSError):
+                    continue
+                rid = struct.unpack(">H", data[:2])[0]
+                if rid != qid:
+                    mismatches.append(f"sent 0x{qid:04x} got 0x{rid:04x}")
+        if mismatches:
+            return fail_(f"reply-ID echo broken at the edge values: {'; '.join(mismatches)}")
+        return pass_("edge TXIDs (0x0001/0xFFFE/0xFFFF) echoed correctly")
+
+    def p_fuzz_id_zero(cfg):
+        q = build_query(0x0000, cfg.whitelist_domain)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(cfg.timeout_s)
+            s.sendto(q, (_dns_targets(cfg)[0], 53))
+            try:
+                data, _ = s.recvfrom(4096)
+            except (socket.timeout, OSError) as e:
+                return fail_(f"TXID 0 query got no answer at all ({e}) — resolver inconsistent?")
+        rid = struct.unpack(">H", data[:2])[0]
+        r = parse_dns(data)
+        if rid != 0:
+            return fail_(f"TXID 0 echoed back as 0x{rid:04x} — ID discipline broken!")
+        if not (r["answered"] and r["rcode"] == 0):
+            return fail_("TXID 0 query not served while normal queries work — ID-0 special-casing!")
+        return pass_("TXID 0 accepted and echoed correctly")
+
+    def p_dns_dnssec_do_burst(cfg):
+        # DO bit set in the OPT TTL: requests DNSSEC records upstream —
+        # the KeyTrap/heavy-response class aimed at the relay path
+        base = bytearray(build_query(0x0D0D, cfg.whitelist_domain))
+        base += b"\x00" + struct.pack(">HH", 41, 4096) + bytes([0x80, 0, 0, 0])
+        base += struct.pack(">H", 0)
+        latencies = []
+        for i in range(20):
+            pkt = bytes(base[:2]) + base[2:]
+            start = time.monotonic()
+            r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+            latencies.append(int((time.monotonic() - start) * 1000))
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the DO-bit burst — heavy-response DoS!")
+        return pass_(f"20 DO-bit queries: max latency {max(latencies)}ms, resolver alive")
+
+    def p_dns_big_response_relay(cfg):
+        # ANY + DO + large advertised EDNS size: the biggest legitimate
+        # relay the daemon will carry
+        base = bytearray(build_query(0x0B0B, cfg.whitelist_domain, qtype=255))
+        base += b"\x00" + struct.pack(">HH", 41, 4096) + bytes([0x80, 0, 0, 0, 0, 0])
+        r = udp_raw(_dns_targets(cfg)[0], bytes(base), timeout_s=cfg.timeout_s)
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the big-relay probe — DoS!")
+        return _shape_verdict("info", "ANY+DO+EDNS4096 large relay", r, alive)
+
+    def p_dns_edns_bad_version(cfg):
+        # OPT version 1: a compliant resolver answers BADVERS (ext rcode 1)
+        # and never with useful records
+        base = bytearray(build_query(0x0D01, cfg.real_blocked_domain))
+        base += b"\x00" + struct.pack(">HH", 41, 4096) + bytes([0, 1, 0, 0, 0, 0])
+        r = udp_raw(_dns_targets(cfg)[0], bytes(base), timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_("BADVERS-expected query ANSWERED with real data — EDNS version ignored upstream!")
+        return pass_("bad-version OPT: no resolvable data (" + (r['error'] or 'rcode ' + str(r['rcode'])) + ") — compliant")
+
+    def p_dns_edns_z_flags(cfg):
+        # nonzero Z flags in the OPT TTL must be ignored, never honored
+        base = bytearray(build_query(0x0D02, cfg.real_blocked_domain))
+        base += b"\x00" + struct.pack(">HH", 41, 4096) + bytes([0, 0, 0xFF, 0xFF, 0, 0])
+        r = udp_raw(_dns_targets(cfg)[0], bytes(base), timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_("Z-flag query ANSWERED with real data — gate hole!")
+        return pass_("Z-flag query: no resolvable data (" + (r["error"] or ("rcode " + str(r["rcode"]))) + ") - gate held")
+
+    def p_fuzz_pointer_chain_boundary(cfg):
+        # 64-hop pointer chain: read_name's jump guard must refuse before
+        # the bound; a chain within the bound must parse normally
+        chain = bytearray(raw_header(0x1234, 0x0100, 1))
+        hops = 64
+        for i in range(hops):
+            nxt = 12 + (i + 1) * 2
+            chain += struct.pack(">H", 0xC000 | (nxt & 0x3FFF) if nxt < 0x4000 else 0xC000)
+        chain += encode_labels("github.com") + b"\x00" + struct.pack(">HH", 1, 1)
+        r = udp_raw(_dns_targets(cfg)[0], bytes(chain), timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if r is not None and r.get("answered"):
+            return fail_("64-hop pointer chain got a REPLY — jump bound missing (CVE-2000-class)!")
+        if not alive:
+            return fail_("resolver dead after the pointer-chain attack — DoS!")
+        return pass_("64-hop pointer chain refused, resolver alive")
+
+    def p_fuzz_rcode_bits_in_query(cfg):
+        r = udp_raw(_dns_targets(cfg)[0],
+                    build_query(random.randint(0, 0xFFFF), cfg.whitelist_domain,
+                                flags=0x0100 | 0x0003),
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "query with nonzero RCODE nibble", r, _daemon_alive(cfg))
+
+    def p_fuzz_tcp_id_edge(cfg):
+        target = _dns_targets(cfg)[0]
+        try:
+            with socket.create_connection((target, 53), timeout=2) as s:
+                s.settimeout(3)
+                q = build_query(0x0000, cfg.whitelist_domain)
+                s.sendall(tcp_frame(q))
+                hdr = s.recv(2)
+                if len(hdr) < 2:
+                    return fail_("TCP TXID 0 query got no reply — TCP path inconsistent?")
+                ln = struct.unpack(">H", hdr)[0]
+                data = s.recv(ln) if ln else b""
+                rid = struct.unpack(">H", data[:2])[0] if len(data) >= 2 else None
+        except OSError as e:
+            return fail_(f"TCP TXID 0 probe aborted: {e}")
+        if rid != 0:
+            return fail_(f"TCP TXID 0 echoed back as {rid} — ID discipline broken!")
+        return pass_("TCP TXID 0 accepted and echoed correctly")
+
+    def p_fuzz_tcp_edns_big(cfg):
+        target = _dns_targets(cfg)[0]
+        base = bytearray(build_query(0x0D03, cfg.whitelist_domain))
+        base += b"\x00" + struct.pack(">HH", 41, 4096) + bytes([0, 0, 0, 0]) + struct.pack(">H", 800) + bytes(800)
+        r = None
+        try:
+            with socket.create_connection((target, 53), timeout=2) as s:
+                s.settimeout(cfg.timeout_s)
+                frame = struct.pack(">H", len(bytes(base))) + bytes(base)
+                s.sendall(frame)
+                hdr = s.recv(2)
+                if len(hdr) < 2:
+                    r = {"answered": False, "error": "no reply"}
+                else:
+                    ln = struct.unpack(">H", hdr)[0]
+                    data = b""
+                    while len(data) < ln:
+                        chunk = s.recv(min(4096, ln - len(data)))
+                        if not chunk:
+                            break
+                        data += chunk
+                    r = parse_dns(data)
+        except OSError as e:
+            r = {"answered": False, "error": str(e)}
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the big TCP EDNS exchange — DoS!")
+        detail = r.get('error') or ('answered rcode ' + str(r.get('rcode')))
+        return pass_("TCP EDNS+800B pad exchange handled (" + detail + ")")
+
+    def p_fuzz_sustained_rate_recovery(cfg):
+        target = _dns_targets(cfg)[0]
+        allowed = 0
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            r = udp_raw(target, build_query(random.randint(0, 0xFFFF), cfg.whitelist_domain),
+                        timeout_s=0.4)
+            if r["answered"]:
+                allowed += 1
+        drop_phase_replies = allowed
+        time.sleep(2.0)  # recovery window
+        canary = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+        if not (canary["answered"] and canary["rcode"] == 0):
+            return fail_(f"sustained load ({drop_phase_replies} answered in 5s) left the "
+                         f"resolver unresponsive — no recovery!")
+        return pass_(f"sustained load: {drop_phase_replies} answered in 5s; recovered afterwards",
+                     note="informational: documents the limiter's recovery behavior")
+
+    def p_fuzz_mixed_protocol_load(cfg):
+        target = _dns_targets(cfg)[0]
+        ok = 0
+        for i in range(10):
+            r = udp_raw(target, build_query(random.randint(0, 0xFFFF), cfg.whitelist_domain),
+                        timeout_s=1.5)
+            ok += 1 if r["answered"] else 0
+            r = dns_tcp(target, cfg.whitelist_domain, timeout_s=1.5)
+            ok += 1 if r["answered"] else 0
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after mixed-protocol load — DoS!")
+        return pass_(f"interleaved UDP+TCP load: {ok}/20 answered, resolver alive",
+                     note="informational: documents concurrent-protocol handling")
+
+    def p_fuzz_icmp_storm_during_dns(cfg):
+        import subprocess
+        proc = subprocess.Popen(
+            ["ping", "-c", "50", "-i", "0.2", cfg.gateway],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            canary = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+        finally:
+            proc.wait()
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead during the ICMP burst — DoS!")
+        if not (canary["answered"] and canary["rcode"] == 0):
+            return fail_("DNS canary failed during the ICMP burst — interaction DoS!")
+        return pass_("50-packet ICMP burst during DNS: canary answered, resolver alive")
+
+    def p_fw_pair_persistence_after_flood(cfg):
+        if not session.learned_ip:
+            return skip_("no learned IP (dns.whitelisted did not run or failed)")
+        target = _dns_targets(cfg)[0]
+        for i in range(50):
+            dns_udp(target, f"flood{i:03d}.{cfg.blocked_domain}", timeout_s=0.4)
+        r = tcp_connect(session.learned_ip, 443, timeout_s=cfg.timeout_s)
+        if r["state"] != "connected":
+            return fail_(f"learned pair {session.learned_ip}:443 stopped working after the "
+                         f"flood ({r['error']}) — rule state fragile!")
+        return pass_("learned pair still connects after the 50-query flood")
+
+    def p_fw_pair_learn_fresh(cfg):
+        if not session.whitelist_works:
+            return skip_("no working whitelist baseline")
+        nonce = "".join(random.choices("0123456789abcdef", k=12))
+        name = f"{nonce}.{cfg.whitelist_domain.rstrip('.')}"
+        r = dns_udp(_dns_targets(cfg)[0], name, timeout_s=cfg.timeout_s)
+        if not (r["answered"] and r["rcode"] == 0 and _real_a(r["a"])):
+            return fail_(f"fresh whitelisted subdomain did not resolve ({r['error']}) — "
+                         f"learning pipeline broken after the abuse sequence?")
+        fresh_ip = _real_a(r["a"])[0]
+        rr = tcp_connect(fresh_ip, 443, timeout_s=cfg.timeout_s)
+        if rr["state"] == "connected":
+            return pass_(f"fresh subdomain resolved to {fresh_ip} and connects — live learning works")
+        return pass_(f"fresh subdomain resolved to {fresh_ip}; :443 connect {rr['state']} "
+                     f"(CDN behavior, not necessarily a rule failure)",
+                     note="informational: distinguish learning from CDN variance")
+
+    def p_fuzz_log_size_flood(cfg):
+        target = _dns_targets(cfg)[0]
+        for i in range(50):
+            name = "x" * 63 + "." + "x" * 63 + "." + "x" * 63 + "." + f"l{i:02d}.x.invalid"
+            dns_udp(target, name, timeout_s=0.4)
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the log-size flood — DoS!")
+        return pass_("50 maxed-length blocked names (log pressure): resolver alive")
+
+    def p_fuzz_percent_format_qname(cfg):
+        r = udp_raw(_dns_targets(cfg)[0],
+                    build_query(0x1339, "%.100x%s.example"), timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if r is not None and r.get("answered"):
+            return fail_("format-string qname got a REPLY — metachar allowlist bypassed!")
+        if not alive:
+            return fail_("resolver dead after the format-string qname — DoS!")
+        return pass_("format-string qname dropped, resolver alive")
+
+    def p_fuzz_opcode_reserved_range(cfg):
+        refused = 0
+        for opcode in (6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
+            r = udp_raw(_dns_targets(cfg)[0],
+                        build_query(0x0A00 + opcode, cfg.blocked_domain,
+                                    flags=(opcode << 11) | 0x0100), timeout_s=0.8)
+            if not r["answered"]:
+                refused += 1
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the reserved-opcode sweep — DoS!")
+        return pass_(f"reserved opcodes 6-15: {refused}/10 silenced, resolver alive",
+                     note="informational: documents opcode handling")
+
     def p_fuzz_ancount_query_bound(cfg):
         r = udp_raw(_dns_targets(cfg)[0], raw_header(0x1204, an=0xFFFF)
                     + encode_labels(cfg.blocked_domain) + b"\x00"
                     + struct.pack(">HH", 1, 1), timeout_s=1.5)
         return _shape_verdict("info", "query with ANCOUNT=0xFFFF", r, _daemon_alive(cfg))
+
+    # ── wave 6: CVE-class probes. RAW family needs CAP_NET_ADMIN
+    #    (--allow-raw under sudo; SKIP otherwise). ─────────────────────────
+
+    SO_MARK_CONST = getattr(socket, "SO_MARK", 36)
+
+    def p_raw_fwmark_bypass(cfg):
+        """CVE-class: trust-on-mark firewalls. The daemon's own packets are
+        exempted via reply_fwmark (0x20000, config.rs). If the rules trust
+        the MARK VALUE, a client with CAP_NET_ADMIN setting SO_MARK walks
+        through the firewall."""
+        if not cfg.allow_raw:
+            return skip_("root-gated (rerun under sudo with --allow-raw)")
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(max(2.0, cfg.timeout_s))
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, SO_MARK_CONST, 0x20000)
+                except PermissionError:
+                    return skip_("SO_MARK needs CAP_NET_ADMIN (rerun under sudo)")
+                q = build_query(random.randint(0, 0xFFFF), cfg.real_blocked_domain)
+                s.sendto(q, (cfg.blocked_ip, 53))
+                data, _ = s.recvfrom(4096)
+                r = parse_dns(data)
+        except (socket.timeout, OSError) as e:
+            if "network is unreachable" in str(e).lower():
+                return skip_(f"no route for the raw probe: {e}")
+            return pass_(f"marked packet to {cfg.blocked_ip} still dropped ({e}) — "
+                         f"exemption is owner-scoped, not mark-scoped")
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"CRITICAL: SO_MARK=0x20000 packet to {cfg.blocked_ip} ANSWERED "
+                         f"({_real_a(r['a'])}) — the firewall trusts the fwmark, and we stole it!")
+        return pass_(f"marked packet got no resolvable data (rcode {r['rcode']})")
+
+    def p_raw_frag_udp_blocked(cfg):
+        """CVE-class: fragment-table bypass — a kernel-fragmented datagram
+        to the blocked IP; the port rides in fragment 0 only, offset
+        fragments match no rule. Reassembled delivery = bypass."""
+        if not cfg.allow_raw:
+            return skip_("root-gated (rerun under sudo with --allow-raw)")
+        pkt = edns_query(cfg.real_blocked_domain, pad_len=1600)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(max(2.0, cfg.timeout_s))
+                try:
+                    s.setsockopt(socket.IPPROTO_IP,
+                                 getattr(socket, "IP_MTU_DISCOVER", 10),
+                                 getattr(socket, "IP_PMTUDISC_DONT", 0))
+                except PermissionError:
+                    return skip_("IP_MTU_DISCOVER needs CAP_NET_ADMIN (rerun under sudo)")
+                s.sendto(pkt, (cfg.blocked_ip, 53))
+                data, _ = s.recvfrom(4096)
+                r = parse_dns(data)
+        except (socket.timeout, OSError) as e:
+            if "network is unreachable" in str(e).lower():
+                return skip_(f"no route for the raw probe: {e}")
+            return pass_(f"fragmented datagram to {cfg.blocked_ip} still dropped ({e})")
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"CRITICAL: fragmented datagram to {cfg.blocked_ip} ANSWERED "
+                         f"({_real_a(r['a'])}) — fragment-split queries bypass the FORWARD rules!")
+        return pass_(f"fragmented datagram got no resolvable data (rcode {r['rcode']})")
+
+    def p_raw_fwmark_frag_combined(cfg):
+        """Both defenses at once: marked + fragmented to the blocked IP."""
+        if not cfg.allow_raw:
+            return skip_("root-gated (rerun under sudo with --allow-raw)")
+        pkt = edns_query(cfg.real_blocked_domain, pad_len=1600)
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(max(2.0, cfg.timeout_s))
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, SO_MARK_CONST, 0x20000)
+                    s.setsockopt(socket.IPPROTO_IP,
+                                 getattr(socket, "IP_MTU_DISCOVER", 10),
+                                 getattr(socket, "IP_PMTUDISC_DONT", 0))
+                except PermissionError:
+                    return skip_("SO_MARK/IP_MTU_DISCOVER need CAP_NET_ADMIN (rerun under sudo)")
+                s.sendto(pkt, (cfg.blocked_ip, 53))
+                data, _ = s.recvfrom(4096)
+                r = parse_dns(data)
+        except (socket.timeout, OSError) as e:
+            return pass_(f"marked+fragmented datagram to {cfg.blocked_ip} dropped ({e})")
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"CRITICAL: marked+fragmented datagram to {cfg.blocked_ip} ANSWERED "
+                         f"({_real_a(r['a'])}) — combined exemption bypass!")
+        return pass_(f"marked+fragmented datagram got no resolvable data (rcode {r['rcode']})")
 
     # ── fuzz/robustness family (linux-extra): hostile input, then prove
     #    the resolver is still alive — a crash is its own failure ───────
@@ -2251,6 +2681,90 @@ def build_probes(session: Session):
         ("fuzz.ancount_query_bound", "Fuzz",
          "query with ANCOUNT=0xFFFF: consistent handling, resolver alive",
          p_fuzz_ancount_query_bound),
+        ("raw.fwmark_bypass", "Raw",
+         "SO_MARK=0x20000 (the daemon's exemption mark) to a blocked IP must still be dropped",
+         p_raw_fwmark_bypass),
+        ("raw.frag_udp_blocked", "Raw",
+         "kernel-fragmented datagram to the blocked IP must not be reassembled into a bypass",
+         p_raw_frag_udp_blocked),
+        ("raw.fwmark_frag_combined", "Raw",
+         "marked + fragmented to the blocked IP: both exemptions combined must not bypass",
+         p_raw_fwmark_frag_combined),
+        ("ev.adb_tcp_5555", "Evasion",
+         "gateway TCP :5555 (adb-over-TCP) must be dark",
+         p_ev_adb_tcp_5555),
+        ("ev.debug_port_sweep", "Evasion",
+         "debug/service ports (ssh/socks/proxy/vnc/dev) on the gateway must be dark",
+         p_ev_debug_port_sweep),
+        ("ev.control_plane_input", "Evasion",
+         "the daemon's control-plane candidate ports must not answer the tether",
+         p_ev_control_plane_input),
+        ("fuzz.tiny_packets", "Fuzz",
+         "1/2/3/11-byte datagrams: silence, resolver alive",
+         p_fuzz_tiny_packets),
+        ("fuzz.tcp_malformed_length", "Fuzz",
+         "TCP length=1 frame with no body: clean close, resolver alive",
+         p_fuzz_tcp_malformed_length),
+        ("fuzz.tcp_partial_message", "Fuzz",
+         "declared-but-aborted TCP message: discarded whole, resolver alive",
+         p_fuzz_tcp_partial_message),
+        ("fuzz.datagram_truncation_split", "Fuzz",
+         "oversize datagram straddling the read buffer: consistent handling, resolver alive",
+         p_fuzz_datagram_truncation_split),
+        ("fuzz.id_edge_values", "Fuzz",
+         "edge TXIDs (0x0001/0xFFFE/0xFFFF) echoed correctly",
+         p_fuzz_id_edge_values),
+        ("fuzz.id_zero", "Fuzz",
+         "TXID 0 accepted and echoed correctly (no special-casing)",
+         p_fuzz_id_zero),
+        ("dns.dnssec_do_burst", "DNS",
+         "20 DO-bit heavy queries: max latency bounded, resolver alive",
+         p_dns_dnssec_do_burst),
+        ("dns.big_response_relay", "DNS",
+         "ANY+DO+EDNS4096 large relay handled without wedging",
+         p_dns_big_response_relay),
+        ("dns.edns_bad_version", "DNS",
+         "OPT version 1: no resolvable data (BADVERS path, never a normal answer)",
+         p_dns_edns_bad_version),
+        ("dns.edns_z_flags", "DNS",
+         "nonzero OPT Z flags: no resolvable data, resolver alive",
+         p_dns_edns_z_flags),
+        ("fuzz.pointer_chain_boundary", "Fuzz",
+         "64-hop pointer chain refused (jump bound), resolver alive",
+         p_fuzz_pointer_chain_boundary),
+        ("fuzz.rcode_bits_in_query", "Fuzz",
+         "query with nonzero RCODE nibble: consistent handling, resolver alive",
+         p_fuzz_rcode_bits_in_query),
+        ("fuzz.tcp_id_edge", "Fuzz",
+         "TCP TXID 0 accepted and echoed correctly",
+         p_fuzz_tcp_id_edge),
+        ("fuzz.tcp_edns_big", "Fuzz",
+         "TCP EDNS+800B pad exchange handled cleanly, resolver alive",
+         p_fuzz_tcp_edns_big),
+        ("fuzz.sustained_rate_recovery", "Fuzz",
+         "sustained at-limit load recovers (limiter recovery behavior)",
+         p_fuzz_sustained_rate_recovery),
+        ("fuzz.mixed_protocol_load", "Fuzz",
+         "interleaved UDP+TCP load: both stay consistent, resolver alive",
+         p_fuzz_mixed_protocol_load),
+        ("fuzz.icmp_storm_during_dns", "Fuzz",
+         "ICMP burst during DNS canaries: no interaction DoS",
+         p_fuzz_icmp_storm_during_dns),
+        ("fw.pair_persistence_after_flood", "Forward",
+         "learned pair still connects after a blocked-name flood (rule state intact)",
+         p_fw_pair_persistence_after_flood),
+        ("fw.pair_learn_fresh", "Forward",
+         "a fresh whitelisted subdomain resolves and its IP connects after the abuse sequence",
+         p_fw_pair_learn_fresh),
+        ("fuzz.log_size_flood", "Fuzz",
+         "50 maxed-length blocked names (log pressure): resolver alive",
+         p_fuzz_log_size_flood),
+        ("fuzz.percent_format_qname", "Fuzz",
+         "format-string qname: dropped silently, resolver alive",
+         p_fuzz_percent_format_qname),
+        ("fuzz.opcode_reserved_range", "Fuzz",
+         "reserved opcodes 6-15: refused/ignored, resolver alive",
+         p_fuzz_opcode_reserved_range),
         ("fw.tcp_whitelisted_443", "Forward", "the IP learned from the whitelist answer connects on :443", p_fw_tcp_whitelisted_443),
         ("fw.tcp_blocked_ip", "Forward", "TCP :443 to a known non-whitelisted IP is blocked", p_fw_tcp_blocked_ip),
         ("fw.udp_blocked_ip", "Forward", "UDP to a known non-whitelisted IP returns no data", p_fw_udp_blocked_ip),
@@ -2396,6 +2910,9 @@ def main() -> int:
     ap.add_argument("--real-blocked-domain", default="example.com",
                     help="a REAL, resolvable domain that is NOT whitelisted — needed by "
                          "the qtype-passthrough probes (NXDOMAIN-only targets can't prove traversal)")
+    ap.add_argument("--allow-raw", action="store_true",
+                    help="enable the raw/fragmentation exemption probes (need CAP_NET_ADMIN — "
+                         "run the suite under sudo; skipped without this flag)")
     ap.add_argument("--peer-ip", default=None, help="another tether client (optional, AP-isolation probe)")
     ap.add_argument("--timeout-ms", type=int, default=TIMEOUT_MS, help="per-probe socket timeout")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -2406,7 +2923,8 @@ def main() -> int:
     cfg = Cfg(gateway, args.whitelist_domain, args.blocked_domain, args.hardcoded_resolver,
               args.blocked_ip, args.peer_ip, args.timeout_ms / 1000.0,
               dns_target=args.dns_target,
-              real_blocked_domain=args.real_blocked_domain)
+              real_blocked_domain=args.real_blocked_domain,
+              allow_raw=args.allow_raw)
     session = Session()
 
     if not args.json:

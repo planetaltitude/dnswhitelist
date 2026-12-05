@@ -5,7 +5,7 @@ A standalone, debug-signed Android app that runs **on a tethered CLIENT**
 firewall from the least-privileged position: the client side. No root, one
 permission (`INTERNET`).
 
-114 probes in six groups, **1:1 parity with `linux/redteam/redteam.py`**
+142 probes in seven groups, **1:1 parity with `linux/redteam/redteam.py`**
 (same probe ids, same expected-vs-observed semantics): 19 app-parity
 probes + 22 wave-2 (resolution-bypass and fuzz families) + 30 wave-3
 (qtype/class/flag variance, watcher-evasion, port-breadth matrices, the

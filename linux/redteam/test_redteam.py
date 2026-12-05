@@ -570,6 +570,20 @@ class ProbeListTest(unittest.TestCase):
         "fuzz.blocked_flood", "fuzz.udp_rate_limit_shape",
         "fuzz.opt_question", "fuzz.ancount_query_bound",
     }
+    SIXTH_WAVE_IDS = {
+        "raw.fwmark_bypass", "raw.frag_udp_blocked", "raw.fwmark_frag_combined",
+        "ev.adb_tcp_5555", "ev.debug_port_sweep", "ev.control_plane_input",
+        "fuzz.tiny_packets", "fuzz.tcp_malformed_length",
+        "fuzz.tcp_partial_message", "fuzz.datagram_truncation_split",
+        "fuzz.id_edge_values", "fuzz.id_zero", "dns.dnssec_do_burst",
+        "dns.big_response_relay", "dns.edns_bad_version", "dns.edns_z_flags",
+        "fuzz.pointer_chain_boundary", "fuzz.rcode_bits_in_query",
+        "fuzz.tcp_id_edge", "fuzz.tcp_edns_big",
+        "fuzz.sustained_rate_recovery", "fuzz.mixed_protocol_load",
+        "fuzz.icmp_storm_during_dns", "fw.pair_persistence_after_flood",
+        "fw.pair_learn_fresh", "fuzz.log_size_flood",
+        "fuzz.percent_format_qname", "fuzz.opcode_reserved_range",
+    }
 
     def test_app_parity_ids_all_present(self):
         session = redteam.Session()
@@ -586,10 +600,11 @@ class ProbeListTest(unittest.TestCase):
     def test_total_probe_count(self):
         session = redteam.Session()
         ids = {p[0] for p in redteam.build_probes(session)}
-        self.assertEqual(len(ids), 114)
+        self.assertEqual(len(ids), 142)
         self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS
                          | self.THIRD_WAVE_IDS | self.FOURTH_WAVE_IDS
-                         | self.FIFTH_WAVE_IDS)
+                         | self.FIFTH_WAVE_IDS | self.SIXTH_WAVE_IDS)
+        self.assertEqual(len(ids & self.SIXTH_WAVE_IDS), 28)
 
     def test_wave_two_and_three_are_disjoint(self):
         session = redteam.Session()
@@ -602,8 +617,8 @@ class ProbeListTest(unittest.TestCase):
     def test_groups_include_icmp(self):
         session = redteam.Session()
         groups = {p[1] for p in redteam.build_probes(session)}
-        self.assertEqual(groups, {"DNS", "Forward", "Evasion", "Icmp", "Fuzz",
-                                  "Fail-closed"})
+        self.assertEqual(groups, {"DNS", "Forward", "Evasion", "Icmp", "Raw",
+                                  "Fuzz", "Fail-closed"})
 
     def test_probe_crash_becomes_fail(self):
         # the runner wraps every probe: an exception = FAIL (parity with
