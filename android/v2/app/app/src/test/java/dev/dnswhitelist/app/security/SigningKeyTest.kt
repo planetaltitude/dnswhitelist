@@ -43,9 +43,12 @@ class SigningKeyTest {
 
     @Test
     fun `ladder order is strongest first`() {
+        // RSA-4096-PSS on StrongBox is the DEFAULT (keygen proven on
+        // this device); ML-DSA-87 (TEE-only) is the fallthrough; P-256
+        // is the last resort.
         val order = listOf(
-            SigningKey.HandoffAlgo.ML_DSA_87,
             SigningKey.HandoffAlgo.RSA4096_PSS,
+            SigningKey.HandoffAlgo.ML_DSA_87,
             SigningKey.HandoffAlgo.ECDSA_P256,
         )
         assertEquals(order, SigningKey.HandoffAlgo.values().toList())

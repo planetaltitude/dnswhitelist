@@ -33,21 +33,30 @@ import java.security.spec.ECGenParameterSpec
  */
 object SigningKey {
 
-    private const val KEY_ALIAS = "dnswhitelist_signing"
+    // v2 alias: the v1 alias holds an RSA-4096 key generated WITHOUT
+    // signature-padding authorization (pre-padding-spec bug) — it
+    // keygens fine but every sign fails INCOMPATIBLE_PADDING_MODE,
+    // unrecoverable in place. Bumping the alias orphans it and makes
+    // exists() false so the enroll flow runs clean.
+    private const val KEY_ALIAS = "dnswhitelist_signing_v2"
     private const val PROBE_ALIAS = "dnswhitelist_probe"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TAG = "SigningKey"
 
-    /** Supported handoff signature algorithms, strongest first. */
+    /** Supported handoff signature algorithms, strongest first.
+     *  Order = ladder: RSA-4096-PSS on StrongBox is the DEFAULT (keygen
+     *  proven on this device's Titan M); ML-DSA-87 (TEE-only — the
+     *  StrongBox HAL has no ML-DSA code) is the fallthrough; P-256 EC
+     *  is the last resort. */
     enum class HandoffAlgo(val tag: String, val jcaName: String) {
-        ML_DSA_87("mldsa87", "ML-DSA-87"),
         RSA4096_PSS("rsa4096-pss", "SHA384withRSA/PSS"),
+        ML_DSA_87("mldsa87", "ML-DSA-87"),
         ECDSA_P256("ecdsa-p256", "SHA256withECDSA");
 
         /** The next-weaker algorithm, or null at the bottom of the ladder. */
         val weaker: HandoffAlgo? get() = when (this) {
-            ML_DSA_87 -> RSA4096_PSS
-            RSA4096_PSS -> ECDSA_P256
+            RSA4096_PSS -> ML_DSA_87
+            ML_DSA_87 -> ECDSA_P256
             ECDSA_P256 -> null
         }
     }
@@ -75,24 +84,17 @@ object SigningKey {
      *  actual keygen (observed live: keystore2 TRANSACTION_FAILED on
      *  Algorithm(ML_DSA) → ProviderException → app crash). The probe
      *  therefore generates a THROWAWAY key (no auth, cheap params) per
-     *  candidate and walks DOWN the ladder on real failure.
-     *
-     *  ML-DSA variant: KeyMint v4 mandates ML-DSA-87 (this device's
-     *  Citadel/Trusty HAL rejects the optional 65); the ladder starts
-     *  at the 87 JCA name ("ML-DSA-87" is a registered KeyPairGenerator
-     *  algorithm on this build). */
+     *  candidate — via applyAlgoSpec, the SAME spec the real keygen
+     *  uses — and walks DOWN the ladder on real failure. */
     fun strongestSupported(): HandoffAlgo {
-        var candidate: HandoffAlgo = HandoffAlgo.ML_DSA_87
+        var candidate: HandoffAlgo = HandoffAlgo.RSA4096_PSS
         while (true) {
             val works = runCatching {
                 val gen = KeyPairGenerator.getInstance(keystoreAlg(candidate), ANDROID_KEYSTORE)
                 val probe = KeyGenParameterSpec.Builder(
                     PROBE_ALIAS, KeyProperties.PURPOSE_SIGN
                 )
-                if (candidate == HandoffAlgo.ECDSA_P256) {
-                    probe.setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-                    probe.setDigests(KeyProperties.DIGEST_SHA256)
-                }
+                applyAlgoSpec(probe, candidate, null)
                 gen.initialize(probe.build())
                 gen.generateKeyPair()
                 true
@@ -104,8 +106,96 @@ object SigningKey {
                 val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
                 ks.deleteEntry(PROBE_ALIAS)
             }
-            if (works || candidate.weaker == null) return candidate
+            if (works || candidate.weaker == null) {
+                // One-shot diagnostic (log-only): when the ladder settled
+                // on RSA (StrongBox), record whether the TEE could have
+                // done ML-DSA-87 — answers the PQ question for future
+                // HAL/OS updates without changing the outcome.
+                if (works && candidate == HandoffAlgo.RSA4096_PSS) {
+                    probeTeeMlDsa()
+                }
+                return candidate
+            }
             candidate = candidate.weaker!!
+        }
+    }
+
+    /** Throwaway ML-DSA-87 keygen WITHOUT the StrongBox flag → routes to
+     *  the TEE KeyMint (IKeyMintDevice/default) — the only instance that
+     *  might implement the mandatory 87 variant. Log-only, purged. */
+    private fun probeTeeMlDsa() {
+        runCatching {
+            val gen = KeyPairGenerator.getInstance("ML-DSA-87", ANDROID_KEYSTORE)
+            val probe = KeyGenParameterSpec.Builder(PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
+            // NO strongbox flag: the citadel HAL has no ML-DSA code
+            gen.initialize(probe.build())
+            gen.generateKeyPair()
+            android.util.Log.i(TAG, "TEE ML-DSA-87 keygen WORKS (unused: RSA on StrongBox wins)")
+        }.onSuccess {
+            runCatching {
+                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+                ks.deleteEntry(PROBE_ALIAS)
+            }
+        }.onFailure {
+            android.util.Log.i(TAG, "TEE ML-DSA-87 keygen unavailable: ${it.message}")
+        }
+    }
+
+    /**
+     * The per-algorithm KeyGenParameterSpec — SHARED by the probe and
+     * the real keygen so they can never drift. Key facts learned live:
+     *  - RSA keys MUST declare their signature paddings + digest at
+     *    GENERATION: a key without setSignaturePaddings(RSA_PSS) fails
+     *    every sign with INCOMPATIBLE_PADDING_MODE (observed).
+     *  - StrongBox (citadel/Titan M) has NO ML-DSA code at all — the
+     *    strongbox flag is omitted for ML_DSA_87 so the framework routes
+     *    to the TEE KeyMint (the only instance that may implement the
+     *    mandatory 87 variant).
+     *  - [context] may be null (probe path): StrongBox probing is then
+     *    skipped for RSA/EC (TEE fallback is fine).
+     */
+    private fun applyAlgoSpec(
+        spec: KeyGenParameterSpec.Builder,
+        algo: HandoffAlgo,
+        context: Context?,
+    ) {
+        when (algo) {
+            HandoffAlgo.RSA4096_PSS -> {
+                spec.setKeySize(4096)
+                spec.setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PSS)
+                spec.setDigests(KeyProperties.DIGEST_SHA384)
+                if (context != null) maybeStrongBox(spec, context)
+            }
+            HandoffAlgo.ML_DSA_87 -> {
+                // pure signatures: no digest setup, no curve spec, no strongbox
+            }
+            HandoffAlgo.ECDSA_P256 -> {
+                spec.setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
+                spec.setDigests(KeyProperties.DIGEST_SHA256)
+                if (context != null) maybeStrongBox(spec, context)
+            }
+        }
+        spec.setUserAuthenticationParameters(
+            0, // timeout 0: per-use auth
+            KeyProperties.AUTH_DEVICE_CREDENTIAL
+                or KeyProperties.AUTH_BIOMETRIC_STRONG
+        )
+        spec.setInvalidatedByBiometricEnrollment(true)
+    }
+
+    /** StrongBox backing when the device declares the feature (SDK 28+). */
+    private fun maybeStrongBox(spec: KeyGenParameterSpec.Builder, context: Context) {
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            try {
+                val hasStrongBox = context.packageManager.hasSystemFeature(
+                    "android.hardware.strongbox_keystore"
+                )
+                if (hasStrongBox) {
+                    spec.setIsStrongBoxBacked(true)
+                }
+            } catch (_: Exception) {
+                // no StrongBox: TEE-backed is fine
+            }
         }
     }
 
@@ -190,35 +280,12 @@ object SigningKey {
 
     private fun generateKey(context: Context, algo: HandoffAlgo) {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val jcaName = keystoreAlg(algo)
-        val generator = KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
+        val generator = KeyPairGenerator.getInstance(keystoreAlg(algo), ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,
             KeyProperties.PURPOSE_SIGN
         )
-        if (algo == HandoffAlgo.ECDSA_P256) {
-            spec.setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            spec.setDigests(KeyProperties.DIGEST_SHA256)
-        }
-        // Ed25519/ML-DSA are pure signatures: no digest setup, no curve spec
-        spec.setUserAuthenticationParameters(
-            0, // timeout 0: per-use auth
-            KeyProperties.AUTH_DEVICE_CREDENTIAL
-                or KeyProperties.AUTH_BIOMETRIC_STRONG
-        )
-        spec.setInvalidatedByBiometricEnrollment(true)
-        if (android.os.Build.VERSION.SDK_INT >= 28) {
-            try {
-                val hasStrongBox = context.packageManager.hasSystemFeature(
-                    "android.hardware.strongbox_keystore"
-                )
-                if (hasStrongBox) {
-                    spec.setIsStrongBoxBacked(true)
-                }
-            } catch (_: Exception) {
-                // no StrongBox: TEE-backed is fine
-            }
-        }
+        applyAlgoSpec(spec, algo, context)
         generator.initialize(spec.build())
         generator.generateKeyPair()
     }
@@ -248,22 +315,26 @@ object SigningKey {
     }
 
     /**
-     * The public key as the raw algorithm-specific key bytes the daemon's
-     * format-v2 parser accepts: SEC1-uncompressed (65, 0x04 prefix) for
-     * P-256; the raw 32-byte key for Ed25519; the raw verification key for
-     * ML-DSA (SPKI BIT STRING payload). Also used for the SHA-256
-     * fingerprint display (F0 step 4).
+     * The public key bytes the daemon's format-v2 parser expects per
+     * algorithm (the tag selects the decoder, so the encodings differ):
+     *  - rsa4096-pss: FULL X.509 SPKI (DER) — the daemon does
+     *    RsaPublicKey::from_public_key_der on these bytes
+     *  - mldsa87: the raw 2592-byte verification key (SPKI BIT STRING
+     *    payload, stripped)
+     *  - ecdsa-p256: the 65-byte uncompressed SEC1 point (stripped)
+     * Also used for the SHA-256 fingerprint display (F0 step 4).
      */
     fun publicKeyRaw(): ByteArray? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val cert = ks.getCertificate(KEY_ALIAS) ?: return null
         return when (activeAlgo()) {
+            HandoffAlgo.RSA4096_PSS -> cert.publicKey.encoded // FULL SPKI, not stripped
+            HandoffAlgo.ML_DSA_87 -> spkiRawKey(cert.publicKey.encoded)
             HandoffAlgo.ECDSA_P256 -> {
                 val pub = cert.publicKey as? ECPublicKey ?: return null
                 val w = pub.w
                 ecPointToSec1(w.affineX, w.affineY)
             }
-            else -> spkiRawKey(cert.publicKey.encoded)
         }
     }
 
