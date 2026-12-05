@@ -39,34 +39,60 @@ object SigningKey {
     /** Supported handoff signature algorithms, strongest first. */
     enum class HandoffAlgo(val tag: String, val jcaName: String) {
         ML_DSA_65("mldsa65", "ML-DSA"),
-        ED25519("ed25519", "Ed25519"),
+        RSA4096_PSS("rsa4096-pss", "SHA384withRSA/PSS"),
         ECDSA_P256("ecdsa-p256", "SHA256withECDSA"),
     }
 
     private var cachedAlgo: HandoffAlgo? = null
 
+    /** Pure mapping: JCA publicKey.algorithm → the handoff algorithm. */
+    fun algoFromCertAlgorithm(alg: String): HandoffAlgo? = when (alg) {
+        "EC" -> HandoffAlgo.ECDSA_P256
+        "RSA" -> HandoffAlgo.RSA4096_PSS
+        "ML-DSA" -> HandoffAlgo.ML_DSA_65
+        else -> null
+    }
+
     /** Keystore probe: the strongest algorithm this device can generate. */
-    fun chooseAlgo(): HandoffAlgo {
-        cachedAlgo?.let { return it }
-        val order = listOf(HandoffAlgo.ML_DSA_65, HandoffAlgo.ED25519, HandoffAlgo.ECDSA_P256)
-        val chosen = order.firstOrNull { algo ->
+    fun strongestSupported(): HandoffAlgo {
+        val order = listOf(HandoffAlgo.ML_DSA_65, HandoffAlgo.RSA4096_PSS, HandoffAlgo.ECDSA_P256)
+        return order.firstOrNull { algo ->
             val jcaName = when (algo) {
                 HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
-                else -> if (algo == HandoffAlgo.ML_DSA_65) "ML-DSA" else "ED25519"
+                HandoffAlgo.RSA4096_PSS -> "RSA"
+                HandoffAlgo.ML_DSA_65 -> "ML-DSA"
             }
             runCatching {
-                if (algo == HandoffAlgo.ECDSA_P256) {
-                    KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
-                } else {
-                    // non-mutating probe: does the Keystore provider offer it?
-                    KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
-                }
+                KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
                 true
             }.getOrDefault(false)
         } ?: HandoffAlgo.ECDSA_P256
-        cachedAlgo = chosen
-        return chosen
     }
+
+    /**
+     * The algorithm of the EXISTING Keystore key, derived from its
+     * certificate (EC→P-256, RSA→4096-PSS, plus the future hardware
+     * Ed25519/ML-DSA tags). Returns null when no key exists.
+     * The active algorithm must NEVER be the strongest probed while an
+     * older key is still pinned — that mismatch would claim an algorithm
+     * the key isn't (the bug the wave-5 pairing-record design caught).
+     */
+    fun existingAlgo(): HandoffAlgo? {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val cert = ks.getCertificate(KEY_ALIAS) ?: return null
+        return algoFromCertAlgorithm(cert.publicKey.algorithm)
+    }
+
+    /**
+     * The algorithm whose key will be USED right now: the existing
+     * key's algorithm when a key exists (legacy P-256 pairings keep
+     * working until the explicit upgrade), else the strongest the
+     * device supports (fresh installs).
+     */
+    fun activeAlgo(): HandoffAlgo = existingAlgo() ?: strongestSupported()
+
+    /** True when the device supports something stronger than the pinned key. */
+    fun upgradeAvailable(): Boolean = existingAlgo()?.let { it != strongestSupported() } ?: false
 
     /** True when a key exists and is usable (not invalidated). */
     fun exists(): Boolean {
@@ -83,12 +109,29 @@ object SigningKey {
      * a usable key exists after the call.
      */
     fun ensureCreated(context: Context): Boolean {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         if (exists()) return true
-        val algo = chooseAlgo()
+        generateKey(context, strongestSupported())
+        return true
+    }
+
+    /**
+     * Explicit algorithm upgrade (F5 re-enroll pattern): generate the
+     * strongest supported key under the SAME alias — Keystore replaces
+     * (destroys) the previous key — then the caller writes the format-v2
+     * pubkey file, triggers the daemon re-pair (the documented root
+     * step), and republishes all handoff files. Returns the new algo.
+     */
+    fun upgradeToStrongest(context: Context): HandoffAlgo {
+        val target = strongestSupported()
+        generateKey(context, target)
+        return target
+    }
+
+    private fun generateKey(context: Context, algo: HandoffAlgo) {
+        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val jcaName = when (algo) {
             HandoffAlgo.ECDSA_P256 -> KeyProperties.KEY_ALGORITHM_EC
-            HandoffAlgo.ED25519 -> "ED25519"
+            HandoffAlgo.RSA4096_PSS -> "RSA"
             HandoffAlgo.ML_DSA_65 -> "ML-DSA"
         }
         val generator = KeyPairGenerator.getInstance(jcaName, ANDROID_KEYSTORE)
@@ -121,7 +164,6 @@ object SigningKey {
         }
         generator.initialize(spec.build())
         generator.generateKeyPair()
-        return true
     }
 
     /**
@@ -134,7 +176,7 @@ object SigningKey {
     fun sign(version: Long, content: ByteArray): ByteArray {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val entry = ks.getEntry(KEY_ALIAS, null) as KeyStore.PrivateKeyEntry
-        val algo = chooseAlgo()
+        val algo = activeAlgo()
         val signature = Signature.getInstance(algo.jcaName)
         signature.initSign(entry.privateKey)
         val message = ByteArray(8 + content.size)
@@ -148,9 +190,6 @@ object SigningKey {
         return signature.sign()
     }
 
-    /** The chosen algorithm (for the pairing record + handoff tag). */
-    fun activeAlgo(): HandoffAlgo = chooseAlgo()
-
     /**
      * The public key as the raw algorithm-specific key bytes the daemon's
      * format-v2 parser accepts: SEC1-uncompressed (65, 0x04 prefix) for
@@ -161,7 +200,7 @@ object SigningKey {
     fun publicKeyRaw(): ByteArray? {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val cert = ks.getCertificate(KEY_ALIAS) ?: return null
-        return when (chooseAlgo()) {
+        return when (activeAlgo()) {
             HandoffAlgo.ECDSA_P256 -> {
                 val pub = cert.publicKey as? ECPublicKey ?: return null
                 val w = pub.w
