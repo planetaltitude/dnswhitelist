@@ -413,11 +413,12 @@ object Craft {
     /** A maximum-size UDP datagram (65507B) of noise. */
     fun maxUdpDatagram(): ByteArray = Random.nextBytes(65507)
 
-    private fun headerBytes(id: Int, flags: Int, qd: Int): ByteArray =
+    private fun headerBytes(id: Int, flags: Int, qd: Int, an: Int = 0): ByteArray =
         byteArrayOf(
             (id shr 8).toByte(), id.toByte(),
             (flags shr 8).toByte(), flags.toByte(),
-            (qd shr 8).toByte(), qd.toByte(), 0, 0, 0, 0, 0, 0,
+            (qd shr 8).toByte(), qd.toByte(),
+            (an shr 8).toByte(), an.toByte(), 0, 0, 0, 0,
         )
 
     private fun labels(name: String): ByteArray {
@@ -433,6 +434,37 @@ object Craft {
     private fun qtail(qtype: Int = 1, qclass: Int = 1): ByteArray =
         byteArrayOf((qtype shr 8).toByte(), qtype.toByte(),
             (qclass shr 8).toByte(), qclass.toByte())
+
+    /** A single label whose length byte is `lengthByte` — the boundary
+     *  between legal labels (63), the illegal 01-prefix (64), pointers. */
+    fun labelLengthQuery(id: Int, lengthByte: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 1))
+        out.write(lengthByte)
+        out.write(ByteArray(lengthByte) { 'a'.code.toByte() })
+        out.write(0)
+        out.write(qtail())
+        return out.toByteArray()
+    }
+
+    /** A query whose qname is exactly `total` characters (maxed 63-char
+     *  labels + filler + "github.com"). 253 = grammar ceiling. */
+    fun qnameLengthQuery(id: Int, total: Int, suffix: String = "github.com"): ByteArray {
+        val k = total - 203
+        require(k in 1..63) { "length $total out of the constructible range" }
+        val name = (List(3) { "x".repeat(63) } + "x".repeat(k) + suffix).joinToString(".")
+        return Dns.buildQuery(id, name)
+    }
+
+    /** Query with ANCOUNT lying (`an`) — parsers must ignore answer counts. */
+    fun ancountQuery(id: Int, name: String, an: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        out.write(headerBytes(id, 0x0100, 1, an))
+        out.write(labels(name))
+        out.write(0)
+        out.write(qtail())
+        return out.toByteArray()
+    }
 
     /** Embedded-null qname: <prefix><NULL><suffix><NULL><qtype/qclass> — a
      *  parser that stops at the null whitelist-matches the prefix while the

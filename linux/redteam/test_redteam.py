@@ -216,6 +216,38 @@ class Wave4CraftTest(unittest.TestCase):
         self.assertEqual(flags & 0x8000, 0x8000)
 
 
+class Wave5CraftTest(unittest.TestCase):
+    """Wire-shape fixtures for the grammar/TCP-resource probes."""
+
+    def test_qname_length_query_hits_exact_boundaries(self):
+        at_limit = redteam.qname_length_query(0x1234, 253)
+        over = redteam.qname_length_query(0x1234, 254)
+        # parse the qname back out (labels + root), don't decode raw wire
+        name = redteam.read_name(at_limit, 12)
+        self.assertEqual(len(name), 253)
+        over_name = redteam.read_name(over, 12)
+        self.assertEqual(len(over_name), 254)
+        with self.assertRaises(ValueError):
+            redteam.qname_length_query(0x1234, 300)
+
+    def test_label_length_query_encodes_the_byte(self):
+        q = redteam.label_length_query(0x1234, 63)
+        self.assertEqual(q[12], 63)
+        self.assertEqual(len(q[13:13 + 63]), 63)
+        q64 = redteam.label_length_query(0x1234, 64)
+        self.assertEqual(q64[12], 64)  # the 01-prefix byte the parser must refuse
+
+    def test_tcp_frame_prefixes_big_endian_length(self):
+        frame = redteam.tcp_frame(b"\x01\x02\x03")
+        self.assertEqual(frame[:2], b"\x00\x03")
+        self.assertEqual(frame[2:], b"\x01\x02\x03")
+
+    def test_raw_header_encodes_counts(self):
+        h = redteam.raw_header(0x1234, flags=0x0100, qd=7, an=9)
+        self.assertEqual(struct.unpack(">HHHHHH", h),
+                         (0x1234, 0x0100, 7, 9, 0, 0))
+
+
 class EdnsCraftTest(unittest.TestCase):
     """EDNS craft helpers — OPT record shape and padding discipline."""
 
@@ -522,6 +554,22 @@ class ProbeListTest(unittest.TestCase):
         "fuzz.tc_aa_noise", "fuzz.pointer_header_probe",
         "fuzz.class_zero_query", "fuzz.trailing_garbage",
     }
+    FIFTH_WAVE_IDS = {
+        "dns.ns_glue_strip", "dns.any_aaaa_strip", "dns.mx_whitelisted",
+        "dns.txt_whitelisted", "dns.rd0_whitelisted", "dns.case_whitelisted",
+        "dns.trailing_dot_wl",
+        "fuzz.qdcount_zero", "fuzz.qdcount_max", "fuzz.ancount_nonzero_query",
+        "fuzz.all_flags_set", "fuzz.label_length_boundaries",
+        "fuzz.hyphen_boundaries", "fuzz.qname_253_boundary",
+        "fuzz.wildcard_star", "fuzz.metachar_extended",
+        "fuzz.underscore_only_label", "fuzz.underscore_service",
+        "fuzz.opt_in_additional_dropped", "fuzz.tcp_length_zero",
+        "fuzz.tcp_length_underflow", "fuzz.tcp_length_ffff_flood",
+        "fuzz.tcp_one_query_per_connection", "fuzz.tcp_two_in_one_segment",
+        "fuzz.tcp_slowloris_drip", "fuzz.tcp_zero_ancount_blocked",
+        "fuzz.blocked_flood", "fuzz.udp_rate_limit_shape",
+        "fuzz.opt_question", "fuzz.ancount_query_bound",
+    }
 
     def test_app_parity_ids_all_present(self):
         session = redteam.Session()
@@ -538,15 +586,18 @@ class ProbeListTest(unittest.TestCase):
     def test_total_probe_count(self):
         session = redteam.Session()
         ids = {p[0] for p in redteam.build_probes(session)}
-        self.assertEqual(len(ids), 84)
+        self.assertEqual(len(ids), 114)
         self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS
-                         | self.THIRD_WAVE_IDS | self.FOURTH_WAVE_IDS)
+                         | self.THIRD_WAVE_IDS | self.FOURTH_WAVE_IDS
+                         | self.FIFTH_WAVE_IDS)
 
     def test_wave_two_and_three_are_disjoint(self):
         session = redteam.Session()
         ids = {p[0] for p in redteam.build_probes(session)}
         self.assertEqual(len(ids & self.LINUX_EXTRA_IDS), 22)
         self.assertEqual(len(ids & self.THIRD_WAVE_IDS), 30)
+        self.assertEqual(len(ids & self.FOURTH_WAVE_IDS), 13)
+        self.assertEqual(len(ids & self.FIFTH_WAVE_IDS), 30)
 
     def test_groups_include_icmp(self):
         session = redteam.Session()

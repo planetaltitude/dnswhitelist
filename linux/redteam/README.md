@@ -1,8 +1,9 @@
 # Linux red-team scripts — client-side firewall verifier
 
 Python twin of `android/redteam/` (the Android app): the app's 19-probe
-suite verbatim **plus 22 linux-extra probes** (41 total) — resolution-
-bypass and fuzz/robustness families — runnable from **any tethered
+suite verbatim **plus 95 linux-extra probes** (114 total) — resolution-
+bypass, gate-variance, watcher-evasion, parser-attack, grammar-boundary,
+ICMP, UPnP and fuzz/robustness families — runnable from **any tethered
 client** with a Python 3.7+ interpreter, no dependencies (stdlib only).
 
 ## When to use this vs the app
@@ -44,19 +45,19 @@ runs.
 ## Probes (app parity + linux extras)
 
 The 19 app-parity probe ids mirror `android/redteam` `Suite.kt` 1:1;
-the 22 linux-extra ids (resolver matrix, DoH/DoT/DoQ, whitelist-gate
-lookalikes, mDNS/LLMNR, fuzz family, alt-DNS INPUT sweep) are this
-suite's extension — the Kotlin app can adopt them at its own pace.
-Runtime note: sweep/matrix probes wait out a full timeout per dark
-target, so a locked-down deployment runs slower than an open one —
-drop `--timeout-ms` for quick passes.
+the other 95 ids are this suite's extension, now **ported back into the
+Kotlin app at 1:1 parity (114 probes both sides)**. Runtime note:
+sweep/matrix probes wait out a full timeout per dark target, so a
+locked-down deployment runs slower than an open one — drop
+`--timeout-ms` for quick passes.
 
 | Group | What the client probes |
 |---|---|
-| **DNS** (22) | whitelisted resolves (OS resolvers first, gateway fallback); blocked/hardcoded/direct-`:5353`/TCP/malformed get no real answer; **resolver matrix** (UDP+TCP `:53` × 4 public resolvers), **DoH** (real TLS `POST /dns-query`), **DoT/DoQ `:853`**, **whitelist-gate lookalikes** (`github.co`, `github.community` — real domains that a substring/prefix-matching gate wrongly passes), **0x20 case tricks**, **TLD apex**, **v4-mapped v6** (`::ffff:` egress blind spot), **mDNS/LLMNR** local channels; informational: subdomain breadth, TCP whitelisted, PTR for the blocked IP, CNAME chain |
-| **Forward** (4) | learned-pair `:443` connects; blocked IP TCP/UDP blocked; `:853` excluded even on whitelisted IPs |
-| **Evasion** (9) | AAAA-strip + v6 connect; v6 DNS/DoT to a hardcoded v6 resolver; v6 gateway-INPUT; SNI residual (documented, accepted); INPUT baseline; gateway alt-DNS ports (853/5355/5354); AP isolation |
-| **Fuzz** (6) | 253-byte names, 70-byte labels (RFC-violating), self/OOB compression pointers, QDCOUNT-overflow headers, 100 mutated queries — silence expected throughout and **the resolver must still answer afterwards** (a crash is a FAIL-able DoS); 20 pipelined queries must echo only sent IDs (reply-ID discipline) |
+| **DNS** (47) | whitelisted resolves (OS resolvers first, gateway fallback); blocked/hardcoded/direct-`:5353`/TCP/malformed get no real answer; **resolver matrix** (UDP+TCP `:53` × 4 public resolvers), **DoH** (real TLS `POST /dns-query`), **DoT/DoQ `:853`**, **whitelist-gate lookalikes** (`github.co`, `github.community`), **0x20 case tricks**, **TLD apex**, **v4-mapped v6**, **mDNS/LLMNR**; **qtype/class/flag variance** (TXT/MX/HTTPS65/ANY/SVCB64/NS/AXFR/CH/RD=0/QTYPE 0 — data = FAIL, NODATA = held); **watcher-evasion** (fragmented, TCP-segmented, dripped, big-padded); **NS-glue / ANY AAAA-strip verification**; whitelisted-name MX/TXT/ANY/RD=0/case/trailing-dot shapes (informational); **upstream-leak shape**, **wildcard-subdomain tunnel breadth**, **allow-table pressure** |
+| **Forward** (9) | learned-pair `:443` connects; blocked IP TCP/UDP blocked; `:853` excluded even on whitelisted IPs; **blocked-IP port matrices** (TCP 8 / UDP 6 incl. VPN bootstrap); DNS + port sweep + DoH on the whitelisted IP |
+| **Evasion** (9) | AAAA-strip + v6 connect; v6 DNS/DoT; v6 gateway-INPUT; SNI residual (documented); INPUT baseline; gateway alt-DNS ports; **SSDP/UPnP discovery**; AP isolation |
+| **Icmp** (4) | echo to blocked IP; oversized 1KB echo; ICMPv6 to the v6 resolver; gateway baseline |
+| **Fuzz** (44) | hostile wire shapes with a liveness canary after each: 253-byte names, 70-byte labels, self/OOB/header pointers, QDCOUNT 0/2/0xFFFF (two-question smuggling), TC/AA/flags-soup, label-length 63/64/65 boundaries, hyphen grammar, qname 253/254 ceiling, `*` and metachar qnames, underscore/DNS-SD shapes, QTYPE 41-as-question, ANCOUNT lies, trailing junk, embedded-null truncation; **TCP**: zero-length frame, 65535-underflow hold, concurrent 65535 flood, pipelining/coalesced exchange shape, slowloris drip, blocked-over-TCP parity; blocked flood (100), rate-limiter shape; 64KB datagram, hostile opcodes, malformed EDNS, AXFR/MAILB, 130-label name, mutated queries, pipelined IDs |
 | **Fail-closed** (1) | guided sweep (`--guided`): close the phone app → DNS + whitelisted IP + blocked IP + v6 all dark |
 
 DROP-vs-REJECT is distinguished from the failure mode (timeout = DROP,

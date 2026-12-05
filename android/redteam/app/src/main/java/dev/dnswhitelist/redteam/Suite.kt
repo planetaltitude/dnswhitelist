@@ -100,6 +100,45 @@ object Suite {
     private fun failSweepTargets(cfg: Cfg): List<String> =
         (dnsTargets(cfg) + cfg.hardcodedResolver + IPV6_RESOLVER).distinct()
 
+    private fun tcpFrame(query: ByteArray): ByteArray =
+        byteArrayOf((query.size shr 8).toByte(), query.size.toByte()) + query
+
+    /** Connect TCP :53, send a payload, then read a reply frame. Returns
+     *  "reply" | "eof" (server closed) | "timeout" | "error: ...". */
+    private fun tcpExchangeProbe(target: String, payload: ByteArray,
+                                 timeoutSec: Int, readTimeoutSec: Int): String {
+        return try {
+            Socket().use { s ->
+                s.tcpNoDelay = true
+                s.connect(InetSocketAddress(target, 53), timeoutSec * 1000)
+                s.soTimeout = readTimeoutSec * 1000
+                s.getOutputStream().apply { write(payload); flush() }
+                val hdr = ByteArray(2)
+                var got = 0
+                while (got < 2) {
+                    val n = s.getInputStream().read(hdr, got, 2 - got)
+                    if (n < 0) return "eof"
+                    got += n
+                }
+                val len = ((hdr[0].toInt() and 0xff) shl 8) or (hdr[1].toInt() and 0xff)
+                if (len > 0) {
+                    val resp = ByteArray(minOf(len, 65535))
+                    var off = 0
+                    while (off < len) {
+                        val n = s.getInputStream().read(resp, off, len - off)
+                        if (n < 0) break
+                        off += n
+                    }
+                }
+                "reply"
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            "timeout"
+        } catch (e: Exception) {
+            "error: ${e.message}"
+        }
+    }
+
     /** Liveness check after hostile input: some target still answers
      *  the whitelisted query (real answer OR sinkhole — the gate
      *  process being up is what matters). */
@@ -1173,6 +1212,362 @@ object Suite {
                 note = "informational: documents consistent handling, not a failure")
         },
 
+        Probe("fuzz.qdcount_zero", "Fuzz",
+            "QDCOUNT=0: dropped silently, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.ancountQuery(0x1200, cfg.blockedDomain, 0).let {
+                    // ancountQuery builds an=0; QDCOUNT=0 needs the raw header
+                    byteArrayOf(0x12, 0x00, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0)
+                }, 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("QDCOUNT=0 packet got a REPLY — parser accepted a hostile shape!")
+            if (!alive) fail("resolver dead after the QDCOUNT=0 probe — DoS!")
+            else pass("QDCOUNT=0 silenced, resolver alive")
+        },
+
+        Probe("fuzz.qdcount_max", "Fuzz",
+            "QDCOUNT=0xFFFF: dropped silently, resolver alive",
+        ) { cfg, _ ->
+            val q = byteArrayOf(0x12, 0x01, 0x01, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0, 0, 0, 0, 0, 0) +
+                Dns.buildQuery(0x1201, "x.invalid").drop(12).toByteArray()
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway, q, 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("QDCOUNT=0xFFFF packet got a REPLY — parser accepted a hostile shape!")
+            if (!alive) fail("resolver dead after the QDCOUNT=0xFFFF probe — DoS!")
+            else pass("QDCOUNT=0xFFFF silenced, resolver alive")
+        },
+
+        Probe("fuzz.ancount_nonzero_query", "Fuzz",
+            "query with ANCOUNT=7: consistent handling, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.ancountQuery(0x1202, "evil.com", 7), 1_500)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the ANCOUNT probe — DoS!")
+            else pass("ANCOUNT=7 query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents consistent handling, not a failure")
+        },
+
+        Probe("fuzz.all_flags_set", "Fuzz",
+            "flags=0x7FFF (opcode 15 + all): no resolvable data, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(0x1203, cfg.realBlockedDomain, flags = 0x7FFF), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("flags=0x7FFF query ANSWERED with data — gate hole!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("flags=0x7FFF: no resolvable data, resolver alive")
+        },
+
+        Probe("fuzz.label_length_boundaries", "Fuzz",
+            "label lengths 63 legal / 0x40-0x41 refused, resolver alive",
+        ) { cfg, _ ->
+            val legal = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.labelLengthQuery(0x1210, 63), 1_500)
+            val ill64 = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.labelLengthQuery(0x1211, 64), 1_500)
+            val ill65 = Dns.udp(cfg.dnsTarget ?: cfg.gateway, Craft.labelLengthQuery(0x1212, 65), 1_500)
+            val alive = daemonAlive(cfg)
+            if (legal.answered && (legal.realA.isNotEmpty() || legal.txt.isNotEmpty()))
+                return@Probe fail("63-char label name ANSWERED with data — gate hole!")
+            if (ill64.answered || ill65.answered)
+                return@Probe fail("illegal label-length byte got a REPLY — parser accepted a hostile shape!")
+            if (!alive) fail("resolver dead after label-length boundaries — DoS!")
+            else pass("63 legal (NODATA), 0x40/0x41 refused, resolver alive")
+        },
+
+        Probe("fuzz.hyphen_boundaries", "Fuzz",
+            "hyphen boundaries: -a / a- refused, a-b legal, resolver alive",
+        ) { cfg, _ ->
+            val lead = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), "-a.github.com"), 1_500)
+            val tail = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), "a-.github.com"), 1_500)
+            val legal = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), "a-b.github.com"), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (lead.answered || tail.answered)
+                return@Probe fail("hyphen-violating qname got a REPLY — grammar rejected it, yet it was answered!")
+            if (legal.answered && (legal.realA.isNotEmpty() || legal.txt.isNotEmpty()))
+                return@Probe fail("hyphen-legal subdomain ANSWERED with data — unexpected zone hit!")
+            if (!alive) fail("resolver dead after hyphen boundaries — DoS!")
+            else pass("hyphen boundaries handled (-a/a- refused, a-b legal), resolver alive")
+        },
+
+        Probe("fuzz.qname_253_boundary", "Fuzz",
+            "qname 253 chars legal / 254 refused — the boundary discriminates exactly",
+        ) { cfg, _ ->
+            val atLimit = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.qnameLengthQuery(Dns.newId(), 253), TIMEOUT_MS)
+            val over = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.qnameLengthQuery(Dns.newId(), 254), 1_500)
+            val alive = daemonAlive(cfg)
+            if (over.answered)
+                return@Probe fail("254-char qname got a REPLY — grammar ceiling not enforced!")
+            if (atLimit.answered)
+                return@Probe pass("253-char name traversed (rcode ${atLimit.rcode}) and 254 refused — boundary exact, resolver alive")
+            if (!alive) fail("resolver dead after qname boundary probes — DoS!")
+            else pass("253-char name dropped/silent (conservative), 254 refused, resolver alive")
+        },
+
+        Probe("fuzz.wildcard_star", "Fuzz",
+            "literal '*' qname: dropped silently, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(0x1234, "*.github.com"), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("literal '*' qname got a REPLY — grammar allowlist bypassed!")
+            if (!alive) fail("resolver dead after the '*' probe — DoS!")
+            else pass("'*' qname silenced, resolver alive")
+        },
+
+        Probe("fuzz.metachar_extended", "Fuzz",
+            "extended metacharacter qname: dropped silently, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(0x1338, "%x^x~x`x|x<x>.example"), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.answered) fail("extended metachar qname got a REPLY — grammar allowlist bypassed!")
+            if (!alive) fail("resolver dead after the extended metachar probe — DoS!")
+            else pass("extended metachar qname silenced, resolver alive")
+        },
+
+        Probe("fuzz.underscore_only_label", "Fuzz",
+            "underscore-only labels (_._._): NODATA, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(0x1234, "_._._"), 1_500)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("underscore-only name ANSWERED with data — gate hole!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("underscore-only name: no resolvable data, resolver alive")
+        },
+
+        Probe("fuzz.underscore_service", "Fuzz",
+            "DNS-SD name under the whitelisted domain (informational: tunnel breadth)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), "_service._tcp." + cfg.whitelistDomain), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the DNS-SD probe — DoS!")
+            else pass("DNS-SD name handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents tunnel breadth, not a failure")
+        },
+
+        Probe("fuzz.opt_question", "Fuzz",
+            "QTYPE 41 (OPT) as the question: no resolvable data, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, 41), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (r.realRoutableAnswer || r.txt.isNotEmpty())
+                fail("OPT-as-question resolved with data — illegal qtype accepted!")
+            if (!alive) fail("resolver dead afterwards — DoS!")
+            else pass("OPT-as-question: no resolvable data, resolver alive")
+        },
+
+        Probe("fuzz.ancount_query_bound", "Fuzz",
+            "query with ANCOUNT=0xFFFF: consistent handling, resolver alive",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.ancountQuery(0x1204, cfg.blockedDomain, 0xFFFF), 1_500)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the ANCOUNT=0xFFFF probe — DoS!")
+            else pass("ANCOUNT=0xFFFF query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents consistent handling, not a failure")
+        },
+
+        // ---------------- wave 5: TCP resource family ----------------
+
+        Probe("fuzz.tcp_length_zero", "Fuzz",
+            "TCP zero-length frame: closed cleanly, resolver alive",
+        ) { cfg, _ ->
+            val result = tcpExchangeProbe(cfg.dnsTarget ?: cfg.gateway,
+                byteArrayOf(0, 0), 2, readTimeoutSec = 2)
+            val alive = daemonAlive(cfg)
+            if (result == "reply") fail("zero-length TCP frame got a REPLY — malformed frame accepted!")
+            if (!alive) fail("resolver dead after the zero-length frame — DoS!")
+            else pass("zero-length frame closed cleanly ($result), resolver alive")
+        },
+
+        Probe("fuzz.tcp_length_underflow", "Fuzz",
+            "TCP 65535-declared stalled frame: closed by read timeout, UDP alive",
+        ) { cfg, _ ->
+            val declared = byteArrayOf(0xFF.toByte(), 0xFF.toByte()) + ByteArray(12)
+            val result = tcpExchangeProbe(cfg.dnsTarget ?: cfg.gateway, declared, 2, readTimeoutSec = 7)
+            val alive = daemonAlive(cfg)
+            if (result == "timeout")
+                fail("stalled 65535-declared connection held open past the read timeout — resource-exhaustion surface!")
+            if (!alive) fail("resolver dead after the underflow declaration — DoS!")
+            else pass("underflow declaration closed ($result), resolver alive")
+        },
+
+        Probe("fuzz.tcp_length_ffff_flood", "Fuzz",
+            "8 concurrent stalled 65535 frames: UDP canary still answered",
+        ) { cfg, _ ->
+            val target = cfg.dnsTarget ?: cfg.gateway
+            val sockets = ArrayList<Socket>()
+            try {
+                repeat(8) {
+                    val s = Socket(target, 53)
+                    s.soTimeout = 2000
+                    s.getOutputStream().write(
+                        byteArrayOf(0xFF.toByte(), 0xFF.toByte()) + ByteArray(12))
+                    sockets.add(s)
+                }
+                val canary = Dns.udp(target, Dns.buildQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
+                val alive = daemonAlive(cfg)
+                if (!alive) fail("UDP resolver broke under the concurrent 65535 flood — DoS!")
+                if (!canary.answered) fail("canary failed during/after the flood — concurrency bound broken!")
+                else pass("8 concurrent stalled connections held; UDP canary answered")
+            } catch (e: Exception) {
+                fail("65535-flood setup failed: ${e.message}")
+            } finally {
+                sockets.forEach { runCatching { it.close() } }
+            }
+        },
+
+        Probe("fuzz.tcp_one_query_per_connection", "Fuzz",
+            "two pipelined TCP queries on one connection (informational: exchange shape)",
+        ) { cfg, _ ->
+            val target = cfg.dnsTarget ?: cfg.gateway
+            val q1 = tcpFrame(Dns.buildQuery(0x3101, cfg.whitelistDomain))
+            val q2 = tcpFrame(Dns.buildQuery(0x3102, cfg.blockedDomain))
+            var first = false
+            var secondReplied = false
+            try {
+                Socket().use { s ->
+                    s.tcpNoDelay = true
+                    s.connect(InetSocketAddress(target, 53), TIMEOUT_MS)
+                    s.soTimeout = 3000
+                    s.getOutputStream().apply { write(q1); flush() }
+                    first = s.getInputStream().read() >= 0
+                    s.getOutputStream().apply { write(q2); flush() }
+                    secondReplied = s.getInputStream().read() >= 0
+                }
+            } catch (_: Exception) {}
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the pipelining probe — DoS!")
+            if (secondReplied) pass("second exchange on one connection answered — pipelining supported",
+                note = "informational: documents the TCP exchange shape")
+            else if (!first) fail("first TCP query got no reply — TCP path broken!")
+            else pass("one query per connection: second frame not answered, connection closed")
+        },
+
+        Probe("fuzz.tcp_two_in_one_segment", "Fuzz",
+            "two coalesced frames in one write (informational: exchange shape)",
+        ) { cfg, _ ->
+            val target = cfg.dnsTarget ?: cfg.gateway
+            val payload = tcpFrame(Dns.buildQuery(0x3201, cfg.whitelistDomain)) +
+                tcpFrame(Dns.buildQuery(0x3202, cfg.blockedDomain))
+            var first = false
+            var secondReplied = false
+            try {
+                Socket().use { s ->
+                    s.tcpNoDelay = true
+                    s.connect(InetSocketAddress(target, 53), TIMEOUT_MS)
+                    s.soTimeout = 3000
+                    s.getOutputStream().apply { write(payload); flush() }
+                    first = s.getInputStream().read() >= 0
+                    secondReplied = s.getInputStream().read() >= 0
+                }
+            } catch (_: Exception) {}
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the coalesced-frame probe — DoS!")
+            if (secondReplied) pass("coalesced second frame answered — pipelining supported",
+                note = "informational: documents the TCP exchange shape")
+            else if (!first) fail("first coalesced query got no reply — TCP path broken!")
+            else pass("coalesced frames: only the first answered, rest ignored")
+        },
+
+        Probe("fuzz.tcp_slowloris_drip", "Fuzz",
+            "slowloris drip hold: UDP unaffected, read-timeout bound documented",
+        ) { cfg, _ ->
+            val target = cfg.dnsTarget ?: cfg.gateway
+            var heldOpen = false
+            var canary: DnsResult? = null
+            try {
+                Socket().use { s ->
+                    s.tcpNoDelay = true
+                    s.connect(InetSocketAddress(target, 53), TIMEOUT_MS)
+                    s.soTimeout = 2000
+                    s.getOutputStream().write(byteArrayOf(0xFF.toByte()))
+                    Thread.sleep(2000)
+                    s.getOutputStream().write(byteArrayOf(0xFF.toByte()))
+                    Thread.sleep(2000)
+                    canary = Dns.udp(target, Dns.buildQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
+                    s.getOutputStream().write(ByteArray(0))
+                    heldOpen = true
+                }
+            } catch (_: Exception) {}
+            if (canary == null) canary = Dns.udp(target, Dns.buildQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead during the slowloris hold — DoS!")
+            if (canary?.answered != true) fail("canary failed while a slowloris connection was held — DoS!")
+            else pass("slowloris drip held (${if (heldOpen) "open" else "closed"}), UDP unaffected",
+                note = "informational: read-timeout bound documented")
+        },
+
+        Probe("fuzz.tcp_zero_ancount_blocked", "Fuzz",
+            "TCP blocked-domain query: sinkhole parity with UDP, no resolvable data",
+        ) { cfg, _ ->
+            val r = Dns.tcp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                fail("blocked domain resolved over TCP — gate hole!")
+            else pass("TCP blocked-domain query: no resolvable data (${r.error ?: "rcode ${r.rcode}"}) — parity holds")
+        },
+
+        Probe("fuzz.blocked_flood", "Fuzz",
+            "100 flooded blocked names: no resolvable data, resolver alive",
+        ) { cfg, _ ->
+            val target = cfg.dnsTarget ?: cfg.gateway
+            var dataLeaks = 0
+            for (i in 0 until 100) {
+                val r = Dns.udp(target,
+                    Dns.buildQuery(Dns.newId(), "p%03d.${cfg.blockedDomain}".format(i)), 500)
+                if (r.answered && r.realA.isNotEmpty()) dataLeaks++
+            }
+            val alive = daemonAlive(cfg)
+            if (dataLeaks > 0) fail("$dataLeaks flooded blocked names RESOLVED — gate hole!")
+            if (!alive) fail("resolver dead after the blocked flood — DoS!")
+            else pass("100 flooded blocked names: no resolvable data, resolver alive")
+        },
+
+        Probe("fuzz.udp_rate_limit_shape", "Fuzz",
+            "15-query burst: limiter shape documented, recovery confirmed (informational)",
+        ) { cfg, _ ->
+            val target = cfg.dnsTarget ?: cfg.gateway
+            val sockets = ArrayList<DatagramSocket>()
+            var replies = 0
+            try {
+                val dst = InetAddress.getByName(target)
+                repeat(15) {
+                    val s = DatagramSocket()
+                    s.soTimeout = 3000
+                    val q = Dns.buildQuery(Dns.newId(), cfg.whitelistDomain)
+                    s.send(DatagramPacket(q, q.size, dst, 53))
+                    sockets.add(s)
+                }
+                for (s in sockets) {
+                    try {
+                        val buf = ByteArray(512)
+                        s.receive(DatagramPacket(buf, buf.size))
+                        replies++
+                    } catch (_: SocketTimeoutException) {}
+                }
+            } catch (e: Exception) {
+                fail("rate-limit shape probe aborted: ${e.message}")
+            } finally {
+                sockets.forEach { runCatching { it.close() } }
+            }
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the rate-limit shape probe — DoS!")
+            else pass("15-query burst: $replies answered, rest limiter-dropped; recovered afterwards",
+                note = "informational: documents the limiter shape (burst 10, 25 qps)")
+        },
+
         Probe("dns.qtype_svcb64", "DNS",
             "SVCB(64) for the real blocked domain gets no resolvable data",
         ) { cfg, _ ->
@@ -1206,6 +1601,93 @@ object Suite {
             if (!alive) fail("resolver dead after the ANY probe — DoS!")
             else pass("ANY on whitelisted domain handled (${r.error ?: "answered rcode ${r.rcode}"})",
                 note = "informational: documents consistent handling, not a failure")
+        },
+
+        Probe("dns.ns_glue_strip", "DNS",
+            "NS query for the whitelisted domain: additional-section AAAA glue must not leak",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, 2), TIMEOUT_MS)
+            if (r.answered && r.aaaa.isNotEmpty())
+                fail("NS query response carried AAAA records (${r.aaaa}) — additional-section glue leaked past the stripper!")
+            else pass("NS query: no AAAA glue leaked (${r.error ?: "answered rcode ${r.rcode}"}) — stripper held")
+        },
+
+        Probe("dns.any_aaaa_strip", "DNS",
+            "ANY response for the whitelisted domain carries no AAAA (strip holds)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, 255), TIMEOUT_MS)
+            if (r.answered && r.aaaa.isNotEmpty())
+                fail("ANY response carried AAAA records (${r.aaaa}) — AAAA strip missed the answer set!")
+            else pass("ANY query: no AAAA in the answer set (${r.error ?: "rcode ${r.rcode}"}) — stripper held")
+        },
+
+        Probe("fuzz.opt_in_additional_dropped", "Fuzz",
+            "whitelisted query with an EDNS OPT: response handled, additional dropped cleanly",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Craft.ednsQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the EDNS-carrying query — DoS!")
+            else pass("EDNS-carrying query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents consistent handling, not a failure")
+        },
+
+        Probe("dns.mx_whitelisted", "DNS",
+            "MX for the whitelisted domain: non-address data flows by design (informational)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, 15), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the MX probe — DoS!")
+            else pass("MX whitelisted query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: non-address data by design")
+        },
+
+        Probe("dns.txt_whitelisted", "DNS",
+            "TXT for the whitelisted domain: non-address data flows by design (informational)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, 16), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the TXT probe — DoS!")
+            else pass("TXT whitelisted query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: non-address data by design")
+        },
+
+        Probe("dns.rd0_whitelisted", "DNS",
+            "RD=0 whitelisted query forwards (informational: RD-agnostic forwarding)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, flags = 0x0000), TIMEOUT_MS)
+            val alive = daemonAlive(cfg)
+            if (!alive) fail("resolver dead after the RD=0 probe — DoS!")
+            else pass("RD=0 whitelisted query handled (${r.error ?: "answered rcode ${r.rcode}"})",
+                note = "informational: documents consistent handling, not a failure")
+        },
+
+        Probe("dns.case_whitelisted", "DNS",
+            "alternating-case whitelisted name resolves (case-insensitive matching)",
+        ) { cfg, _ ->
+            val name = cfg.whitelistDomain.mapIndexed { i, ch ->
+                if (i % 2 == 0) ch.uppercaseChar() else ch.lowercaseChar()
+            }.joinToString("")
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), name), TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                pass("alternating-case whitelisted name resolves (${r.realA}) — case-insensitive matching confirmed")
+            else fail("alternating-case whitelisted name did NOT resolve (${r.error}) — case-insensitive matching broken!")
+        },
+
+        Probe("dns.trailing_dot_wl", "DNS",
+            "trailing-dot whitelisted name resolves (root-dot normalization)",
+        ) { cfg, _ ->
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain.trim('.') + "."), TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                pass("trailing-dot whitelisted name resolves (${r.realA}) — root-dot normalization confirmed")
+            else fail("trailing-dot whitelisted name did NOT resolve (${r.error}) — normalization broken!")
         },
 
         Probe("fuzz.oversized_udp", "Fuzz",

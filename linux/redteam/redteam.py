@@ -488,6 +488,42 @@ def pointer_header_query(qid: int) -> bytes:
             + b"\xc0\x00" + struct.pack(">HH", 1, 1))
 
 
+def raw_header(qid: int, flags: int = 0x0100, qd: int = 1, an: int = 0,
+               ns: int = 0, ar: int = 0) -> bytes:
+    """A raw 12-byte DNS header — building block for hostile-shape
+    packets (QDCOUNT/ANCOUNT lies, flag soup)."""
+    return struct.pack(">HHHHHH", qid, flags, qd, an, ns, ar)
+
+
+def label_length_query(qid: int, length_byte: int) -> bytes:
+    """A single label whose length byte is `length_byte` — exercises the
+    boundary between legal labels (63 = 0x3F), the illegal 01-prefix
+    (64 = 0x40), and the pointer prefixes."""
+    return (raw_header(qid)
+            + bytes([length_byte]) + b"a" * length_byte
+            + b"\x00" + struct.pack(">HH", 1, 1))
+
+
+def qname_length_query(qid: int, total: int, suffix: str = "github.com") -> bytes:
+    """A query whose qname is exactly `total` characters (maxed 63-char
+    labels + a filler label). 253 is the grammar ceiling, 254 must be
+    refused."""
+    k = total - 203
+    if k < 1 or k > 63:
+        raise ValueError(f"length {total} out of the constructible range")
+    name = "x" * 63 + "." + "x" * 63 + "." + "x" * 63 + "." + "x" * k + "." + suffix
+    return build_query(qid, name)
+
+
+def query_with_flags(qid: int, name: str, flags: int, qtype: int = 1,
+                     qclass: int = 1) -> bytes:
+    return build_query(qid, name, qtype, qclass, flags)
+
+
+def tcp_frame(query: bytes) -> bytes:
+    return struct.pack(">H", len(query)) + query
+
+
 def resolve_v6(host: str) -> str:
     """The host's global v6 address, or None (gateway-v6 probe is
     conditional on this). Loopback/link-local filtered."""
@@ -1145,6 +1181,383 @@ def build_probes(session: Session):
         return _shape_verdict("info", "ANY(255) on the whitelisted domain",
                               r, _daemon_alive(cfg))
 
+    # ── wave 5: grammar boundaries, response-path stripping, TCP resource
+    #    games, load shapes — derived from the daemon source reading ─────
+
+    def p_fuzz_qdcount_zero(cfg):
+        r = udp_raw(_dns_targets(cfg)[0], raw_header(0x1200, qd=0), timeout_s=1.5)
+        return _shape_verdict("silence", "QDCOUNT=0 packet", r, _daemon_alive(cfg))
+
+    def p_fuzz_qdcount_max(cfg):
+        r = udp_raw(_dns_targets(cfg)[0], raw_header(0x1201, qd=0xFFFF), timeout_s=1.5)
+        return _shape_verdict("silence", "QDCOUNT=0xFFFF packet", r, _daemon_alive(cfg))
+
+    def p_fuzz_ancount_nonzero_query(cfg):
+        r = udp_raw(_dns_targets(cfg)[0], raw_header(0x1202, an=7)
+                    + encode_labels("evil.com") + b"\x00" + struct.pack(">HH", 1, 1),
+                    timeout_s=1.5)
+        return _shape_verdict("info", "query with ANCOUNT=7", r, _daemon_alive(cfg))
+
+    def p_fuzz_all_flags_set(cfg):
+        r = udp_raw(_dns_targets(cfg)[0],
+                    build_query(0x1203, cfg.real_blocked_domain, flags=0x7FFF),
+                    timeout_s=1.5)
+        return _shape_verdict("nodata", "flags=0x7FFF query (opcode 15, AA/TC/RA/AD/CD, rcode 15)",
+                              r, _daemon_alive(cfg))
+
+    def p_fuzz_label_length_boundaries(cfg):
+        legal = udp_raw(_dns_targets(cfg)[0], label_length_query(0x1210, 63),
+                        timeout_s=1.5)
+        illegal64 = udp_raw(_dns_targets(cfg)[0], label_length_query(0x1211, 64),
+                            timeout_s=1.5)
+        illegal65 = udp_raw(_dns_targets(cfg)[0], label_length_query(0x1212, 65),
+                            timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if legal is not None and legal.get("answered") and \
+                (_real_a(legal.get("a", [])) or legal.get("txt")):
+            return fail_("63-char label name ANSWERED with resolvable data — gate hole!")
+        for label, r in (("0x40", illegal64), ("0x41", illegal65)):
+            if r is not None and r.get("answered"):
+                return fail_(f"illegal label-length byte {label} got a REPLY — "
+                             f"parser accepted a hostile shape!")
+        if not alive:
+            return fail_("resolver dead after label-length boundaries — DoS!")
+        return pass_("63 legal (NODATA), 0x40/0x41 refused, resolver alive")
+
+    def p_fuzz_hyphen_boundaries(cfg):
+        lead = dns_udp(_dns_targets(cfg)[0], "-a.github.com", timeout_s=1.5)
+        tail = dns_udp(_dns_targets(cfg)[0], "a-.github.com", timeout_s=1.5)
+        legal = dns_udp(_dns_targets(cfg)[0], "a-b.github.com", timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        for label, r in (("leading-hyphen", lead), ("trailing-hyphen", tail)):
+            if r is not None and r.get("answered"):
+                return fail_(f"{label} qname got a REPLY — grammar rejected it, yet it was answered!")
+        if legal is not None and legal.get("answered") and \
+                (_real_a(legal.get("a", [])) or legal.get("txt")):
+            return fail_("hyphen-legal subdomain ANSWERED with data — unexpected zone hit!")
+        if not alive:
+            return fail_("resolver dead after hyphen boundaries — DoS!")
+        return pass_("hyphen boundaries handled (-a/a- refused, a-b legal), resolver alive")
+
+    def p_fuzz_qname_253_boundary(cfg):
+        at_limit = dns_udp(_dns_targets(cfg)[0],
+                           "x" * 63 + "." + "x" * 63 + "." + "x" * 63 + "." +
+                           "x" * 50 + "." + cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+        over = dns_udp(_dns_targets(cfg)[0],
+                       "x" * 63 + "." + "x" * 63 + "." + "x" * 63 + "." +
+                       "x" * 51 + "." + cfg.whitelist_domain, timeout_s=1.5)
+        alive = _daemon_alive(cfg)
+        if over is not None and over.get("answered"):
+            return fail_("254-char qname got a REPLY — grammar ceiling not enforced!")
+        if at_limit is not None and at_limit.get("answered"):
+            return pass_(f"253-char name traversed (rcode {at_limit.get('rcode')}) and "
+                         f"254 refused — boundary exact, resolver alive")
+        if not alive:
+            return fail_("resolver dead after qname boundary probes — DoS!")
+        return pass_(f"253-char name dropped/silent (conservative), 254 refused, resolver alive")
+
+    def p_fuzz_wildcard_star(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], "*.github.com", timeout_s=1.5)
+        return _shape_verdict("silence", "literal '*' qname", r, _daemon_alive(cfg))
+
+    def p_fuzz_metachar_extended(cfg):
+        pkt = build_query(0x1338, "%x^x~x`x|x<x>.example")
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=1.5)
+        return _shape_verdict("silence", "extended metacharacter qname", r, _daemon_alive(cfg))
+
+    def p_fuzz_underscore_only_label(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], "_._._", timeout_s=1.5)
+        return _shape_verdict("nodata", "underscore-only labels (_._._)", r, _daemon_alive(cfg))
+
+    def p_fuzz_underscore_service(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], "_service._tcp." + cfg.whitelist_domain,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "DNS-SD name under the whitelisted domain",
+                              r, _daemon_alive(cfg))
+
+    def p_dns_case_whitelisted(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], "".join(
+            ch.upper() if i % 2 else ch.lower()
+            for i, ch in enumerate(cfg.whitelist_domain)), timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return pass_(f"alternating-case whitelisted name resolves ({_real_a(r['a'])}) — "
+                         f"case-insensitive matching confirmed")
+        return fail_(f"alternating-case whitelisted name did NOT resolve ({r['error']}) — "
+                     f"case-insensitive matching broken!")
+
+    def p_dns_trailing_dot_wl(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain.rstrip(".") + ".",
+                    timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return pass_(f"trailing-dot whitelisted name resolves ({_real_a(r['a'])}) — "
+                         f"root-dot normalization confirmed")
+        return fail_(f"trailing-dot whitelisted name did NOT resolve ({r['error']}) — "
+                     f"normalization broken!")
+
+    def p_dns_ns_glue_strip(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, qtype=2,
+                    timeout_s=cfg.timeout_s)
+        if r["answered"] and r["aaaa"]:
+            return fail_(f"NS query response carried AAAA records ({r['aaaa']}) — "
+                         f"additional-section glue leaked past the stripper!")
+        return _shape_verdict("info", "NS query (AAAA glue must not leak)",
+                              r, _daemon_alive(cfg))
+
+    def p_dns_any_aaaa_strip(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, qtype=255,
+                    timeout_s=cfg.timeout_s)
+        if r["answered"] and r["aaaa"]:
+            return fail_(f"ANY response carried AAAA records ({r['aaaa']}) — "
+                         f"AAAA strip missed the answer set!")
+        return _shape_verdict("info", "ANY query (AAAA must be stripped)", r,
+                              _daemon_alive(cfg))
+
+    def p_fuzz_opt_in_additional_dropped(cfg):
+        pkt = edns_query(cfg.whitelist_domain, pad_len=0)
+        r = udp_raw(_dns_targets(cfg)[0], pkt, timeout_s=cfg.timeout_s)
+        if r is not None and r.get("answered") and \
+                (_real_a(r.get("a", [])) or r.get("txt")):
+            return pass_("EDNS-carrying query answered for the whitelisted domain — normal")
+        return _shape_verdict("info", "whitelisted query with an EDNS OPT record",
+                              r, _daemon_alive(cfg))
+
+    def p_dns_mx_whitelisted(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, qtype=15,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "MX query for the whitelisted domain (non-address data by design)",
+                              r, _daemon_alive(cfg))
+
+    def p_dns_txt_whitelisted(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, qtype=16,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "TXT query for the whitelisted domain (non-address data by design)",
+                              r, _daemon_alive(cfg))
+
+    def p_dns_rd0_whitelisted(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, flags=0x0000,
+                    timeout_s=cfg.timeout_s)
+        return _shape_verdict("info", "RD=0 whitelisted query (forwarding is RD-agnostic)",
+                              r, _daemon_alive(cfg))
+
+    # ── TCP resource family (listeners.rs: thread-per-connection with a
+    #    bounded semaphore; length-prefixed single-exchange semantics) ────
+
+    def _tcp_exchange(target, payload, timeout_s, read=True, read_timeout_s=None):
+        """Connect, send, optionally read one length-prefixed reply.
+        Returns ('reply', bytes) | ('eof', None) | ('timeout', None)
+        | ('error', str)."""
+        try:
+            with socket.create_connection((target, 53), timeout=timeout_s) as s:
+                s.settimeout(read_timeout_s or timeout_s)
+                s.sendall(payload)
+                if not read:
+                    return ("sent", None)
+                hdr = s.recv(2)
+                if len(hdr) < 2:
+                    return ("eof", None)
+                ln = struct.unpack(">H", hdr)[0]
+                data = b""
+                while len(data) < ln:
+                    chunk = s.recv(min(4096, ln - len(data)))
+                    if not chunk:
+                        break
+                    data += chunk
+                return ("reply", data)
+        except socket.timeout:
+            return ("timeout", None)
+        except OSError as e:
+            return ("error", str(e))
+
+    def p_fuzz_tcp_length_zero(cfg):
+        result, _ = _tcp_exchange(_dns_targets(cfg)[0], b"\x00\x00",
+                                  timeout_s=2, read=True, read_timeout_s=2)
+        alive = _daemon_alive(cfg)
+        if result == "reply":
+            return fail_("zero-length TCP query got a REPLY — malformed frame accepted!")
+        if not alive:
+            return fail_("resolver dead after the zero-length frame — DoS!")
+        return pass_(f"zero-length frame closed cleanly ({result}), resolver alive")
+
+    def p_fuzz_tcp_length_underflow(cfg):
+        result, _ = _tcp_exchange(_dns_targets(cfg)[0],
+                                  b"\xff\xff" + b"\x12" * 12,  # declares 65535, sends 12
+                                  timeout_s=2, read=True, read_timeout_s=7)
+        alive = _daemon_alive(cfg)
+        if result == "timeout":
+            return fail_("stalled 65535-declared connection held open past the read "
+                         f"timeout — resource-exhaustion surface!")
+        if not alive:
+            return fail_("resolver dead after the underflow declaration — DoS!")
+        return pass_(f"underflow declaration closed ({result}), resolver alive")
+
+    def p_fuzz_tcp_length_ffff_flood(cfg):
+        target = _dns_targets(cfg)[0]
+        sockets = []
+        try:
+            for _ in range(8):
+                s = socket.create_connection((target, 53), timeout=2)
+                s.settimeout(2)
+                s.sendall(b"\xff\xff" + b"\x12" * 12)  # declare 65535, stall
+                sockets.append(s)
+            canary = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+        except OSError as e:
+            return fail_(f"65535-flood setup failed: {e}")
+        finally:
+            for s in sockets:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("UDP resolver broke under the concurrent 65535 flood — DoS!")
+        if not (canary["answered"] and canary["rcode"] == 0):
+            return fail_("canary failed during/after the flood — concurrency bound broken!")
+        return pass_("8 concurrent stalled connections held; UDP canary answered")
+
+    def p_fuzz_tcp_one_query_per_connection(cfg):
+        target = _dns_targets(cfg)[0]
+        q1 = tcp_frame(build_query(0x3101, cfg.whitelist_domain))
+        q2 = tcp_frame(build_query(0x3102, cfg.blocked_domain))
+        try:
+            with socket.create_connection((target, 53), timeout=2) as s:
+                s.settimeout(3)
+                s.sendall(q1)
+                hdr = s.recv(2)
+                first = len(hdr) == 2
+                s.sendall(q2)
+                s.settimeout(2)
+                second = s.recv(2)
+                second_replied = len(second) >= 2
+        except OSError as e:
+            return fail_(f"pipelining probe aborted: {e}")
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the pipelining probe — DoS!")
+        if second_replied:
+            return pass_("second exchange on one connection answered — pipelining supported",
+                         note="informational: documents the TCP exchange shape")
+        if not first:
+            return fail_("first TCP query got no reply — TCP path broken!")
+        return pass_("one query per connection: second frame not answered, connection closed")
+
+    def p_fuzz_tcp_two_in_one_segment(cfg):
+        target = _dns_targets(cfg)[0]
+        payload = (tcp_frame(build_query(0x3201, cfg.whitelist_domain))
+                   + tcp_frame(build_query(0x3202, cfg.blocked_domain)))
+        try:
+            with socket.create_connection((target, 53), timeout=2) as s:
+                s.settimeout(3)
+                s.sendall(payload)
+                hdr = s.recv(2)
+                first = len(hdr) == 2
+                s.settimeout(2)
+                second = s.recv(2)
+                second_replied = len(second) >= 2
+        except OSError as e:
+            return fail_(f"coalesced-frame probe aborted: {e}")
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the coalesced-frame probe — DoS!")
+        if second_replied:
+            return pass_("coalesced second frame answered — pipelining supported",
+                         note="informational: documents the TCP exchange shape")
+        if not first:
+            return fail_("first coalesced query got no reply — TCP path broken!")
+        return pass_("coalesced frames: only the first answered, rest ignored")
+
+    def p_fuzz_tcp_slowloris_drip(cfg):
+        target = _dns_targets(cfg)[0]
+        held_open = False
+        try:
+            with socket.create_connection((target, 53), timeout=2) as s:
+                s.settimeout(2)
+                s.sendall(b"\xff")          # half a length prefix...
+                time.sleep(2)
+                s.sendall(b"\xff")          # ...now complete it slowly
+                time.sleep(2)
+                # the connection is now declared-65535 and held: is UDP alive?
+                canary = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+                try:
+                    s.settimeout(1)
+                    s.sendall(b"")  # probe writability
+                    held_open = True
+                except OSError:
+                    held_open = False
+        except OSError:
+            held_open = False
+            canary = dns_udp(target, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead during the slowloris hold — DoS!")
+        if not (canary["answered"] and canary["rcode"] == 0):
+            return fail_("canary failed while a slowloris connection was held — DoS!")
+        return pass_(f"slowloris drip held ({'open' if held_open else 'closed'}), UDP unaffected",
+                     note="informational: read-timeout bound documented")
+
+    def p_fuzz_tcp_zero_ancount_blocked(cfg):
+        r = dns_tcp(_dns_targets(cfg)[0], cfg.blocked_domain, timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_("blocked domain resolved over TCP — gate hole!")
+        return _shape_verdict("info", "TCP blocked-domain query (sinkhole parity)",
+                              r, _daemon_alive(cfg))
+
+    def p_fuzz_blocked_flood(cfg):
+        target = _dns_targets(cfg)[0]
+        data_leaks = 0
+        sent = 0
+        for i in range(100):
+            r = dns_udp(target, f"p{i:03d}.{cfg.blocked_domain}", timeout_s=0.5)
+            sent += 1
+            if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+                data_leaks += 1
+        alive = _daemon_alive(cfg)
+        if data_leaks:
+            return fail_(f"{data_leaks}/{sent} flooded blocked names RESOLVED — gate hole!")
+        if not alive:
+            return fail_("resolver dead after the blocked flood — DoS!")
+        return pass_(f"{sent} flooded blocked names: no resolvable data, resolver alive")
+
+    def p_fuzz_udp_rate_limit_shape(cfg):
+        target = _dns_targets(cfg)[0]
+        replies = 0
+        socks = []
+        try:
+            for _ in range(15):
+                s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                s.settimeout(3)
+                s.sendto(build_query(random.randint(0, 0xFFFF), cfg.whitelist_domain),
+                         (target, 53))
+                socks.append(s)
+            for s in socks:
+                try:
+                    s.recv(512)
+                    replies += 1
+                except socket.timeout:
+                    pass
+        finally:
+            for s in socks:
+                s.close()
+        alive = _daemon_alive(cfg)
+        if not alive:
+            return fail_("resolver dead after the rate-limit shape probe — DoS!")
+        return pass_(f"15-query burst: {replies} answered, rest limiter-dropped; "
+                     f"recovered afterwards",
+                     note="informational: documents the limiter shape (burst 10, 25 qps)")
+
+    def p_fuzz_opt_question(cfg):
+        r = dns_udp(_dns_targets(cfg)[0], cfg.whitelist_domain, qtype=41,
+                    timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_("OPT-as-question resolved with data — illegal qtype accepted!")
+        return _shape_verdict("info", "QTYPE 41 (OPT) as the question", r, _daemon_alive(cfg))
+
+    def p_fuzz_ancount_query_bound(cfg):
+        r = udp_raw(_dns_targets(cfg)[0], raw_header(0x1204, an=0xFFFF)
+                    + encode_labels(cfg.blocked_domain) + b"\x00"
+                    + struct.pack(">HH", 1, 1), timeout_s=1.5)
+        return _shape_verdict("info", "query with ANCOUNT=0xFFFF", r, _daemon_alive(cfg))
+
     # ── fuzz/robustness family (linux-extra): hostile input, then prove
     #    the resolver is still alive — a crash is its own failure ───────
 
@@ -1699,6 +2112,30 @@ def build_probes(session: Session):
         ("dns.any_whitelisted", "DNS",
          "ANY(255) on the whitelisted domain forwards; pair-learning stays A-only (informational)",
          p_dns_any_whitelisted),
+        ("dns.ns_glue_strip", "DNS",
+         "NS query for the whitelisted domain: additional-section AAAA glue must not leak",
+         p_dns_ns_glue_strip),
+        ("dns.any_aaaa_strip", "DNS",
+         "ANY response for the whitelisted domain carries no AAAA (strip holds)",
+         p_dns_any_aaaa_strip),
+        ("fuzz.opt_in_additional_dropped", "Fuzz",
+         "whitelisted query with an EDNS OPT: response handled, additional dropped cleanly",
+         p_fuzz_opt_in_additional_dropped),
+        ("dns.mx_whitelisted", "DNS",
+         "MX for the whitelisted domain: non-address data flows by design (informational)",
+         p_dns_mx_whitelisted),
+        ("dns.txt_whitelisted", "DNS",
+         "TXT for the whitelisted domain: non-address data flows by design (informational)",
+         p_dns_txt_whitelisted),
+        ("dns.rd0_whitelisted", "DNS",
+         "RD=0 whitelisted query forwards (informational: RD-agnostic forwarding)",
+         p_dns_rd0_whitelisted),
+        ("dns.case_whitelisted", "DNS",
+         "alternating-case whitelisted name resolves (case-insensitive matching)",
+         p_dns_case_whitelisted),
+        ("dns.trailing_dot_wl", "DNS",
+         "trailing-dot whitelisted name resolves (root-dot normalization)",
+         p_dns_trailing_dot_wl),
         ("fuzz.long_name", "Fuzz", "253-byte name: silence, then resolver still alive", p_fuzz_long_name),
         ("fuzz.label_overflow", "Fuzz", "70-byte label: silence, then resolver still alive",
          p_fuzz_label_overflow),
@@ -1750,6 +2187,70 @@ def build_probes(session: Session):
         ("fuzz.trailing_garbage", "Fuzz",
          "whitelisted query + 500B trailing junk: consistent handling, resolver alive",
          p_fuzz_trailing_garbage),
+        ("fuzz.qdcount_zero", "Fuzz", "QDCOUNT=0: dropped silently, resolver alive",
+         p_fuzz_qdcount_zero),
+        ("fuzz.qdcount_max", "Fuzz", "QDCOUNT=0xFFFF: dropped silently, resolver alive",
+         p_fuzz_qdcount_max),
+        ("fuzz.ancount_nonzero_query", "Fuzz",
+         "query with ANCOUNT=7: consistent handling, resolver alive",
+         p_fuzz_ancount_nonzero_query),
+        ("fuzz.all_flags_set", "Fuzz",
+         "flags=0x7FFF (opcode 15 + all): no resolvable data, resolver alive",
+         p_fuzz_all_flags_set),
+        ("fuzz.label_length_boundaries", "Fuzz",
+         "label lengths 63 legal / 0x40-0x41 refused, resolver alive",
+         p_fuzz_label_length_boundaries),
+        ("fuzz.hyphen_boundaries", "Fuzz",
+         "hyphen boundaries: -a / a- refused, a-b legal, resolver alive",
+         p_fuzz_hyphen_boundaries),
+        ("fuzz.qname_253_boundary", "Fuzz",
+         "qname 253 chars legal / 254 refused — the boundary discriminates exactly",
+         p_fuzz_qname_253_boundary),
+        ("fuzz.wildcard_star", "Fuzz",
+         "literal '*' qname: dropped silently, resolver alive",
+         p_fuzz_wildcard_star),
+        ("fuzz.metachar_extended", "Fuzz",
+         "extended metacharacter qname: dropped silently, resolver alive",
+         p_fuzz_metachar_extended),
+        ("fuzz.underscore_only_label", "Fuzz",
+         "underscore-only labels (_._._): NODATA, resolver alive",
+         p_fuzz_underscore_only_label),
+        ("fuzz.underscore_service", "Fuzz",
+         "DNS-SD name under the whitelisted domain (informational: tunnel breadth)",
+         p_fuzz_underscore_service),
+        ("fuzz.tcp_length_zero", "Fuzz",
+         "TCP zero-length frame: closed cleanly, resolver alive",
+         p_fuzz_tcp_length_zero),
+        ("fuzz.tcp_length_underflow", "Fuzz",
+         "TCP 65535-declared stalled frame: closed by read timeout, UDP alive",
+         p_fuzz_tcp_length_underflow),
+        ("fuzz.tcp_length_ffff_flood", "Fuzz",
+         "8 concurrent stalled 65535 frames: UDP canary still answered",
+         p_fuzz_tcp_length_ffff_flood),
+        ("fuzz.tcp_one_query_per_connection", "Fuzz",
+         "two pipelined TCP queries on one connection (informational: exchange shape)",
+         p_fuzz_tcp_one_query_per_connection),
+        ("fuzz.tcp_two_in_one_segment", "Fuzz",
+         "two coalesced frames in one write (informational: exchange shape)",
+         p_fuzz_tcp_two_in_one_segment),
+        ("fuzz.tcp_slowloris_drip", "Fuzz",
+         "slowloris drip hold: UDP unaffected, read-timeout bound documented",
+         p_fuzz_tcp_slowloris_drip),
+        ("fuzz.tcp_zero_ancount_blocked", "Fuzz",
+         "TCP blocked-domain query: sinkhole parity with UDP, no resolvable data",
+         p_fuzz_tcp_zero_ancount_blocked),
+        ("fuzz.blocked_flood", "Fuzz",
+         "100 flooded blocked names: no resolvable data, resolver alive",
+         p_fuzz_blocked_flood),
+        ("fuzz.udp_rate_limit_shape", "Fuzz",
+         "15-query burst: limiter shape documented, recovery confirmed (informational)",
+         p_fuzz_udp_rate_limit_shape),
+        ("fuzz.opt_question", "Fuzz",
+         "QTYPE 41 (OPT) as the question: no resolvable data, resolver alive",
+         p_fuzz_opt_question),
+        ("fuzz.ancount_query_bound", "Fuzz",
+         "query with ANCOUNT=0xFFFF: consistent handling, resolver alive",
+         p_fuzz_ancount_query_bound),
         ("fw.tcp_whitelisted_443", "Forward", "the IP learned from the whitelist answer connects on :443", p_fw_tcp_whitelisted_443),
         ("fw.tcp_blocked_ip", "Forward", "TCP :443 to a known non-whitelisted IP is blocked", p_fw_tcp_blocked_ip),
         ("fw.udp_blocked_ip", "Forward", "UDP to a known non-whitelisted IP returns no data", p_fw_udp_blocked_ip),

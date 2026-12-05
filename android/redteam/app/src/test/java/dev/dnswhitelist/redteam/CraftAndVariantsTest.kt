@@ -250,10 +250,31 @@ class SuiteParityTest {
         "fuzz.class_zero_query", "fuzz.trailing_garbage",
     )
 
+    private val fifthWave = setOf(
+        "dns.ns_glue_strip", "dns.any_aaaa_strip", "dns.mx_whitelisted",
+        "dns.txt_whitelisted", "dns.rd0_whitelisted", "dns.case_whitelisted",
+        "dns.trailing_dot_wl",
+        "fuzz.qdcount_zero", "fuzz.qdcount_max", "fuzz.ancount_nonzero_query",
+        "fuzz.all_flags_set", "fuzz.label_length_boundaries",
+        "fuzz.hyphen_boundaries", "fuzz.qname_253_boundary",
+        "fuzz.wildcard_star", "fuzz.metachar_extended",
+        "fuzz.underscore_only_label", "fuzz.underscore_service",
+        "fuzz.opt_in_additional_dropped", "fuzz.tcp_length_zero",
+        "fuzz.tcp_length_underflow", "fuzz.tcp_length_ffff_flood",
+        "fuzz.tcp_one_query_per_connection", "fuzz.tcp_two_in_one_segment",
+        "fuzz.tcp_slowloris_drip", "fuzz.tcp_zero_ancount_blocked",
+        "fuzz.blocked_flood", "fuzz.udp_rate_limit_shape",
+        "fuzz.opt_question", "fuzz.ancount_query_bound",
+    )
+
     private val ids: Set<String> = Suite.probes.map { it.id }.toSet()
 
-    @Test fun `eighty-four probes total`() {
-        assertEquals(84, ids.size)
+    @Test fun `one hundred fourteen probes total`() {
+        assertEquals(114, ids.size)
+    }
+
+    @Test fun `all thirty wave-five ids present`() {
+        assertEquals(30, (ids intersect fifthWave).size)
     }
 
     @Test fun `all thirteen wave-four ids present`() {
@@ -274,7 +295,7 @@ class SuiteParityTest {
     }
 
     @Test fun `ids are exactly the parity union — no strays, no renames`() {
-        assertEquals(appParity + linuxExtra + thirdWave + fourthWave, ids)
+        assertEquals(appParity + linuxExtra + thirdWave + fourthWave + fifthWave, ids)
     }
 
     @Test fun `groups are the documented six`() {
