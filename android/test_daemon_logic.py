@@ -267,19 +267,34 @@ class HandleQueryTests(unittest.TestCase):
         d = daemon.Daemon(cfg, check_only=True)
         return d
 
-    def _query(self, qname, query_id=0x1234):
+    def _query(self, qname, query_id=0x1234, qtype=TYPE_A):
         header = struct.pack("!HHHHHH", query_id, 0x0100, 1, 0, 0, 0)
         name_bytes = b""
         for label in qname.split("."):
             raw = label.encode()
             name_bytes += bytes([len(raw)]) + raw
-        return header + name_bytes + b"\x00" + struct.pack("!HH", TYPE_A, 1)
+        return header + name_bytes + b"\x00" + struct.pack("!HH", qtype, 1)
 
     def test_blocked_query_gets_zero_address(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             d = self._daemon(["google.com"], tmpdir)
             response = d.handle_query(self._query("ads.example.com"), "192.168.43.50")
             self.assertEqual(response, build_blocked_response(0x1234, "ads.example.com", TYPE_A))
+
+    def test_blocked_non_a_query_gets_nodata(self):
+        """Blocked domain with a non-A qtype → NODATA (NOERROR, an=0),
+        NOT an A 0.0.0.0 answer to a TXT question (wire-inconsistent).
+        Rust parity: tests/dns_wire.rs::test_blocked_response_nodata_for_non_a."""
+        from dns_parser_utils import build_blocked_response as bbr
+        for qtype in (16, 28):  # TXT, AAAA
+            with tempfile.TemporaryDirectory() as tmpdir:
+                d = self._daemon(["google.com"], tmpdir)
+                query = self._query("ads.example.com", qtype=qtype)
+                response = d.handle_query(query, "192.168.43.50")
+                self.assertEqual(response, bbr(0x1234, "ads.example.com", qtype))
+                ancount = struct.unpack_from("!H", response, 6)[0]
+                self.assertEqual(ancount, 0, "NODATA: empty answer section")
+                self.assertEqual(struct.unpack_from("!H", response, 2)[0] & 0xF, 0)
 
     def test_upstream_error_gets_servfail_not_blocked(self):
         with tempfile.TemporaryDirectory() as tmpdir:

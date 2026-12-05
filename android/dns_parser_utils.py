@@ -156,10 +156,18 @@ def extract_valid_ips_from_wire(data):
 
 
 def build_blocked_response(query_id, qname, qtype=TYPE_A):
-    """Build a reply answering qname with A 0.0.0.0 (blocked-domain convention)."""
+    """Build a reply for a BLOCKED domain. The block shape follows the
+    queried type (redteam sinkhole-vs-nodata contract): qtype == A gets
+    the classic sinkhole (one A 0.0.0.0 answer); any other qtype gets
+    NODATA (NOERROR, empty answer section) — answering a TXT question
+    with an A record is wire-inconsistent and breaks strict clients.
+    Rust parity: dns_wire::build_blocked_response."""
     encoded = _encode_name(qname)
     if encoded is None:
         return None
+    if qtype != TYPE_A:
+        return _header(query_id, FLAG_RESPONSE | FLAG_RD | FLAG_RA, ancount=0) + \
+            encoded + struct.pack("!HH", qtype, 1)
     answer = _rr(qname, TYPE_A, 0, bytes([0, 0, 0, 0]))
     return _header(query_id, FLAG_RESPONSE | FLAG_RD | FLAG_RA, ancount=1) + \
         encoded + struct.pack("!HH", qtype, 1) + answer

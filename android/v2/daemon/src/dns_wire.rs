@@ -222,9 +222,33 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
     ips
 }
 
-/// Build a reply answering qname with A 0.0.0.0 (blocked-domain convention).
+/// Build a reply for a BLOCKED domain. The block shape follows the
+/// queried type (redteam sinkhole-vs-nodata contract):
+///   - qtype == A  → the classic sinkhole: one A 0.0.0.0 answer
+///     (blocked-domain convention, python parity).
+///   - qtype != A  → NODATA: NOERROR with an EMPTY answer section —
+///     answering a TXT/AAAA/MX question with an A record is
+///     wire-inconsistent (answer type != question type) and breaks
+///     strict clients; a filtering resolver signals the block as
+///     NODATA there. Same bare shape strip_aaaa_answers emits.
 pub fn build_blocked_response(query_id: u16, qname: &str, qtype: u16) -> Option<Vec<u8>> {
     let encoded = encode_name(qname)?;
+    if qtype != TYPE_A {
+        return Some(header(
+            query_id,
+            FLAG_RESPONSE | FLAG_RD | FLAG_RA,
+            1,
+            0,
+            0,
+            0,
+        ))
+        .map(|mut out| {
+            out.extend_from_slice(&encoded);
+            out.extend_from_slice(&qtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out
+        });
+    }
     let answer = rr(qname, TYPE_A, 0, &[0, 0, 0, 0])?;
     let mut out = header(
         query_id,

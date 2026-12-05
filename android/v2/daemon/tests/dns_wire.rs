@@ -287,6 +287,27 @@ fn test_blocked_response_invalid_name() {
         .is_none());
 }
 
+/// Non-A blocked query → NODATA (NOERROR, an=0, question echoed):
+/// answering a TXT question with an A record is wire-inconsistent;
+/// the redteam sinkhole-vs-nodata contract expects nodata here.
+#[test]
+fn test_blocked_response_nodata_for_non_a() {
+    let response = build_blocked_response(0x1234, "blocked.example", 16).unwrap(); // TXT
+    assert_eq!(be16_at(&response, 2) & 0xF, 0, "rcode must be NOERROR");
+    assert_eq!(be16_at(&response, 6), 0, "ancount must be 0 (NODATA)");
+    // question section still echoes the queried qtype
+    assert_eq!(be16_at(&response, response.len() - 4), 16);
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
+}
+
+#[test]
+fn test_blocked_response_nodata_for_aaaa() {
+    let response = build_blocked_response(0x1234, "blocked.example", TYPE_AAAA).unwrap();
+    assert_eq!(be16_at(&response, 2) & 0xF, 0);
+    assert_eq!(be16_at(&response, 6), 0);
+    assert_eq!(be16_at(&response, response.len() - 4), TYPE_AAAA);
+}
+
 #[test]
 fn test_servfail_has_no_answers_and_rcode_2() {
     let response = build_servfail(0x1234, "down.example", TYPE_A).unwrap();
