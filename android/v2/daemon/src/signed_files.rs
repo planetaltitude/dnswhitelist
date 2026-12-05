@@ -431,7 +431,18 @@ pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
             #[cfg(feature = "mldsa")]
             SigAlgo::MlDsa87 => {
                 use ml_dsa::{EncodedVerifyingKey, MlDsa87, VerifyingKey};
-                let raw_bits = spki_raw_key(&key)?;
+                // The app exports the RAW 2592-byte vk (the SPKI BIT
+                // STRING payload, ALREADY stripped client-side). Accept
+                // the raw length directly; tolerate a full SPKI blob
+                // (strip it) for robustness. Double-stripping the raw
+                // bytes fails (they're not DER) — the live bug this
+                // guards against: parse succeeded (tag ok) then the
+                // strip returned None → "unknown algorithm?" rejection.
+                let raw_bits = if key.len() == 2592 {
+                    key.clone()
+                } else {
+                    spki_raw_key(&key)?
+                };
                 // ml-dsa 0.1.x API: VerifyingKey::decode(&EncodedVerifyingKey);
                 // the encoded vk for MlDsa87 is exactly 2592 bytes (FIPS 204).
                 let enc = <EncodedVerifyingKey<MlDsa87> as TryFrom<&[u8]>>::try_from(

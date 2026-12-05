@@ -461,12 +461,18 @@ fn test_pubkey_file_legacy_fallback_still_pins() {
 #[test]
 fn test_pubkey_v2_mldsa87_shape_rejects_wrong_length() {
     use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
-    // an mldsa87 tag with a 2591-byte key must not pin (2592 expected)
+    // an mldsa87 tag with a 2591-byte key must not pin (2592 expected);
+    // the RAW 2592-byte vk pins (the app strips SPKI client-side)
     let bad = format!(
         "dnswhitelist pubkey v2 mldsa87\n{}\n",
         dns_whitelist_daemon::signed_files::b64_encode(&vec![0u8; 2591])
     );
     assert!(parse_pubkey_file(bad.as_bytes()).is_none());
+    let good = format!(
+        "dnswhitelist pubkey v2 mldsa87\n{}\n",
+        dns_whitelist_daemon::signed_files::b64_encode(&vec![0u8; 2592])
+    );
+    assert!(parse_pubkey_file(good.as_bytes()).is_some());
     // the RETIRED mldsa65 tag must reject (fail-closed tag swap: 65 was
     // never deployable — KeyMint v4 HALs implement the mandatory 87 only)
     let legacy = format!(
@@ -490,4 +496,13 @@ fn test_sig_algo_ladder_tags() {
     assert_eq!(SigAlgo::from_tag("rsa4096-pss"), Some(SigAlgo::Rsa4096Pss));
     assert_eq!(SigAlgo::from_tag("ecdsa-p256"), Some(SigAlgo::EcdsaP256));
     assert_eq!(SigAlgo::from_tag("ed25519"), None); // retired tag: rejected
+}
+
+#[test]
+fn tmp_probe_live_pubkey() {
+    use dns_whitelist_daemon::signed_files::parse_pubkey_file;
+    let raw = std::fs::read("/data/data/com.termux/files/home/pk_test").unwrap();
+    println!("len={}", raw.len());
+    println!("v2={:?}", dns_whitelist_daemon::signed_files::parse_pubkey_v2(&raw).map(|(a,_)| a.tag()));
+    println!("file={:?}", parse_pubkey_file(&raw).map(|(k,_)| k.algo().tag()));
 }

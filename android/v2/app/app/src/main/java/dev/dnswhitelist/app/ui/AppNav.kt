@@ -24,6 +24,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistState
+import kotlinx.coroutines.launch
 
 /**
  * Three pages (APK_SCOPE v2 §4): Domains (gated CRUD), IPs (log parse →
@@ -93,6 +94,9 @@ fun AppNav() {
         // the new algo tag, all data together) runs inside onSuccess, and
         // the daemon restarts so it re-pins the new trust root. Consumed
         // on ANY outcome (success or cancel): this window only.
+        // On the MAIN thread, onSuccess may only START the work: 30
+        // keystore ops block ~10s → ANR (observed). The signFn session
+        // survives thread switches, so the heavy part runs on IO.
         val prefs = context.getSharedPreferences("security", 0)
         if (dev.dnswhitelist.app.security.SigningKey.exists() &&
             dev.dnswhitelist.app.security.SigningKey.upgradeAvailable() &&
@@ -107,30 +111,34 @@ fun AppNav() {
                     title = "Upgrade signature algorithm",
                     subtitle = "re-enrolls the whitelist trust root (strongest supported)",
                     onSuccess = {
-                        try {
-                            val newAlgo = dev.dnswhitelist.app.security.SigningKey.upgradeToStrongest(context)
-                            // re-sign EVERY server's files under the new
-                            // key (restore-first per server); a repo with
-                            // no data anywhere re-signs nothing
-                            val n = dev.dnswhitelist.app.store.WhitelistState.reenrollAll(
-                                { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) },
-                                context,
-                            )
-                            if (n > 0) {
-                                // the running daemon holds the OLD pin:
-                                // restart so it loads the new pubkey file
-                                context.startForegroundService(
-                                    android.content.Intent(
-                                        context,
-                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
-                                    ).setAction(
-                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
-                                    )
+                        // consume FIRST: this window only, no re-prompt
+                        // loop if the heavy work below fails or ANRs
+                        prefs.edit().putBoolean("algo_upgraded", true)
+                            .putString("algo", "in-progress").apply()
+                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                            try {
+                                val newAlgo = dev.dnswhitelist.app.security.SigningKey.upgradeToStrongest(context)
+                                val n = dev.dnswhitelist.app.store.WhitelistState.reenrollAll(
+                                    { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) },
+                                    context,
                                 )
+                                if (n > 0) {
+                                    context.startForegroundService(
+                                        android.content.Intent(
+                                            context,
+                                            dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                        ).setAction(
+                                            dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                                        )
+                                    )
+                                }
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    prefs.edit().putString("algo", newAlgo.tag).apply()
+                                }
+                                android.util.Log.i("AppNav", "algo upgrade done: $newAlgo ($n servers)")
+                            } catch (e: Exception) {
+                                android.util.Log.w("AppNav", "algo upgrade failed", e)
                             }
-                            prefs.edit().putBoolean("algo_upgraded", true).putString("algo", newAlgo.tag).apply()
-                        } catch (e: Exception) {
-                            android.util.Log.w("AppNav", "algo upgrade failed", e)
                         }
                     },
                     onError = { e ->
