@@ -24,7 +24,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistState
-import kotlinx.coroutines.launch
 
 /**
  * Three pages (APK_SCOPE v2 §4): Domains (gated CRUD), IPs (log parse →
@@ -83,73 +82,9 @@ fun AppNav() {
                 }
             }.onFailure { e ->
                 android.util.Log.w("AppNav", "state restore failed", e)
-            }
-        }
-        // One-shot algorithm upgrade (F5 re-enroll): fire exactly once,
-        // on the first startup where the existing key is weaker than the
-        // strongest the device supports. The prompt is the auto-upgrade —
-        // Keystore signing is per-use gated, so the "automatic" run is
-        // one biometric confirmation at startup, then the ENTIRE flow
-        // (new key → re-sign whitelist + cidrs + write the v2 pubkey with
-        // the new algo tag, all data together) runs inside onSuccess, and
-        // the daemon restarts so it re-pins the new trust root. Consumed
-        // on ANY outcome (success or cancel): this window only.
-        // On the MAIN thread, onSuccess may only START the work: 30
-        // keystore ops block ~10s → ANR (observed). The signFn session
-        // survives thread switches, so the heavy part runs on IO.
-        val prefs = context.getSharedPreferences("security", 0)
-        if (dev.dnswhitelist.app.security.SigningKey.exists() &&
-            dev.dnswhitelist.app.security.SigningKey.upgradeAvailable() &&
-            !prefs.getBoolean("algo_upgraded", false)
-        ) {
-            val activity = context as? androidx.fragment.app.FragmentActivity
-            if (activity != null &&
-                dev.dnswhitelist.app.security.Gatekeeper.canAuthenticate(activity)
-            ) {
-                dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                    activity,
-                    title = "Upgrade signature algorithm",
-                    subtitle = "re-enrolls the whitelist trust root (strongest supported)",
-                    onSuccess = {
-                        // consume FIRST: this window only, no re-prompt
-                        // loop if the heavy work below fails or ANRs
-                        prefs.edit().putBoolean("algo_upgraded", true)
-                            .putString("algo", "in-progress").apply()
-                        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                            try {
-                                val newAlgo = dev.dnswhitelist.app.security.SigningKey.upgradeToStrongest(context)
-                                val n = dev.dnswhitelist.app.store.WhitelistState.reenrollAll(
-                                    { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) },
-                                    context,
-                                )
-                                if (n > 0) {
-                                    context.startForegroundService(
-                                        android.content.Intent(
-                                            context,
-                                            dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
-                                        ).setAction(
-                                            dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
-                                        )
-                                    )
-                                }
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                    prefs.edit().putString("algo", newAlgo.tag).apply()
-                                }
-                                android.util.Log.i("AppNav", "algo upgrade done: $newAlgo ($n servers)")
-                            } catch (e: Exception) {
-                                android.util.Log.w("AppNav", "algo upgrade failed", e)
-                            }
-                        }
-                    },
-                    onError = { e ->
-                        // consumed either way: this window only
-                        prefs.edit().putBoolean("algo_upgraded", true).apply()
-                        android.util.Log.w("AppNav", "algo upgrade prompt: $e")
-                    },
-                )
-            }
-        }
-    }
+             }
+         }
+     }
 
     val entries = listOf(
         Triple("domains", "Domains", Icons.Filled.Dns),

@@ -16,11 +16,11 @@ import java.security.spec.ECGenParameterSpec
  * to sign without the user's finger/face/PIN, so a compromised app process
  * cannot modify the whitelist.
  *
- * Algorithm ladder (assume-P256-broken policy; runtime-probed, never a
- * silent fallback to weaker-than-P256):
- *   1. ML-DSA-87  (KeyMint 4 / Android 16+): post-quantum
- *   2. Ed25519    (KeyMint 3 / Android 14+): no nonce/DER bug classes
- *   3. ECDSA P-256 (legacy; surfaced loudly in the pairing record)
+ * Algorithm: DEFAULT_ALGO = RSA-4096-PSS on StrongBox — the single
+ * keygen target (no probes, no ladder; a rejected keygen surfaces as
+ * an error at enroll time). ML-DSA-87/EC remain in the enum for
+ * cert-mapping of pins from earlier flows (the daemon still verifies
+ * them); they are not keygen targets.
  *
  * Key properties (all algorithms):
  * - setUserAuthenticationParameters(0, AUTH_DEVICE_CREDENTIAL or
@@ -39,26 +39,15 @@ object SigningKey {
     // unrecoverable in place. Bumping the alias orphans it and makes
     // exists() false so the enroll flow runs clean.
     private const val KEY_ALIAS = "dnswhitelist_signing_v2"
-    private const val PROBE_ALIAS = "dnswhitelist_probe"
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val TAG = "SigningKey"
 
-    /** Supported handoff signature algorithms, strongest first.
-     *  Order = ladder: RSA-4096-PSS on StrongBox is the DEFAULT (keygen
-     *  proven on this device's Titan M); ML-DSA-87 (TEE-only — the
-     *  StrongBox HAL has no ML-DSA code) is the fallthrough; P-256 EC
-     *  is the last resort. */
+    /** Supported handoff signature algorithms (representation only:
+     *  cert-mapping + tags; keygen uses DEFAULT_ALGO only). */
     enum class HandoffAlgo(val tag: String, val jcaName: String) {
         RSA4096_PSS("rsa4096-pss", "SHA384withRSA/PSS"),
         ML_DSA_87("mldsa87", "ML-DSA-87"),
-        ECDSA_P256("ecdsa-p256", "SHA256withECDSA");
-
-        /** The next-weaker algorithm, or null at the bottom of the ladder. */
-        val weaker: HandoffAlgo? get() = when (this) {
-            RSA4096_PSS -> ML_DSA_87
-            ML_DSA_87 -> ECDSA_P256
-            ECDSA_P256 -> null
-        }
+        ECDSA_P256("ecdsa-p256", "SHA256withECDSA"),
     }
 
     /** The JCA key-algorithm string for Keystore key generation. */
@@ -78,72 +67,17 @@ object SigningKey {
         else -> null
     }
 
-    /** Keystore probe: the strongest algorithm this device can generate.
-     *  INSTANCE-creation alone is NOT proof: Android 17 advertises the
-     *  ML-DSA JCA provider even when the KeyMint backend REJECTS the
-     *  actual keygen (observed live: keystore2 TRANSACTION_FAILED on
-     *  Algorithm(ML_DSA) → ProviderException → app crash). The probe
-     *  therefore generates a THROWAWAY key (no auth, cheap params) per
-     *  candidate — via applyAlgoSpec, the SAME spec the real keygen
-     *  uses — and walks DOWN the ladder on real failure. */
-    fun strongestSupported(): HandoffAlgo {
-        var candidate: HandoffAlgo = HandoffAlgo.RSA4096_PSS
-        while (true) {
-            val works = runCatching {
-                val gen = KeyPairGenerator.getInstance(keystoreAlg(candidate), ANDROID_KEYSTORE)
-                val probe = KeyGenParameterSpec.Builder(
-                    PROBE_ALIAS, KeyProperties.PURPOSE_SIGN
-                )
-                applyAlgoSpec(probe, candidate, null)
-                gen.initialize(probe.build())
-                gen.generateKeyPair()
-                true
-            }.onFailure {
-                android.util.Log.w(TAG, "probe ${candidate.tag} rejected: ${it.message}")
-            }.getOrDefault(false)
-            // purge the throwaway probe key either way
-            runCatching {
-                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                ks.deleteEntry(PROBE_ALIAS)
-            }
-            if (works || candidate.weaker == null) {
-                // One-shot diagnostic (log-only): when the ladder settled
-                // on RSA (StrongBox), record whether the TEE could have
-                // done ML-DSA-87 — answers the PQ question for future
-                // HAL/OS updates without changing the outcome.
-                if (works && candidate == HandoffAlgo.RSA4096_PSS) {
-                    probeTeeMlDsa()
-                }
-                return candidate
-            }
-            candidate = candidate.weaker!!
-        }
-    }
-
-    /** Throwaway ML-DSA-87 keygen WITHOUT the StrongBox flag → routes to
-     *  the TEE KeyMint (IKeyMintDevice/default) — the only instance that
-     *  might implement the mandatory 87 variant. Log-only, purged. */
-    private fun probeTeeMlDsa() {
-        runCatching {
-            val gen = KeyPairGenerator.getInstance("ML-DSA-87", ANDROID_KEYSTORE)
-            val probe = KeyGenParameterSpec.Builder(PROBE_ALIAS, KeyProperties.PURPOSE_SIGN)
-            // NO strongbox flag: the citadel HAL has no ML-DSA code
-            gen.initialize(probe.build())
-            gen.generateKeyPair()
-            android.util.Log.i(TAG, "TEE ML-DSA-87 keygen WORKS (unused: RSA on StrongBox wins)")
-        }.onSuccess {
-            runCatching {
-                val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-                ks.deleteEntry(PROBE_ALIAS)
-            }
-        }.onFailure {
-            android.util.Log.i(TAG, "TEE ML-DSA-87 keygen unavailable: ${it.message}")
-        }
-    }
+    /** The default keygen target: RSA-4096-PSS on StrongBox (keygen
+     *  proven on this device's Titan M; the v1-generation bug — missing
+     *  signature-padding authorization — is fixed in applyAlgoSpec).
+     *  The only keygen target there is: no probes, no ladder, no
+     *  fallback chain. ML-DSA-87 stays in the enum for cert-mapping of
+     *  pins generated by earlier flows (the daemon still verifies it),
+     *  but is no longer a keygen target. */
+    val DEFAULT_ALGO = HandoffAlgo.RSA4096_PSS
 
     /**
-     * The per-algorithm KeyGenParameterSpec — SHARED by the probe and
-     * the real keygen so they can never drift. Key facts learned live:
+     * The per-algorithm KeyGenParameterSpec. Key facts learned live:
      *  - RSA keys MUST declare their signature paddings + digest at
      *    GENERATION: a key without setSignaturePaddings(RSA_PSS) fails
      *    every sign with INCOMPATIBLE_PADDING_MODE (observed).
@@ -151,20 +85,18 @@ object SigningKey {
      *    strongbox flag is omitted for ML_DSA_87 so the framework routes
      *    to the TEE KeyMint (the only instance that may implement the
      *    mandatory 87 variant).
-     *  - [context] may be null (probe path): StrongBox probing is then
-     *    skipped for RSA/EC (TEE fallback is fine).
      */
     private fun applyAlgoSpec(
         spec: KeyGenParameterSpec.Builder,
         algo: HandoffAlgo,
-        context: Context?,
+        context: Context,
     ) {
         when (algo) {
             HandoffAlgo.RSA4096_PSS -> {
                 spec.setKeySize(4096)
                 spec.setSignaturePaddings(KeyProperties.SIGNATURE_PADDING_RSA_PSS)
                 spec.setDigests(KeyProperties.DIGEST_SHA384)
-                if (context != null) maybeStrongBox(spec, context)
+                maybeStrongBox(spec, context)
             }
             HandoffAlgo.ML_DSA_87 -> {
                 // pure signatures: no digest setup, no curve spec, no strongbox
@@ -172,7 +104,7 @@ object SigningKey {
             HandoffAlgo.ECDSA_P256 -> {
                 spec.setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
                 spec.setDigests(KeyProperties.DIGEST_SHA256)
-                if (context != null) maybeStrongBox(spec, context)
+                maybeStrongBox(spec, context)
             }
         }
         spec.setUserAuthenticationParameters(
@@ -215,14 +147,11 @@ object SigningKey {
 
     /**
      * The algorithm whose key will be USED right now: the existing
-     * key's algorithm when a key exists (legacy P-256 pairings keep
-     * working until the explicit upgrade), else the strongest the
-     * device supports (fresh installs).
+     * key's algorithm (cert-derived, instant). Null when no key exists
+     * — callers create one via ensureCreated before signing.
      */
-    fun activeAlgo(): HandoffAlgo = existingAlgo() ?: strongestSupported()
-
-    /** True when the device supports something stronger than the pinned key. */
-    fun upgradeAvailable(): Boolean = existingAlgo()?.let { it != strongestSupported() } ?: false
+    fun activeAlgo(): HandoffAlgo = existingAlgo()
+        ?: throw IllegalStateException("signing key missing (not enrolled)")
 
     /** True when a key exists and is usable (not invalidated). */
     fun exists(): Boolean {
@@ -234,47 +163,18 @@ object SigningKey {
     }
 
     /**
-     * Create the key if absent. Walks DOWN the ladder on real keygen
-     * failure (the strongestSupported() probe guards the common case;
-     * this is the belt-and-braces path). Returns true when a usable key
-     * exists after the call.
+     * Create the key if absent, with DEFAULT_ALGO. Single target: no
+     * probes, no ladder. Returns false when keygen fails (the caller
+     * surfaces the error; a re-tap retries).
      */
     fun ensureCreated(context: Context): Boolean {
         if (exists()) return true
-        var candidate: HandoffAlgo = strongestSupported()
-        while (true) {
-            try {
-                generateKey(context, candidate)
-                return true
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "keygen ${candidate.tag} failed: ${e.message}")
-                val next = candidate.weaker ?: return false
-                candidate = next
-            }
-        }
-    }
-
-    /**
-     * Explicit algorithm upgrade (F5 re-enroll pattern): generate the
-     * strongest WORKING key under the SAME alias — Keystore replaces
-     * (destroys) the previous key — then the caller writes the format-v2
-     * pubkey file, triggers the daemon re-pair (the documented root
-     * step), and republishes all handoff files. Falls down the ladder on
-     * keygen failure (a device that advertises an algorithm it cannot
-     * generate must yield the next tier, never a crash). Returns the
-     * algo that was actually generated.
-     */
-    fun upgradeToStrongest(context: Context): HandoffAlgo {
-        var candidate: HandoffAlgo = strongestSupported()
-        while (true) {
-            try {
-                generateKey(context, candidate)
-                return candidate
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "upgrade keygen ${candidate.tag} failed: ${e.message}")
-                val next = candidate.weaker ?: throw e
-                candidate = next
-            }
+        return try {
+            generateKey(context, DEFAULT_ALGO)
+            true
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "keygen ${DEFAULT_ALGO.tag} failed: ${e.message}")
+            false
         }
     }
 

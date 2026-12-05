@@ -19,6 +19,7 @@ import dev.dnswhitelist.app.store.Canonicalizer
 import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistSigner
 import dev.dnswhitelist.app.store.WhitelistState
+import kotlinx.coroutines.launch
 
 /**
  * Domains page (FLOWS F2): list from WhitelistState, add/remove each
@@ -50,44 +51,54 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
         Spacer(Modifier.height(8.dp))
 
         if (!keyReady) {
-            // Frozen key (new screen lock invalidated it) or fresh
-            // install: generate the strongest working key, then RE-SIGN
-            // the existing server files (never start from scratch) and
-            // restart the daemon so it re-pins the new trust root. The
-            // repo files keep their content — only the signatures move.
+            // No usable key: fresh install OR the screen lock re-enrolled
+            // and invalidated the previous one. One touch fixes both:
+            // fingerprint → RSA-4096-PSS keygen (StrongBox, DEFAULT_ALGO)
+            // → re-sign every server's existing files (content unchanged)
+            // → daemon restart to re-pin. Initial installs have nothing
+            // to re-sign (reenrollAll returns 0) — first import pins TOFU.
             Button(onClick = {
                 if (activity == null) return@Button
                 Gatekeeper.authenticate(
                     activity,
                     title = "Enroll screen lock",
-                    subtitle = "re-signs the existing whitelist under the new key",
+                    subtitle = "creates the signing key (RSA-4096) and re-signs the whitelist",
                     onSuccess = {
-                        try {
-                            SigningKey.ensureCreated(context)
-                            if (state.restore()) {
-                                // re-sign EVERY server's files under the
-                                // new key (this repo is single-device) +
-                                // re-pin via daemon restart
-                                val n = WhitelistState.reenrollAll(
-                                    { v, c -> WhitelistSigner.sign(v, c) }, context,
-                                )
-                                context.startForegroundService(
-                                    android.content.Intent(
-                                        context,
-                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
-                                    ).setAction(
-                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                        // heavy work off-main: keygen ~4s (StrongBox) +
+                        // 30 sign ops; the auth session survives switches
+                        kotlinx.coroutines.CoroutineScope(
+                            kotlinx.coroutines.Dispatchers.IO
+                        ).launch {
+                            var result: String
+                            try {
+                                if (!SigningKey.ensureCreated(context)) {
+                                    result = "keygen failed — try again"
+                                } else {
+                                    val n = WhitelistState.reenrollAll(
+                                        { v, c -> WhitelistSigner.sign(v, c) }, context,
                                     )
-                                )
-                                message = "screen lock enrolled — $n server(s) re-signed"
-                            } else {
-                                // fresh install: first import pins TOFU live
-                                message = "screen lock enrolled — import your whitelist"
+                                    if (n > 0) {
+                                        context.startForegroundService(
+                                            android.content.Intent(
+                                                context,
+                                                dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                            ).setAction(
+                                                dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                                            )
+                                        )
+                                        result = "enrolled — $n server(s) re-signed"
+                                    } else {
+                                        result = "enrolled — import your whitelist"
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                result = "enroll failed: ${e.message}"
                             }
-                        } catch (e: Exception) {
-                            message = "enroll failed: ${e.message}"
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                message = result
+                                keyReady = SigningKey.exists()
+                            }
                         }
-                        keyReady = SigningKey.exists()
                     },
                     onError = { message = "enroll canceled: $it" },
                 )

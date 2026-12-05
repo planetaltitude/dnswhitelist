@@ -42,15 +42,11 @@ class SigningKeyTest {
     }
 
     @Test
-    fun `ladder order is strongest first`() {
-        // RSA-4096-PSS on StrongBox is the DEFAULT (keygen proven on
-        // this device); ML-DSA-87 (TEE-only) is the fallthrough; P-256
-        // is the last resort.
-        val order = listOf(
-            SigningKey.HandoffAlgo.RSA4096_PSS,
-            SigningKey.HandoffAlgo.ML_DSA_87,
-            SigningKey.HandoffAlgo.ECDSA_P256,
-        )
-        assertEquals(order, SigningKey.HandoffAlgo.values().toList())
+    fun `default keygen target is RSA-4096-PSS`() {
+        // The single keygen target (no probes, no ladder): StrongBox
+        // RSA — keygen proven on this device; the v1 generation bug
+        // (missing padding authorization) is fixed in applyAlgoSpec.
+        assertEquals("rsa4096-pss", SigningKey.DEFAULT_ALGO.tag)
+        assertEquals(SigningKey.HandoffAlgo.RSA4096_PSS, SigningKey.DEFAULT_ALGO)
     }
 }
