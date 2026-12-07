@@ -3,7 +3,8 @@
 A standalone, debug-signed Android app that runs **on a tethered CLIENT**
 (phone, laptop-tether, anything) and actively red-teams the DNS-whitelist
 firewall from the least-privileged position: the client side. No root, one
-permission (`INTERNET`).
+permission (`INTERNET` + the normal install-time `ACCESS_NETWORK_STATE`
+for gateway auto-detection from the OS IP config).
 
 142 probes in seven groups, **1:1 parity with `linux/redteam/redteam.py`**
 (same probe ids, same expected-vs-observed semantics): 19 app-parity

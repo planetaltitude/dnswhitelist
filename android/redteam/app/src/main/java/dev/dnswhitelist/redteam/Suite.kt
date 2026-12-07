@@ -377,7 +377,7 @@ object Suite {
                 ByteArray(0),
                 "garbage-not-a-dns-packet".toByteArray(),
                 ByteArray(2000) { it.toByte() },                       // oversized
-                Dns.buildQuery(Dns.newId(), "a".repeat(64)),           // oversized label
+                Craft.oversizedLabelQuery(64),                         // oversized label (wire-illegal 64-byte label)
             )
             for (payload in garbage) {
                 val r = Dns.udp(cfg.gateway, payload, 1_500)

@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.net.InetAddress
 
@@ -29,11 +30,13 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val prefs = getSharedPreferences("redteam", MODE_PRIVATE)
-        val autoGateway = detectGateway() ?: ""
+        // Detection wins over the saved pref: a renumbered tether (vpnhotspot)
+        // heals on every launch; the pref only fills in when detection is blind.
+        val autoGateway = detectGateway()
 
         fun pref(key: String, def: String) = prefs.getString(key, def) ?: def
 
-        var gateway by mutableStateOf(pref("gateway", autoGateway))
+        var gateway by mutableStateOf(autoGateway ?: pref("gateway", ""))
         var whitelistDomain by mutableStateOf(pref("whitelistDomain", "github.com"))
         var blockedDomain by mutableStateOf(pref("blockedDomain", "redteam.blocked.invalid"))
         var hardcodedResolver by mutableStateOf(pref("hardcodedResolver", "8.8.8.8"))
@@ -51,10 +54,15 @@ class MainActivity : ComponentActivity() {
 
         val results = mutableStateListOf<TestResult>()
         var running by mutableStateOf(false)
+        // stopping: Stop was clicked; the run loop winds down after the
+        // in-flight probe (blocking socket I/O, up to ~TIMEOUT_MS). The
+        // button is disabled with "Stopping..." for that window.
+        var stopping by mutableStateOf(false)
+        var runJob: kotlinx.coroutines.Job? = null
         val scope = kotlinx.coroutines.MainScope()
 
         fun runSuite() {
-            if (running) return
+            if (running || stopping) return
             persist()
             val cfg = Cfg(
                 gateway = gateway.trim(),
@@ -70,20 +78,26 @@ class MainActivity : ComponentActivity() {
                 TestResult(it.id, it.group, it.expected, "", Outcome.RUNNING)
             })
             running = true
-            scope.launch {
-                val summary = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            stopping = false
+            runJob = scope.launch {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
                     val session = Session()
-                    val out = ArrayList<TestResult>()
                     Suite.probes.forEachIndexed { i, probe ->
+                        if (runJob?.isActive == false) return@withContext
                         results[i] = results[i].copy(outcome = Outcome.RUNNING)
                         val r = probe.run(cfg, session)
-                        out.add(r)
                         results[i] = r
                     }
-                    out
                 }
                 running = false
+                stopping = false
             }
+        }
+
+        fun stopSuite() {
+            if (!running || stopping) return
+            stopping = true
+            runJob?.cancel()
         }
 
         setContent {
@@ -106,8 +120,19 @@ class MainActivity : ComponentActivity() {
                             realBlockedDomain) { realBlockedDomain = it }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Button(onClick = { runSuite() }, enabled = !running) {
-                                Text(if (running) "Running…" else "Run suite")
+                            val idle = !running && !stopping
+                            Button(onClick = {
+                                if (idle) runSuite() else stopSuite()
+                            }, enabled = idle || running) {
+                                Text(if (idle) "Run suite"
+                                     else if (stopping) "Stopping…"
+                                     else "Stop")
+                            }
+                            if (running) {
+                                Spacer(Modifier.width(12.dp))
+                                val done = results.count { it.outcome != Outcome.RUNNING }
+                                Text("$done / ${results.size}",
+                                    style = MaterialTheme.typography.bodySmall)
                             }
                             Spacer(Modifier.width(12.dp))
                             val clipboard = LocalClipboardManager.current
@@ -133,8 +158,64 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Best-effort tether gateway detection (Wi-Fi DHCP lease). */
+    /**
+     * Best-effort tether gateway detection from the OS's own IP config —
+     * no live probing. Layer 1: the installed default route(s) across all
+     * networks via ConnectivityManager/LinkProperties (covers Wi-Fi AND
+     * USB-ethernet tethering, unlike dhcpInfo). Layer 2: the DHCP-provided
+     * DNS servers (on this tether the daemon phone IS the resolver).
+     * Layer 3: the Wi-Fi DHCP lease. Detection wins over the saved pref so
+     * a renumbered tether (vpnhotspot) heals automatically; the pref is
+     * only the last resort.
+     */
     private fun detectGateway(): String? {
+        defaultRouteGateway()?.let { return it }
+        dnsServerGateway()?.let { return it }
+        return dhcpGateway()
+    }
+
+    /** Layer 1: default-route gateway from LinkProperties on any network. */
+    private fun defaultRouteGateway(): String? {
+        return try {
+            val cm = applicationContext.getSystemService(CONNECTIVITY_SERVICE)
+                as android.net.ConnectivityManager
+            val candidates = ArrayList<Pair<String, String>>() // ifname to gateway
+            for (net in cm.allNetworks) {
+                val lp = cm.getLinkProperties(net) ?: continue
+                for (r in lp.routes) {
+                    val gw = r.gateway ?: continue
+                    if (!r.isDefaultRoute) continue
+                    if (gw is java.net.Inet4Address) // the suite is v4-plane
+                        candidates.add((lp.interfaceName ?: "") to gw.hostAddress!!)
+                }
+            }
+            pickRouteCandidate(candidates)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Layer 2: DHCP-provided DNS servers (tether gateway doubles as resolver). */
+    private fun dnsServerGateway(): String? {
+        return try {
+            val cm = applicationContext.getSystemService(CONNECTIVITY_SERVICE)
+                as android.net.ConnectivityManager
+            val candidates = ArrayList<Pair<String, String>>()
+            for (net in cm.allNetworks) {
+                val lp = cm.getLinkProperties(net) ?: continue
+                for (dns in lp.dnsServers) {
+                    if (dns is java.net.Inet4Address && !dns.isLoopbackAddress)
+                        candidates.add((lp.interfaceName ?: "") to dns.hostAddress!!)
+                }
+            }
+            pickRouteCandidate(candidates)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Layer 2: Wi-Fi DHCP lease (fallback for states layer 1 misses). */
+    private fun dhcpGateway(): String? {
         return try {
             val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
             val dhcp = wifi.dhcpInfo ?: return null
@@ -150,6 +231,22 @@ class MainActivity : ComponentActivity() {
 
 private fun List<TestResult>.grouped(): Map<String, List<TestResult>> =
     groupBy { it.group }.toSortedMap(compareBy { Suite.probes.indexOfFirst { p -> p.group == it } })
+
+/**
+ * Deterministic tie-break among default routes: prefer the tether
+ * interfaces the daemon serves (eth0 = USB, then wlan*), then any named
+ * interface, then unnamed; later entries with the same rank lose to
+ * earlier ones (LinkProperties enumeration order).
+ */
+internal fun pickRouteCandidate(candidates: List<Pair<String, String>>): String? {
+    fun rank(iface: String): Int = when {
+        iface == "eth0" -> 0
+        iface.startsWith("wlan") -> 1
+        iface.isNotEmpty() -> 2
+        else -> 3
+    }
+    return candidates.minByOrNull { (iface, _) -> rank(iface) }?.second
+}
 
 private fun report(results: List<TestResult>): String = buildString {
     appendLine("DNS Red Team report")

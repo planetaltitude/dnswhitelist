@@ -21,6 +21,16 @@ class CraftAndVariantsTest {
         assertEquals(70, q.slice(13 until 83).size)
     }
 
+    @Test fun `oversizedLabelQuery at the 64 boundary is wire-illegal but buildable`() {
+        // dns.malformed uses this shape: a 64 length byte is illegal on the
+        // wire (01-prefix = compression pointer) but MUST be constructible —
+        // buildQuery's <=63 guard must never be asked to encode it.
+        val q = Craft.oversizedLabelQuery(64)
+        assertEquals(64, q[12].toInt() and 0xff)
+        assertEquals(64, q.slice(13 until 77).size)
+        assertEquals(0, q[77].toInt())             // root label follows
+    }
+
     // ---- Craft.longNameQuery ----
 
     @Test fun `long name is wire-legal and huge`() {
@@ -194,6 +204,40 @@ class CraftAndVariantsTest {
         val nameLen = q.drop(12).indexOf(0.toByte()) + 1
         val classOff = 12 + nameLen + 2
         assertEquals(3, ((q[classOff].toInt() and 0xff) shl 8) or (q[classOff + 1].toInt() and 0xff))
+    }
+}
+
+/** Gateway auto-detection tie-break (MainActivity's pickRouteCandidate). */
+class RouteCandidateTest {
+
+    @Test fun `eth0 tether wins over wlan and unnamed`() {
+        val pick = pickRouteCandidate(listOf(
+            "wlan0" to "192.168.1.1",
+            "eth0" to "10.103.233.89",
+            "" to "172.20.1.1",
+        ))
+        assertEquals("10.103.233.89", pick)
+    }
+
+    @Test fun `wlan wins over other named interfaces`() {
+        val pick = pickRouteCandidate(listOf(
+            "rmnet0" to "10.20.30.40",
+            "wlan1" to "192.168.43.1",
+        ))
+        assertEquals("192.168.43.1", pick)
+    }
+
+    @Test fun `empty candidate list picks nothing`() {
+        assertNull(pickRouteCandidate(emptyList()))
+    }
+
+    @Test fun `single unnamed route still usable`() {
+        assertEquals("10.0.0.1", pickRouteCandidate(listOf("" to "10.0.0.1")))
+    }
+
+    @Test fun `first entry wins within the same rank`() {
+        assertEquals("10.1.1.1",
+            pickRouteCandidate(listOf("eth0" to "10.1.1.1", "eth0" to "10.9.9.9")))
     }
 }
 

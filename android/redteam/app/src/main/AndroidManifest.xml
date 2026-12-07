@@ -1,10 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- The ONLY permission: the app probes the network (DNS + TCP/UDP
-         sockets). No root, no storage, no accessibility — the red team
-         lives entirely in the client's own network privileges. -->
+    <!-- The app probes the network (DNS + TCP/UDP sockets) and reads the
+         OS's own IP config to auto-detect the tether gateway (no live
+         probing, no root): INTERNET for the sockets, ACCESS_NETWORK_STATE
+         (normal, install-time) for ConnectivityManager/LinkProperties
+         default-route + DNS-server reads. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:label="DNS Red Team"
