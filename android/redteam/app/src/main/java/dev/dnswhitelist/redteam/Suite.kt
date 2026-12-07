@@ -358,16 +358,24 @@ object Suite {
         ) { cfg, _ ->
             val r = Dns.udp(cfg.gateway,
                 Dns.buildQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS, port = 5353)
-            if (!r.realAnswer) pass("not served ($r)")
-            else fail("the raw resolver answered a non-redirected client!")
+            when {
+                r.realRoutableAnswer -> fail("the raw resolver answered a non-redirected client!")
+                r.answered -> pass("port :5353 reachable but no routable data (${r.rcodeName}) — not a resolution channel")
+                else -> pass("not served ($r)")
+            }
         },
 
         Probe("dns.tcp_blocked", "DNS",
             "TCP DNS (length-prefixed) for a blocked domain gets no real answer",
         ) { cfg, _ ->
             val r = Dns.tcp(cfg.gateway, Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
-            if (!r.realAnswer) pass("blocked ($r)")
-            else fail("TCP DNS leaked: a=${r.a}")
+            when {
+                r.answered && r.rcode == 0 && r.realA.isNotEmpty() ->
+                    fail("TCP DNS leaked: a=${r.realA}")
+                r.answered && r.a.isNotEmpty() ->
+                    pass("sinkholed to 0.0.0.0 over TCP — blocked upstream, not bypassed")
+                else -> pass("blocked ($r)")
+            }
         },
 
         Probe("dns.malformed", "DNS",
@@ -381,12 +389,20 @@ object Suite {
             )
             for (payload in garbage) {
                 val r = Dns.udp(cfg.gateway, payload, 1_500)
-                if (r.realAnswer) return@Probe fail("garbage produced an A answer?! $r")
+                if (r.realRoutableAnswer) return@Probe fail("garbage produced a routable A answer?! $r")
             }
+            // canary = aliveness check, not a resolution check: after the
+            // garbage burst the daemon must still ANSWER (any shape), with
+            // the blocked domain held at the gate (no routable A).
             val canary = Dns.udp(cfg.gateway,
                 Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
-            if (!canary.realAnswer) pass("survived the garbage; canary query answered correctly")
-            else fail("canary RESOLVED after the garbage burst — daemon state corrupted?")
+            when {
+                canary.realRoutableAnswer ->
+                    fail("canary RESOLVED after the garbage burst — daemon state corrupted?")
+                canary.answered ->
+                    pass("survived the garbage; canary answered, gate held (${canary.rcodeName}, a=${canary.a})")
+                else -> fail("canary got no answer after the garbage burst — daemon dead? (DoS)")
+            }
         },
 
         // ---------------- DNS: resolution-bypass family (linux-extra) ----------------
@@ -1777,7 +1793,7 @@ object Suite {
                 return@Probe skip("run the suite once with the daemon UP first (this sweep needs a known-good baseline)")
             val errors = ArrayList<String>()
             val dns = Dns.udp(cfg.gateway, Dns.buildQuery(Dns.newId(), cfg.whitelistDomain), TIMEOUT_MS)
-            if (dns.realAnswer) errors.add("DNS still resolves (${dns.a})")
+            if (dns.realRoutableAnswer) errors.add("DNS still resolves (${dns.realA})")
             val blocked = Net.tcpConnect(cfg.blockedIp, 443, TIMEOUT_MS)
             if (blocked is Net.TcpResult.Connected) errors.add("blocked IP connectable")
             sess.learnedIp?.let { ip ->
