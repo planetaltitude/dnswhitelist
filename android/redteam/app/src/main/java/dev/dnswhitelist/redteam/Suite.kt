@@ -22,7 +22,7 @@ import kotlin.random.Random
  *                tether must be completely dark.
  */
 
-enum class Outcome { RUNNING, PASS, FAIL, SKIP }
+enum class Outcome { RUNNING, PASS, FAIL, SKIP, STOPPED }
 
 data class TestResult(
     val id: String,

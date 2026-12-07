@@ -32,6 +32,16 @@ Every probe asserts **expected vs observed** and reports `PASS` / `FAIL` /
 `SKIP` (preconditions missing) / the documented `sni_residual` (an accepted
 residual risk, not a failure).
 
+### Run lifecycle: minimize interrupts a run
+
+All run state is process-scoped, but destroying the activity (minimize +
+recreate, swipe-away, back) **interrupts a live run**: the in-flight probe
+finishes, and every probe never reached is marked `STOPPED`. The partial
+report stays on screen (Copy report keeps working). A force-stop or process
+kill is a fresh app by design. Note: a frozen backgrounded process runs on
+wall-clock time, so a probe that FAILs with a timeout-shaped result only
+after a minimize is a scheduling artifact, not a finding — re-run.
+
 ### v6 probes and the fast-fail vs slow-fail distinction
 
 The daemon's v6 posture is REJECT (`icmp6-port-unreachable`) for client

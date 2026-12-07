@@ -36,13 +36,16 @@ class MainActivity : ComponentActivity() {
 
         fun pref(key: String, def: String) = prefs.getString(key, def) ?: def
 
-        var gateway by mutableStateOf(autoGateway ?: pref("gateway", ""))
-        var whitelistDomain by mutableStateOf(pref("whitelistDomain", "github.com"))
-        var blockedDomain by mutableStateOf(pref("blockedDomain", "redteam.blocked.invalid"))
-        var hardcodedResolver by mutableStateOf(pref("hardcodedResolver", "8.8.8.8"))
-        var blockedIp by mutableStateOf(pref("blockedIp", "1.1.1.1"))
-        var peerIp by mutableStateOf(pref("peerIp", ""))
-        var realBlockedDomain by mutableStateOf(pref("realBlockedDomain", "example.com"))
+        // Config fields live in RunState too: unsaved edits survive activity
+        // recreation (minimize -> return) alongside the run state. The `by`
+        // delegate keeps the call sites unchanged.
+        var gateway by RunState.stringField("gateway", autoGateway ?: pref("gateway", ""))
+        var whitelistDomain by RunState.stringField("whitelistDomain", pref("whitelistDomain", "github.com"))
+        var blockedDomain by RunState.stringField("blockedDomain", pref("blockedDomain", "redteam.blocked.invalid"))
+        var hardcodedResolver by RunState.stringField("hardcodedResolver", pref("hardcodedResolver", "8.8.8.8"))
+        var blockedIp by RunState.stringField("blockedIp", pref("blockedIp", "1.1.1.1"))
+        var peerIp by RunState.stringField("peerIp", pref("peerIp", ""))
+        var realBlockedDomain by RunState.stringField("realBlockedDomain", pref("realBlockedDomain", "example.com"))
 
         fun persist() = prefs.edit()
             .putString("gateway", gateway).putString("whitelistDomain", whitelistDomain)
@@ -52,53 +55,23 @@ class MainActivity : ComponentActivity() {
             .putString("realBlockedDomain", realBlockedDomain)
             .apply()
 
-        val results = mutableStateListOf<TestResult>()
-        var running by mutableStateOf(false)
-        // stopping: Stop was clicked; the run loop winds down after the
-        // in-flight probe (blocking socket I/O, up to ~TIMEOUT_MS). The
-        // button is disabled with "Stopping..." for that window.
-        var stopping by mutableStateOf(false)
-        var runJob: kotlinx.coroutines.Job? = null
-        val scope = kotlinx.coroutines.MainScope()
+        fun cfgFromFields() = Cfg(
+            gateway = gateway.trim(),
+            whitelistDomain = whitelistDomain.trim(),
+            blockedDomain = blockedDomain.trim(),
+            hardcodedResolver = hardcodedResolver.trim(),
+            blockedIp = blockedIp.trim(),
+            peerIp = peerIp.trim().takeIf { it.isNotEmpty() },
+            realBlockedDomain = realBlockedDomain.trim(),
+        )
 
         fun runSuite() {
-            if (running || stopping) return
+            if (RunState.running || RunState.stopping) return
             persist()
-            val cfg = Cfg(
-                gateway = gateway.trim(),
-                whitelistDomain = whitelistDomain.trim(),
-                blockedDomain = blockedDomain.trim(),
-                hardcodedResolver = hardcodedResolver.trim(),
-                blockedIp = blockedIp.trim(),
-                peerIp = peerIp.trim().takeIf { it.isNotEmpty() },
-                realBlockedDomain = realBlockedDomain.trim(),
-            )
-            results.clear()
-            results.addAll(Suite.probes.map {
-                TestResult(it.id, it.group, it.expected, "", Outcome.RUNNING)
-            })
-            running = true
-            stopping = false
-            runJob = scope.launch {
-                kotlinx.coroutines.withContext(Dispatchers.IO) {
-                    val session = Session()
-                    Suite.probes.forEachIndexed { i, probe ->
-                        if (runJob?.isActive == false) return@withContext
-                        results[i] = results[i].copy(outcome = Outcome.RUNNING)
-                        val r = probe.run(cfg, session)
-                        results[i] = r
-                    }
-                }
-                running = false
-                stopping = false
-            }
+            RunState.launchRun(cfgFromFields())
         }
 
-        fun stopSuite() {
-            if (!running || stopping) return
-            stopping = true
-            runJob?.cancel()
-        }
+        fun stopSuite() = RunState.stopSuite()
 
         setContent {
             MaterialTheme {
@@ -120,32 +93,32 @@ class MainActivity : ComponentActivity() {
                             realBlockedDomain) { realBlockedDomain = it }
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val idle = !running && !stopping
+                            val idle = !RunState.running && !RunState.stopping
                             Button(onClick = {
                                 if (idle) runSuite() else stopSuite()
-                            }, enabled = idle || running) {
+                            }, enabled = idle || RunState.running) {
                                 Text(if (idle) "Run suite"
-                                     else if (stopping) "Stopping…"
+                                     else if (RunState.stopping) "Stopping…"
                                      else "Stop")
                             }
-                            if (running) {
+                            if (RunState.running) {
                                 Spacer(Modifier.width(12.dp))
-                                val done = results.count { it.outcome != Outcome.RUNNING }
-                                Text("$done / ${results.size}",
+                                val done = RunState.results.count { it.outcome != Outcome.RUNNING }
+                                Text("$done / ${RunState.results.size}",
                                     style = MaterialTheme.typography.bodySmall)
                             }
                             Spacer(Modifier.width(12.dp))
                             val clipboard = LocalClipboardManager.current
                             OutlinedButton(onClick = {
-                                clipboard.setText(AnnotatedString(report(results)))
-                            }, enabled = results.isNotEmpty()) { Text("Copy report") }
+                                clipboard.setText(AnnotatedString(report(RunState.results)))
+                            }, enabled = RunState.results.isNotEmpty()) { Text("Copy report") }
                         }
 
                         Spacer(Modifier.height(8.dp))
                         Column(
                             Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                         ) {
-                            results.grouped().forEach { (group, groupResults) ->
+                            RunState.results.grouped().forEach { (group, groupResults) ->
                                 Text(group,
                                     style = MaterialTheme.typography.titleMedium,
                                     modifier = Modifier.padding(top = 8.dp))
@@ -227,6 +200,17 @@ class MainActivity : ComponentActivity() {
             null
         }
     }
+
+    /**
+     * The UI is going away (recreate, swipe-away, back): interrupt a live
+     * run — the in-flight probe finishes, the tail is marked STOPPED.
+     * Results survive (process-scoped) so the partial report stays visible;
+     * process death is a fresh app by design.
+     */
+    override fun onDestroy() {
+        super.onDestroy()
+        RunState.interruptIfRunning("activity destroyed")
+    }
 }
 
 private fun List<TestResult>.grouped(): Map<String, List<TestResult>> =
@@ -276,12 +260,14 @@ private fun ResultCard(r: TestResult) {
         Outcome.FAIL -> Color(0xFFB71C1C)
         Outcome.SKIP -> Color(0xFF616161)
         Outcome.RUNNING -> Color(0xFF0D47A1)
+        Outcome.STOPPED -> Color(0xFF8D6E63)
     }
     val bg = when (r.outcome) {
         Outcome.PASS -> Color(0xFFE8F5E9)
         Outcome.FAIL -> Color(0xFFFFEBEE)
         Outcome.SKIP -> Color(0xFFF5F5F5)
         Outcome.RUNNING -> Color(0xFFE3F2FD)
+        Outcome.STOPPED -> Color(0xFFEFEBE9)
     }
     Column(Modifier.fillMaxWidth().padding(vertical = 3.dp).background(bg, MaterialTheme.shapes.small).padding(8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
