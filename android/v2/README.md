@@ -41,6 +41,10 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - An upstream DNS resolver on the LAN the daemon forwards whitelisted
   queries to (`UPSTREAM_DNS`, default `10.64.0.1` — a SIGNED config
   change, i.e. one screenlock confirmation, if your network differs).
+- AFWall+ as the phone-wide default-deny firewall. On new installs, paste
+  the contents of [`afwall_custom.sh`](afwall_custom.sh) verbatim into
+  AFWall+ → Preferences → "Custom script" (see that file's header for
+  what each block does and what to keep in sync).
 
 ## Install
 

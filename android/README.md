@@ -150,8 +150,12 @@ layer inherits the posture of the previous one:
 3. Configure your default-deny profile (which apps may talk, on which
    interfaces). AFWall owns the phone's own INPUT/FORWARD posture.
 4. The daemon inserts its tether-INPUT baseline at `INPUT 1`, above AFWall's
-   chains, so ordering is deterministic regardless of AFWall drift — no
-   AFWall-side script edits are needed. See
+   chains, so ordering is deterministic regardless of AFWall drift. The
+   AFWall-side setup itself (the `afwall-input` default-deny chain, the
+   tun+ DNS/853/443 RETURNs and the tether-interface FORWARD drops) comes
+   from the custom script — paste
+   [`v2/afwall_custom.sh`](v2/afwall_custom.sh) verbatim into AFWall+ →
+   Preferences → "Custom script" on new installs. See
    [`v2/docs/APK_SCOPE_v2.md`](v2/docs/APK_SCOPE_v2.md) §5 for ownership
    rationale.
 5. Startup order is tolerant: the daemon can be started before AFWall+ —
