@@ -48,6 +48,9 @@ image. **Stop before "Locking the bootloader"** — the bootloader gets locked
 later, after the rooted OTA is on the device.
 
 - Write down the installed version, e.g. `caiman-install-2025032500.zip`.
+- **Boot the freshly installed GrapheneOS once** (to the home screen) before
+  continuing to step 2 — this initializes `/metadata`, without which the
+  step-2 sideload fails with `error 63` (see Gotchas below).
 - Keep **OEM unlocking enabled**. Never disable it afterwards — that is a
   hard-brick risk.
 - Version matching is mandatory: the rooted OTA applied in step 2 must be
@@ -111,6 +114,12 @@ Verify root: open the Magisk app and check it shows a working install; the
 
 ### Gotchas
 
+- **Boot the freshly flashed base GrapheneOS once (to the home screen) before
+  step 2.** The base-install flash wipes `userdata` and `metadata`; recovery
+  cannot recreate a mountable `/metadata` (Pixel recovery ramdisks ship no
+  `tune2fs`), so sideloading the rooted OTA from an un-booted base fails with
+  `error 63 (ErrorCode::kPostInstallMountError)` —
+  see `../notes/rooted-graphene-sideload-error-63.md`.
 - **Magisk zygisk does not work** on GrapheneOS upstream (and likely never
   will), so Magisk is easily discovered — banking apps and other
   root-detection users may refuse to run. This is accepted for this device.
