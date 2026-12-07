@@ -107,7 +107,14 @@ cmd_build() {
   if [ "${RELEASE_STAGE_UNSIGNED:-0}" = "1" ]; then
     cp "$UNSIGNED" "$STAGE/dnswhitelist-$TAG-release-unsigned.apk"
   fi
-  if [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
+  # Release notes: the version-controlled living doc
+  # (android/v2/releases/RELEASE_NOTES.md — rewritten for each release)
+  # is the source of truth; the heredoc below only seeds the stage when
+  # the tracked doc doesn't exist yet (releases without the doc).
+  VC_NOTES="$V2_DIR/releases/RELEASE_NOTES.md"
+  if [ -f "$VC_NOTES" ]; then
+    cp "$VC_NOTES" "$STAGE/RELEASE_NOTES.md"
+  elif [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
     cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
 ## dnswhitelist v2 $VERSION
 
