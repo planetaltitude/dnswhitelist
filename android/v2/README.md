@@ -164,14 +164,14 @@ cd android/v2/daemon && cargo build --release --target aarch64-linux-android
 # the app build copies the binary into jniLibs
 cd ../app && gradle :app:assembleDebug
 # or, for the release: rebuild the daemon first, refresh jniLibs, commit
-# (the on-device gradle.properties needs the aapt2 override line re-added)
+# (the app build auto-detects the Termux aapt2 — no override to maintain)
 ```
 
 `build_apk.sh` (Termux) builds daemon + debug APK, verifies the
 packaged `.so` is fresh, and can install as root: `bash
 android/v2/build_apk.sh -i -r`.
 
-Tests: `cargo test` (daemon, 149) · `gradle :app:testDebugUnitTest` (app, 28).
+Tests: `cargo test` (daemon, 238) · `gradle :app:testDebugUnitTest` (app, 86).
 
 ## Docs
 

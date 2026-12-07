@@ -254,7 +254,7 @@ cd ../app && gradle :app:assembleDebug
 # → app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Tests: `cargo test` (daemon, 149) · `gradle :app:testDebugUnitTest` (app, 28).
+Tests: `cargo test` (daemon, 238) · `gradle :app:testDebugUnitTest` (app, 86).
 
 ### On-device toolchain
 
@@ -264,12 +264,16 @@ on-device build needs:
 
 - **pkg (Termux):** `rust` + `binutils` (bionic `aarch64-linux-android`
   target), `openjdk-17`, `aapt2` (aarch64 — AGP's x86_64 one can't run here;
-  wired via `android.aapt2FromMavenOverride` in the machine-local
-  `$HOME/.gradle/gradle.properties` (written by `android/v2/setup_toolchain.sh`),
-  needs the libc++ 30 side-load from `~/tmp/libcxx30/`), `zip`.
+  wired automatically: `android/v2/env.sh` injects
+  `android.aapt2FromMavenOverride` as a system property on every
+  on-device build, plus a belt-and-braces copy in the machine-local
+  `$HOME/.gradle/gradle.properties`), needs the libc++ 30 side-load
+  from `~/tmp/libcxx30/`, `zip`.
 - **$HOME dirs:** `~/android-sdk/` (cmdline-tools, platform-tools,
   android-34, build-tools 34.0.0), `~/gradle-tool/` (Gradle 8.7).
-- **Env for builds:**
+- **Env for builds:** source `android/v2/env.sh` (written by
+  `setup_toolchain.sh`; sources are machine-scoped — it also injects the
+  aapt2 override). Manual equivalent:
   ```sh
   export JAVA_HOME=/data/data/com.termux/files/usr/lib/jvm/java-17-openjdk
   export ANDROID_HOME=$HOME/android-sdk

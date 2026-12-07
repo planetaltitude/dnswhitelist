@@ -14,8 +14,11 @@ APK (or if disk is needed), remove in this order:
   remove with `pkg uninstall openjdk-17 && pkg autoremove`)
 - `openjdk-17-x` (explicitly installed, 17.0.21)
 - `aapt2` (16.0.0.4-4, aarch64) — AGP's x86_64 aapt2 can't run here;
-  wired via `android.aapt2FromMavenOverride` in the machine-local
-  `$HOME/.gradle/gradle.properties` (written by `android/v2/setup_toolchain.sh`).
+  wired automatically: `android/v2/env.sh` injects
+  `android.aapt2FromMavenOverride` as a system property on every
+  on-device build (plus a belt-and-braces copy in the machine-local
+  `$HOME/.gradle/gradle.properties`, written by
+  `android/v2/setup_toolchain.sh`).
   Needs libc++ 30 (see below).
 - `zip` (3.0-7) — packaging the python asset tree
 
@@ -33,11 +36,9 @@ APK (or if disk is needed), remove in this order:
   delete anytime)
 
 ## Env needed for builds
-```sh
-export JAVA_HOME=/data/data/com.termux/files/usr/lib/jvm/java-17-openjdk
-export ANDROID_HOME=$HOME/android-sdk
-export PATH=$HOME/gradle-tool/bin:$PATH
-```
+Source `android/v2/env.sh` (written by `setup_toolchain.sh`): JAVA_HOME,
+ANDROID_HOME, gradle on PATH, capped heap — plus the aapt2 override
+injection (see the aapt2 entry above).
 
 ## Notes
 - Termux python (3.14.8, android-24-arm64_v8a, Clang/bionic) doubles as

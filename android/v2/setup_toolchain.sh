@@ -132,10 +132,10 @@ fi
 ok "libc++ side-load"
 
 # === 4b. aapt2 override in the USER-LEVEL gradle properties ================
-# Machine-local (never committed): AGP's maven aapt2 is x86_64 and cannot
-# run on aarch64 — point AGP at the Termux aarch64 aapt2 installed above.
-# The repo's gradle.properties deliberately does NOT carry this line, so the
-# same checkout builds on both the desktop and the phone.
+# Belt-and-braces: env.sh injects android.aapt2FromMavenOverride as a
+# system property on every on-device build (see env.sh — the primary
+# mechanism). This user-level copy covers tooling that bypasses env.sh;
+# harmless duplication if both apply (same path).
 GRADLE_USER_PROPS="$HOME/.gradle/gradle.properties"
 mkdir -p "$HOME/.gradle"
 touch "$GRADLE_USER_PROPS"
