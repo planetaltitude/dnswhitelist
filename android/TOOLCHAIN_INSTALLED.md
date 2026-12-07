@@ -14,7 +14,9 @@ APK (or if disk is needed), remove in this order:
   remove with `pkg uninstall openjdk-17 && pkg autoremove`)
 - `openjdk-17-x` (explicitly installed, 17.0.21)
 - `aapt2` (16.0.0.4-4, aarch64) — AGP's x86_64 aapt2 can't run here;
-  wired via `android.aapt2FromMavenOverride`. Needs libc++ 30 (see below).
+  wired via `android.aapt2FromMavenOverride` in the machine-local
+  `$HOME/.gradle/gradle.properties` (written by `android/v2/setup_toolchain.sh`).
+  Needs libc++ 30 (see below).
 - `zip` (3.0-7) — packaging the python asset tree
 
 ## $HOME dirs — `rm -rf <dir>` (no pkg tracking)

@@ -131,6 +131,21 @@ else
 fi
 ok "libc++ side-load"
 
+# === 4b. aapt2 override in the USER-LEVEL gradle properties ================
+# Machine-local (never committed): AGP's maven aapt2 is x86_64 and cannot
+# run on aarch64 — point AGP at the Termux aarch64 aapt2 installed above.
+# The repo's gradle.properties deliberately does NOT carry this line, so the
+# same checkout builds on both the desktop and the phone.
+GRADLE_USER_PROPS="$HOME/.gradle/gradle.properties"
+mkdir -p "$HOME/.gradle"
+touch "$GRADLE_USER_PROPS"
+if grep -qs '^android.aapt2FromMavenOverride=' "$GRADLE_USER_PROPS"; then
+    ok "aapt2 override already present in $GRADLE_USER_PROPS"
+else
+    printf '\n# aarch64 aapt2 for on-device Android builds (android/v2/setup_toolchain.sh)\nandroid.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2\n' >> "$GRADLE_USER_PROPS"
+    ok "wrote aapt2 override into $GRADLE_USER_PROPS"
+fi
+
 # === 5. local.properties ===
 log "local.properties..."
 if grep -qs "sdk.dir=$SDK" "$APP_DIR/local.properties"; then

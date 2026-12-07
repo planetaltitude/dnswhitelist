@@ -260,8 +260,9 @@ on-device build needs:
 
 - **pkg (Termux):** `rust` + `binutils` (bionic `aarch64-linux-android`
   target), `openjdk-17`, `aapt2` (aarch64 — AGP's x86_64 one can't run here;
-  wired via `android.aapt2FromMavenOverride`, needs the libc++ 30 side-load
-  from `~/tmp/libcxx30/`), `zip`.
+  wired via `android.aapt2FromMavenOverride` in the machine-local
+  `$HOME/.gradle/gradle.properties` (written by `android/v2/setup_toolchain.sh`),
+  needs the libc++ 30 side-load from `~/tmp/libcxx30/`), `zip`.
 - **$HOME dirs:** `~/android-sdk/` (cmdline-tools, platform-tools,
   android-34, build-tools 34.0.0), `~/gradle-tool/` (Gradle 8.7).
 - **Env for builds:**

@@ -19,7 +19,7 @@ android {
         // across merges/branch shuffles; v1.1.0 shipped code 2, so the
         // jump upward is clean). Static fallback = the last released
         // constants, for tarball/no-git builds.
-        def gitCount = 283
+        def gitCount = 285
         def gitName = "1.2.1"
         try {
             gitCount = 'git rev-list --count HEAD'.execute([], projectDir).text.trim().toInteger()
