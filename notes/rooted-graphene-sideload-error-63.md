@@ -98,6 +98,38 @@ byte-compare against — the script/pin comparison is the equivalence proof.
 Reflash base GrapheneOS 2026113001, then sideload succeeded — no
 `/metadata/ota` failure, no error. Error 63 was device state, not the build.
 
+## Artifact comparison: upstream base vs our patched build (stallion 2026113001)
+
+Done entirely over HTTP Range requests (~300 KB on the wire); tooling:
+`ota/verify-ota.sh` (verify against csig; `--compare` for two zips).
+
+Zip entries:
+
+| entry | base (releases.grapheneos.org) | patched (our release) | verdict |
+|---|---|---|---|
+| apex_info.pb | `b0587d3e…` | `b0587d3e…` | **identical** — avbroot copies it verbatim |
+| care_map.pb | `326b8474…` | `92370762…` | differs — tracks the payload's operation layout |
+| payload_properties.txt | `6d47eac8…` | `cda96774…` | differs — pins the new payload hash/size |
+| metadata / metadata.pb | `5e9cff27…` / `5de8702b…` | `f3f5488c…` / `5d7e7bfa…` | differ — property-file offsets change |
+| otacert | `CN=GrapheneOS` `88:DD:A7:3B:92:EC:A1:46:E0:F2:40:EB:5F:1C:AF:3A:22:C3:64:70:D0:98:15:C4:2F:59:0F:2F:BC:D4:3D:51` | `CN=avbroot` `9D:F3:00:EF…3C:FE` | differs — exactly the patch point |
+
+Payload manifests (parsed from the `payload_metadata.bin` region; header is
+`magic` + BE-u64 version + BE-u64 manifest size + **BE-u32** metadata-sig size
+— the sig size is 4 bytes, not 8):
+
+- Both payloads: version 2, 19 partitions, identical sizes for 17 of them.
+- `system` +4,419,584 bytes — the otacert replacement + AVB hashtree update.
+- `vendor` −229,376 bytes — `patch.py` module injection (Custota +
+  OEMUnlockOnBoot) rebuilds `vendor:/etc/selinux/precompiled_sepolicy`
+  (`need_ext_fs.add('vendor')` in my-avbroot-setup), which changes the vendor
+  image size. `vendor_boot` (boot_fs sepolicy) is patched too but its
+  partition size is fixed.
+- `payload.bin` total: base 1,716,938,264 B → patched 1,794,283,766 B
+  (+77,345,502; re-encoded patched partitions + new signatures).
+
+Everything differs exactly where avbroot/patch.py is supposed to touch, and
+is byte-identical everywhere else it must be.
+
 ## References
 
 - https://github.com/chenxiaolong/avbroot/issues/640 (identical error + diagnosis)
