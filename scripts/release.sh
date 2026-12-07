@@ -266,13 +266,13 @@ cmd_publish() {
       if gh release view "$TAG" >/dev/null 2>&1; then
         echo "release $TAG exists — (re-)uploading artifacts"
         gh release upload "$TAG" --clobber \
-          "$STAGE"/dnswhitelist-"$VERSION"-*.apk \
-          "$STAGE"/dnswhitelist-"$VERSION"-*.apk.asc \
+          "$STAGE"/dnswhitelist-"$TAG"-*.apk \
+          "$STAGE"/dnswhitelist-"$TAG"-*.apk.asc \
           "$STAGE"/SHA256SUMS.txt "$STAGE"/RELEASE_NOTES.md
       else
         gh release create "$TAG" \
-          "$STAGE"/dnswhitelist-"$VERSION"-*.apk \
-          "$STAGE"/dnswhitelist-"$VERSION"-*.apk.asc \
+          "$STAGE"/dnswhitelist-"$TAG"-*.apk \
+          "$STAGE"/dnswhitelist-"$TAG"-*.apk.asc \
           "$STAGE"/SHA256SUMS.txt "$STAGE"/RELEASE_NOTES.md \
           --notes-file "$STAGE/RELEASE_NOTES.md" \
           --title "dnswhitelist $TAG"
