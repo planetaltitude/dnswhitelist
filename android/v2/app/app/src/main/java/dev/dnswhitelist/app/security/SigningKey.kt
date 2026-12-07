@@ -16,7 +16,7 @@ import java.security.spec.ECGenParameterSpec
  * to sign without the user's finger/face/PIN, so a compromised app process
  * cannot modify the whitelist.
  *
- * Algorithm: DEFAULT_ALGO = RSA-4096-PSS on StrongBox — the single
+ * Algorithm: DEFAULT_ALGO = RSA-2048-PSS on StrongBox — the single
  * keygen target (no probes, no ladder; a rejected keygen surfaces as
  * an error at enroll time). ML-DSA-87/EC remain in the enum for
  * cert-mapping of pins from earlier flows (the daemon still verifies

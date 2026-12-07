@@ -53,7 +53,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
         if (!keyReady) {
             // No usable key: fresh install OR the screen lock re-enrolled
             // and invalidated the previous one. One touch fixes both:
-            // fingerprint → RSA-4096-PSS keygen (StrongBox, DEFAULT_ALGO)
+            // fingerprint → RSA-2048-PSS keygen (StrongBox, DEFAULT_ALGO)
             // → re-sign every server's existing files (content unchanged)
             // → daemon restart to re-pin. Initial installs have nothing
             // to re-sign (reenrollAll returns 0) — first import pins TOFU.
@@ -62,7 +62,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                 Gatekeeper.authenticate(
                     activity,
                     title = "Enroll screen lock",
-                    subtitle = "creates the signing key (RSA-4096) and re-signs the whitelist",
+                    subtitle = "creates the signing key (RSA-2048) and re-signs the whitelist",
                     onSuccess = {
                         // heavy work off-main: keygen ~4s (StrongBox) +
                         // 30 sign ops; the auth session survives switches
