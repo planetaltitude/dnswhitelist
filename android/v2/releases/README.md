@@ -19,6 +19,16 @@ that was the legacy "pull and sign on another machine" flow
   `android/v2/app-release-signed.apk` exists. It verifies the packaged
   daemon binary matches the committed `jniLibs/libdnsdaemon.so` before
   staging (the desktop build machine cannot rebuild the Rust daemon).
+- Red-team companion (rides every release): `build` also runs
+  `cd android/redteam && ./gradlew assembleDebug` and stages
+  `dnswhitelist-redteam-v<version>-debug.apk` under the SAME tag, so
+  the sign/verify/publish globs (`dnswhitelist*-$TAG-*.apk`) pick it
+  up like any other artifact — GPG .asc, SHA256SUMS, GH upload. It is
+  debug-signed BY DESIGN (a test client, not a release artifact): no
+  YubiKey layer, no daemon to verify. (The v1.2.0 redteam APK was
+  staged by hand and missed the GPG layer — automated since.) The
+  redteam app keeps its own `versionName` inside the APK; the release
+  filename carries the main tag it ships with.
 - Hardware signing (on-device YubiKey via OpenSC/PKCS11 — the linuxpass
   machinery): `cd android/v2 && ./sign.sh` — expects the touch; writes
   `android/v2/app-release-signed.apk`.

@@ -11,6 +11,12 @@
 #   scripts/release.sh verify  [version]   # gpg --verify + checksums
 #   scripts/release.sh publish [version]   # commit-check, tag, push, GH release
 #
+# The red-team companion (android/redteam) rides every release: build
+# stages its debug APK as dnswhitelist-redteam-<tag>-debug.apk (the
+# v1.2.0 precedent — then staged by hand, where the sign/verify/publish
+# globs missed it). Debug-signed BY DESIGN (a test client, not a
+# release artifact): no YubiKey layer, no daemon .so to verify.
+#
 # Signing layers:
 #   1. The RELEASE APK itself is signed on-device with the hardware
 #      security key (YubiKey OpenPGP via OpenSC/PKCS11 — android/v2/sign.sh,
@@ -101,6 +107,20 @@ cmd_build() {
     echo "[!] no hardware-signed release APK — not staged (cd android/v2 && ./sign.sh, then re-run build)"
   fi
   cp "$DEBUG_APK" "$STAGE/dnswhitelist-$TAG-debug.apk"
+  # The red-team companion rides every release (the v1.2.0 precedent —
+  # then staged by hand, where the sign/verify/publish globs missed it).
+  # Staged under the SAME tag so the pipeline treats it like any other
+  # artifact (GPG .asc, SHA256SUMS, GH upload). Debug-signed BY DESIGN:
+  # no YubiKey layer, no daemon .so to verify, no notes of its own.
+  REDTEAM_DIR="$REPO_ROOT/android/redteam"
+  if [ -d "$REDTEAM_DIR" ]; then
+    [ -f "$REDTEAM_DIR/local.properties" ] || cp "$APP_DIR/local.properties" "$REDTEAM_DIR/local.properties"
+    echo "[*] Building the red-team companion (./gradlew assembleDebug)..."
+    ( cd "$REDTEAM_DIR" && ./gradlew assembleDebug --console=plain )
+    REDTEAM_APK="$REDTEAM_DIR/app/build/outputs/apk/debug/app-debug.apk"
+    [ -f "$REDTEAM_APK" ] || die "redteam debug APK missing: $REDTEAM_APK"
+    cp "$REDTEAM_APK" "$STAGE/dnswhitelist-redteam-$TAG-debug.apk"
+  fi
   # The UNSIGNED release is NOT a published artifact — it only exists as
   # the gradle intermediate sign.sh consumes. RELEASE_STAGE_UNSIGNED=1
   # opts back into staging it (the legacy "sign on another machine" flow).
@@ -167,6 +187,8 @@ Everything since v1.0.0 (34 commits — the app + daemon only).
 - \`dnswhitelist-$TAG-release.apk\` — signed with the hardware
   security key (YubiKey PKCS11) — the device-install artifact
 - \`dnswhitelist-$TAG-debug.apk\` — debug build, dev/test installs
+- \`dnswhitelist-redteam-$TAG-debug.apk\` — the red-team companion,
+  debug-signed by design (a test client, not a release artifact)
 - \`*.asc\` — detached armored GPG signatures over each APK; verify:
   \`gpg --verify <file>.asc <file>\`
 - \`SHA256SUMS.txt\` — sha256 of every artifact
@@ -189,7 +211,7 @@ NOTES
 cmd_sign() {
   require_stage
   local found=0
-  for apk in "$STAGE"/dnswhitelist-"$TAG"-*.apk; do
+  for apk in "$STAGE"/dnswhitelist*-"$TAG"-*.apk; do
     [ -f "$apk" ] || continue
     found=1
     local sig="$apk.asc" tmp="$apk.asc.tmp"
@@ -218,7 +240,7 @@ cmd_sign() {
 cmd_verify() {
   require_stage
   local found=0
-  for apk in "$STAGE"/dnswhitelist-"$TAG"-*.apk; do
+  for apk in "$STAGE"/dnswhitelist*-"$TAG"-*.apk; do
     [ -f "$apk" ] || continue
     found=1
     echo "== $(basename "$apk")"
@@ -236,7 +258,7 @@ cmd_verify() {
 
 cmd_publish() {
   require_stage
-  for apk in "$STAGE"/dnswhitelist-"$TAG"-*.apk; do
+  for apk in "$STAGE"/dnswhitelist*-"$TAG"-*.apk; do
     [ -f "$apk" ] || continue
     [ -s "$apk.asc" ] || die "$(basename "$apk") missing or empty signature — run: scripts/release.sh sign $VERSION"
   done
@@ -273,13 +295,13 @@ cmd_publish() {
       if gh release view "$TAG" >/dev/null 2>&1; then
         echo "release $TAG exists — (re-)uploading artifacts"
         gh release upload "$TAG" --clobber \
-          "$STAGE"/dnswhitelist-"$TAG"-*.apk \
-          "$STAGE"/dnswhitelist-"$TAG"-*.apk.asc \
+          "$STAGE"/dnswhitelist*-"$TAG"-*.apk \
+          "$STAGE"/dnswhitelist*-"$TAG"-*.apk.asc \
           "$STAGE"/SHA256SUMS.txt "$STAGE"/RELEASE_NOTES.md
       else
         gh release create "$TAG" \
-          "$STAGE"/dnswhitelist-"$TAG"-*.apk \
-          "$STAGE"/dnswhitelist-"$TAG"-*.apk.asc \
+          "$STAGE"/dnswhitelist*-"$TAG"-*.apk \
+          "$STAGE"/dnswhitelist*-"$TAG"-*.apk.asc \
           "$STAGE"/SHA256SUMS.txt "$STAGE"/RELEASE_NOTES.md \
           --notes-file "$STAGE/RELEASE_NOTES.md" \
           --title "dnswhitelist $TAG"
