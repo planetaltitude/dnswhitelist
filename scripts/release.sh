@@ -5,24 +5,29 @@
 # scripts/release.sh — same flow, minus the baseline-profile machinery
 # (the v2 app ships no profiles) and the debug/profileable variants.
 #
+# TWO APPS share this pipeline, each with its own version number and
+# stage dir; every step except publish is per-app:
+#
+#   main    android/v2/app   dev.dnswhitelist.app    dist/v<version>/
+#   redteam android/redteam  dev.dnswhitelist.redteam dist/redteam-v<version>/
+#
 # Usage:
-#   scripts/release.sh build   [version]   # assembleRelease + stage dist/v<version>/
-#   scripts/release.sh sign    [version]   # gpg --detach-sign --armor each APK
-#   scripts/release.sh verify  [version]   # gpg --verify + checksums
-#   scripts/release.sh publish [version]   # commit-check, tag, push, GH release
+#   scripts/release.sh build   <version> [app]  # assembleRelease + assembleDebug + stage
+#                                               # app: main (default) | redteam
+#   scripts/release.sh sign    <version> [app]  # gpg --detach-sign --armor each APK
+#   scripts/release.sh verify  <version> [app]  # gpg --verify + checksums
+#   scripts/release.sh publish <main-version> <redteam-version>
+#                                               # commit-check, tag v<main>,
+#                                               # push, ONE GitHub release with
+#                                               # BOTH apps' artifacts
 #
-# The red-team companion (android/redteam) rides every release: build
-# stages its debug APK as dnswhitelist-redteam-<tag>-debug.apk (the
-# v1.2.0 precedent — then staged by hand, where the sign/verify/publish
-# globs missed it). Debug-signed BY DESIGN (a test client, not a
-# release artifact): no YubiKey layer, no daemon .so to verify.
-#
-# Signing layers:
+# Signing layers (per app, identical machinery):
 #   1. The RELEASE APK itself is signed on-device with the hardware
-#      security key (YubiKey OpenPGP via OpenSC/PKCS11 — android/v2/sign.sh,
-#      the same "SIG certificate" linuxpass signs with). That signed APK
-#      is the PRIMARY release artifact; a debug build is staged too.
-#      The unsigned release stays an intermediate (not published) unless
+#      security key (YubiKey OpenPGP via OpenSC/PKCS11 —
+#      android/v2/sign.sh [main|redteam], the same "SIG certificate"
+#      linuxpass signs with). That signed APK is the PRIMARY release
+#      artifact; a debug build is staged too. The unsigned release
+#      stays an intermediate (not published) unless
 #      RELEASE_STAGE_UNSIGNED=1 (the legacy "sign elsewhere" flow).
 #   2. Every staged artifact ALSO gets a detached ASCII-armored GPG
 #      signature (.asc sidecar) from the same key. Set RELEASE_GPG_KEY=
@@ -35,27 +40,71 @@
 # skipped. Artifacts attach to the GitHub release; they are NOT
 # committed into git (dist/ is gitignored).
 #
+# NOTE on ordering: the main app derives versionName from
+# `git describe --tags --match v*`, so the v<main> tag must exist
+# BEFORE `build` — cut it (git tag / a first publish run) first, then
+# build, then the signing layers, then publish again to upload.
+#
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-V2_DIR="$REPO_ROOT/android/v2"
-APP_DIR="$V2_DIR/app"
-UNSIGNED="$APP_DIR/app/build/outputs/apk/release/app-release-unsigned.apk"
-JNILIBS_SO="$APP_DIR/app/src/main/jniLibs/arm64-v8a/libdnsdaemon.so"
 DIST_ROOT="$REPO_ROOT/dist"
 # Strip a leading 'v' so both "v1.2.0" and "1.2.0" work (TAG re-adds it);
 # passing "v1.2.0" used to produce the double-prefixed dist/vv1.2.0 dir.
-VERSION="${2:-${RELEASE_VERSION:-1.1.0}}"
-VERSION="${VERSION#v}"
-TAG="v$VERSION"
-STAGE="$DIST_ROOT/$TAG"
+DEFAULT_MAIN_VERSION="${RELEASE_VERSION:-1.2.3}"
+DEFAULT_REDTEAM_VERSION="${RELEASE_REDTEAM_VERSION:-0.1.1}"
+
+# -- app resolution ----------------------------------------------------------
+#
+# resolve_app <app> <version> sets, for the selected app:
+#   APP         main|redteam
+#   PROJ        the gradle project root (./gradlew runs here)
+#   UNSIGNED    the gradle unsigned release APK (sign.sh's input)
+#   SIGNED      the hardware-signed APK (sign.sh's output; staged as release)
+#   JNILIBS_SO  the committed daemon binary to verify against — "" for
+#               apps without the daemon (redteam), disabling the check
+#   STAGE       the per-app stage dir under dist/
+#   TAG         the dir/tag label (main: v<ver>; redteam: redteam-v<ver>)
+#   PREFIX      staged-artifact filename prefix: "$STAGE/$PREFIX"-*.apk
+#               globs exactly this app's artifacts (the dirs never mix)
+#   VERSION     the stripped version (error messages)
+#   APP_SUFFIX  " redteam" or "" — the app argument for follow-up commands
+resolve_app() {
+  local app="$1" ver="${2#v}"
+  case "$app" in
+    main)
+      APP=main
+      PROJ="$REPO_ROOT/android/v2/app"
+      UNSIGNED="$PROJ/app/build/outputs/apk/release/app-release-unsigned.apk"
+      SIGNED="$REPO_ROOT/android/v2/app-release-signed.apk"
+      JNILIBS_SO="$PROJ/app/src/main/jniLibs/arm64-v8a/libdnsdaemon.so"
+      STAGE="$DIST_ROOT/v$ver"
+      TAG="v$ver"
+      PREFIX="dnswhitelist-$TAG"
+      APP_SUFFIX=""
+      ;;
+    redteam)
+      APP=redteam
+      PROJ="$REPO_ROOT/android/redteam"
+      UNSIGNED="$PROJ/app/build/outputs/apk/release/app-release-unsigned.apk"
+      SIGNED="$PROJ/app-release-signed.apk"
+      JNILIBS_SO=""
+      STAGE="$DIST_ROOT/redteam-v$ver"
+      TAG="redteam-v$ver"
+      PREFIX="dnswhitelist-redteam-$TAG"
+      APP_SUFFIX=" redteam"
+      ;;
+    *) die "unknown app '$app' (main|redteam)" ;;
+  esac
+  VERSION="$ver"
+}
 
 # -- helpers ----------------------------------------------------------------
 
 die() { echo "release: $*" >&2; exit 1; }
 
 require_stage() {
-  [ -d "$STAGE" ] || die "$STAGE missing — run: scripts/release.sh build $VERSION"
+  [ -d "$STAGE" ] || die "$STAGE missing — run: scripts/release.sh build $VERSION$APP_SUFFIX"
 }
 
 checksums() {
@@ -70,6 +119,7 @@ gpg_key_args() {
 # cannot be cross-compiled on this machine, so the committed binary IS
 # the source of truth for the release (same freshness check as
 # android/v2/build_apk.sh, against the committed file instead of cargo).
+# main app only — the redteam app has no native daemon.
 verify_packaged_daemon() {
   local apk="$1"
   [ -f "$JNILIBS_SO" ] || die "committed jniLibs binary missing: $JNILIBS_SO"
@@ -83,14 +133,35 @@ verify_packaged_daemon() {
 # -- build -------------------------------------------------------------------
 
 cmd_build() {
-  [ -f "$APP_DIR/local.properties" ] || die "$APP_DIR/local.properties missing — point sdk.dir at the Android SDK"
-  echo "[*] Building the release + debug APKs (./gradlew assembleRelease assembleDebug)..."
-  ( cd "$APP_DIR" && ./gradlew assembleRelease assembleDebug --console=plain )
+  local ver="${1:-}" app="${2:-main}"
+  case "$app" in
+    main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
+    redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
+    *) die "unknown app '$app' (main|redteam)" ;;
+  esac
+  [ -n "$ver" ] || die "usage: scripts/release.sh build <version> [main|redteam]"
+  resolve_app "$app" "$ver"
+  # Machine-local sdk.dir — the redteam project usually gets the same
+  # file the main app already has (same SDK); seed it rather than die.
+  if [ ! -f "$PROJ/local.properties" ] && [ -f "$REPO_ROOT/android/v2/app/local.properties" ]; then
+    cp "$REPO_ROOT/android/v2/app/local.properties" "$PROJ/local.properties"
+    echo "[+] seeded $PROJ/local.properties from the main app"
+  fi
+  [ -f "$PROJ/local.properties" ] || die "$PROJ/local.properties missing — point sdk.dir at the Android SDK"
+  echo "[*] Building the $APP release + debug APKs (./gradlew assembleRelease assembleDebug)..."
+  ( cd "$PROJ" && ./gradlew assembleRelease assembleDebug --console=plain )
   [ -f "$UNSIGNED" ] || die "release APK missing: $UNSIGNED"
-  verify_packaged_daemon "$UNSIGNED"
-  DEBUG_APK="$APP_DIR/app/build/outputs/apk/debug/app-debug.apk"
+  if [ -n "$JNILIBS_SO" ]; then
+    verify_packaged_daemon "$UNSIGNED"
+    VERIFY_DEBUG=1
+  else
+    VERIFY_DEBUG=0
+  fi
+  DEBUG_APK="$PROJ/app/build/outputs/apk/debug/app-debug.apk"
   [ -f "$DEBUG_APK" ] || die "debug APK missing: $DEBUG_APK"
-  verify_packaged_daemon "$DEBUG_APK"
+  if [ "$VERIFY_DEBUG" = 1 ]; then
+    verify_packaged_daemon "$DEBUG_APK"
+  fi
 
   mkdir -p "$STAGE"
   # Existing signatures survive a rebuild only if the bytes are identical;
@@ -99,43 +170,32 @@ cmd_build() {
   # The hardware-key-signed release APK (android/v2/sign.sh — the
   # device-install artifact) is the primary release artifact. Without
   # it only the debug build is staged.
-  if [ -f "$V2_DIR/app-release-signed.apk" ]; then
-    cp "$V2_DIR/app-release-signed.apk" "$STAGE/dnswhitelist-$TAG-release.apk"
-    rm -f "$STAGE/dnswhitelist-$TAG-release.apk.asc"
-    verify_packaged_daemon "$STAGE/dnswhitelist-$TAG-release.apk"
+  if [ -f "$SIGNED" ]; then
+    cp "$SIGNED" "$STAGE/$PREFIX-release.apk"
+    rm -f "$STAGE/$PREFIX-release.apk.asc"
+    if [ -n "$JNILIBS_SO" ]; then
+      verify_packaged_daemon "$STAGE/$PREFIX-release.apk"
+    fi
   else
-    echo "[!] no hardware-signed release APK — not staged (cd android/v2 && ./sign.sh, then re-run build)"
+    echo "[!] no hardware-signed release APK — not staged (cd android/v2 && ./sign.sh $APP_SUFFIX, then re-run build)"
   fi
-  cp "$DEBUG_APK" "$STAGE/dnswhitelist-$TAG-debug.apk"
-  # The red-team companion rides every release (the v1.2.0 precedent —
-  # then staged by hand, where the sign/verify/publish globs missed it).
-  # Staged under the SAME tag so the pipeline treats it like any other
-  # artifact (GPG .asc, SHA256SUMS, GH upload). Debug-signed BY DESIGN:
-  # no YubiKey layer, no daemon .so to verify, no notes of its own.
-  REDTEAM_DIR="$REPO_ROOT/android/redteam"
-  if [ -d "$REDTEAM_DIR" ]; then
-    [ -f "$REDTEAM_DIR/local.properties" ] || cp "$APP_DIR/local.properties" "$REDTEAM_DIR/local.properties"
-    echo "[*] Building the red-team companion (./gradlew assembleDebug)..."
-    ( cd "$REDTEAM_DIR" && ./gradlew assembleDebug --console=plain )
-    REDTEAM_APK="$REDTEAM_DIR/app/build/outputs/apk/debug/app-debug.apk"
-    [ -f "$REDTEAM_APK" ] || die "redteam debug APK missing: $REDTEAM_APK"
-    cp "$REDTEAM_APK" "$STAGE/dnswhitelist-redteam-$TAG-debug.apk"
-  fi
+  cp "$DEBUG_APK" "$STAGE/$PREFIX-debug.apk"
   # The UNSIGNED release is NOT a published artifact — it only exists as
   # the gradle intermediate sign.sh consumes. RELEASE_STAGE_UNSIGNED=1
   # opts back into staging it (the legacy "sign on another machine" flow).
   if [ "${RELEASE_STAGE_UNSIGNED:-0}" = "1" ]; then
-    cp "$UNSIGNED" "$STAGE/dnswhitelist-$TAG-release-unsigned.apk"
+    cp "$UNSIGNED" "$STAGE/$PREFIX-release-unsigned.apk"
   fi
-  # Release notes: the version-controlled living doc
+  # Release notes: MAIN app only. The version-controlled living doc
   # (android/v2/releases/RELEASE_NOTES.md — rewritten for each release)
   # is the source of truth; the heredoc below only seeds the stage when
   # the tracked doc doesn't exist yet (releases without the doc).
-  VC_NOTES="$V2_DIR/releases/RELEASE_NOTES.md"
-  if [ -f "$VC_NOTES" ]; then
-    cp "$VC_NOTES" "$STAGE/RELEASE_NOTES.md"
-  elif [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
-    cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
+  if [ "$APP" = main ]; then
+    VC_NOTES="$REPO_ROOT/android/v2/releases/RELEASE_NOTES.md"
+    if [ -f "$VC_NOTES" ]; then
+      cp "$VC_NOTES" "$STAGE/RELEASE_NOTES.md"
+    elif [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
+      cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
 ## dnswhitelist v2 $VERSION
 
 Everything since v1.0.0 (34 commits — the app + daemon only).
@@ -162,7 +222,7 @@ Everything since v1.0.0 (34 commits — the app + daemon only).
   inline-rule sweep: stale foreign inserts can no longer leave the
   gate open.
 - **Ready-gate stalls fixed** — marked \`-C\` jump checks, v4
-  WHITELIST_IN baseline inserts, and marker-consistent \`-C/\`-D\`
+  WHITELIST_IN baseline inserts, and marker-consistent \`-C/\`-\`D\`
   everywhere (audit of flows F1–F6, F9).
 - **AFWall+ coexistence** — the wlan1 reply path works alongside
   AFWall+ (afwall-wifi-postcustom RETURN + reply errno logging); the
@@ -187,31 +247,40 @@ Everything since v1.0.0 (34 commits — the app + daemon only).
 - \`dnswhitelist-$TAG-release.apk\` — signed with the hardware
   security key (YubiKey PKCS11) — the device-install artifact
 - \`dnswhitelist-$TAG-debug.apk\` — debug build, dev/test installs
-- \`dnswhitelist-redteam-$TAG-debug.apk\` — the red-team companion,
-  debug-signed by design (a test client, not a release artifact)
+- \`dnswhitelist-redteam-*\` — the red-team companion, built and staged
+  separately (\`scripts/release.sh build <version> redteam\`), published
+  together with the main app
 - \`*.asc\` — detached armored GPG signatures over each APK; verify:
   \`gpg --verify <file>.asc <file>\`
 - \`SHA256SUMS.txt\` — sha256 of every artifact
 NOTES
+    fi
   fi
   checksums
   echo
   echo "Staged: $STAGE"
-  if [ -f "$V2_DIR/app-release-signed.apk" ]; then
-    echo "Next:   scripts/release.sh sign $VERSION   (gpg --detach-sign --armor every artifact)"
+  if [ -f "$SIGNED" ]; then
+    echo "Next:   scripts/release.sh sign $VERSION$APP_SUFFIX   (gpg --detach-sign --armor every artifact)"
   else
-    echo "Next:   cd android/v2 && ./sign.sh   (YubiKey — touch + the card PIN at the keystore prompt),"
-    echo "        then scripts/release.sh build $VERSION   (restage),"
-    echo "        then scripts/release.sh sign $VERSION"
+    echo "Next:   cd android/v2 && ./sign.sh$APP_SUFFIX   (YubiKey — touch + the card PIN at the keystore prompt),"
+    echo "        then scripts/release.sh build $VERSION$APP_SUFFIX   (restage),"
+    echo "        then scripts/release.sh sign $VERSION$APP_SUFFIX"
   fi
 }
 
 # -- sign --------------------------------------------------------------------
 
 cmd_sign() {
+  local ver="${1:-}" app="${2:-main}"
+  case "$app" in
+    main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
+    redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
+  esac
+  [ -n "$ver" ] || die "usage: scripts/release.sh sign <version> [main|redteam]"
+  resolve_app "$app" "$ver"
   require_stage
   local found=0
-  for apk in "$STAGE"/dnswhitelist*-"$TAG"-*.apk; do
+  for apk in "$STAGE"/"$PREFIX"-*.apk; do
     [ -f "$apk" ] || continue
     found=1
     local sig="$apk.asc" tmp="$apk.asc.tmp"
@@ -232,93 +301,129 @@ cmd_sign() {
   done
   [ "$found" = 1 ] || die "no APKs staged in $STAGE"
   checksums
-  cmd_verify
+  cmd_verify "$ver" "$app"
 }
 
 # -- verify ------------------------------------------------------------------
 
 cmd_verify() {
+  local ver="${1:-}" app="${2:-main}"
+  case "$app" in
+    main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
+    redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
+  esac
+  [ -n "$ver" ] || die "usage: scripts/release.sh verify <version> [main|redteam]"
+  resolve_app "$app" "$ver"
   require_stage
   local found=0
-  for apk in "$STAGE"/dnswhitelist*-"$TAG"-*.apk; do
+  for apk in "$STAGE"/"$PREFIX"-*.apk; do
     [ -f "$apk" ] || continue
     found=1
     echo "== $(basename "$apk")"
-    [ -f "$apk.asc" ] || die "missing signature: $apk.asc — run: scripts/release.sh sign $VERSION"
-    [ -s "$apk.asc" ] || die "empty signature file: $apk.asc — re-run: scripts/release.sh sign $VERSION"
+    [ -f "$apk.asc" ] || die "missing signature: $apk.asc — run: scripts/release.sh sign $VERSION$APP_SUFFIX"
+    [ -s "$apk.asc" ] || die "empty signature file: $apk.asc — re-run: scripts/release.sh sign $VERSION$APP_SUFFIX"
     gpg --verify "$apk.asc" "$apk" || die "GPG signature INVALID: $apk"
   done
   [ "$found" = 1 ] || die "no APKs staged in $STAGE"
   checksums
   ( cd "$STAGE" && sha256sum --check SHA256SUMS.txt )
-  echo "verify OK"
+  echo "verify OK ($APP)"
 }
 
 # -- publish -----------------------------------------------------------------
+#
+# The only step that works across BOTH apps: takes the main version and
+# the redteam version, tags v<main>, pushes, and attaches both apps'
+# staged artifacts to ONE GitHub release.
 
 cmd_publish() {
-  require_stage
-  for apk in "$STAGE"/dnswhitelist*-"$TAG"-*.apk; do
+  local main_ver="${1:-}" redteam_ver="${2:-}"
+  [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
+  [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
+  resolve_app main "$main_ver"
+  local MAIN_STAGE="$STAGE" MAIN_TAG="$TAG" MAIN_VERSION="$VERSION" MAIN_PREFIX="$PREFIX"
+  resolve_app redteam "$redteam_ver"
+  local RT_STAGE="$STAGE" RT_VERSION="$VERSION" RT_PREFIX="$PREFIX"
+  [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $MAIN_VERSION"
+  [ -d "$RT_STAGE" ] || die "$RT_STAGE missing — run: scripts/release.sh build $RT_VERSION redteam"
+  local n_main n_rt
+  n_main=$(ls -1 "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk 2>/dev/null | wc -l)
+  n_rt=$(ls -1 "$RT_STAGE"/"$RT_PREFIX"-*.apk 2>/dev/null | wc -l)
+  [ "$n_main" -gt 0 ] || die "no main APKs staged in $MAIN_STAGE"
+  [ "$n_rt" -gt 0 ] || die "no redteam APKs staged in $RT_STAGE"
+  for apk in "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk "$RT_STAGE"/"$RT_PREFIX"-*.apk; do
     [ -f "$apk" ] || continue
-    [ -s "$apk.asc" ] || die "$(basename "$apk") missing or empty signature — run: scripts/release.sh sign $VERSION"
+    [ -s "$apk.asc" ] || die "$(basename "$apk") missing or empty signature — run: scripts/release.sh sign <its-version> <its-app>"
   done
+  # One merged SHA256SUMS.txt across both apps — the staged filenames
+  # never collide (dnswhitelist-v<ver>-* vs dnswhitelist-redteam-v<ver>-*),
+  # so `sha256sum --check` works with every release asset in one folder.
+  { ( cd "$MAIN_STAGE" && sha256sum ./*.apk ); ( cd "$RT_STAGE" && sha256sum ./*.apk ); } \
+    > "$MAIN_STAGE/SHA256SUMS.txt"
   ( cd "$REPO_ROOT"
     [ -z "$(git status --porcelain)" ] || die "git tree is dirty — commit the release first"
     # Resumable: a previous run may have tagged before failing at
     # push/release. An EXISTING tag is reused as-is (publish attaches
     # the release to it); RELEASE_RETAG=1 moves it to HEAD instead.
     head_sha=$(git rev-parse HEAD)
-    if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
-      tagged_sha=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}")
+    if git rev-parse -q --verify "refs/tags/$MAIN_TAG" >/dev/null 2>&1; then
+      tagged_sha=$(git rev-parse -q --verify "refs/tags/$MAIN_TAG^{commit}")
       if [ "${RELEASE_RETAG:-0}" = "1" ]; then
         if [ "${RELEASE_SIGN_TAG:-0}" = "1" ]; then
-          git tag -f -s "$TAG" -m "dnswhitelist $TAG" "$head_sha"
+          git tag -f -s "$MAIN_TAG" -m "dnswhitelist $MAIN_TAG" "$head_sha"
         else
-          git tag -f -a "$TAG" -m "dnswhitelist $TAG" "$head_sha"
+          git tag -f -a "$MAIN_TAG" -m "dnswhitelist $MAIN_TAG" "$head_sha"
         fi
-        echo "$TAG moved to HEAD ($head_sha)"
+        echo "$MAIN_TAG moved to HEAD ($head_sha)"
       elif [ "$tagged_sha" != "$head_sha" ]; then
-        echo "note: reusing $TAG at ${tagged_sha:0:7} (HEAD is ${head_sha:0:7}; RELEASE_RETAG=1 moves it)"
+        echo "note: reusing $MAIN_TAG at ${tagged_sha:0:7} (HEAD is ${head_sha:0:7}; RELEASE_RETAG=1 moves it)"
       else
-        echo "$TAG already tagged at HEAD"
+        echo "$MAIN_TAG already tagged at HEAD"
       fi
     else
       # Annotated tag; export RELEASE_SIGN_TAG=1 for a GPG-signed tag.
       if [ "${RELEASE_SIGN_TAG:-0}" = "1" ]; then
-        git tag -s "$TAG" -m "dnswhitelist $TAG"
+        git tag -s "$MAIN_TAG" -m "dnswhitelist $MAIN_TAG"
       else
-        git tag -a "$TAG" -m "dnswhitelist $TAG"
+        git tag -a "$MAIN_TAG" -m "dnswhitelist $MAIN_TAG"
       fi
     fi
-    git push origin HEAD "$TAG" || die "push failed — fix git auth and re-run publish (it resumes)"
+    git push origin HEAD "$MAIN_TAG" || die "push failed — fix git auth and re-run publish (it resumes)"
     if command -v gh >/dev/null 2>&1; then
-      if gh release view "$TAG" >/dev/null 2>&1; then
-        echo "release $TAG exists — (re-)uploading artifacts"
-        gh release upload "$TAG" --clobber \
-          "$STAGE"/dnswhitelist*-"$TAG"-*.apk \
-          "$STAGE"/dnswhitelist*-"$TAG"-*.apk.asc \
-          "$STAGE"/SHA256SUMS.txt "$STAGE"/RELEASE_NOTES.md
+      if gh release view "$MAIN_TAG" >/dev/null 2>&1; then
+        echo "release $MAIN_TAG exists — (re-)uploading artifacts"
+        gh release upload "$MAIN_TAG" --clobber \
+          "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk \
+          "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk.asc \
+          "$RT_STAGE"/"$RT_PREFIX"-*.apk \
+          "$RT_STAGE"/"$RT_PREFIX"-*.apk.asc \
+          "$MAIN_STAGE"/SHA256SUMS.txt "$MAIN_STAGE"/RELEASE_NOTES.md
       else
-        gh release create "$TAG" \
-          "$STAGE"/dnswhitelist*-"$TAG"-*.apk \
-          "$STAGE"/dnswhitelist*-"$TAG"-*.apk.asc \
-          "$STAGE"/SHA256SUMS.txt "$STAGE"/RELEASE_NOTES.md \
-          --notes-file "$STAGE/RELEASE_NOTES.md" \
-          --title "dnswhitelist $TAG"
+        gh release create "$MAIN_TAG" \
+          "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk \
+          "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk.asc \
+          "$RT_STAGE"/"$RT_PREFIX"-*.apk \
+          "$RT_STAGE"/"$RT_PREFIX"-*.apk.asc \
+          "$MAIN_STAGE"/SHA256SUMS.txt "$MAIN_STAGE"/RELEASE_NOTES.md \
+          --notes-file "$MAIN_STAGE/RELEASE_NOTES.md" \
+          --title "dnswhitelist $MAIN_TAG (incl. redteam v$RT_VERSION)"
       fi
       echo "GitHub release in place."
     else
-      echo "gh not found — upload $STAGE/* manually:"
-      echo "  https://github.com/$(git remote get-url origin | sed -E 's#.*github.com[:/]##;s#\.git$##')/releases/new?tag=$TAG"
+      echo "gh not found — upload $MAIN_STAGE/* and $RT_STAGE/* manually:"
+      echo "  https://github.com/$(git remote get-url origin | sed -E 's#.*github.com[:/]##;s#\.git$##')/releases/new?tag=$MAIN_TAG"
     fi
   )
-  echo "v$VERSION published."
+  echo "v$MAIN_VERSION published (with redteam v$RT_VERSION)."
 }
 
 case "${1:-}" in
-  build)  cmd_build ;;
-  sign)   cmd_sign ;;
-  verify) cmd_verify ;;
-  publish) cmd_publish ;;
-  *) die "usage: scripts/release.sh {build|sign|verify|publish} [version]" ;;
+  build)   shift; cmd_build "$@" ;;
+  sign)    shift; cmd_sign "$@" ;;
+  verify)  shift; cmd_verify "$@" ;;
+  publish) shift; cmd_publish "$@" ;;
+  *) die "usage: scripts/release.sh build <version> [main|redteam]
+        scripts/release.sh sign <version> [main|redteam]
+        scripts/release.sh verify <version> [main|redteam]
+        scripts/release.sh publish <main-version> <redteam-version>" ;;
 esac

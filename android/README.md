@@ -284,7 +284,7 @@ on-device build needs:
 
 ## Red-team client app
 
-[`redteam/`](redteam/README.md) is a standalone, debug-signed app that runs
+[`redteam/`](redteam/README.md) is a standalone app that runs
 on a tethered CLIENT and actively verifies the firewall's posture — DNS
 whitelist gate, hardcoded-resolver interception, FORWARD pair rules and
 port policy, IPv6, INPUT/AP isolation, and a guided fail-closed sweep

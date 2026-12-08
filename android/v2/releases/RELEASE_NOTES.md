@@ -7,6 +7,56 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
+## v1.2.3
+
+The v1.2.2 → v1.2.3 delta.
+
+### Red-team companion (android/redteam)
+- **Process-scoped RunState** (`fb59006`): run state (results/running/
+  stopping/job/scope) and the config fields moved out of onCreate
+  locals into a process-scoped singleton — activity recreation
+  (minimize → return, rotation) rebinds to the same state, so an
+  in-flight run stays visible and unsaved config edits survive;
+  `onDestroy` interrupts a live run (in-flight probe finishes, the
+  never-reached tail is marked STOPPED — brown card, `[STOPPED]` report
+  lines). Force-stop/process kill remains a fresh app by design.
+- **Sinkhole semantics** (`42260ee`): the probe-side leak checks used
+  `realAnswer`, which counts a sinkhole 0.0.0.0 answer as data —
+  flagging the documented correct posture as FAIL. Fixed for
+  `dns.tcp_blocked` (parity with `dns.blocked`), `dns.malformed`
+  (canary = aliveness check), `dns.direct_5353` (fail only on routable
+  answers), and `fc.dark_sweep` (realRoutableAnswer — a sinkhole in
+  fail-closed is not connectivity).
+- Version 0.1.1 (versionCode 3).
+
+### Release infrastructure
+- The red-team companion rides the full pipeline as a first-class app:
+  `android/v2/sign.sh` gained the app toggle (`./sign.sh redteam`
+  YubiKey-signs the redteam release APK), and `scripts/release.sh`
+  gained the app axis — `build|sign|verify <version> [main|redteam]`
+  with per-app staging (`dist/v<version>/`, `dist/redteam-v<version>/`),
+  while `publish <main-version> <redteam-version>` is the only step
+  that combines them: one tag, one GitHub release, a merged
+  SHA256SUMS.txt across both apps.
+- The redteam release APK is now hardware-signed like the main app
+  (previously debug-signed by design; the v1.2.0 companion APK was
+  staged by hand and missed the GPG layer).
+
+### License
+- The repo ships the canonical GPLv3 `LICENSE` and a README License
+  section (`SPDX-License-Identifier: GPL-3.0-only`).
+
+### Artifacts
+- `dnswhitelist-v1.2.3-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.3-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.1-release.apk` — the red-team companion,
+  hardware-key-signed; `dnswhitelist-redteam-v0.1.1-debug.apk` — debug
+  build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
 ## v1.2.2
 
 The v1.2.1 → v1.2.2 delta.

@@ -10,4 +10,5 @@ android/v2/app/local.properties
 # was the last tracked one)
 android/v2/app-release-signed.apk
 android/v2/app-release-signed.apk.idsig
+android/redteam/app-release-signed.apk
 dist/

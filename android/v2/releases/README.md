@@ -12,23 +12,25 @@ that was the legacy "pull and sign on another machine" flow
   and `dnswhitelist-v<version>-release-unsigned.apk`, where `<version>`
   is the app `versionName`. The legacy committed APKs are
   `app-release-unsigned-<git-count>.apk` — `<git-count>` was
-  `git rev-list --count HEAD` at build time.
+  `git rev-list --count HEAD` at build time. The red-team companion
+  names its own: `dnswhitelist-redteam-v<version>-{release,debug}.apk`
+  in `dist/redteam-v<version>/`.
 - Build: `scripts/release.sh build <version>` runs
   `cd android/v2/app && ./gradlew assembleRelease` and stages the
   unsigned APK + the hardware-signed one when
   `android/v2/app-release-signed.apk` exists. It verifies the packaged
   daemon binary matches the committed `jniLibs/libdnsdaemon.so` before
   staging (the desktop build machine cannot rebuild the Rust daemon).
-- Red-team companion (rides every release): `build` also runs
-  `cd android/redteam && ./gradlew assembleDebug` and stages
-  `dnswhitelist-redteam-v<version>-debug.apk` under the SAME tag, so
-  the sign/verify/publish globs (`dnswhitelist*-$TAG-*.apk`) pick it
-  up like any other artifact — GPG .asc, SHA256SUMS, GH upload. It is
-  debug-signed BY DESIGN (a test client, not a release artifact): no
-  YubiKey layer, no daemon to verify. (The v1.2.0 redteam APK was
-  staged by hand and missed the GPG layer — automated since.) The
-  redteam app keeps its own `versionName` inside the APK; the release
-  filename carries the main tag it ships with.
+- Red-team companion (separate app, same pipeline, own version):
+  `build|sign|verify` take the app argument —
+  `scripts/release.sh build 0.1.1 redteam` builds + stages into
+  `dist/redteam-v0.1.1/` (no daemon to verify), `android/v2/sign.sh
+  redteam` YubiKey-signs its release APK. `publish
+  <main-version> <redteam-version>` is the only step that combines
+  them: one tag, one GitHub release, a merged SHA256SUMS.txt across
+  both apps' artifacts. (v1.2.0's companion APK was debug-signed and
+  hand-staged — it missed the GPG layer; v1.2.3 is the first
+  hardware-signed one.)
 - Hardware signing (on-device YubiKey via OpenSC/PKCS11 — the linuxpass
   machinery): `cd android/v2 && ./sign.sh` — expects the touch; writes
   `android/v2/app-release-signed.apk`.
