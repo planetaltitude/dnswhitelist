@@ -62,3 +62,8 @@ Adguard DNS server`
 
 `scripts/release.sh` builds, signs (YubiKey OpenPGP via PKCS11), GPG-signs,
 verifies and publishes the Android release — see `android/v2/releases/README.md`.
+
+## License
+
+This project is licensed under the GNU General Public License v3.0
+(`SPDX-License-Identifier: GPL-3.0-only`) — see [LICENSE](LICENSE).
