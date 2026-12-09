@@ -19,7 +19,9 @@ sharing early to friends and family as hacks become mainstream again, with corre
 opportunities.
 ```
 android/   # the v2 Android tether firewall (Rust daemon + Kotlin app) — ACTIVE
+  redteam/ # client-side red-team verifier app (probes the firewall from a tethered client)
 linux/     # the original Linux NGFW stack (sniff → iptables, log pipeline)
+  redteam/ # Python twin of the Android red-team suite (stdlib-only, CI-able)
 ```
 
 ## android/ — Android tether firewall
@@ -35,6 +37,19 @@ change requires biometric/PIN confirmation.
 - `android/v2/README.md` — app architecture, security model, troubleshooting
 - `android/v2/docs/` — APK scope, flows, test plan
 - Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish)
+
+### Red-team verifier (`android/redteam/`)
+
+A standalone, no-root Android app that runs **on a tethered client** (not
+the gateway phone) and actively attacks the firewall from the
+least-privileged vantage point: ~140 probes across DNS (whitelist-gate
+lookalikes, hardcoded resolvers, DoH/DoT/DoQ, qtype/flag variance, watcher
+evasion), forwarding/port policy, IPv6 leakage, ICMP, and a fuzz suite
+(malformed packets, TCP floods — a daemon crash is a FAIL-able DoS), plus
+a fail-closed sweep after the daemon is shut down. Every probe asserts
+expected-vs-observed and reports PASS/FAIL/SKIP with a copyable report.
+Full probe catalog and failure-interpretation table:
+`android/redteam/README.md`. Releases: `dist/redteam-v0.1.1/`.
 
 ## linux/ — Linux NGFW stack
 
@@ -57,6 +72,17 @@ Adguard DNS server`
 - **Log Puller** – `log_pull_daemon.py` runs on a management server and periodically uses `rsync` to pull logs from each client device. Logs are stored under a customizable `log_dir` (default `~/log/whitelist`) with one subdirectory per device. Install it as a service with `install_log_pull_service.sh`.
 - **Daily Summary** – `log_server_summary_daemon.py` runs once per day to summarize malicious traffic for each device using the ChatGPT API. Install it with `install_log_server_summary_service.sh`. Summaries are written alongside the source logs.
 - **MongoDB Ingest** – `log_mongodb_ingest.py` parses each device's log files and inserts entries into a MongoDB collection with fields for device, timestamp, and log line. Use any standard MongoDB viewer to browse and search the aggregated logs.
+
+### Red-team suite (`linux/redteam/`)
+
+Python twin of the Android red-team app: the same probe IDs at 1:1 parity
+plus Linux-specific extras (142 total), runnable from any tethered client
+with Python 3.7+, stdlib only, no root needed. Notable additions over the
+app: `--json` machine-readable output (feeds `log_mongodb_ingest.py`),
+root-gated `--allow-raw` probes that test the daemon's own SO_MARK
+exemption channel, and `--guided` for the fail-closed dark sweep. Exit
+code is CI-able (0 = pass/skip, 1 = any FAIL). Usage and probe tables:
+`linux/redteam/README.md`; tests via `python3 linux/redteam/test_redteam.py`.
 
 ## Release tooling (`scripts/`)
 
