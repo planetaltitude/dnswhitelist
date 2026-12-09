@@ -91,7 +91,7 @@ resolve_app() {
       JNILIBS_SO=""
       STAGE="$DIST_ROOT/redteam-v$ver"
       TAG="redteam-v$ver"
-      PREFIX="dnswhitelist-redteam-$TAG"
+      PREFIX="dnswhitelist-$TAG"
       APP_SUFFIX=" redteam"
       ;;
     *) die "unknown app '$app' (main|redteam)" ;;
@@ -177,7 +177,7 @@ cmd_build() {
       verify_packaged_daemon "$STAGE/$PREFIX-release.apk"
     fi
   else
-    echo "[!] no hardware-signed release APK — not staged (cd android/v2 && ./sign.sh $APP_SUFFIX, then re-run build)"
+    echo "[!] no hardware-signed release APK — not staged (cd android/v2 && ./sign.sh${APP_SUFFIX:+ $APP_SUFFIX}, then re-run build)"
   fi
   cp "$DEBUG_APK" "$STAGE/$PREFIX-debug.apk"
   # The UNSIGNED release is NOT a published artifact — it only exists as

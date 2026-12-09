@@ -33,7 +33,7 @@ case "$APP" in
   redteam)
     UNSIGNED=../redteam/app/build/outputs/apk/release/app-release-unsigned.apk
     OUT=../redteam/app-release-signed.apk
-    LOCAL_PROPS=../redteam/app/local.properties
+    LOCAL_PROPS=../redteam/local.properties
     BUILD_HINT="bash scripts/release.sh build <version> redteam"
     ;;
   *) echo "[!] unknown app '$APP' (main|redteam)" >&2; exit 1 ;;
