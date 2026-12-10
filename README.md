@@ -1,5 +1,7 @@
 # DNS Whitelist
 
+[![tests](https://github.com/planetaltitude/dnswhitelist/actions/workflows/tests.yml/badge.svg)](https://github.com/planetaltitude/dnswhitelist/actions/workflows/tests.yml)
+
 `dnswhitelist` implements a simple, but powerful, next-generation firewall (NGFW) that
 only allows connections to IP addresses returned in DNS responses from a whitelist, in contrast to the
 default-open or static blocking policies found in most other routers. Ensures that 
