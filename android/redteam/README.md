@@ -82,10 +82,11 @@ vantage point.
 4. **Run suite** → per-probe PASS/FAIL cards → **Copy report** for the log.
 
 The **Whitelisted IP** field (static) is how the suite exercises the
-IP-whitelist grant path: put an IP that is listed in the daemon's IP
-whitelist files (tcp/udp `whitelist_cidrs`) and is never DNS-resolvable —
-the static probes assert the grant works with **no DNS learn** involved.
-Leave it empty and those five probes SKIP (everything else still runs).
+IP-whitelist grant path: it defaults to `151.101.3.42` (arxiv) and must
+be an IP that is listed in the daemon's IP whitelist files
+(tcp/udp `whitelist_cidrs`) and is never DNS-resolvable — the static
+probes assert the grant works with **no DNS learn** involved. Clear the
+field and those five probes SKIP (everything else still runs).
 
 The `dns.whitelisted` probe runs first and **learns** the client-IP pair
 (the firewall's own pair-learning) — later probes reuse that IP. Run the

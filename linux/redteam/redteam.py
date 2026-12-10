@@ -3012,9 +3012,9 @@ def main() -> int:
                     help="enable the raw/fragmentation exemption probes (need CAP_NET_ADMIN — "
                          "run the suite under sudo; skipped without this flag)")
     ap.add_argument("--peer-ip", default=None, help="another tether client (optional, AP-isolation probe)")
-    ap.add_argument("--static-ip", default=None,
-                    help="an IP listed in the daemon's IP whitelist files (static grant, "
-                         "never DNS-resolved); the static probes SKIP when unset")
+    ap.add_argument("--static-ip", default="151.101.3.42",
+                    help="an IP listed in the daemon's IP whitelist files (default: "
+                         "151.101.3.42, arxiv); clear it to skip the static probes")
     ap.add_argument("--timeout-ms", type=int, default=TIMEOUT_MS, help="per-probe socket timeout")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--guided", action="store_true", help="include the guided fail-closed dark sweep")
@@ -3032,7 +3032,7 @@ def main() -> int:
         print(f"[*] gateway={cfg.gateway} whitelist={cfg.whitelist_domain} "
               f"blocked={cfg.blocked_domain} resolver={cfg.hardcoded_resolver} "
               f"blocked-ip={cfg.blocked_ip} "
-              f"static-ip={cfg.static_ip or '(unset — static probes skip)'}",
+              f"whitelist_ip={cfg.static_ip or '(unset — static probes skip)'}",
               file=sys.stderr)
         ns = resolv_conf_nameservers()
         if ns and cfg.gateway not in ns:

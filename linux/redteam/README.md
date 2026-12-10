@@ -31,9 +31,10 @@ python3 linux/redteam/redteam.py --static-ip 203.0.113.7 \
 Defaults mirror the app: gateway auto-detect (real default route from
 `/proc/net/route`, subnet-aware fallback), whitelist domain `github.com`
 (adjust to YOUR whitelist), blocked domain `redteam.blocked.invalid`,
-hardcoded resolver `8.8.8.8`, blocked IP `1.1.1.1`. `--static-ip` (an IP
-listed in the daemon's IP whitelist files, never DNS-resolved) runs the
-five static-grant probes as part of the default suite; unset → they SKIP.
+hardcoded resolver `8.8.8.8`, blocked IP `1.1.1.1`. `--static-ip`
+(default `151.101.3.42`, arxiv — an IP listed in the daemon's IP
+whitelist files, never DNS-resolved) runs the five static-grant probes
+as part of the default suite; pass `--static-ip ""` to skip them.
 
 DNS resolution shape: the Linux deployment serves DNS on the **FORWARD**
 plane (client → its OS resolvers → upstream, watched by the daemon), so

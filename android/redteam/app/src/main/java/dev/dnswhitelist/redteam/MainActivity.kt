@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
         var hardcodedResolver by RunState.stringField("hardcodedResolver", pref("hardcodedResolver", "8.8.8.8"))
         var blockedIp by RunState.stringField("blockedIp", pref("blockedIp", "1.1.1.1"))
         var peerIp by RunState.stringField("peerIp", pref("peerIp", ""))
-        var staticIp by RunState.stringField("staticIp", pref("staticIp", ""))
+        var staticIp by RunState.stringField("staticIp", pref("staticIp", "151.101.3.42"))
         var realBlockedDomain by RunState.stringField("realBlockedDomain", pref("realBlockedDomain", "example.com"))
 
         fun persist() = prefs.edit()
