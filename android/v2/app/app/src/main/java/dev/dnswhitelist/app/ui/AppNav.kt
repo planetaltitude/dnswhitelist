@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Settings
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -26,8 +27,9 @@ import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistState
 
 /**
- * Three pages (APK_SCOPE v2 §4): Domains (gated CRUD), IPs (log parse →
- * PTR → gated add), Logs (tail + filter chips). File IPC only.
+ * Pages (APK_SCOPE v2 §4): Domains (gated CRUD), IPs (the whitelist-IPs
+ * manager: gated CRUD), IP Blocks (log parse → PTR → gated grant),
+ * Logs (tail + filter chips). File IPC only.
  *
  * One HandoffStore + WhitelistState for the whole app (hoisted here):
  * pages come and go with the NavHost back stack — per-page instances
@@ -88,7 +90,8 @@ fun AppNav() {
 
     val entries = listOf(
         Triple("domains", "Domains", Icons.Filled.Dns),
-        Triple("ips", "IPs", Icons.Filled.Block),
+        Triple("ips", "IPs", Icons.Filled.Lan),
+        Triple("ipblocks", "IP Blocks", Icons.Filled.Block),
         Triple("logs", "Logs", Icons.Filled.Description),
         Triple("settings", "Settings", Icons.Filled.Settings),
     )
@@ -110,7 +113,8 @@ fun AppNav() {
     ) { padding ->
         NavHost(nav, startDestination = "domains", Modifier.padding(padding)) {
             composable("domains") { DomainsPage(handoff, state, activeServer) }
-            composable("ips") { IpsPage(handoff, state) }
+            composable("ips") { IpsWhitelistPage(handoff, state, activeServer) }
+            composable("ipblocks") { IpsPage(handoff, state) }
             composable("logs") { LogsPage(handoff, state) }
             composable("settings") {
                 SettingsPage(

@@ -433,7 +433,7 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Raw-block sources", style = MaterialTheme.typography.titleLarge)
+        Text("IP Blocks", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Add as:", Modifier.width(56.dp))
@@ -465,33 +465,34 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(obs.src, style = MaterialTheme.typography.bodyLarge)
+                            // src is context (the client), dst is the grantable
+                            // entity — dst renders LARGER, order unchanged
+                            Text(obs.src, style = MaterialTheme.typography.bodySmall)
                             // tap id surfaces the discriminator the daemon
                             // logs (raw53 = pre-DNS drop, tail = whitelist-
                             // tail reject, in = INPUT baseline, dot853 = DoT)
-                            val tapSuffix = obs.tap?.let { " · $it" } ?: ""
                             // local dsts have no PTR by design — say so
                             // instead of firing a lookup that would (correctly)
                             // come back empty and read as a broken feature
                             if (IpUtil.isLocalDst(obs.dst)) {
                                 Text(
-                                    "local dst — no PTR by design (→ " + obs.dst + ")" + tapSuffix,
-                                    style = MaterialTheme.typography.bodySmall,
+                                    "local dst — no PTR by design (→ " + obs.dst + ")",
+                                    style = MaterialTheme.typography.bodyLarge,
                                 )
                             } else {
                                 Text(
                                     when (val r = ptrResult[obs.dst]) {
                                         is PtrResolver.Result.Name ->
-                                            r.hostname + " → " + obs.dst + tapSuffix
+                                            r.hostname + " → " + obs.dst
                                         is PtrResolver.Result.NoPtr -> {
                                             val suffix = if (r.verified) "" else " (unverified — tap PTR to retry)"
-                                            "no PTR record$suffix (→ " + obs.dst + ")" + tapSuffix
+                                            "no PTR record$suffix (→ " + obs.dst + ")"
                                         }
                                         is PtrResolver.Result.Failed ->
-                                            "lookup failed: ${r.error} (→ " + obs.dst + ")" + tapSuffix
-                                        null -> "→ " + obs.dst + tapSuffix
+                                            "lookup failed: ${r.error} (→ " + obs.dst + ")"
+                                        null -> "→ " + obs.dst
                                     },
-                                    style = MaterialTheme.typography.bodySmall,
+                                    style = MaterialTheme.typography.bodyLarge,
                                 )
                             }
                         }
@@ -537,24 +538,30 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
                     }
                     if (expanded) {
                         Row {
-                            Button(onClick = {
-                                if (activity == null) return@Button
-                                Gatekeeper.authenticate(
-                                    activity,
-                                    title = "Add IP to whitelist",
-                                    subtitle = "${obs.src} ($chosenProto)",
-                                    onSuccess = {
-                                        state.addIp(
-                                            obs.src, chosenProto,
-                                            { v, c -> WhitelistSigner.sign(v, c) },
-                                            context,
-                                        )
+                            // grant the DST (the blocked remote) — raw IP only:
+                            // the rows are client→remote flows, the ipset
+                            // grants match destinations; src is the client
+                            // (never grantable). Hidden for local dsts.
+                            if (!IpUtil.isLocalDst(obs.dst)) {
+                                Button(onClick = {
+                                    if (activity == null) return@Button
+                                    Gatekeeper.authenticate(
+                                        activity,
+                                        title = "Add IP to whitelist",
+                                        subtitle = "${obs.dst} ($chosenProto)",
+                                        onSuccess = {
+                                            state.addIp(
+                                                obs.dst, chosenProto,
+                                                { v, c -> WhitelistSigner.sign(v, c) },
+                                                context,
+                                            )
 
-                                        message = "added ${obs.src} ($chosenProto)"
-                                    },
-                                    onError = { message = "add failed: $it" },
-                                )
-                            }) { Text("whitelist") }
+                                            message = "added ${obs.dst} ($chosenProto)"
+                                        },
+                                        onError = { message = "add failed: $it" },
+                                    )
+                                }) { Text("whitelist") }
+                            }
                         }
                     }
                 }

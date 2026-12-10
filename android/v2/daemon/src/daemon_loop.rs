@@ -689,7 +689,7 @@ pub fn load_signed_state_once(
         ("udp/whitelist_cidrs", last_ipset_udp),
     ] {
         let mut st = None;
-        let (_, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
+        let (outcome, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
         if let Some((version, nets)) = loaded {
             poller.persist_version(proto_base, version);
             let set: std::collections::HashSet<String> = nets.into_iter().collect();
@@ -717,6 +717,14 @@ pub fn load_signed_state_once(
                     proto_base, prev, version
                 ));
                 request_restart();
+            }
+        } else if let LoadOutcome::Rejected(reason) = outcome {
+            // silent rejection hid the Dec-2026 grant bug (binary-garbage
+            // state made ip_grammar reject every publish; no line = a
+            // multi-session hunt) — same log_reject_once as the whitelist
+            let key = format!("{}|{}", reason, poller.mtime_of_base(proto_base).map(|t| format!("{:?}", t)).unwrap_or_default());
+            if log_reject_once(&key) {
+                (log)(format!("[-] {} rejected: {}", proto_base, reason));
             }
         }
     }

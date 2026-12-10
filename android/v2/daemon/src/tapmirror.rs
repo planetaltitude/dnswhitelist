@@ -183,7 +183,8 @@ unsafe extern "C" {
 
 fn open_tap(iface: &str) -> Option<i32> {
     unsafe {
-        let fd = socket(AF_PACKET, SOCK_RAW, ETH_P_IP as i32);
+        // the socket-level protocol filter is also network order
+        let fd = socket(AF_PACKET, SOCK_RAW, ETH_P_IP.swap_bytes() as i32);
         if fd < 0 {
             return None;
         }
@@ -199,7 +200,11 @@ fn open_tap(iface: &str) -> Option<i32> {
         }
         let addr = SockaddrLl {
             family: AF_PACKET as u16,
-            protocol: ETH_P_IP,
+            // sll_protocol is __be16 (network order): htons(0x0800) —
+            // on LE the field must hold the byte-swapped value (0x0008
+            // native). The unswapped 0x0800 filters EVERYTHING out
+            // (the silent-tap bug: the socket matched no frames).
+            protocol: ETH_P_IP.swap_bytes(),
             ifindex: ifidx as i32,
             hatype: 0,
             pkttype: 0,
@@ -336,11 +341,16 @@ fn tap_loop(
     let mut buf = vec![0u8; 65535];
     let mut srclen: u32 = 0;
     let mut rebind_attempts: u32 = 0;
+    // stage counters: the 30s heartbeat reveals WHERE frames die
+    // (recv / parse / predicate / dedup) — the 2026-12-10 session's
+    // silent-consumer debug instrument, kept as a permanent heartbeat
+    let (mut seen, mut parsed, mut pass, mut dup, mut logged) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let mut last_heartbeat = Instant::now();
 
     loop {
         if stop.is_set() {
             (shared.log)(format!(
-                "[*] tapmirror[{iface}]: stop flag — tap closing (clean)"
+                "[*] tapmirror[{iface}]: stop flag — tap closing (clean) [seen={seen} parsed={parsed} pass={pass} dup={dup} logged={logged}]"
             ));
             unsafe { close(fd) };
             return;
@@ -402,9 +412,11 @@ fn tap_loop(
             }
         }
         rebind_attempts = 0; // healthy recv: the rebind counter resets
+        seen += 1;
         let Some(frame) = parse_frame(&buf[..n as usize]) else {
             continue;
         };
+        parsed += 1;
         // predicate + dedup: log one line per (src,dst) per 60s
         let allow = allow_fn();
         // mirrored flows: the mark check doesn't apply (no connmark in
@@ -419,9 +431,23 @@ fn tap_loop(
             .get(&key)
             .map(|t| now.duration_since(*t) > Duration::from_secs(60))
             .unwrap_or(true);
-        if is_candidate && fresh {
-            dedup.insert(key, now);
-            (shared.log)(format_tee_line(&frame));
+        if !is_candidate {
+            continue;
+        }
+        pass += 1;
+        if !fresh {
+            dup += 1;
+            continue;
+        }
+        dedup.insert(key, now);
+        (shared.log)(format_tee_line(&frame));
+        logged += 1;
+        // 30s heartbeat: the stage counters make the funnel visible
+        if now.duration_since(last_heartbeat) > Duration::from_secs(30) {
+            (shared.log)(format!(
+                "[*] tapmirror[{iface}]: stats seen={seen} parsed={parsed} pass={pass} dup={dup} logged={logged}"
+            ));
+            last_heartbeat = now;
         }
     }
 }

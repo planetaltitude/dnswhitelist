@@ -1,0 +1,222 @@
+package dev.dnswhitelist.app.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
+import dev.dnswhitelist.app.security.Gatekeeper
+import dev.dnswhitelist.app.security.SigningKey
+import dev.dnswhitelist.app.store.HandoffStore
+import dev.dnswhitelist.app.store.WhitelistSigner
+import dev.dnswhitelist.app.store.WhitelistState
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/**
+ * The static-IP whitelist manager (nav label "IPs"): list / add /
+ * delete / import the signed ipset grants (tcp + udp sets). Mirrors the
+ * Domains page's UX; every mutation is Gatekeeper-gated.
+ *
+ * Add defaults to "both" protos (one tap to grant); the per-row tag
+ * shows the granted protos; the add-row chips pick tcp/udp/both for
+ * explicit grants. Import parses IPs/CIDRs (the Canonicalizer's strict
+ * filter drops garbage at the door).
+ */
+@Composable
+fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: String) {
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+
+    var newIp by remember { mutableStateOf("") }
+    var newProto by remember { mutableStateOf("both") }
+    var message by remember { mutableStateOf<String?>(null) }
+    var keyReady by remember { mutableStateOf(SigningKey.exists()) }
+
+    // import path (mirrors the Domains page)
+    var importText by remember { mutableStateOf("") }
+    var showImport by remember { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Text("Whitelist IPs", style = MaterialTheme.typography.titleLarge)
+        Text(
+            "static ipset grants — server: $serverName",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+        Spacer(Modifier.height(8.dp))
+
+        if (!keyReady) {
+            Button(onClick = {
+                if (activity == null) return@Button
+                Gatekeeper.authenticate(
+                    activity,
+                    title = "Enroll screen lock",
+                    subtitle = "creates the signing key (RSA-2048) and re-signs the whitelist",
+                    onSuccess = {
+                        kotlinx.coroutines.CoroutineScope(
+                            kotlinx.coroutines.Dispatchers.IO
+                        ).launch {
+                            var result: String
+                            try {
+                                if (!SigningKey.ensureCreated(context)) {
+                                    result = "keygen failed — try again"
+                                } else {
+                                    val n = WhitelistState.reenrollAll(
+                                        { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                    )
+                                    if (n > 0) {
+                                        context.startForegroundService(
+                                            android.content.Intent(
+                                                context,
+                                                dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                            ).setAction(
+                                                dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                                            )
+                                        )
+                                        result = "enrolled — $n server(s) re-signed"
+                                    } else {
+                                        result = "enrolled — import your whitelist"
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                result = "enroll failed: ${e.message}"
+                            }
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                message = result
+                                keyReady = SigningKey.exists()
+                            }
+                        }
+                    },
+                    onError = { message = "enroll canceled: $it" },
+                )
+            }) { Text("Enroll screen lock") }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = newIp,
+                onValueChange = { newIp = it },
+                label = { Text("151.101.3.42 or 10.0.0.0/24") },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            Spacer(Modifier.width(8.dp))
+            IconButton(onClick = {
+                val ip = newIp.trim()
+                if (ip.isEmpty() || activity == null) return@IconButton
+                Gatekeeper.authenticate(
+                    activity,
+                    title = "Add IP grant",
+                    subtitle = "$ip ($newProto)",
+                    onSuccess = {
+                        state.addIp(ip, newProto, { v, c -> WhitelistSigner.sign(v, c) }, context)
+                        newIp = ""
+                        message = "added $ip ($newProto)"
+                    },
+                    onError = { message = "add failed: $it" },
+                )
+            }) { Icon(Icons.Filled.Add, contentDescription = "add") }
+        }
+        // proto chips for the add (default both)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("as:", Modifier.width(48.dp), style = MaterialTheme.typography.bodySmall)
+            listOf("tcp", "udp", "both").forEach { proto ->
+                FilterChip(
+                    selected = newProto == proto,
+                    onClick = { newProto = proto },
+                    label = { Text(proto) },
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+        LazyColumn(Modifier.weight(1f)) {
+            // combined list with per-row proto tags (a granted-in-both IP
+            // shows once with the "tcp+udp" tag)
+            val tcp = state.ipTcpList()
+            val udp = state.ipUdpList()
+            val rows = (tcp + udp).toSortedSet().map { ip ->
+                ip to when {
+                    ip in tcp && ip in udp -> "tcp+udp"
+                    ip in tcp -> "tcp"
+                    else -> "udp"
+                }
+            }
+            items(rows) { (ip, protos) ->
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(ip)
+                        Text(
+                            protos,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    IconButton(onClick = {
+                        if (activity == null) return@IconButton
+                        Gatekeeper.authenticate(
+                            activity,
+                            title = "Remove IP grant",
+                            subtitle = "$ip ($protos)",
+                            onSuccess = {
+                                state.removeIp(ip, protos, { v, c -> WhitelistSigner.sign(v, c) }, context)
+                                message = "removed $ip"
+                            },
+                            onError = { message = "remove failed: $it" },
+                        )
+                    }) { Icon(Icons.Filled.Delete, contentDescription = "remove") }
+                }
+            }
+        }
+
+        message?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary)
+        }
+
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = { showImport = !showImport }) {
+            Text(if (showImport) "hide import" else "import ip list")
+        }
+        if (showImport) {
+            OutlinedTextField(
+                value = importText,
+                onValueChange = { importText = it },
+                label = { Text("paste ip/cidr list (one per line)") },
+                modifier = Modifier.fillMaxWidth().height(120.dp),
+            )
+            Button(onClick = {
+                if (activity == null) return@Button
+                val parsed = importText.lines()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") }
+                    .toSet()
+                Gatekeeper.authenticate(
+                    activity,
+                    title = "Import IP grants",
+                    subtitle = "${parsed.size} ips (both protos)",
+                    onSuccess = {
+                        state.import(emptySet(), parsed, parsed, { v, c -> WhitelistSigner.sign(v, c) }, context)
+                        message = "imported ${parsed.size} ips"
+                        showImport = false
+                    },
+                    onError = { message = "import failed: $it" },
+                )
+            }) { Text("import (gated)") }
+        }
+    }
+}

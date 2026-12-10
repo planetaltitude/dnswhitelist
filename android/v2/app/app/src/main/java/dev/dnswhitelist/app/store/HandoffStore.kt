@@ -26,9 +26,33 @@ object Canonicalizer {
         val sorted = entries
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
+            // STRICT: valid IPv4 or IPv4-CIDR only. The legacy binary-
+            // format import left garbage byte-strings in the state;
+            // every publish re-serialized them and the daemon's
+            // ip_grammar rejected the whole file (silently — the grant
+            // never landed). Non-IP strings never enter the file.
+            .filter { isIpOrCidr(it) }
             .distinct()
             .sorted()
         return if (sorted.isEmpty()) "" else sorted.joinToString("\n") + "\n"
+    }
+
+    /** Valid IPv4 dotted-quad, optionally with a /0-32 prefix. */
+    private fun isIpOrCidr(s: String): Boolean {
+        val (ipPart, prefixOk) = if (s.contains('/')) {
+            val (ip, p) = s.split('/', limit = 2).let { it[0] to it.getOrNull(1) }
+            val prefix = p?.toIntOrNull() ?: return false
+            (ip to (prefix in 0..32))
+        } else {
+            s to true
+        }
+        if (!prefixOk) return false
+        val octets = ipPart.split('.')
+        if (octets.size != 4) return false
+        return octets.all { o ->
+            o.isNotEmpty() && o.length <= 3 && o.all { it.isDigit() } &&
+                (o.toIntOrNull() ?: return false) in 0..255
+        }
     }
 }
 
