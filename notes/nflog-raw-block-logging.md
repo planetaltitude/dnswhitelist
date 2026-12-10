@@ -321,3 +321,106 @@ grant flow exposed a kernel-mechanics wall:
    blocked-flow logging gap remains documented and is not needed for
    the static-grant UX when the domain was ever whitelisted.
 4. Counter-delta logging (rate-only; no IPs) as a last resort.
+
+## FINAL DESIGN (2026-12-10, same day): the log-only NFQUEUE tail
+
+eBPF is DEAD ON THIS KERNEL — two hard walls, both probed live:
+1. **Lockdown LSM at `[confidentiality]`** (maximum): every BPF load
+   that touches kernel memory gets EACCES ("Lockdown: use of bpf to
+   read kernel RAM is restricted" in dmesg — proven with a stepped
+   helper probe: exit-only/ktime/ringbuf = EACCES). Relaxing needs
+   `lockdown=none` on the kernel cmdline — hash-locked in vendor_boot
+   (Pixel, locked bootloader, GrapheneOS): a wipe-grade unlock.
+2. Even lockdown-free BPF (tc/cgroup_skb — Android's own tether progs
+   run fine) is a PACKET-POINT observer: it can't see the netfilter
+   REJECT verdict (packets die inside netfilter before any device-
+   level hook). Useless for blocked-flow logging regardless.
+
+And a fail-open TRAP the design review caught: the original
+"log-only queue + pass-through" idea (accept-verdict → return to
+FORWARD → post-jump DROPs block) is INSECURE here — `vpnhotspot_acl`
+holds **unconditional per-client ACCEPTs** (`-s/-d <client> -j
+ACCEPT`) that terminate FORWARD for every unlearned packet: the
+post-jump DROPs never run → fail-open. **The tail must terminal-
+verdict in-chain.**
+
+### Shipped: the in-chain log-only queue
+
+WHITELIST tail order: `[NFLOG tap] → [NFQUEUE 100] → [REJECT
+icmp-port-unreachable]`:
+
+- the consumer (nfqueue_consumer.rs, pure netlink — no BPF, no
+  lockdown interaction; NFQUEUE config dispatch verified intact on
+  this kernel) reads each queued packet's IPv4 identity, logs
+  `[-] Raw block (nfqueue): src -> dst:port (proto)` (full 5-tuple —
+  the pin-a-pair source), and verdicts **NF_ACCEPT**
+- the ACCEPT continues WITHIN the chain to the in-chain REJECT —
+  the kernel does the blocking; the daemon never blocks (read-only
+  semantics preserved)
+- allowed traffic never queues (fast-path/pairs/ipsets ACCEPT above);
+  rejected flows are the only queue entrants
+- fail-closed: consumer stall → queue timeout drops (no
+  --queue-bypass); consumer death → watchdog teardown
+- behavior change: unlearned flows now get a queue roundtrip before
+  the REJECT (ms-scale) and the client-visible verdict is unchanged
+  (icmp-port-unreachable) — plus a one-line switch to
+  consumer-NF_DROP if the latency ever matters
+
+## CORRECTED (same day, later): wrong subsystem ids — the true root causes
+
+A re-read of the device's own `nfnetlink.h` invalidated every
+"kernel-blocked" conclusion above: the session's nfnetlink subsystem
+ids were wrong throughout.
+
+```
+NFNL_SUBSYS_CTNETLINK = 1   (I used 2)
+NFNL_SUBSYS_QUEUE     = 3   (I used 1)
+NFNL_SUBSYS_ULOG      = 4   (I used 12!)
+```
+
+With the correct ids everything re-frames — and most of it reconciles:
+
+1. **The (?) lines are CONNTRACK EVENTS** (subsys-1 frames —
+   `CTA_IP_V4_SRC=1`/`CTA_IP_V4_DST=2` numbering), not NFLOG packets
+   and not NFQUEUE noise. The daemon has received a live conntrack
+   event stream since forever; both the python and Rust daemons parse
+   it as raw blocks. There never was an NFLOG packet path on this
+   kernel: `CONFIG_NF_LOG_IPV4 is not set` (and NF_LOG_SYSLOG) — the
+   AF_INET logging backend does not exist, so NFLOG-target packets
+   have nowhere to go. The October "NFLOG captures" were the same
+   conntrack events misread (the dump filtered on a nonsense type).
+2. **NFLOG config fails with a TRUE cause now**: bare/BIND → -19
+   ENODEV (`nf_log_bind_pf` — no IPv4 logger to bind), MODE attrs →
+   -34 ERANGE (same root). The handler was never neutered — the
+   backend is compiled out. Kernel-fixable only (`NF_LOG_IPV4=y`).
+3. **NFQUEUE**: config via the correct (3<<8)|2 gets REAL errnos —
+   bare/BIND → -19, params → -34 — for every queue number and
+   shape; the queue table stays empty while the rule counter climbs.
+   Queue creation is blocked from our context (like nflog: a missing
+   per-netns registration/backend — the queues that exist were made
+   by vendor-permitted processes).
+4. **eBPF**: Lockdown [confidentiality] stands (EACCES on any
+   kernel-memory-reading program; cmdline hash-locked in vendor_boot).
+
+### What this means for the design
+
+- **The daemon already has the best available plane**: the conntrack
+  event stream (live, event-driven, full tuples). Upgrade path: parse
+  it AS conntrack events (proper CTA_* walking) instead of pretending
+  it's NFLOG — same socket, better semantics, and the state column
+  (UNREPLIED etc.) may even let us distinguish blocked-candidate
+  flows from confirmed ones.
+- The REJECT-moment visibility for first packets remains impossible
+  (unconfirmed conns emit no events, all packet-verdict planes are
+  kernel-blocked). **Pin-a-pair from DNS Matched lines stays the
+  grant flow.**
+- The shipped NFQUEUE tail + consumer: kept (correct on stock
+  kernels; inert here — the queue can't be created, packets continue
+  to the in-chain REJECT). The conntrack poller stays (works).
+
+### The daemon's real planes on this kernel (final)
+
+1. conntrack EVENTS (live, arriving, to be parsed properly)
+2. DNS-layer daemon decisions (Blocked: / Matched: lines)
+3. conntrack procfs poller (confirmed-flow slice; shipped)
+4. iptables counter deltas (rates)

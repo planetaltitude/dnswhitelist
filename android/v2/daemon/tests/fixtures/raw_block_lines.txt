@@ -34,3 +34,8 @@
 # observed via /proc/net/nf_conntrack — same shape, tap=conntrack
 # (NFLOG is undeliverable on this kernel: config client neutered):
 [-] Raw block (conntrack): 172.18.175.128 -> 151.101.3.42
+# nfqueue tail consumer (nfqueue_consumer.rs): the tail verdict plane —
+# the kernel queues the packet, the daemon logs the full 5-tuple and
+# verdicts DROP (NFLOG undeliverable on this kernel; this plane carries
+# the pin-a-pair source). The dst carries an app-tolerated :port suffix:
+[-] Raw block (nfqueue): 172.18.175.128 -> 151.101.3.42:443 (tcp)

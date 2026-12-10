@@ -55,7 +55,13 @@ fn test_setup_commands() {
     // Mid-run existence is the fast-path re-assert's job.
     assert!(!joined.iter().any(|c| c.contains("ESTABLISHED,RELATED") && c.starts_with("-A WHITELIST")));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-prefix tail --nflog-size 512 --nflog-group 1"));
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT"));
+    // tail order: NFLOG → NFQUEUE (log-only handoff) → REJECT (terminal,
+    // in-chain: the vpnhotspot fail-open gap forbids a return to FORWARD)
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -j NFQUEUE --queue-num 100"));
+    assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable"));
+    let pos_q = joined.iter().position(|c| c == "-A WHITELIST -j NFQUEUE --queue-num 100").unwrap();
+    let pos_r = joined.iter().position(|c| c == "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable").unwrap();
+    assert!(pos_q < pos_r, "NFQUEUE must precede the in-chain REJECT");
 }
 
 #[test]

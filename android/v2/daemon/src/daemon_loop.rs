@@ -1016,6 +1016,16 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
             crate::conntrack_poll::run_conntrack_poll(shared, stop);
         }));
     }
+    // nfqueue tail consumer: verdicts the WHITELIST tail's queued packets
+    // (the kernel's old REJECT path) + logs each blocked flow with full
+    // IPs (the pin-a-pair source; NFLOG undeliverable on this kernel)
+    {
+        let shared = shared.clone();
+        let stop = shared.stop.clone();
+        handles.push(std::thread::spawn(move || {
+            crate::nfqueue_consumer::run_nfqueue_consumer(shared, stop);
+        }));
+    }
     // watchdog
     {
         let shared = shared.clone();

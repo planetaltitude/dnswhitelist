@@ -5,6 +5,7 @@ pub mod grammar;
 pub mod iptables;
 pub mod minijson;
 pub mod nflog;
+pub mod nfqueue_consumer;
 pub mod pipeline;
 pub mod rate_limiter;
 pub mod upstream;

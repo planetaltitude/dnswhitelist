@@ -964,13 +964,28 @@ pub fn conntrack_fastpath_rule_swapped() -> Vec<String> {
 /// the pair rules.
 pub const PAIR_INSERT_POSITION: &str = "2";
 
-/// The WHITELIST chain tail: NFLOG tap + REJECT. `include_conntrack`
-/// gates the tail conntrack copy: the bring-up STREAM emits the marked
-/// fast-path at position 1 (see build_setup_stream) and its tail copy
-/// is the position-1-loss fallback; the per-call builder (watchdog
-/// path) must NOT re-add it — its exact-shape -C loses to the kernel's
+/// The WHITELIST chain tail: NFLOG tap (best-effort, harmless when
+/// undelivered) + NFQUEUE (log-only handoff to the daemon's consumer)
+/// + REJECT (the terminal blocker). `include_conntrack` gates the tail
+/// conntrack copy: the bring-up STREAM emits the marked fast-path at
+/// position 1 (see build_setup_stream) and its tail copy is the
+/// position-1-loss fallback; the per-call builder (watchdog path) must
+/// NOT re-add it — its exact-shape -C loses to the kernel's
 /// ctstate-order normalization and inserts one duplicate per cycle.
 /// Mid-run existence is the conntrack fast-path re-assert's job.
+///
+/// WHY THIS SHAPE (the vpnhotspot fail-open finding): the queue verdict
+/// ACCEPT must NOT let the packet return to FORWARD — vpnhotspot_acl
+/// holds unconditional per-client ACCEPTs (`-s/-d <client> -j ACCEPT`)
+/// that terminate FORWARD for every unlearned packet = fail-open. The
+/// kernel REJECT stays IN-CHAIN, after the queue rule: the consumer's
+/// ACCEPT verdict (post-log) lands on the REJECT — the daemon is a pure
+/// logger (zero blocking semantics), iptables does the blocking, and
+/// vpnhotspot is unreachable by construction.
+///
+/// Fail-closed: consumer stall → queue timeout drops the packet
+/// (no --queue-bypass); consumer death → watchdog teardown. Allowed
+/// traffic never queues (fast-path + pair rules + ipsets ACCEPT above).
 fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
     // marked: same marker anchor as the position-1 fast-path — an
     // unmarked tail copy would accumulate one per bring-up (each
@@ -986,7 +1001,27 @@ fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
         out.push(conntrack);
     }
     out.push(nflog);
-    out.push(v(&["-j", "REJECT"]));
+    // log-only queue handoff: the consumer reads the packet's identity,
+    // logs the blocked flow (pin-a-pair source), verdicts ACCEPT — the
+    // in-chain REJECT below is the terminal blocker (vpnhotspot gap).
+    let mut q = v(&["-j", "NFQUEUE", "--queue-num", "100"]);
+    if cfg.comment_mark {
+        let mut marked = comment_args(cfg);
+        marked.extend(q);
+        out.push(marked);
+    } else {
+        out.push(q);
+    }
+    // terminal blocker — in-chain AFTER the queue (vpnhotspot fail-open
+    // gap: the packet must never return to FORWARD un-terminated)
+    let mut rej = v(&["-j", "REJECT", "--reject-with", "icmp-port-unreachable"]);
+    if cfg.comment_mark {
+        let mut marked = comment_args(cfg);
+        marked.extend(rej);
+        out.push(marked);
+    } else {
+        out.push(rej);
+    }
     out
 }
 
