@@ -963,7 +963,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     {
         let mut pipeline = shared.pipeline.lock().unwrap();
         // startup load: no restart possible (fresh process, fresh state)
-        load_signed_state(&poller, &mut pipeline, &ipsets, &log, &|| {});
+        load_signed_state(&poller, &mut pipeline, &shared.ipsets, &log, &|| {});
     }
     // baseline the mtimes so the watchdog's fast-path doesn't re-load
     // (and re-verify) the unchanged files on its first tick
