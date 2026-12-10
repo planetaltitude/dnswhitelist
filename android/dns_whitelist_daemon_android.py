@@ -1051,6 +1051,28 @@ class Iptables:
                      f"[cmd: {' '.join(sanitize_log_message(a) for a in args)}]")
         return False
 
+    def run_capture(self, family_args):
+        """family_args: (family, argv) tuple. Captures stdout of a read-only
+        query (iptables -S snapshots); "" on any failure. Mirrors the Rust
+        daemon's Iptables::run_capture — the test seam must cover snapshot
+        reads too, not just mutations."""
+        family, args = family_args
+        if self.check_only:
+            print(" ".join(_iptables_cmd(family == "v6") + args))
+            return ""
+        if self.helper is not None:
+            r = self.helper.ipt(family, args, capture=True)
+            if isinstance(r, dict) and r.get("rc", 1) == 0:
+                return r.get("stdout", "")
+            return ""
+        try:
+            result = subprocess.run(_iptables_cmd(family == "v6") + args,
+                                    capture_output=True, text=True, timeout=10)
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            # iptables absent (not rooted yet) or hung: nothing to snapshot
+            return ""
+        return result.stdout if result.returncode == 0 else ""
+
 
 def _orig_dst_from_msg(msghdr):
     """Extract the original destination address from recvmsg ancillary data
@@ -1333,14 +1355,7 @@ class Daemon:
         """Snapshot shared chains and build -D commands for duplicated
         managed rules (crash residue). Empty list on the happy path."""
         def _snap(args):
-            if self.ipt.helper is not None:
-                r = self.ipt.helper.ipt("v4", args, capture=True)
-                if isinstance(r, dict) and r.get("rc", 1) == 0:
-                    return r.get("stdout", "")
-                return ""
-            r = subprocess.run(_iptables_cmd() + args,
-                               capture_output=True, text=True, timeout=10)
-            return r.stdout if r.returncode == 0 else ""
+            return self.ipt.run_capture(("v4", args))
         cfg = self.cfg
         fw = _snap(["-S", cfg["MAIN_CHAIN"]])
         inp = _snap(["-S", "INPUT"])

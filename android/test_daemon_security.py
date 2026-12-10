@@ -485,8 +485,7 @@ class FastTeardownTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             d = self._daemon(tmpdir)
             clean = "-P FORWARD ACCEPT\n-A FORWARD -j WHITELIST\n"
-            with mock.patch.object(daemon.subprocess, "run",
-                                   return_value=mock.Mock(returncode=0, stdout=clean)):
+            with mock.patch.object(d.ipt, "run_capture", return_value=clean):
                 cmds = d._residue_purge_commands()
             self.assertEqual(cmds, [])
 

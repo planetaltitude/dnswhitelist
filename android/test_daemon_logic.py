@@ -163,14 +163,16 @@ class IptablesCommandTests(unittest.TestCase):
                 if args[:2] == ["-C", "FORWARD"] and args[-1] == "WHITELIST":
                     return False
                 return True
-            with mock.patch.object(d.ipt, "run", side_effect=run_side_effect):
+            with mock.patch.object(d.ipt, "run", side_effect=run_side_effect), \
+                    mock.patch.object(d.ipt, "run_capture", return_value=""):
                 d.log = mock.Mock()
                 d.init_firewall()
             warn_calls = [c.args[0] for c in d.log.call_args_list
                           if "FORWARD jump missing" in c.args[0]]
             self.assertEqual(len(warn_calls), 1)
             # present jump -> no warning
-            with mock.patch.object(d.ipt, "run", return_value=True):
+            with mock.patch.object(d.ipt, "run", return_value=True), \
+                    mock.patch.object(d.ipt, "run_capture", return_value=""):
                 d.log = mock.Mock()
                 d.init_firewall()
             warns = [c.args[0] for c in d.log.call_args_list
