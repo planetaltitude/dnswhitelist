@@ -646,14 +646,21 @@ impl Poller {
     /// watchdog stat-checks every second and only runs the full
     /// verify+load path on a real change — reload latency ~1s without
     /// paying the iptables-cycle cost per second.
+    /// The watched handoff bases — THE single source of truth for both
+    /// the change-detector and the baseline-noter. The lists MUST stay
+    /// identical: an asymmetry (daemon_enabled missing from the noter)
+    /// made any_mtime_changed return true EVERY tick — a 1s reload
+    /// loop (crypto verifies + 5 log lines per second, probed live).
+    pub const WATCHED_BASES: [&'static str; 5] = [
+        "whitelist",
+        "tcp/whitelist_cidrs",
+        "udp/whitelist_cidrs",
+        "config",
+        "daemon_enabled",
+    ];
+
     pub fn any_mtime_changed(&self) -> bool {
-        let bases = [
-            "whitelist",
-            "tcp/whitelist_cidrs",
-            "udp/whitelist_cidrs",
-            "config",
-            "daemon_enabled",
-        ];
+        let bases = Self::WATCHED_BASES;
         for base in bases {
             let path = self.handoff_dir.join(base);
             let (mtime, size): (SystemTime, u64) = match mtime_of(&path) {
@@ -678,12 +685,7 @@ impl Poller {
     pub fn note_mtimes_seen(&self) {
         let mut last = self.known_mtime.lock().unwrap();
         last.clear();
-        for base in [
-            "whitelist",
-            "tcp/whitelist_cidrs",
-            "udp/whitelist_cidrs",
-            "config",
-        ] {
+        for base in Self::WATCHED_BASES {
             if let Some((t, s)) = mtime_of(&self.handoff_dir.join(base)) {
                 last.insert(base.to_string(), (t, s));
             }
