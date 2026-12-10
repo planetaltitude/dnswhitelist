@@ -489,6 +489,59 @@ class FastTeardownTests(unittest.TestCase):
                 cmds = d._residue_purge_commands()
             self.assertEqual(cmds, [])
 
+    def test_residue_snapshots_use_correct_family(self):
+        """v6 snapshots must go through ip6tables: v6 INPUT carries real
+        daemon rules (the per-iface bare DROPs), so a v4-binary snapshot can
+        never see v6 residue — it mis-reads v4 content as the v6 view."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d = self._daemon(tmpdir)
+            calls = []
+
+            def capture(family_args):
+                calls.append(family_args)
+                return ""
+
+            with mock.patch.object(d.ipt, "run_capture", side_effect=capture):
+                d._residue_purge_commands()
+        cfg = d.cfg
+        self.assertEqual(calls, [
+            ("v4", ["-S", cfg["MAIN_CHAIN"]]),
+            ("v4", ["-S", "INPUT"]),
+            ("v4", ["-t", "nat", "-S", "PREROUTING"]),
+            ("v6", ["-S", cfg["MAIN_CHAIN"]]),
+            ("v6", ["-S", "INPUT"]),
+            ("v4", ["-t", "raw", "-S", "PREROUTING"]),
+        ])
+
+    def test_purge_covers_v6_input_duplicates(self):
+        """v6 INPUT residue: duplicated bare DROPs purge via ip6tables
+        (family "v6"); a different-iface DROP is a distinct rule, kept."""
+        cfg = make_cfg()
+        input6 = "\n".join([
+            "-P INPUT ACCEPT",
+            "-A INPUT -i wlan1 -j DROP",
+            "-A INPUT -i wlan1 -j DROP",
+            "-A INPUT -i eth0 -j DROP",     # different iface: distinct rule
+        ])
+        cmds = [" ".join(c) for f, c in daemon.build_duplicate_purge_commands(
+            cfg, snapshot_v6_input=input6) if f == "v6"]
+        self.assertEqual(cmds, ["-D INPUT -i wlan1 -j DROP"])
+
+    def test_purge_never_crosses_iface_shapes(self):
+        """One DROP per tether iface in the same chain is the normal state,
+        not residue: the dedup must compare identical rule shapes, not count
+        predicate matches across differing lines (the old count-based logic
+        deleted the second iface's only DROP every startup)."""
+        cfg = make_cfg()
+        input4 = "\n".join([
+            "-P INPUT ACCEPT",
+            "-A INPUT -i wlan1 -j DROP",
+            "-A INPUT -i eth0 -j DROP",
+        ])
+        self.assertEqual(
+            daemon.build_duplicate_purge_commands(cfg, snapshot_input=input4),
+            [])
+
     def test_flush_guard_rejects_foreign_shapes(self):
         """_whitelisted_chain_rule must reject anything we don't generate —
         LOG/DNAT/MARK targets, unknown modules, unexpected ports."""

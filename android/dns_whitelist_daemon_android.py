@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -797,12 +798,16 @@ def build_duplicate_purge_commands(cfg, snapshot_forward="", snapshot_input="",
     cmds = []
 
     def _dup_lines(snapshot, match):
-        seen = 0
-        for line in snapshot.splitlines():
-            if match(line):
-                seen += 1
-                if seen > 1:  # keep first copy, delete subsequent
-                    yield line
+        """Yield duplicate copies of an IDENTICAL rule line (first occurrence
+        kept). Shape-exact: `iptables -S` output is canonical, so identical
+        rules serialize identically — but rules that merely share the
+        predicate while differing in iface/spec are DISTINCT rules (two
+        tether ifaces each carry one INPUT DROP), never residue of each
+        other."""
+        for line, n in Counter(
+                l for l in snapshot.splitlines() if match(l)).items():
+            for _ in range(n - 1):
+                yield line
 
     # FORWARD jump duplicates — one exact -D per duplicate copy (snapshot-
     # driven: we know precisely how many extra copies exist)
@@ -1352,35 +1357,27 @@ class Daemon:
                      "filtering and raw-block logging are OFF")
 
     def _residue_purge_commands(self):
-        """Snapshot shared chains and build -D commands for duplicated
-        managed rules (crash residue). Empty list on the happy path."""
-        def _snap(args):
-            return self.ipt.run_capture(("v4", args))
+        """Snapshot shared chains (v4 AND v6 families — v6 INPUT carries real
+        daemon rules: the bare per-iface DROPs) and build -D commands for
+        duplicated managed rules (crash residue). Empty list on the happy
+        path."""
         cfg = self.cfg
-        fw = _snap(["-S", cfg["MAIN_CHAIN"]])
-        inp = _snap(["-S", "INPUT"])
-        pre = _snap(["-t", "nat", "-S", "PREROUTING"])
-        fw6 = _snap(["-S", cfg["MAIN_CHAIN"]])
-        in6 = _snap(["-S", "INPUT"])
-        raw = _snap(["-t", "raw", "-S", "PREROUTING"])
-        # cheap pre-check: any duplicate managed line at all?
-        def has_dup(snapshot, needle):
-            return snapshot.count(needle) > 1
-        dupes = (has_dup(fw, "-j " + cfg["WHITELIST_CHAIN"])
-                 or has_dup(pre, "REDIRECT")
-                 or has_dup(inp, "-j DROP")
-                 or has_dup(in6, "-j DROP")
-                 or has_dup(raw, "! -d"))
-        if not dupes:
-            return []
-        self.log("[*] Residue from a previous crash detected; purging "
-                 "duplicates of managed rules")
-        return build_duplicate_purge_commands(cfg, snapshot_forward=fw,
+        fw = self.ipt.run_capture(("v4", ["-S", cfg["MAIN_CHAIN"]]))
+        inp = self.ipt.run_capture(("v4", ["-S", "INPUT"]))
+        pre = self.ipt.run_capture(("v4", ["-t", "nat", "-S", "PREROUTING"]))
+        fw6 = self.ipt.run_capture(("v6", ["-S", cfg["MAIN_CHAIN"]]))
+        in6 = self.ipt.run_capture(("v6", ["-S", "INPUT"]))
+        raw = self.ipt.run_capture(("v4", ["-t", "raw", "-S", "PREROUTING"]))
+        cmds = build_duplicate_purge_commands(cfg, snapshot_forward=fw,
                                               snapshot_input=inp,
                                               snapshot_prerouting=pre,
                                               snapshot_v6_forward=fw6,
                                               snapshot_v6_input=in6,
                                               snapshot_raw=raw)
+        if cmds:
+            self.log("[*] Residue from a previous crash detected; purging "
+                     "duplicates of managed rules")
+        return cmds
 
     def teardown_firewall(self):
         if self.check_only:
