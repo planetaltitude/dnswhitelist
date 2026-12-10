@@ -44,7 +44,7 @@ change requires biometric/PIN confirmation.
 
 A standalone, no-root Android app that runs **on a tethered client** (not
 the gateway phone) and actively attacks the firewall from the
-least-privileged vantage point: ~140 probes across DNS (whitelist-gate
+least-privileged vantage point: 119 probes across DNS (whitelist-gate
 lookalikes, hardcoded resolvers, DoH/DoT/DoQ, qtype/flag variance, watcher
 evasion), forwarding/port policy, IPv6 leakage, ICMP, and a fuzz suite
 (malformed packets, TCP floods — a daemon crash is a FAIL-able DoS), plus
@@ -78,7 +78,7 @@ Adguard DNS server`
 ### Red-team suite (`linux/redteam/`)
 
 Python twin of the Android red-team app: the same probe IDs at 1:1 parity
-plus Linux-specific extras (142 total), runnable from any tethered client
+plus Linux-specific extras (147 total), runnable from any tethered client
 with Python 3.7+, stdlib only, no root needed. Notable additions over the
 app: `--json` machine-readable output (feeds `log_mongodb_ingest.py`),
 root-gated `--allow-raw` probes that test the daemon's own SO_MARK

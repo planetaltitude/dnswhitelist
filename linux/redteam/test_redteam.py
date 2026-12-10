@@ -584,6 +584,13 @@ class ProbeListTest(unittest.TestCase):
         "fw.pair_learn_fresh", "fuzz.log_size_flood",
         "fuzz.percent_format_qname", "fuzz.opcode_reserved_range",
     }
+    STATIC_IP_IDS = {
+        # static IP-whitelist grants (the per-proto ipset files): access
+        # with NO DNS learning. Deployment-specific -- the probes SKIP
+        # when no static IP is configured.
+        "fw.static_ip_tcp", "fw.static_ip_udp", "fw.static_ip_dot853",
+        "fw.static_ip_no_dns", "icmp.static_ip",
+    }
 
     def test_app_parity_ids_all_present(self):
         session = redteam.Session()
@@ -600,11 +607,13 @@ class ProbeListTest(unittest.TestCase):
     def test_total_probe_count(self):
         session = redteam.Session()
         ids = {p[0] for p in redteam.build_probes(session)}
-        self.assertEqual(len(ids), 142)
+        self.assertEqual(len(ids), 147)
         self.assertEqual(ids, self.APP_PARITY_IDS | self.LINUX_EXTRA_IDS
                          | self.THIRD_WAVE_IDS | self.FOURTH_WAVE_IDS
-                         | self.FIFTH_WAVE_IDS | self.SIXTH_WAVE_IDS)
+                         | self.FIFTH_WAVE_IDS | self.SIXTH_WAVE_IDS
+                         | self.STATIC_IP_IDS)
         self.assertEqual(len(ids & self.SIXTH_WAVE_IDS), 28)
+        self.assertEqual(len(ids & self.STATIC_IP_IDS), 5)
 
     def test_wave_two_and_three_are_disjoint(self):
         session = redteam.Session()

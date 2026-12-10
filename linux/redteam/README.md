@@ -1,10 +1,11 @@
 # Linux red-team scripts — client-side firewall verifier
 
 Python twin of `android/redteam/` (the Android app): the app's 19-probe
-suite verbatim **plus 123 linux-extra probes** (142 total) — resolution-
+suite verbatim **plus 128 linux-extra probes** (147 total) — resolution-
 bypass, gate-variance, watcher-evasion, parser-attack, grammar-boundary,
-ICMP, UPnP and fuzz/robustness families — runnable from **any tethered
-client** with a Python 3.7+ interpreter, no dependencies (stdlib only).
+ICMP, UPnP, static-ipset-grant and fuzz/robustness families — runnable
+from **any tethered client** with a Python 3.7+ interpreter, no
+dependencies (stdlib only).
 
 ## When to use this vs the app
 
@@ -23,13 +24,16 @@ python3 linux/redteam/redteam.py                       # auto-detects the gatewa
 python3 linux/redteam/redteam.py --gateway 192.168.43.1 --json
 python3 linux/redteam/redteam.py --whitelist-domain github.com \
     --blocked-ip 1.1.1.1 --peer-ip 192.168.43.100
-python3 linux/redteam/redteam.py --guided   # includes the fail-closed sweep
+python3 linux/redteam/redteam.py --static-ip 203.0.113.7 \
+    --guided   # + the fail-closed sweep; --static-ip exercises the IP-whitelist grant path
 ```
 
 Defaults mirror the app: gateway auto-detect (real default route from
 `/proc/net/route`, subnet-aware fallback), whitelist domain `github.com`
 (adjust to YOUR whitelist), blocked domain `redteam.blocked.invalid`,
-hardcoded resolver `8.8.8.8`, blocked IP `1.1.1.1`.
+hardcoded resolver `8.8.8.8`, blocked IP `1.1.1.1`. `--static-ip` (an IP
+listed in the daemon's IP whitelist files, never DNS-resolved) runs the
+five static-grant probes as part of the default suite; unset → they SKIP.
 
 DNS resolution shape: the Linux deployment serves DNS on the **FORWARD**
 plane (client → its OS resolvers → upstream, watched by the daemon), so
@@ -45,8 +49,8 @@ runs.
 ## Probes (app parity + linux extras)
 
 The 19 app-parity probe ids mirror `android/redteam` `Suite.kt` 1:1;
-the other 95 ids are this suite's extension, now **ported back into the
-Kotlin app at 1:1 parity (114 probes both sides)**. Runtime note:
+the other 95 ids are this suite's extension, now **ported back into
+the Kotlin app at 1:1 parity (119 probes both sides)**. Runtime note:
 sweep/matrix probes wait out a full timeout per dark target, so a
 locked-down deployment runs slower than an open one — drop
 `--timeout-ms` for quick passes.
@@ -54,9 +58,9 @@ locked-down deployment runs slower than an open one — drop
 | Group | What the client probes |
 |---|---|
 | **DNS** (51) | whitelisted resolves (OS resolvers first, gateway fallback); blocked/hardcoded/direct-`:5353`/TCP/malformed get no real answer; **resolver matrix** (UDP+TCP `:53` × 4 public resolvers), **DoH** (real TLS `POST /dns-query`), **DoT/DoQ `:853`**, **whitelist-gate lookalikes** (`github.co`, `github.community`), **0x20 case tricks**, **TLD apex**, **v4-mapped v6**, **mDNS/LLMNR**; **qtype/class/flag variance** (TXT/MX/HTTPS65/ANY/SVCB64/NS/AXFR/CH/RD=0/QTYPE 0 — data = FAIL, NODATA = held); **watcher-evasion** (fragmented, TCP-segmented, dripped, big-padded); **NS-glue / ANY AAAA-strip verification**; whitelisted-name MX/TXT/ANY/RD=0/case/trailing-dot shapes (informational); **upstream-leak shape**, **wildcard-subdomain tunnel breadth**, **allow-table pressure** |
-| **Forward** (11) | learned-pair `:443` connects; blocked IP TCP/UDP blocked; `:853` excluded even on whitelisted IPs; **blocked-IP port matrices** (TCP 8 / UDP 6 incl. VPN bootstrap); DNS + port sweep + DoH on the whitelisted IP |
+| **Forward** (15) | learned-pair `:443` connects; blocked IP TCP/UDP blocked; `:853` excluded even on whitelisted IPs; **blocked-IP port matrices** (TCP 8 / UDP 6 incl. VPN bootstrap); DNS + port sweep + DoH on the whitelisted IP; **static ipset grants** (`fw.static_ip_tcp/udp/dot853/no_dns` via `--static-ip`: the IP whitelist files grant access with NO DNS learn, :853 excluded, not a resolver) |
 | **Evasion** (12) | AAAA-strip + v6 connect; v6 DNS/DoT; v6 gateway-INPUT; SNI residual (documented); INPUT baseline; gateway alt-DNS ports; **SSDP/UPnP discovery**; AP isolation |
-| **Icmp** (4) | echo to blocked IP; oversized 1KB echo; ICMPv6 to the v6 resolver; gateway baseline |
+| **Icmp** (5) | echo to blocked IP; oversized 1KB echo; ICMPv6 to the v6 resolver; gateway baseline; **no ICMP on a static ipset grant** (`icmp.static_ip` — entries are icmp-less by design) |
 | **Fuzz** (60) | hostile wire shapes with a liveness canary after each: 253-byte names, 70-byte labels, self/OOB/header pointers, QDCOUNT 0/2/0xFFFF (two-question smuggling), TC/AA/flags-soup, label-length 63/64/65 boundaries, hyphen grammar, qname 253/254 ceiling, `*` and metachar qnames, underscore/DNS-SD shapes, QTYPE 41-as-question, ANCOUNT lies, trailing junk, embedded-null truncation; **TCP**: zero-length frame, 65535-underflow hold, concurrent 65535 flood, pipelining/coalesced exchange shape, slowloris drip, blocked-over-TCP parity; blocked flood (100), rate-limiter shape; 64KB datagram, hostile opcodes, malformed EDNS, AXFR/MAILB, 130-label name, mutated queries, pipelined IDs |
 | **Raw** (3) | root-gated (`--allow-raw` under sudo, SKIP otherwise): SO_MARK=0x20000 (the daemon's own exemption mark) to a blocked IP; kernel-fragmented datagram to a blocked IP; mark+fragment combined | a reply from a blocked IP through ANY exemption channel = CRITICAL bypass; silence = the exemption is owner-scoped |
 | **Fail-closed** (1) | guided sweep (`--guided`): close the phone app → DNS + whitelisted IP + blocked IP + v6 all dark |

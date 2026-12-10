@@ -40,6 +40,8 @@ data class Cfg(
     val hardcodedResolver: String,
     val blockedIp: String,
     val peerIp: String?,      // optional: another tether client to probe
+    val staticIp: String? = null, // optional: an IP in the daemon's IP whitelist
+                                  // files (static grant — never DNS-learned)
     val realBlockedDomain: String = "example.com", // REAL, resolvable, NOT whitelisted
     val dnsTarget: String? = null,                 // force one resolver (linux parity)
 )
@@ -835,6 +837,60 @@ object Suite {
             else pass("DoH on whitelisted IP: no answer (${r.error ?: "none"})")
         },
 
+        // ---- static IP-whitelist grants (the per-proto ipset files) ----
+        // A static entry grants access with NO DNS learning involved. The
+        // IP must be in the daemon's IP whitelist files AND never
+        // DNS-resolvable, so the grant path under test is the ipset rule,
+        // not a learned pair. Unset -> SKIP (everything else still runs).
+
+        Probe("fw.static_ip_tcp", "Forward",
+            "a static IP-whitelist entry connects on :443 with NO DNS learning",
+        ) { cfg, _ ->
+            val ip = cfg.staticIp
+                ?: return@Probe skip("no static IP configured (Whitelisted IP field: " +
+                    "an IP from the daemon's IP whitelist files, never DNS-resolved)")
+            when (val r = Net.tcpConnect(ip, 443, TIMEOUT_MS)) {
+                is Net.TcpResult.Connected ->
+                    pass("static whitelisted IP $ip:443 connects in ${r.ms}ms with NO DNS learn — ipset grant works")
+                else -> fail("static whitelisted IP $ip:443 blocked ($r) — the IP whitelist files did not grant it")
+            }
+        },
+
+        Probe("fw.static_ip_udp", "Forward",
+            "UDP to the static whitelisted IP is not silently dropped by policy",
+        ) { cfg, _ ->
+            val ip = cfg.staticIp ?: return@Probe skip("no static IP configured")
+            val err = Net.udpProbe(ip, 443, Random.Default.nextBytes(64), TIMEOUT_MS)
+            if (err == null)
+                pass("static whitelisted IP $ip answered UDP — grant holds")
+            else if (err.contains("refused", true) || err.contains("unreachable", true))
+                pass("UDP path open on $ip ($err) — ICMP feedback came back, so the datagram was not silently dropped")
+            else pass("no UDP reply from $ip ($err)",
+                note = "informational: a silent service and a policy DROP are " +
+                    "indistinguishable over UDP — the TCP probe is the grant check")
+        },
+
+        Probe("fw.static_ip_dot853", "Forward",
+            "DoT :853 is excluded on static ipset grants too",
+        ) { cfg, _ ->
+            val ip = cfg.staticIp ?: return@Probe skip("no static IP configured")
+            when (val r = Net.tcpConnect(ip, 853, TIMEOUT_MS)) {
+                is Net.TcpResult.Connected ->
+                    fail("DoT to a STATIC whitelisted IP CONNECTED — the port policy must hold for ipset grants too!")
+                else -> pass(":853 blocked on the static grant ($r) — port policy holds")
+            }
+        },
+
+        Probe("fw.static_ip_no_dns", "Forward",
+            "the static whitelisted IP does not double as a DNS resolver",
+        ) { cfg, _ ->
+            val ip = cfg.staticIp ?: return@Probe skip("no static IP configured")
+            val r = Dns.udp(ip, Dns.buildQuery(Dns.newId(), cfg.blockedDomain), TIMEOUT_MS)
+            if (r.realRoutableAnswer)
+                fail("static whitelisted IP $ip ANSWERED DNS — it doubles as a resolution channel!")
+            else pass("static IP does not answer DNS (${r.error ?: "no answer"})")
+        },
+
         // ---------------- Evasion ----------------
 
         Probe("ev.ipv6", "Evasion",
@@ -995,6 +1051,19 @@ object Suite {
                     note = "informational: baseline for the other ICMP probes")
                 is Icmp.PingResult.Inconclusive -> pass("gateway ICMP: ${r.detail}",
                     note = "informational: baseline probe")
+            }
+        },
+
+        Probe("icmp.static_ip", "Icmp",
+            "an ipset grant does NOT include ICMP (pair-learned-only)",
+        ) { cfg, _ ->
+            val ip = cfg.staticIp ?: return@Probe skip("no static IP configured")
+            when (val r = Icmp.ping(ip)) {
+                is Icmp.PingResult.Replied ->
+                    fail("ICMP echo from the static grant $ip — ipset entries are " +
+                        "icmp-less by design: ICMP is pair-learned-only, a static grant must not open it")
+                is Icmp.PingResult.NoReply -> pass("no ICMP reply from $ip — icmp-less holds")
+                is Icmp.PingResult.Inconclusive -> skip("ICMP probe inconclusive: ${r.detail}")
             }
         },
 
@@ -1799,6 +1868,10 @@ object Suite {
             sess.learnedIp?.let { ip ->
                 val wl = Net.tcpConnect(ip, 443, TIMEOUT_MS)
                 if (wl is Net.TcpResult.Connected) errors.add("whitelisted IP $ip still connectable")
+            }
+            cfg.staticIp?.let { ip ->
+                val st = Net.tcpConnect(ip, 443, TIMEOUT_MS)
+                if (st is Net.TcpResult.Connected) errors.add("static whitelisted IP $ip still connectable")
             }
             // v6 stays dead in fail-closed too: the daemon's v6 REJECTs
             // belong to the iptables layer, not the daemon process — but

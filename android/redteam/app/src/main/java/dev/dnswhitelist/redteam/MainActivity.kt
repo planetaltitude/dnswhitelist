@@ -45,6 +45,7 @@ class MainActivity : ComponentActivity() {
         var hardcodedResolver by RunState.stringField("hardcodedResolver", pref("hardcodedResolver", "8.8.8.8"))
         var blockedIp by RunState.stringField("blockedIp", pref("blockedIp", "1.1.1.1"))
         var peerIp by RunState.stringField("peerIp", pref("peerIp", ""))
+        var staticIp by RunState.stringField("staticIp", pref("staticIp", ""))
         var realBlockedDomain by RunState.stringField("realBlockedDomain", pref("realBlockedDomain", "example.com"))
 
         fun persist() = prefs.edit()
@@ -52,6 +53,7 @@ class MainActivity : ComponentActivity() {
             .putString("blockedDomain", blockedDomain)
             .putString("hardcodedResolver", hardcodedResolver)
             .putString("blockedIp", blockedIp).putString("peerIp", peerIp)
+            .putString("staticIp", staticIp)
             .putString("realBlockedDomain", realBlockedDomain)
             .apply()
 
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
             hardcodedResolver = hardcodedResolver.trim(),
             blockedIp = blockedIp.trim(),
             peerIp = peerIp.trim().takeIf { it.isNotEmpty() },
+            staticIp = staticIp.trim().takeIf { it.isNotEmpty() },
             realBlockedDomain = realBlockedDomain.trim(),
         )
 
@@ -89,6 +92,8 @@ class MainActivity : ComponentActivity() {
                         ConfigField("Hardcoded resolver IP", hardcodedResolver) { hardcodedResolver = it }
                         ConfigField("Blocked IP", blockedIp) { blockedIp = it }
                         ConfigField("Peer client IP (optional)", peerIp) { peerIp = it }
+                        ConfigField("Whitelisted IP (static, from the IP whitelist files)",
+                            staticIp) { staticIp = it }
                         ConfigField("Real blocked domain (resolvable, NOT whitelisted)",
                             realBlockedDomain) { realBlockedDomain = it }
 

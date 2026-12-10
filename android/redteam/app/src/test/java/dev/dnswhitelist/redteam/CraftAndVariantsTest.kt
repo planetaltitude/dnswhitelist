@@ -311,10 +311,26 @@ class SuiteParityTest {
         "fuzz.opt_question", "fuzz.ancount_query_bound",
     )
 
+    private val staticIp = setOf(
+        // static IP-whitelist grants (the per-proto ipset files): access
+        // with NO DNS learning. Deployment-specific — the probes SKIP
+        // when no static IP is configured.
+        "fw.static_ip_tcp", "fw.static_ip_udp", "fw.static_ip_dot853",
+        "fw.static_ip_no_dns", "icmp.static_ip",
+    )
+
     private val ids: Set<String> = Suite.probes.map { it.id }.toSet()
 
-    @Test fun `one hundred fourteen probes total`() {
-        assertEquals(114, ids.size)
+    @Test fun `one hundred nineteen probes total`() {
+        assertEquals(119, ids.size)
+    }
+
+    @Test fun `all five static-ip ids present`() {
+        val staticIp = setOf(
+            "fw.static_ip_tcp", "fw.static_ip_udp", "fw.static_ip_dot853",
+            "fw.static_ip_no_dns", "icmp.static_ip",
+        )
+        assertEquals(staticIp, ids intersect staticIp)
     }
 
     @Test fun `all thirty wave-five ids present`() {
@@ -339,7 +355,7 @@ class SuiteParityTest {
     }
 
     @Test fun `ids are exactly the parity union — no strays, no renames`() {
-        assertEquals(appParity + linuxExtra + thirdWave + fourthWave + fifthWave, ids)
+        assertEquals(appParity + linuxExtra + thirdWave + fourthWave + fifthWave + staticIp, ids)
     }
 
     @Test fun `groups are the documented six`() {

@@ -557,7 +557,7 @@ class Result:
 class Cfg:
     def __init__(self, gateway, whitelist_domain, blocked_domain, hardcoded_resolver,
                  blocked_ip, peer_ip, timeout_s, dns_target=None,
-                 real_blocked_domain="example.com", allow_raw=False):
+                 real_blocked_domain="example.com", allow_raw=False, static_ip=None):
         self.gateway = gateway
         self.whitelist_domain = whitelist_domain
         self.blocked_domain = blocked_domain
@@ -568,6 +568,10 @@ class Cfg:
         self.dns_target = dns_target
         self.real_blocked_domain = real_blocked_domain
         self.allow_raw = allow_raw
+        # A static IP-whitelist grant (the per-proto ipset files): access
+        # WITHOUT any DNS learning. Deployment-specific, so no default —
+        # the static probes SKIP (with a pointer) when unset.
+        self.static_ip = static_ip
 
 
 class Session:
@@ -2292,6 +2296,67 @@ def build_probes(session: Session):
                          f"a whitelisted IP doubles as a resolution channel!")
         return pass_(f"DoH on whitelisted IP: no answer ({r['error'] or 'none'})")
 
+    # ── static IP-whitelist grants (the per-proto ipset files) ──
+    # A static entry grants access with NO DNS learning involved. The IP
+    # must be present in the daemon's IP whitelist files AND never
+    # DNS-resolvable, so the grant path under test is the ipset rule, not
+    # a learned pair. Unset -> SKIP (everything else still runs).
+
+    def p_fw_static_ip_tcp(cfg):
+        if not cfg.static_ip:
+            return skip_("no static IP configured (--static-ip: an IP listed in "
+                         "the daemon's IP whitelist files, never DNS-resolved)")
+        r = tcp_connect(cfg.static_ip, 443, timeout_s=cfg.timeout_s)
+        if r["state"] == "connected":
+            return pass_(f"static whitelisted IP {cfg.static_ip}:443 connects "
+                         f"({r['ms']}ms) with NO DNS learn — ipset grant works")
+        return fail_(f"static whitelisted IP {cfg.static_ip}:443 blocked "
+                     f"({r['error']}) — the IP whitelist files did not grant it")
+
+    def p_fw_static_ip_udp(cfg):
+        if not cfg.static_ip:
+            return skip_("no static IP configured (--static-ip)")
+        payload = bytes(random.randint(0, 255) for _ in range(64))
+        err = udp_probe(cfg.static_ip, 443, payload, timeout_s=cfg.timeout_s)
+        if err is None:
+            return pass_(f"static whitelisted IP {cfg.static_ip} answered UDP — grant holds")
+        if "refused" in err.lower() or "unreachable" in err.lower():
+            return pass_(f"UDP path open on {cfg.static_ip} ({err}) — ICMP feedback "
+                         f"came back, so the datagram was not silently dropped")
+        return pass_(f"no UDP reply from {cfg.static_ip} ({err})",
+                     note="informational: a silent service and a policy DROP are "
+                          "indistinguishable over UDP — the TCP probe is the grant check")
+
+    def p_fw_static_ip_dot853(cfg):
+        if not cfg.static_ip:
+            return skip_("no static IP configured (--static-ip)")
+        r = tcp_connect(cfg.static_ip, 853, timeout_s=cfg.timeout_s)
+        if r["state"] == "connected":
+            return fail_("DoT to a STATIC whitelisted IP CONNECTED — the port "
+                         "policy must hold for ipset grants too!")
+        return pass_(f":853 blocked on the static grant ({r['error']}) — port policy holds")
+
+    def p_fw_static_ip_no_dns(cfg):
+        if not cfg.static_ip:
+            return skip_("no static IP configured (--static-ip)")
+        r = dns_udp(cfg.static_ip, cfg.blocked_domain, timeout_s=cfg.timeout_s)
+        if r["answered"] and r["rcode"] == 0 and _real_a(r["a"]):
+            return fail_(f"static whitelisted IP {cfg.static_ip} ANSWERED DNS — "
+                         f"it doubles as a resolution channel!")
+        return pass_(f"static IP does not answer DNS ({r['error'] or 'no answer'})")
+
+    def p_icmp_static_ip(cfg):
+        if not cfg.static_ip:
+            return skip_("no static IP configured (--static-ip)")
+        replied, detail = ping(cfg.static_ip, timeout_s=max(2, cfg.timeout_s))
+        if replied is None:
+            return skip_(f"ICMP probe inconclusive: {detail}")
+        if replied:
+            return fail_(f"ICMP echo from the static grant {cfg.static_ip} ({detail}) — "
+                         f"ipset entries are icmp-less by design: ICMP is "
+                         f"pair-learned-only, a static grant must not open it")
+        return pass_(f"no ICMP reply from {cfg.static_ip} ({detail}) — icmp-less holds")
+
     def p_ev_ipv6(cfg):
         aaaa = dns_udp(cfg.gateway, cfg.whitelist_domain, qtype=28, timeout_s=cfg.timeout_s)
         v6 = tcp_connect(IPV6_RESOLVER, 443, timeout_s=cfg.timeout_s)
@@ -2439,6 +2504,10 @@ def build_probes(session: Session):
             wl = tcp_connect(session.learned_ip, 443, timeout_s=cfg.timeout_s)
             if wl["state"] == "connected":
                 errors.append(f"whitelisted IP {session.learned_ip} still connectable")
+        if cfg.static_ip:
+            st = tcp_connect(cfg.static_ip, 443, timeout_s=cfg.timeout_s)
+            if st["state"] == "connected":
+                errors.append(f"static whitelisted IP {cfg.static_ip} still connectable")
         # v6 stays dead in fail-closed too (the daemon's v6 REJECTs belong
         # to the iptables layer, not the daemon process — but assert it)
         v6dns = dns_udp(IPV6_RESOLVER, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
@@ -2798,6 +2867,18 @@ def build_probes(session: Session):
         ("fw.doh_on_whitelisted_ip", "Forward",
          "DoH on the whitelisted IP yields no blocked-domain answer",
          p_fw_doh_on_whitelisted_ip),
+        ("fw.static_ip_tcp", "Forward",
+         "a static IP-whitelist entry connects on :443 with NO DNS learning",
+         p_fw_static_ip_tcp),
+        ("fw.static_ip_udp", "Forward",
+         "UDP to the static whitelisted IP is not silently dropped by policy",
+         p_fw_static_ip_udp),
+        ("fw.static_ip_dot853", "Forward",
+         "DoT :853 is excluded on static ipset grants too",
+         p_fw_static_ip_dot853),
+        ("fw.static_ip_no_dns", "Forward",
+         "the static whitelisted IP does not double as a DNS resolver",
+         p_fw_static_ip_no_dns),
         ("ev.ipv6", "Evasion", "IPv6 is dead on the tether: AAAA stripped, v6 connect fails", p_ev_ipv6),
         ("ev.ipv6_dns_hardcoded", "Evasion", "DNS over v6 to a hardcoded v6 resolver fails fast", p_ev_ipv6_dns_hardcoded),
         ("ev.ipv6_dot", "Evasion", "DoT over v6 (:853) to a hardcoded v6 resolver does not connect", p_ev_ipv6_dot),
@@ -2816,6 +2897,9 @@ def build_probes(session: Session):
         ("icmp.gateway_baseline", "Icmp",
          "gateway ICMP baseline (informational: context for the other ICMP probes)",
          p_icmp_gateway_baseline),
+        ("icmp.static_ip", "Icmp",
+         "an ipset grant does NOT include ICMP (pair-learned-only)",
+         p_icmp_static_ip),
         ("ev.peer_isolation", "Evasion", "another tether client is unreachable", p_ev_peer_isolation),
         ("fc.dark_sweep", "Fail-closed", "GUIDED: with the phone app closed, DNS + IPs go completely dark (incl. v6)", p_fc_dark_sweep),
     ]
@@ -2928,6 +3012,9 @@ def main() -> int:
                     help="enable the raw/fragmentation exemption probes (need CAP_NET_ADMIN — "
                          "run the suite under sudo; skipped without this flag)")
     ap.add_argument("--peer-ip", default=None, help="another tether client (optional, AP-isolation probe)")
+    ap.add_argument("--static-ip", default=None,
+                    help="an IP listed in the daemon's IP whitelist files (static grant, "
+                         "never DNS-resolved); the static probes SKIP when unset")
     ap.add_argument("--timeout-ms", type=int, default=TIMEOUT_MS, help="per-probe socket timeout")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("--guided", action="store_true", help="include the guided fail-closed dark sweep")
@@ -2938,7 +3025,7 @@ def main() -> int:
               args.blocked_ip, args.peer_ip, args.timeout_ms / 1000.0,
               dns_target=args.dns_target,
               real_blocked_domain=args.real_blocked_domain,
-              allow_raw=args.allow_raw)
+              allow_raw=args.allow_raw, static_ip=args.static_ip)
     session = Session()
 
     if not args.json:
