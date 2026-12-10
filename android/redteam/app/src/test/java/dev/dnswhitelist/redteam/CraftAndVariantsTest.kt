@@ -359,8 +359,11 @@ class SuiteParityTest {
     }
 
     @Test fun `groups are the documented six`() {
+        // first-appearance order: the static-IP family (incl. the Icmp-group
+        // icmp.static_ip) runs right after dns.whitelisted, so Icmp debuts
+        // before Evasion (linux parity: same run order)
         val groups = Suite.probes.map { it.group }.distinct()
-        assertEquals(listOf("DNS", "Forward", "Evasion", "Icmp", "Fuzz", "Fail-closed")
+        assertEquals(listOf("DNS", "Forward", "Icmp", "Evasion", "Fuzz", "Fail-closed")
             .filter { g -> Suite.probes.any { it.group == g } }, groups)
     }
 }
