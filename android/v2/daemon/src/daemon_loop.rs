@@ -903,7 +903,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     let mut flag_state: Option<SignedFileState> = None;
     let daemon_enabled = match bootstrap_poller.poll("daemon_enabled", &mut flag_state, &|raw| {
         // the grammar probe: the 8-byte version header + an on/off body
-        let body = std::str::from_utf8(&raw[8..]).ok()?;
+        let body = std::str::from_utf8(raw).ok()?;
         crate::grammar::parse_enabled_flag(body).map(|_| vec![body.trim().to_string()])
     }) {
         (LoadOutcome::Loaded, Some((version, lines))) => {
@@ -1148,7 +1148,7 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
                             "daemon_enabled",
                             &mut flag_state,
                             &|raw| {
-                                let body = std::str::from_utf8(&raw[8..]).ok()?;
+        let body = std::str::from_utf8(raw).ok()?;
                                 crate::grammar::parse_enabled_flag(body)
                                     .map(|_| vec![body.trim().to_string()])
                             },
