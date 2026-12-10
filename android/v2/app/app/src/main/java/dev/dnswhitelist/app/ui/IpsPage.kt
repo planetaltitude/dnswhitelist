@@ -58,7 +58,10 @@ object LogParser {
      *  (the Logs page's chip filter semantics; the contract tests'
      *  "seen but unparsed" diagnostic builds on this). */
     fun isRawBlockLine(line: String): Boolean =
-        "[-] Raw block" in line || "[-] Tail reject" in line
+        // [.] Flow (conntrack) lines are informational events — NOT
+        // blocks (the contract fixture pins them separately)
+        !line.startsWith("[.] Flow") &&
+            ("[-] Raw block" in line || "[-] Tail reject" in line)
 
     fun parse(lines: List<String>): List<ObservedIp> {
         val out = ArrayList<ObservedIp>()
@@ -394,6 +397,27 @@ object NetAccess {
  * lookup by the app itself (INTERNET permission, explicit user action);
  * one-tap gated add (tcp/udp/both).
  */
+/**
+ * The IP hub page (nav tab "IP Blocks"): two internal tabs —
+ *   Blocks    = the raw-block/pin view (IpsPage: the live blocked-flow
+ *               stream; the pin-a-pair source)
+ *   Whitelist = the static-IP grant manager (IpsWhitelistPage)
+ */
+@Composable
+fun IpHubPage(handoff: HandoffStore, state: WhitelistState, serverName: String) {
+    var tab by remember { mutableStateOf(0) }
+    Column(Modifier.fillMaxSize()) {
+        TabRow(selectedTabIndex = tab) {
+            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Blocks") })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Whitelist") })
+        }
+        when (tab) {
+            0 -> IpsPage(handoff, state)
+            1 -> IpsWhitelistPage(handoff, state, serverName)
+        }
+    }
+}
+
 @Composable
 fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     val context = LocalContext.current
@@ -433,8 +457,6 @@ fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("IP Blocks", style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Add as:", Modifier.width(56.dp))
             listOf("tcp", "udp", "both").forEach { proto ->

@@ -90,7 +90,6 @@ fun AppNav() {
 
     val entries = listOf(
         Triple("domains", "Domains", Icons.Filled.Dns),
-        Triple("ips", "IPs", Icons.Filled.Lan),
         Triple("ipblocks", "IP Blocks", Icons.Filled.Block),
         Triple("logs", "Logs", Icons.Filled.Description),
         Triple("settings", "Settings", Icons.Filled.Settings),
@@ -113,8 +112,7 @@ fun AppNav() {
     ) { padding ->
         NavHost(nav, startDestination = "domains", Modifier.padding(padding)) {
             composable("domains") { DomainsPage(handoff, state, activeServer) }
-            composable("ips") { IpsWhitelistPage(handoff, state, activeServer) }
-            composable("ipblocks") { IpsPage(handoff, state) }
+            composable("ipblocks") { IpHubPage(handoff, state, activeServer) }
             composable("logs") { LogsPage(handoff, state) }
             composable("settings") {
                 SettingsPage(

@@ -46,7 +46,6 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
     var showImport by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Whitelist IPs", style = MaterialTheme.typography.titleLarge)
         Text(
             "static ipset grants — server: $serverName",
             style = MaterialTheme.typography.labelMedium,

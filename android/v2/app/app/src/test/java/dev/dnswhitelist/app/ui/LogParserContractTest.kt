@@ -47,11 +47,27 @@ class LogParserContractTest {
         val lines = fixtureLines()
         assertTrue("contract fixture must be non-empty", lines.isNotEmpty())
         for (line in lines) {
+            // [.] Flow lines are informational (Logs-page flavor): not
+            // ObservedIp rows — excluded from the block-parse assertion
+            if (line.startsWith("[.] Flow")) continue
             val parsed = LogParser.parse(listOf(line))
             assertEquals(
                 "contract line failed to parse: $line",
                 1,
                 parsed.size,
+            )
+        }
+    }
+
+    /** The [.] Flow lines: the daemon's informational conntrack events
+     *  — must parse NOTHING into the IPs page (not block candidates). */
+    @Test
+    fun `flow lines parse to zero observed pairs`() {
+        for (line in fixtureLines().filter { it.startsWith("[.] Flow") }) {
+            assertEquals(
+                "flow line must not become an ObservedIp: $line",
+                0,
+                LogParser.parse(listOf(line)).size,
             )
         }
     }
@@ -97,6 +113,7 @@ class LogParserContractTest {
     @Test
     fun `contract lines parse with a realistic timestamp prefix`() {
         for (line in fixtureLines()) {
+            if (line.startsWith("[.] Flow")) continue
             val parsed = LogParser.parse(listOf("Nov 30 09:00:01 -0800 $line"))
             assertEquals("timestamped contract line failed: $line", 1, parsed.size)
         }
