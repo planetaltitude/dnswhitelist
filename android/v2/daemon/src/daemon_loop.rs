@@ -1007,6 +1007,15 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
             serve_tcp_forever(&cfg, &shared);
         }));
     }
+    // conntrack poll: blocked-flow IP logging (the NFLOG replacement on
+    // kernels with a neutered nfnetlink_log config — see the module docs)
+    {
+        let shared = shared.clone();
+        let stop = shared.stop.clone();
+        handles.push(std::thread::spawn(move || {
+            crate::conntrack_poll::run_conntrack_poll(shared, stop);
+        }));
+    }
     // watchdog
     {
         let shared = shared.clone();

@@ -178,3 +178,146 @@ the daemon, prefixed rules live) + `/proc/net/netlink` forensics:
    tap names in Raw-block lines; the (?) canary must stay silent.
 2. Static-IP pair counter test (note step 1) — H4 close-out.
 3. Proto-keyed dedup (note step 5) with unknown-proto fallback.
+
+## CLOSED 2026-12-10 (final session): the config path is neutered kernel-side
+
+The earlier-session "H6" fix shipped in `bind_nflog` (NFULNL_CFG_CMD_MODE)
+is **rejected by this kernel** — and no permission change can help.
+
+### Why (proven on-device, repro scripts inline below)
+
+1. **Every nfnetlink_log config message returns EINVAL — unconditionally.**
+   Bare attr-less messages, all attr shapes (CMD BIND/UNBIND/MODE, 5B and
+   6B mode structs), all res_id encodings (BE/LE/0/257), all flag combos,
+   fresh unused groups (9), and even bogus message types (2, 99): all -22.
+   A bare valid message cannot fail attribute-policy validation — the
+   config client is neutered at the kernel level (vendor hardening:
+   a working config would let any app hijack the instance peer).
+2. **It is NOT permissions.** The daemon runs with all 32 capabilities
+   (incl. CAP_NET_ADMIN) in the init netns; zero avc denials for netlink
+   in the kernel log; `CONFIG_NFNETLINK_LOG=y` + `XT_TARGET_NFLOG=y`.
+   The rejection precedes every check a permission could satisfy.
+3. **Calibration**: the nfnetlink core itself dispatches fine on this
+   kernel — a 16-subsystem scan shows subsys 1 (NFQUEUE) returning real
+   subsystem errors (ENOENT for missing queue 999, ERANGE for a bad
+   config) while subsys 12 (LOG) EINVALs everything. The core is healthy;
+   only the LOG config client is neutered. (Conntrack subsys 2 is also
+   EINVAL — netlink CT events are unavailable for the same reason.)
+4. **Consequence — delivery is unicast-to-peer and unclaimable**: NFLOG
+   packet frames go to `inst->peer_portid` (netd, portid 783, the last
+   legitimate configurator). The daemon's own taps (tail/in/raw53/dot853)
+   fire (counters increment: 58→60→72→90 during watch windows) but the
+   frames are delivered to netd — the daemon can never receive them.
+5. **The (?) lines are not our taps at all**: every frame captured on
+   group 1 is type `0x0100` (subsys 1 = NFQUEUE — Mullvad's queue), not
+   `0x0C00` (NFLOG). Its NFQA_CT nested conntrack TLVs (CTA_IP_V4_SRC=1,
+   CTA_IP_V4_DST=2) coincide with nfulnl's IP-attribute numbering, so the
+   daemon's parser extracts src/dst and logs them as `Raw block (?)` —
+   VPN noise, not firewall logging.
+6. **H7 (replaces H1-H6 as the final answer): this GKI kernel never emits
+   NFULA_PREFIX and never accepts config.** Micro-test proof: a fresh
+   `-o lo -j NFLOG --nflog-prefix testtap --nflog-group 1` rule, one
+   packet fired, captured frame has no TLV 10. Nothing on the userspace
+   side can change either behavior.
+
+### Repro scripts (inline, run as su with Termux python on PATH)
+
+Config-rejection trial (any message shape → errno -22):
+
+```python
+# subsys_scan.py — calibrate the core vs subsystem dispatch
+import socket, struct
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12)
+s.bind((0, 1)); s.settimeout(1)
+for sub in range(0, 16):
+    msg = struct.pack('<IHHII', 20, (sub<<8)|0, 5, 1, 0) + bytes([2,0]) + struct.pack('!H',0)
+    msg = bytearray(msg); struct.pack_into('<I', msg, 0, len(msg))
+    s.sendto(bytes(msg), (0, 0))
+    try:
+        resp = s.recv(4096)
+        print(f'subsys {sub}: err={struct.unpack_from("<i", resp, 16)[0]}')
+    except socket.timeout:
+        print(f'subsys {sub}: silent')
+# observed: subsys 1 → -2 (ENOENT, real dispatch), 3/4 → -524,
+# everything else incl. 12 → -22 (EINVAL) regardless of message content.
+```
+
+Prefix micro-test (proves the kernel strips NFULA_PREFIX even from a
+freshly-added prefixed rule):
+
+```sh
+iptables -I OUTPUT 1 -o lo -p udp --dport 53530 \
+  -j NFLOG --nflog-prefix testtap --nflog-group 1 --nflog-size 512
+# fire a UDP packet at 127.0.0.1:53530, capture group 1, walk TLVs:
+# the frame carries identity TLVs but NO TLV 10 — the kernel never
+# wrote the prefix. Remove the rule afterwards.
+```
+
+### Options for blocked-flow IP logging (the actual need)
+
+| Option | IP data? | Verdict |
+|---|---|---|
+| **A′ conntrack procfs poll** (chosen) | full src/dst/proto/ports + mark | `/proc/net/nf_conntrack` readable as root; REJECTed flows persist as UNREPLIED ~30s → pollable. No netlink, no kernel deps. |
+| B counter-poll | none (rates only) | rejected |
+| C status quo | Mullvad-noise (?) pairs only | current fallback; DNS-layer `Blocked:` logs carry the app UI |
+| eBPF kfree_skb tracepoint | complete incl. pre-conntrack drops | future v3: BTF present + root-loadable, but heavy tooling (bcc/bpftool) + SELinux surface |
+| per-tap NFLOG groups | moot | delivery is unicast-to-peer regardless of group; kernel won't let us claim the peer |
+| netlink conntrack events | moot | subsys 2 config/GET EINVALs like subsys 12 (same neutering) |
+
+## Status (final)
+
+- **CLOSED**: kernel strips both NFLOG config handling and NFULA_PREFIX
+  emission. NFLOG-based blocked-flow logging is impossible on this
+  kernel; no permission/namespace/userspace workaround exists.
+- `build_mode_config` + the peer-claim in `bind_nflog` stay shipped:
+  correct on stock kernels, harmless here (EINVAL swallowed, bind still
+  succeeds — degraded to the pre-H6 posture by design).
+- **Replacement**: conntrack procfs polling (A′) — implementation on
+  `fix/nflog-tap-prefix`, see `conntrack_poll.rs` + the contract-triple
+  updates. 1 s cadence with adaptive backoff (O(n) pre-analysis in the
+  module docs).
+- Follow-up candidates: filter subsys-1 (NFQUEUE) frames out of the
+  NFLOG consumer (the (?) noise); AFWall+ FORWARD-DROP accumulation +
+  restore-stream uid-0 RETURN pile (separate hygiene ticket).
+
+## CLOSED (final nail): conntrack procfs can NOT see rejected flows
+
+The A′ poller shipped and works (proved: `(conntrack)` lines for
+confirmed-flow candidates at 1 s cadence) — but live testing of the
+grant flow exposed a kernel-mechanics wall:
+
+- **A REJECTed first packet's conntrack entry is never confirmed.**
+  Conntrack hooks PREROUTING; the WHITELIST-tail REJECT fires in
+  FORWARD — *before* the confirm hook (POSTROUTING). An unconfirmed
+  entry is destroyed on drop and **never appears in
+  `/proc/net/nf_conntrack`**. Live proof: browser load of
+  `https://151.101.3.42` (literal IPv4, direct connection) drove the
+  tail counter +36 (SYN retransmit burst) while /proc/net/nf_conntrack
+  showed ZERO rows for the pair across a 60 s 1 Hz watch — including
+  no icmp type=3 rows (the kernel does not track its own REJECT errors
+  either).
+- What the poller DOES see: confirmed flows that lack pair rules —
+  LRU-evicted pairs in their dying window, udp flows on grants-gone,
+  post-confirmation blocks. A narrow slice, not the reject moment.
+- Both procfs routes (blocked-flow rows, icmp-error rows) are dead;
+  netlink ct events are dead (same EINVAL); xt_LOG is not built in;
+  netd exposes nothing.
+
+### The remaining option set (ranked)
+
+1. **eBPF drop-reason tracepoint** (`kfree_skb` with drop reason, GKI
+   6.1 has BTF + root-loadable): complete per-packet visibility of
+   every drop including the reject path. Needs libbpf/bpftool-style
+   tooling cross-compiled + an SELinux check. The only FULL answer.
+2. **NFQUEUE-inline redesign**: the daemon verdicts every tether
+   packet (queue per interface, verdict = allow-table lookup) — the
+   watcher becomes the firewall; per-packet logs for free. An
+   architecture change (latency risk on the phone: userspace in every
+   forwarded packet path — measure before committing).
+3. **Grant flow without blocked-flow logs** (recommended NOW): the
+   IPs page already parses `Matched` lines — a DNS-learned pair
+   (`Matched arxiv.org: client ↔ 151.101.3.42`) can be **pinned as a
+   static grant** (click-to-pin) with zero new observability. The
+   blocked-flow logging gap remains documented and is not needed for
+   the static-grant UX when the domain was ever whitelisted.
+4. Counter-delta logging (rate-only; no IPs) as a last resort.

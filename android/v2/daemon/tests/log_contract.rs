@@ -122,6 +122,20 @@ fn emitted_line_with_prefix_is_in_the_contract() {
 }
 
 #[test]
+fn emitted_line_conntrack_is_in_the_contract() {
+    // the conntrack-poll plane emits through the same contract with the
+    // tap name 'conntrack' (conntrack_poll::run_conntrack_poll formats
+    // it directly) — the fixture pins the exact shape.
+    let line = "[-] Raw block (conntrack): 172.18.175.128 -> 151.101.3.42".to_string();
+    assert!(
+        fixture_lines().contains(&line),
+        "conntrack tap line absent from the log contract: {:?}",
+        line
+    );
+    assert_app_parseable_shape(&line);
+}
+
+#[test]
 fn frame_to_line_end_to_end() {
     // full pipeline: synthetic kernel frame → parse → format → contract.
     // Frame builder mirrors tests/nflog.rs (device-captured shape:

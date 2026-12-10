@@ -68,6 +68,18 @@ class LogParserContractTest {
         assertEquals(null, parsed.tap) // '?' is not a usable tap id
     }
 
+    /** The conntrack-poll plane's shape (conntrack_poll.rs): tap id is
+     *  'conntrack' — usable, surfaced on the IPs page. */
+    @Test
+    fun `the conntrack shape parses with the conntrack tap`() {
+        val line = "[-] Raw block (conntrack): 172.18.175.128 -> 151.101.3.42"
+        assertTrue("conntrack shape must stay in the fixture", line in fixtureLines())
+        val parsed = LogParser.parse(listOf(line)).single()
+        assertEquals("172.18.175.128", parsed.src)
+        assertEquals("151.101.3.42", parsed.dst)
+        assertEquals("conntrack", parsed.tap)
+    }
+
     /** Real daemon.log lines carry a timestamp prefix before the tag —
      *  the parsers must match mid-line (both fixture families do). */
     @Test

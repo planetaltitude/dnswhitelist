@@ -1,0 +1,5 @@
+ipv4     2 udp      17 119 src=10.200.94.186 dst=23.234.84.2 sport=59799 dport=56565 src=23.234.84.2 dst=10.200.94.186 sport=56565 dport=59799 [ASSURED] mark=131072 secctx=u:object_r:unlabeled:s0 use=2
+ipv4     2 tcp      6 427918 ESTABLISHED src=172.18.175.248 dst=104.238.216.198 sport=56776 dport=443 src=104.238.216.198 dst=10.132.92.92 sport=443 dport=56776 [ASSURED] mark=0 secctx=u:object_r:unlabeled:s0 use=2
+ipv6     10 tcp      6 431999 ESTABLISHED src=fc00:bbbb:bbbb:bb01:000d:0000:0004:5c5c dst=2606:4700:0000:0000:0000:0000:6812:1ce2 sport=47060 dport=443 src=2606:4700:0000:0000:0000:0000:6812:1ce2 dst=fc00:bbbb:bbbb:bb01:000d:0000:0004:5c5c sport=443 dport=47060 [ASSURED] mark=100 secctx=u:object_r:unlabeled:s0 use=2
+ipv4     2 icmp     1 24 src=10.132.92.92 dst=10.64.0.1 type=8 code=0 id=2 src=10.64.0.1 dst=10.132.92.92 type=0 code=0 id=2 mark=0 secctx=u:object_r:unlabeled:s0 use=4
+ipv4     2 tcp      6 425886 ESTABLISHED src=172.18.175.248 dst=104.238.216.198 sport=44198 dport=443 src=104.238.216.198 dst=10.132.92.92 sport=443 dport=44198 [ASSURED] mark=0 secctx=u:object_r:unlabeled:s0 use=2

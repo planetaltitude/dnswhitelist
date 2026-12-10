@@ -30,3 +30,7 @@
 # WHITELIST-tail reject (silent unlearned-IP block) — also an
 # IP-whitelist candidate on the IPs page:
 [-] Tail reject (tail): 10.144.21.188 -> 185.199.108.153
+# conntrack-poll plane (conntrack_poll.rs): blocked-flow candidates
+# observed via /proc/net/nf_conntrack — same shape, tap=conntrack
+# (NFLOG is undeliverable on this kernel: config client neutered):
+[-] Raw block (conntrack): 172.18.175.128 -> 151.101.3.42
