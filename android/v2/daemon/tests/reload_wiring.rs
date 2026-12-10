@@ -121,6 +121,7 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         rate_limiter_udp: Arc::new(RateLimiter::new(25, 10)),
         rate_limiter_tcp: Arc::new(RateLimiter::new(25, 10)),
         firewall_ready: Arc::new(AtomicBool::new(true)),
+        ipsets: Arc::new(Mutex::new(dns_whitelist_daemon::iptables::Ipsets::empty())),
         teardown_policy: Mutex::new("fail_closed".to_string()),
     });
     (shared, log_lines)
