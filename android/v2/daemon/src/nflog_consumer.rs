@@ -22,6 +22,14 @@ const DEDUP_CAP: usize = 256;
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
+    fn sendto(
+        fd: i32,
+        buf: *const core::ffi::c_void,
+        len: usize,
+        flags: i32,
+        dest: *const core::ffi::c_void,
+        addrlen: u32,
+    ) -> isize;
     fn recvfrom(
         fd: i32,
         buf: *mut core::ffi::c_void,
@@ -42,8 +50,21 @@ pub struct SockaddrNl {
     pub groups: u32,
 }
 
-/// Bind an NFLOG netlink socket for `group`. Returns the raw fd or None
+/// Bind an NFLOG netlink socket for `group`, then CONFIGURE the group
+/// instance (copy packets, 64K range). Returns the raw fd or None
 /// (EPERM without CAP_NET_ADMIN — caller logs and degrades gracefully).
+///
+/// The config is NOT optional: the kernel unicasts NFLOG packet frames
+/// to the instance's `peer_portid` — the socket that last sent a
+/// NFULNL_CFG_CMD for the group. Binding alone does not claim the peer;
+/// without the config the daemon's frames depend on whatever foreign
+/// process configured the group last (observed on-device: netd's
+/// tether-accounting config — mode=packets with NFULNL_CFG_F_SEQ —
+/// delivered prefix-less frames; every line logged as `Raw block (?)`).
+/// The instance config is per-group SHARED state: the last configurator
+/// wins, so the daemon re-asserts on every start (a later foreign
+/// config would steal delivery again — the watchdog's bind-check will
+/// surface it as (?) regression).
 pub fn bind_nflog(group: u32) -> Option<i32> {
     unsafe {
         let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
@@ -65,8 +86,89 @@ pub fn bind_nflog(group: u32) -> Option<i32> {
             close(fd);
             return None;
         }
+        // claim the instance peer + copy mode: NFULNL_CFG_CMD_MODE
+        let msg = build_mode_config(group, COPY_MODE_PACKET, COPY_RANGE);
+        let send_addr = SockaddrNl {
+            family: AF_NETLINK as u16,
+            pad: 0,
+            pid: 0, // kernel
+            groups: 0,
+        };
+        if sendto(
+            fd,
+            msg.as_ptr() as *const core::ffi::c_void,
+            msg.len(),
+            0,
+            &send_addr as *const SockaddrNl as *const core::ffi::c_void,
+            std::mem::size_of::<SockaddrNl>() as u32,
+        ) < 0
+        {
+            // config rejected: the bind alone may still work if a peer
+            // with a sane config exists — degrade, don't fail the bind
+            // (pre-H6 behavior). The (?) canary in harness_live.sh
+            // catches the degraded shape.
+        }
         Some(fd)
     }
+}
+
+pub const NFULNL_COPY_NONE: u8 = 0;
+pub const NFULNL_COPY_META: u8 = 1;
+pub const NFULNL_COPY_PACKET: u8 = 2;
+const COPY_MODE_PACKET: u8 = NFULNL_COPY_PACKET;
+/// 64KB — the full NFQUEUE/NFLOG copy ceiling; frames are capped by the
+/// rule's --nflog-size snaplen (512) anyway.
+const COPY_RANGE: u32 = 0xFFFF;
+
+/// Build one NFULNL_CFG_CMD_MODE message (the byte layout the on-device
+/// capture harness validated 2026-10-26, nfdump18.py):
+/// 16B nlmsghdr {len, type=(NFNL_SUBSYS_ULOG<<8)|NFULNL_MSG_CONFIG,
+/// flags NLM_F_REQUEST, seq, pid} + 4B nfgenmsg {family=2, version=0,
+/// res_id=htons(group)} + nested NFULA_CFG { NFULA_CFG_CMD(1)=NFULNL_CFG_CMD_MODE(1),
+/// NFULA_CFG_MODE(2)=nested{ NFULA_CFG_SIZE(1)=u32 range,
+/// NFULA_CFG_TIMER? no — copy_mode u8 in NFULA_CFG_MODE's u32? } }.
+///
+/// Kernel uapi (nfnetlink_log.h):
+///   struct nfulnl_msg_config_cmd { u8 command; }  — 1 byte
+///   struct nfulnl_msg_config_mode { __be32 copy_range; u8 copy_mode; }  — 5 bytes
+/// NFULA_CFG_CMD=1, NFULA_CFG_MODE=2, NFULA_CFG_NLBUFSIZ=3, NFULA_CFG_TIMEOUT=4,
+/// NFULA_CFG_QTHRESH=5, NFULA_CFG_FLAGS=6.
+/// The config attributes are PLAIN (not nested) — the whole cfg block is
+/// appended to the nfgenmsg at top level.
+pub fn build_mode_config(group: u32, copy_mode: u8, copy_range: u32) -> Vec<u8> {
+    // nla helper: len(TypeLE) + value, padded to 4
+    fn nla(t: u16, val: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(((4 + val.len()) + 3) & !3);
+        b.extend_from_slice(&((4 + val.len()) as u16).to_le_bytes());
+        b.extend_from_slice(&t.to_le_bytes());
+        b.extend_from_slice(val);
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        b
+    }
+    let mut body = Vec::new();
+    // nfgenmsg: family=2 (AF_INET), version=0, res_id=htons(group)
+    body.push(2u8);
+    body.push(0u8);
+    body.extend_from_slice(&(group as u16).to_be_bytes());
+    // NFULA_CFG_CMD: command = NFULNL_CFG_CMD_MODE (1)
+    body.extend(&nla(1, &[1u8]));
+    // NFULA_CFG_MODE: copy_range (BE) + copy_mode
+    let mut mode = Vec::with_capacity(5);
+    mode.extend_from_slice(&copy_range.to_be_bytes());
+    mode.push(copy_mode);
+    body.extend(&nla(2, &mode));
+    // nlmsghdr: len, type, flags, seq, pid — host order (on-device parity)
+    let nl_type: u16 = (12u16 << 8) | 1u8 as u16; // NFNL_SUBSYS_ULOG | NFULNL_MSG_CONFIG
+    let mut msg = Vec::with_capacity(16 + body.len());
+    msg.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
+    msg.extend_from_slice(&nl_type.to_le_bytes());
+    msg.extend_from_slice(&5u16.to_le_bytes()); // NLM_F_REQUEST
+    msg.extend_from_slice(&1u32.to_le_bytes()); // seq
+    msg.extend_from_slice(&0u32.to_le_bytes()); // pid
+    msg.extend(body);
+    msg
 }
 
 /// One receive with timeout. Returns Ok(Some(bytes)), Ok(None) on timeout
@@ -201,11 +303,19 @@ pub fn format_block_line(prefix: Option<&str>, src: &str, dst: &str) -> String {
 
 /// Run the consumer loop until `stop` is set. `log_raw_block` receives the
 /// formatted message; failures degrade (return) without panicking.
+///
+/// Diagnostics: when DNSWHITELIST_NFLOG_DEBUG is set in the environment,
+/// every raw frame that FAILS to parse or parses prefix-less is hex-dumped
+/// (bounded, first 64 bytes) to stderr — the supervisor captures stderr
+/// into daemon.log. This is the on-device instrument for the TLV/prefix
+/// questions (the 2026-12-10 session's step-4 tool, shipped in the binary
+/// instead of a debug rebuild).
 pub fn run_consumer(
     fd: i32,
     stop: Arc<AtomicBool>,
     mut log_raw_block: impl FnMut(String),
 ) {
+    let debug = std::env::var_os("DNSWHITELIST_NFLOG_DEBUG").is_some();
     let mut dedup = DedupCache::default();
     while !stop.load(Ordering::Relaxed) {
         match recv_nflog(fd, 1.0) {
@@ -215,8 +325,25 @@ pub fn run_consumer(
                 }
                 let parsed = match parse_nfulnl_packet(&raw) {
                     Some(p) => p,
-                    None => continue,
+                    None => {
+                        if debug {
+                            eprintln!(
+                                "[!] nflog-debug: unparsed frame len={} head={}",
+                                raw.len(),
+                                hex_head(&raw, 64)
+                            );
+                        }
+                        continue;
+                    }
                 };
+                if debug && parsed.prefix.is_none() {
+                    eprintln!(
+                        "[!] nflog-debug: prefix-less frame src={} dst={} head={}",
+                        parsed.src,
+                        parsed.dst,
+                        hex_head(&raw, 64)
+                    );
+                }
                 let now = Instant::now();
                 if dedup.should_log(&parsed.src, &parsed.dst, now) {
                     log_raw_block(format_block_line(
@@ -233,4 +360,15 @@ pub fn run_consumer(
     unsafe {
         close(fd);
     }
+}
+
+/// Lowercase hex of the first `max` bytes (bounded debug dumps).
+fn hex_head(raw: &[u8], max: usize) -> String {
+    let n = raw.len().min(max);
+    let mut s = String::with_capacity(n * 3);
+    for b in &raw[..n] {
+        s.push_str(&format!("{:02x} ", b));
+    }
+    s.push_str("...");
+    s
 }

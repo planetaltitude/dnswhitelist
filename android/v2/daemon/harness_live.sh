@@ -50,3 +50,18 @@ sleep 3
 grep -E "Tearing|Stopped" /data/local/tmp/harness.log | tr -d '\0'
 echo "--- firewall residue check:"
 iptables -w 5 -S WHITELIST 2>/dev/null | head -2 || echo "(chain gone: clean teardown)"
+
+# --- NFLOG tap canary: prefixed rules MUST produce prefixed log lines ---
+# The (2026-12-10) (?) regression shipped because the daemon never claimed
+# the group-1 instance peer (no NFULNL_CFG_CMD) and a foreign config
+# (netd's tether accounting) delivered prefix-less frames. Generate one
+# blocked flow against a live daemon and require a non-(?) tap name.
+echo "--- NFLOG canary (needs a signed whitelist + live tether client):"
+# 1. the rules must carry prefixes (cheap, local):
+BAD_RULES=$(iptables -w 5 -S 2>/dev/null | grep "nflog-group 1" | grep -cv "nflog-prefix")
+[ "$BAD_RULES" = "0" ] && echo "[OK] every group-1 NFLOG rule carries a prefix" \
+                       || echo "[FAIL] $BAD_RULES group-1 NFLOG rule(s) lack --nflog-prefix"
+# 2. the frames must too (end-to-end): from the CLIENT, hit a blocked IP,
+#    then require a non-(?) Raw-block line newer than the run start.
+#    (manual step — needs client cooperation; grep after the probe:
+#    tail daemon.log | grep -E "Raw block \((raw53|dot853|tail|in)\)"

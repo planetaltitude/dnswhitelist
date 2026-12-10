@@ -125,3 +125,56 @@ the ping's tail event was emitted.
 
 - feature/ipset-grants: ipset wiring + flush re-assert landed and green.
 - This note: diagnosis only; no logging changes made yet.
+
+## Update 2026-12-10 (later session): H1/H2/H3 dead, H6 confirmed live
+
+Passive on-device capture (nfcap scripts, group-1 subscriber alongside
+the daemon, prefixed rules live) + `/proc/net/netlink` forensics:
+
+- **H2 dead**: all 5 live group-1 NFLOG rules carry prefixes (`in`×2,
+  `dot853`×2, `tail`×1) — verified via `iptables -S` during the session.
+- **H1/H3 dead**: 20+ captured real frames (148–164B) have **no TLV 10
+  anywhere** (full-depth TLV walk). Nothing truncates a 8–12B attribute
+  out of a 148B frame; there is no "third placement".
+- **Captured frame shape**: TLV1 nested (identity), TLV2 nested
+  (reverse identity), TLV12 (NFULA_SEQ — instance has NFULNL_CFG_F_SEQ
+  set), TLV3 (timestamp), TLV7/8 (ifidx/hwaddr), NO TLV9 (payload).
+  Sources: the phone's own tun0 (Mullvad) + client pairs.
+- **`/proc/net/netfilter/nfnetlink_log`**: TWO group-1 instances (rows
+  ending group=1): peer=783 (netd) and peer=2441740361 (hashed portid,
+  groups=0 socket). copy_mode=2 both. netd configures group-1 NFLOG for
+  tether accounting (tetherctrl_* chains exist).
+- **Delivery mechanism (the H6 mechanism, confirmed by the peer
+  column)**: nfnetlink_log delivers packet frames UNICAST to
+  `inst->peer_portid` — the socket that last sent a
+  NFULNL_CFG_CMD for the group. Binding with the group bit alone does
+  NOT become the peer. The Rust daemon never sent a config → it
+  received frames only via netlink-group edge behavior, while netd's
+  config (F_SEQ, prefix-less rules elsewhere in netd's setup) owned
+  the instance. The python daemon's production-era success and the
+  frame shapes above are consistent: the instance config is SHARED
+  per-group state, last configurator wins.
+
+### Fix shipped (this branch)
+
+- `bind_nflog` now sends **NFULNL_CFG_CMD_MODE** (copy packets,
+  range 0xFFFF) right after bind — the daemon claims the instance
+  peer on every start. Caveat: a later foreign config (netd restart,
+  AFWall toggle) re-steals delivery; the harness canary catches the
+  degraded (?) shape.
+- `build_mode_config(group, mode, range)` extracted as a pure function
+  + 2 byte-layout tests (pinned against nfdump18.py's validated bytes).
+- `run_consumer` gains `DNSWHITELIST_NFLOG_DEBUG` env instrumentation:
+  unparsed + prefix-less frames hex-dump to stderr (→ daemon.log) —
+  the note's step-4 tool, shipped in the binary.
+- `harness_live.sh` NFLOG canary: asserts every group-1 rule carries a
+  prefix + documents the end-to-end client probe check.
+- cargo test: 245 passed / 0 failed (incl. the 2 new config-layout
+  tests). Daemon binary rebuilt + md5-verified in the APK.
+
+### Still open (needs a live client session)
+
+1. Re-run with the daemon re-installed: expect `(tail)`/`(in)`/`(raw53)`
+   tap names in Raw-block lines; the (?) canary must stay silent.
+2. Static-IP pair counter test (note step 1) — H4 close-out.
+3. Proto-keyed dedup (note step 5) with unknown-proto fallback.

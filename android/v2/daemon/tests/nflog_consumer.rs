@@ -67,3 +67,45 @@ fn test_recv_timeout_semantics_unprivileged() {
         assert!(bind_nflog(1).is_none());
     }
 }
+
+#[test]
+fn test_build_mode_config_layout() {
+    // The config message claims the instance peer + copy mode. Byte layout
+    // mirrors nfdump18.py's on-device-validated probe (2026-10-26).
+    let msg = build_mode_config(1, NFULNL_COPY_PACKET, 0xFFFF);
+    // nlmsghdr: len(u32 LE), type(u16 LE)=0x0C01 (SUBSYS_ULOG|MSG_CONFIG),
+    // flags(u16)=5 (NLM_F_REQUEST), seq(u32)=1, pid(u32)=0
+    let len = u32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
+    assert_eq!(len, msg.len());
+    let ntype = u16::from_le_bytes([msg[4], msg[5]]);
+    assert_eq!(ntype, 0x0C01, "subsys ULOG(12)<<8 | MSG_CONFIG(1)");
+    let flags = u16::from_le_bytes([msg[6], msg[7]]);
+    assert_eq!(flags, 5);
+    // nfgenmsg: family=2 (AF_INET), version=0, res_id=htons(group)
+    assert_eq!(msg[16], 2);
+    assert_eq!(msg[17], 0);
+    assert_eq!(&msg[18..20], &[0u8, 1u8], "res_id = htons(1)");
+    // cfg attrs: NFULA_CFG_CMD(1)=[1] then NFULA_CFG_MODE(2)=[range BE, mode]
+    // netlink length field = 4 + payload (unpadded); the buffer pads to 4.
+    let body = &msg[20..];
+    assert_eq!(u16::from_le_bytes([body[0], body[1]]), 5, "CMD attr len: 4+1");
+    assert_eq!(&body[2..4], &[1, 0], "type 1 (LE)");
+    assert_eq!(body[4], 1, "NFULNL_CFG_CMD_MODE");
+    let mode_off = 8; // CMD attr total = 4 hdr + 1 val + 3 pad = 8
+    assert_eq!(u16::from_le_bytes([body[mode_off], body[mode_off + 1]]), 9, "MODE attr len: 4+5");
+    assert_eq!(&body[mode_off + 2..mode_off + 4], &[2, 0], "type 2 (LE)");
+    assert_eq!(&body[mode_off + 4..mode_off + 8], &0xFFFFu32.to_be_bytes(), "copy_range BE");
+    assert_eq!(body[mode_off + 8], 2, "copy_mode = PACKET");
+}
+
+#[test]
+fn test_build_mode_config_encodes_group() {
+    // res_id must carry the group (kernel routes the config by it)
+    let msg = build_mode_config(7, NFULNL_COPY_META, 0x10000);
+    assert_eq!(&msg[18..20], &[0u8, 7u8], "res_id = htons(7)");
+    // MODE attr is the last one: 4 hdr + 5 payload + 3 pad. The copy_mode
+    // byte is the last payload byte; padding (3 zero bytes) follows it.
+    assert_eq!(msg[msg.len() - 4], 1, "copy_mode = META");
+    let range_off = msg.len() - 4 - 4; // mode byte - 4 range bytes
+    assert_eq!(&msg[range_off..range_off + 4], &0x10000u32.to_be_bytes());
+}
