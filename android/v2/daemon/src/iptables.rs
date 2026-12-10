@@ -540,10 +540,10 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
 /// bring-up plan for an empty ipset set. Production callers use the
 /// `_with` form with the loaded nets.
 pub fn build_setup_stream(cfg: &Config) -> String {
-    build_setup_stream_with_ipsets(cfg, &Ipsets::empty())
+    build_setup_stream_with_ipsets(cfg, &Ipsets::empty(), false)
 }
 
-pub fn build_setup_stream_with_ipsets(cfg: &Config, ipsets: &Ipsets) -> String {
+pub fn build_setup_stream_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes_armed: bool) -> String {
     let mut nat_ops: Vec<String> = Vec::new();
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
@@ -689,7 +689,7 @@ pub fn build_setup_stream_with_ipsets(cfg: &Config, ipsets: &Ipsets) -> String {
             filter_ops.push(restore_op_line(&a).unwrap());
         }
     }
-    for rule in tail_rules(cfg, true) {
+    for rule in tail_rules(cfg, true, planes_armed) {
         let mut a = vec!["-A".to_string(), chain.clone()];
         a.extend(rule);
         filter_ops.push(restore_op_line(&a).unwrap());
@@ -986,34 +986,39 @@ pub const PAIR_INSERT_POSITION: &str = "2";
 /// Fail-closed: consumer stall → queue timeout drops the packet
 /// (no --queue-bypass); consumer death → watchdog teardown. Allowed
 /// traffic never queues (fast-path + pair rules + ipsets ACCEPT above).
-fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
+fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<Vec<String>> {
     // marked: same marker anchor as the position-1 fast-path — an
     // unmarked tail copy would accumulate one per bring-up (each
     // generation's copy unremovable by the marker-keyed sweeps)
     let mut conntrack = conntrack_fastpath_rule();
     conntrack.extend(comment_args(cfg));
-    let mut nflog = nflog_tail_args("tail");
-    nflog.push(NFLOG_SNAPLEN.to_string());
-    nflog.push("--nflog-group".into());
-    nflog.push(NFLOG_GROUP.to_string());
     let mut out = Vec::new();
     if include_conntrack {
         out.push(conntrack);
     }
-    out.push(nflog);
-    // log-only queue handoff: the consumer reads the packet's identity,
-    // logs the blocked flow (pin-a-pair source), verdicts ACCEPT — the
-    // in-chain REJECT below is the terminal blocker (vpnhotspot gap).
-    let mut q = v(&["-j", "NFQUEUE", "--queue-num", "100"]);
-    if cfg.comment_mark {
-        let mut marked = comment_args(cfg);
-        marked.extend(q);
-        out.push(marked);
-    } else {
-        out.push(q);
+    // (the NFLOG tail tap + NFQUEUE log-only handoff were REMOVED: on
+    // this kernel neither delivers — no NF_LOG_IPV4 backend / queue-
+    // create blocked — and the tee-mirror below is the working plane;
+    // see notes/nflog-raw-block-logging.md. The other taps raw53/
+    // dot853/in stay — separate cleanup.)
+    // tee-mirror handoff (the reject-moment log plane that works on this
+    // kernel): gated on the AF_PACKET tap being bound at bring-up —
+    // the mirror rule only exists while the listener exists (hygiene:
+    // no mirror pile-up when the sniffer is dead; NOT a security gate —
+    // the REJECT below blocks regardless).
+    if include_tee {
+        let mut tee = v(&["-j", "TEE", "--gateway", "127.0.0.1", "-m", "limit", "--limit", "30/min", "--limit-burst", "30"]);
+        if cfg.comment_mark {
+            let mut marked = comment_args(cfg);
+            marked.extend(tee);
+            out.push(marked);
+        } else {
+            out.push(tee);
+        }
     }
-    // terminal blocker — in-chain AFTER the queue (vpnhotspot fail-open
-    // gap: the packet must never return to FORWARD un-terminated)
+    // terminal blocker — in-chain AFTER the queue and tee (vpnhotspot
+    // fail-open gap: the packet must never return to FORWARD
+    // un-terminated)
     let mut rej = v(&["-j", "REJECT", "--reject-with", "icmp-port-unreachable"]);
     if cfg.comment_mark {
         let mut marked = comment_args(cfg);
@@ -1028,7 +1033,7 @@ fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
 /// All iptables invocations as (family, argv) tuples. Order matters.
 /// Parity: build_iptables_commands.
 pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
-    build_iptables_commands_with_ipsets(cfg, &Ipsets::empty())
+    build_iptables_commands_with_ipsets(cfg, &Ipsets::empty(), false)
 }
 
 /// The full per-call command list. `ipsets` carries the static grants
@@ -1036,7 +1041,7 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
 /// -C/-I 2 re-assert pair so the watchdog cycle both inserts missing
 /// grants (bring-up ordering, AFWall-flush self-heal) and no-ops when
 /// they are already present.
-pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets) -> Vec<FamilyArgv> {
+pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes_armed: bool) -> Vec<FamilyArgv> {
     let main_chain = &cfg.main_chain;
     let chain = &cfg.whitelist_chain;
     let mut cmds: Vec<FamilyArgv> = Vec::new();
@@ -1124,7 +1129,7 @@ pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets) -> Vec
         }
     }
 
-    for rule in tail_rules(cfg, false) {
+    for rule in tail_rules(cfg, false, planes_armed) {
         cmds.push(("v4", {
             let mut c = vec!["-C".to_string(), chain.clone()];
             c.extend(rule.clone());

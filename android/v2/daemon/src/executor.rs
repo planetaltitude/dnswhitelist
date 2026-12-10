@@ -316,7 +316,9 @@ impl<'a> Supervisor<'a> {
         // followed by the -I insert — see build_iptables_commands)
         let mut afwall_snapshot: Option<String> = None;
         for (family, cmd) in
-            crate::iptables::build_iptables_commands_with_ipsets(self.cfg, &ipsets)
+            crate::iptables::build_iptables_commands_with_ipsets(
+                self.cfg, &ipsets, crate::tapmirror::tap_armed(),
+            )
         {
             let op = cmd_op(&cmd);
             if op == "-N" || op == "-F" {

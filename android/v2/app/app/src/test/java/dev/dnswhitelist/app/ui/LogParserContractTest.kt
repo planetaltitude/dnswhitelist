@@ -80,6 +80,18 @@ class LogParserContractTest {
         assertEquals("conntrack", parsed.tap)
     }
 
+    /** The tee-mirror plane's shape (tapmirror.rs): port-suffixed dst,
+     *  tap id 'tee' — the reject-moment log on this kernel. */
+    @Test
+    fun `the tee shape parses with port and tee tap`() {
+        val line = "[-] Raw block (tee): 172.18.175.128 -> 151.101.3.42:443 (tcp)"
+        assertTrue("tee shape must stay in the fixture", line in fixtureLines())
+        val parsed = LogParser.parse(listOf(line)).single()
+        assertEquals("172.18.175.128", parsed.src)
+        assertEquals("151.101.3.42", parsed.dst)
+        assertEquals("tee", parsed.tap)
+    }
+
     /** Real daemon.log lines carry a timestamp prefix before the tag —
      *  the parsers must match mid-line (both fixture families do). */
     @Test

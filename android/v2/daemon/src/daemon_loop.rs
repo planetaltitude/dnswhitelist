@@ -401,13 +401,14 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
         };
         ipt.run_gated(&("v4", flush));
     }
-    let stream = crate::iptables::build_setup_stream_with_ipsets(cfg, ipsets);
+    let planes_armed = crate::tapmirror::tap_armed();
+    let stream = crate::iptables::build_setup_stream_with_ipsets(cfg, ipsets, planes_armed);
     if ipt.run_restore(&stream, false) {
         (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
     } else {
         (ipt.log)("[!] restore failed; falling back to per-call setup".to_string());
         for (family, cmd) in
-            crate::iptables::build_iptables_commands_with_ipsets(cfg, ipsets)
+            crate::iptables::build_iptables_commands_with_ipsets(cfg, ipsets, planes_armed)
         {
             ipt.run_gated(&(family, cmd));
         }
@@ -915,6 +916,13 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         (log)("[!] xt_comment unavailable; shared-chain rules unmarked (fail_open sweep falls back to shape matching)".to_string());
     }
 
+    // tap binds FIRST: the TEE rule's emission consults TAP_ARMED
+    // (the mirror rule only exists while a listener is bound)
+    let tap_bound = crate::tapmirror::bind_taps(&cfg.tether_interfaces, &log);
+    (log)(format!(
+        "[*] tee plane: {}",
+        if tap_bound.is_empty() { "tap bind failed — tee rule skipped" } else { "taps bound — tee rule armed" }
+    ));
     init_firewall(&ipt, &cfg, &crate::iptables::Ipsets::empty());
 
     // fail-closed gate: block until the firewall is confirmed, RUNNING THE
@@ -970,7 +978,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     poller.note_mtimes_seen();
 
     // threads: UDP, TCP, watchdog, NFLOG, parent-death
-    let threads = spawn_all(cfg.clone(), shared.clone(), poller.clone());
+    let threads = spawn_all(cfg.clone(), shared.clone(), poller.clone(), tap_bound);
     let _ = threads;
 
     // signal handling: SIGTERM/SIGINT → stop
@@ -989,7 +997,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     (log)("[*] Stopped".to_string());
 }
 
-pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<std::thread::JoinHandle<()>> {
+pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_bound: Vec<(String, i32)>) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::new();
     // UDP listener
     {
@@ -1016,14 +1024,21 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
             crate::conntrack_poll::run_conntrack_poll(shared, stop);
         }));
     }
-    // nfqueue tail consumer: verdicts the WHITELIST tail's queued packets
-    // (the kernel's old REJECT path) + logs each blocked flow with full
-    // IPs (the pin-a-pair source; NFLOG undeliverable on this kernel)
+    // (the nfqueue consumer is UNWIRED on this deployment: queue-create
+    // is kernel-blocked here — the tee-mirror is the log plane; the
+    // module + tests stay for stock-kernel deployments, see
+    // nfqueue_consumer.rs. The tail no longer emits an NFQUEUE rule.)
+    // tee-mirror consumer: AF_PACKET tap on the mirror surface — reads
+    // the TEE-cloned doomed packets (full headers) and logs the blocked
+    // flows (the reject-moment plane that works on this kernel)
     {
         let shared = shared.clone();
         let stop = shared.stop.clone();
+        let shared2 = shared.clone();
         handles.push(std::thread::spawn(move || {
-            crate::nfqueue_consumer::run_nfqueue_consumer(shared, stop);
+            let allow_fn: Arc<dyn Fn() -> crate::conntrack_poll::AllowState + Send + Sync> =
+                Arc::new(move || crate::conntrack_poll::snapshot_allow(&shared2));
+            crate::tapmirror::run_tapmirror(shared, stop, tap_bound, allow_fn);
         }));
     }
     // watchdog

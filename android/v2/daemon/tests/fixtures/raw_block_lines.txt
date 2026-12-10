@@ -39,3 +39,7 @@
 # verdicts DROP (NFLOG undeliverable on this kernel; this plane carries
 # the pin-a-pair source). The dst carries an app-tolerated :port suffix:
 [-] Raw block (nfqueue): 172.18.175.128 -> 151.101.3.42:443 (tcp)
+# tee-mirror plane (tapmirror.rs): TEE-cloned doomed packets sniffed at
+# L2 — the reject-moment log that works on this kernel (NFLOG has no
+# IPv4 backend; NFQUEUE create is blocked). Port-suffixed dst:
+[-] Raw block (tee): 172.18.175.128 -> 151.101.3.42:443 (tcp)

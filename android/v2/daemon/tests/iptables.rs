@@ -54,14 +54,41 @@ fn test_setup_commands() {
     // loses to kernel ctstate-order normalization → dupe per cycle.
     // Mid-run existence is the fast-path re-assert's job.
     assert!(!joined.iter().any(|c| c.contains("ESTABLISHED,RELATED") && c.starts_with("-A WHITELIST")));
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -m limit --limit 30/min --limit-burst 30 -j NFLOG --nflog-prefix tail --nflog-size 512 --nflog-group 1"));
-    // tail order: NFLOG → NFQUEUE (log-only handoff) → REJECT (terminal,
-    // in-chain: the vpnhotspot fail-open gap forbids a return to FORWARD)
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -j NFQUEUE --queue-num 100"));
+    // DISARMED tail (planes_armed=false): REJECT only — the NFLOG tail
+    // tap + NFQUEUE handoff are REMOVED (dead on this kernel: no
+    // NF_LOG_IPV4 backend; queue-create blocked), the TEE mirror is
+    // tap-gated (absent when the planes aren't armed).
+    assert!(!joined.iter().any(|c| c.contains("-j NFLOG --nflog-prefix tail")));
+    assert!(!joined.iter().any(|c| c.contains("-j NFQUEUE")));
+    assert!(!joined.iter().any(|c| c.contains("-j TEE")));
     assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable"));
-    let pos_q = joined.iter().position(|c| c == "-A WHITELIST -j NFQUEUE --queue-num 100").unwrap();
-    let pos_r = joined.iter().position(|c| c == "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable").unwrap();
-    assert!(pos_q < pos_r, "NFQUEUE must precede the in-chain REJECT");
+}
+
+#[test]
+fn test_setup_commands_armed_tee_tail() {
+    // ARMED (planes_armed=true): tail = [TEE (marked, limited)] →
+    // [REJECT (terminal, in-chain — the vpnhotspot fail-open gap)]
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true; // parity: the live daemon has xt_comment
+    let cmds = build_iptables_commands_with_ipsets(&cfg, &Ipsets::empty(), true);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    let pos_tee = joined
+        .iter()
+        .position(|c| c.starts_with("-A WHITELIST") && c.contains("-j TEE"))
+        .expect("armed tail must carry the TEE mirror rule");
+    let pos_rej = joined
+        .iter()
+        .position(|c| c.starts_with("-A WHITELIST") && c.contains("-j REJECT --reject-with icmp-port-unreachable"))
+        .expect("armed tail must carry the terminal REJECT");
+    assert!(pos_tee < pos_rej, "TEE must precede the in-chain REJECT");
+    // no NFLOG tail tap, no NFQUEUE in the trimmed tail
+    assert!(!joined.iter().any(|c| c.contains("-j NFLOG --nflog-prefix tail")));
+    assert!(!joined.iter().any(|c| c.contains("-j NFQUEUE")));
+    // the TEE rule is marked + rate-limited (the mirror discipline)
+    let tee = &joined[pos_tee];
+    assert!(tee.contains("--comment dnswhitelist"), "marked: {tee}");
+    assert!(tee.contains("--limit 30/min"), "rate-limited: {tee}");
+    assert!(tee.contains("--gateway 127.0.0.1"), "loopback gateway: {tee}");
 }
 
 #[test]
@@ -227,7 +254,7 @@ fn test_ipset_reassert_pairs_in_full_command_list() {
     let mut ipsets = Ipsets::empty();
     ipsets.tcp.insert("198.51.100.0/24".to_string());
     ipsets.udp.insert("192.0.2.10/32".to_string());
-    let cmds = build_iptables_commands_with_ipsets(&cfg, &ipsets);
+    let cmds = build_iptables_commands_with_ipsets(&cfg, &ipsets, false);
     let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
 
     // tcp net: both directions, gated + inserted at position 2
@@ -240,7 +267,7 @@ fn test_ipset_reassert_pairs_in_full_command_list() {
     assert!(!joined.iter().any(|c| c.contains("-s 198.51.100.0/24") && c.contains("-p udp")));
     // empty sets -> no ipset ops at all (multiport ACCEPT ops in the
     // WHITELIST chain are exclusively the static grants)
-    let none = build_iptables_commands_with_ipsets(&cfg, &Ipsets::empty());
+    let none = build_iptables_commands_with_ipsets(&cfg, &Ipsets::empty(), false);
     let ipset_ops: Vec<&Vec<String>> = none
         .iter()
         .filter(|(_, c)| {
@@ -262,7 +289,7 @@ fn test_setup_stream_places_ipset_accepts_above_tail() {
     let cfg = make_cfg();
     let mut ipsets = Ipsets::empty();
     ipsets.tcp.insert("198.51.100.0/24".to_string());
-    let stream = build_setup_stream_with_ipsets(&cfg, &ipsets);
+    let stream = build_setup_stream_with_ipsets(&cfg, &ipsets, false);
     let lines: Vec<&str> = stream.lines().collect();
     let fastpath = lines.iter().position(|l| l.contains("WHITELIST") && l.contains("conntrack") && l.contains("ESTABLISHED,RELATED")).expect("fastpath line");
     let grant = lines.iter().position(|l| l.contains("-A WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports")).expect("grant line");
@@ -271,7 +298,7 @@ fn test_setup_stream_places_ipset_accepts_above_tail() {
     assert!(grant > fastpath, "grants below the fastpath");
     assert!(grant < subnet && grant < tail_reject, "grants above subnet + tail rules");
     // empty sets -> stream byte-identical to the wrapper
-    assert_eq!(build_setup_stream(&cfg), build_setup_stream_with_ipsets(&cfg, &Ipsets::empty()));
+    assert_eq!(build_setup_stream(&cfg), build_setup_stream_with_ipsets(&cfg, &Ipsets::empty(), false));
 }
 
 // --- raw-table drops (RawTableDropTests in test_daemon_security.py) ---

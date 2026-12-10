@@ -174,16 +174,21 @@ pub fn cadence_secs(table_len: usize) -> u64 {
 /// Poll loop until `stop`. Emits blocked-flow lines through `shared.log`
 /// with the tap name `conntrack` — the SAME raw-block contract shape.
 pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
+    (shared.log)(format!(
+        "[*] conntrack poller: watching {CONNTRACK_PROC} (1s cadence, adaptive)"
+    ));
     let mut prev: HashSet<(String, String, String)> = HashSet::new(); // (src,dst,proto)
     let mut warned_oversize = false;
     loop {
         if stop.is_set() {
+            (shared.log)("[*] conntrack poller: stop flag — closing (clean)".to_string());
             return;
         }
         let text = match std::fs::read_to_string(CONNTRACK_PROC) {
             Ok(t) => t,
             Err(_) => {
                 // procfs unavailable (fastpath seccomp? ns?): degrade to 10s
+                (shared.log)("[!] conntrack poller: procfs read failed; degrading to 10s cadence".to_string());
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 continue;
             }
@@ -234,7 +239,7 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
 }
 
 /// Snapshot the allow-state once per cycle.
-fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
+pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
     let pipeline = shared.pipeline.lock().unwrap();
     let ipsets = shared.ipsets.lock().unwrap().clone();
     let tether_subnets = shared
