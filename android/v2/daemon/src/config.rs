@@ -233,7 +233,17 @@ pub fn same_except_policy(a: &Config, b: &Config) -> bool {
     let mut y = b.clone();
     x.teardown_policy = String::new();
     y.teardown_policy = String::new();
-    x.tether_subnets.clear(); // auto-detect values are recomputed per run
+    // normalize the RESOLVED divergences: the running cfg's
+    // tether_interfaces is resolve_tether_subnets' OUTPUT (down ifaces
+    // dropped) while a fresh parse yields the DESIRED list — the
+    // same-version reload must not restart over the iface-state
+    // divergence (the restart-loop bug: 36 restarts on the same v557
+    // while wlan1 was down). Compare DESIRED-to-DESIRED: the full
+    // interface list is carried in all_tether_interfaces (never
+    // resolved); tether_subnets is already cleared (auto-detect).
+    x.tether_interfaces = x.all_tether_interfaces.clone();
+    y.tether_interfaces = y.all_tether_interfaces.clone();
+    x.tether_subnets.clear();
     y.tether_subnets.clear();
     x == y
 }

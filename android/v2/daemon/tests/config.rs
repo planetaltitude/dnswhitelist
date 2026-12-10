@@ -396,7 +396,11 @@ fn test_same_except_policy() {
     // policy-only diff: hot-swappable
     b.teardown_policy = "keep_alive".into();
     assert!(same_except_policy(&a, &b));
-    // shape diff: restart
+    // shape diff: restart — a REAL interface edit changes the DESIRED
+    // list (all_tether_interfaces; from_slice sets both fields from
+    // TETHER_INTERFACES — an inconsistent tether_interfaces-only edit
+    // can't exist from a real parse)
+    b.all_tether_interfaces = vec!["wlan1".into()];
     b.tether_interfaces = vec!["wlan1".into()];
     assert!(!same_except_policy(&a, &b));
     // auto-detected subnets (recomputed per run) must not count as a shape
@@ -406,6 +410,31 @@ fn test_same_except_policy() {
     b.teardown_policy = "fail_open".into();
     b.tether_subnets = vec!["10.9.8.7/24".into()];
     assert!(same_except_policy(&a, &b));
+}
+
+#[test]
+fn test_same_except_policy_resolve_divergence() {
+    // THE RESTART-LOOP REGRESSION: the running cfg's tether_interfaces
+    // is resolve_tether_subnets' OUTPUT (down ifaces dropped: wlan1 no
+    // IPv4 → [eth0]) while a fresh parse of the SAME config file yields
+    // the DESIRED list ([wlan1, eth0]) — the same-version reload must
+    // compare EQUAL (no restart), else every daemon's first watchdog
+    // tick restarts forever (observed: 36 restarts on the same v557).
+    use dns_whitelist_daemon::config::{embedded, same_except_policy};
+    let mut running = embedded("/h", "/s"); // the daemon's cfg post-resolve
+    running.tether_interfaces = vec!["eth0".into()]; // wlan1 dropped (down)
+    let fresh = embedded("/h", "/s"); // the file's re-parse: both ifaces
+    assert!(
+        same_except_policy(&running, &fresh),
+        "the resolve-mutated iface list must not count as a shape change"
+    );
+    // a GENUINE shape edit still restarts: a new interface added
+    let mut genuinely_new = fresh.clone();
+    genuinely_new.all_tether_interfaces = vec!["wlan1".into(), "eth0".into(), "usb0".into()];
+    assert!(
+        !same_except_policy(&running, &genuinely_new),
+        "a real interface addition must fire the restart lane"
+    );
 }
 
 /// AP_ISOLATE parse semantics: absent → true (whitelist-only default),
