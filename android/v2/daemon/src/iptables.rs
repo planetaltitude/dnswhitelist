@@ -360,19 +360,73 @@ pub fn build_pair_delete_commands(cfg: &Config, client_ip: &str, resolved_ip: &s
         .collect()
 }
 
+/// Per-proto static IP-whitelist state (the signed ipset handoff files,
+/// tcp/whitelist_cidrs + udp/whitelist_cidrs). Canonical network strings
+/// ("192.0.2.10/32"). Empty = no static grants; every consumer (setup
+/// stream, watchdog cycle) must treat empty as a no-op, never as "wipe".
+#[derive(Default, Clone, Debug)]
+pub struct Ipsets {
+    pub tcp: std::collections::HashSet<String>,
+    pub udp: std::collections::HashSet<String>,
+}
+
+impl Ipsets {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.tcp.is_empty() && self.udp.is_empty()
+    }
+}
+
+/// The two rule bodies (src-side and dst-side) for one network, WITHOUT
+/// the leading op/chain tokens — the shared core of every ipset emission
+/// form: build_ipset_commands (-I wrapper), the setup stream (-A) and the
+/// watchdog cycle (-C check + -I 2 re-assert). Parity: the Python
+/// daemon's build_ipset_commands spec tuple.
+pub fn ipset_rule_specs(network: &str, proto: &str) -> Vec<Vec<String>> {
+    let ports = if proto == "tcp" { ALLOWED_PORTS_TCP } else { ALLOWED_PORTS_UDP };
+    vec![
+        v(&["-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", "ACCEPT"]),
+        v(&["-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", "ACCEPT"]),
+    ]
+}
+
 /// Permanent IP-whitelist rules for one network, scoped to one protocol.
 /// Parity: build_ipset_commands.
 pub fn build_ipset_commands(cfg: &Config, network: &str, proto: &str) -> Vec<Vec<String>> {
     let chain = &cfg.whitelist_chain;
-    let ports = if proto == "tcp" { ALLOWED_PORTS_TCP } else { ALLOWED_PORTS_UDP };
     let mut cmds = Vec::new();
-    for spec in [
-        vec!["-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", "ACCEPT"],
-        vec!["-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", "ACCEPT"],
-    ] {
+    for spec in ipset_rule_specs(network, proto) {
         let mut cmd = vec!["-I".to_string(), chain.clone()];
-        cmd.extend(spec.iter().map(|s| s.to_string()));
+        cmd.extend(spec);
         cmds.push(cmd);
+    }
+    cmds
+}
+
+/// Watchdog-cycle re-assert pairs for the static grants: a `-C` check
+/// followed by a `-I <chain> 2` insert per rule. Position 2 (the
+/// PAIR_INSERT_POSITION slot), NOT 1 — the conntrack fast-path owns
+/// position 1 and its re-assert would fight anything inserted above it.
+/// The -C gating means only rules actually missing from the kernel get
+/// inserted (AFWall-flush self-heal for the static-grant plane).
+pub fn build_ipset_reassert_commands(cfg: &Config, ipsets: &Ipsets) -> Vec<FamilyArgv> {
+    let chain = &cfg.whitelist_chain;
+    let mut cmds: Vec<FamilyArgv> = Vec::new();
+    for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
+        let mut sorted: Vec<&String> = nets.iter().collect();
+        sorted.sort(); // deterministic emission (HashSet order is random)
+        for net in sorted {
+            for spec in ipset_rule_specs(net, proto) {
+                let mut c = vec!["-C".to_string(), chain.clone()];
+                c.extend(spec.clone());
+                cmds.push(("v4", c));
+                let mut i = vec!["-I".to_string(), chain.clone(), "2".to_string()];
+                i.extend(spec);
+                cmds.push(("v4", i));
+            }
+        }
     }
     cmds
 }
@@ -482,7 +536,14 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
 /// Bring-up stream (v4): everything the per-call build_iptables_commands
 /// would add, grouped by table for one atomic commit each. Precondition
 /// (handled per-call by the caller): -N/-F of the whitelist chain.
+/// Wrapper for callers without grant state (dev tooling, tests): the
+/// bring-up plan for an empty ipset set. Production callers use the
+/// `_with` form with the loaded nets.
 pub fn build_setup_stream(cfg: &Config) -> String {
+    build_setup_stream_with_ipsets(cfg, &Ipsets::empty())
+}
+
+pub fn build_setup_stream_with_ipsets(cfg: &Config, ipsets: &Ipsets) -> String {
     let mut nat_ops: Vec<String> = Vec::new();
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
@@ -601,6 +662,21 @@ pub fn build_setup_stream(cfg: &Config) -> String {
     let mut fastpath = vec!["-A".to_string(), chain.clone()];
     fastpath.extend(conntrack_fastpath_rule_marked(cfg));
     filter_ops.push(restore_op_line(&fastpath).unwrap());
+    // Static IP-whitelist grants: appended AFTER the fastpath, BEFORE the
+    // subnet/dot/tail rules (stream append order = final chain layout; an
+    // append after the tail REJECT would be a dead rule). v4-only: the
+    // grants are IPv4 networks (ip_grammar rejects anything else).
+    for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
+        let mut sorted: Vec<&String> = nets.iter().collect();
+        sorted.sort(); // deterministic stream (HashSet order is random)
+        for net in sorted {
+            for spec in ipset_rule_specs(net, proto) {
+                let mut a = vec!["-A".to_string(), chain.clone()];
+                a.extend(spec);
+                filter_ops.push(restore_op_line(&a).unwrap());
+            }
+        }
+    }
     for subnet in &cfg.tether_subnets {
         for rule in subnet_dns_rules(subnet) {
             let mut a = vec!["-A".to_string(), chain.clone()];
@@ -917,6 +993,15 @@ fn tail_rules(cfg: &Config, include_conntrack: bool) -> Vec<Vec<String>> {
 /// All iptables invocations as (family, argv) tuples. Order matters.
 /// Parity: build_iptables_commands.
 pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    build_iptables_commands_with_ipsets(cfg, &Ipsets::empty())
+}
+
+/// The full per-call command list. `ipsets` carries the static grants
+/// (loaded from the signed ipset handoff files): each rule emits as a
+/// -C/-I 2 re-assert pair so the watchdog cycle both inserts missing
+/// grants (bring-up ordering, AFWall-flush self-heal) and no-ops when
+/// they are already present.
+pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets) -> Vec<FamilyArgv> {
     let main_chain = &cfg.main_chain;
     let chain = &cfg.whitelist_chain;
     let mut cmds: Vec<FamilyArgv> = Vec::new();
@@ -1017,6 +1102,7 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
         }));
     }
     cmds.extend(build_ipv6_block_commands(cfg));
+    cmds.extend(build_ipset_reassert_commands(cfg, ipsets));
     cmds
 }
 

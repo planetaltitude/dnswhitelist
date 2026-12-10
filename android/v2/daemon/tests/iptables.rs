@@ -210,6 +210,64 @@ fn test_ipset_commands_cidr() {
     assert!(cmds.iter().any(|c| c.contains("-d 198.51.100.0/24")));
 }
 
+// --- static grant wiring (load_signed_state -> rules) ---
+
+#[test]
+fn test_ipset_reassert_pairs_in_full_command_list() {
+    // build_iptables_commands_with_ipsets appends a -C + -I 2 pair per
+    // rule: -I 2 (not 1) keeps the conntrack fast-path at position 1;
+    // the -C gating means the watchdog cycle inserts only missing rules.
+    let cfg = make_cfg();
+    let mut ipsets = Ipsets::empty();
+    ipsets.tcp.insert("198.51.100.0/24".to_string());
+    ipsets.udp.insert("192.0.2.10/32".to_string());
+    let cmds = build_iptables_commands_with_ipsets(&cfg, &ipsets);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+
+    // tcp net: both directions, gated + inserted at position 2
+    assert!(joined.iter().any(|c| c == "-C WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 198.51.100.0/24 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-C WHITELIST -p tcp -m multiport --sports 22,80,123,443,1025:65535 -d 198.51.100.0/24 -j ACCEPT"));
+    // udp net: proto-scoped port list
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -p udp -m multiport --sports 123,443,1025:65535 -d 192.0.2.10/32 -j ACCEPT"));
+    // no cross-proto leakage
+    assert!(!joined.iter().any(|c| c.contains("-s 198.51.100.0/24") && c.contains("-p udp")));
+    // empty sets -> no ipset ops at all (multiport ACCEPT ops in the
+    // WHITELIST chain are exclusively the static grants)
+    let none = build_iptables_commands_with_ipsets(&cfg, &Ipsets::empty());
+    let ipset_ops: Vec<&Vec<String>> = none
+        .iter()
+        .filter(|(_, c)| {
+            c.len() > 2
+                && c[1] == "WHITELIST"
+                && c.contains(&"multiport".to_string())
+                && c.contains(&"-j".to_string())
+        })
+        .map(|(_, c)| c)
+        .collect();
+    assert!(ipset_ops.is_empty(), "empty ipsets must emit no grant ops");
+}
+
+#[test]
+fn test_setup_stream_places_ipset_accepts_above_tail() {
+    // Stream append order = final chain layout: fastpath FIRST, then the
+    // static grants, then subnet rules, then the tail (an ipset ACCEPT
+    // appended after the tail REJECT would be a dead rule).
+    let cfg = make_cfg();
+    let mut ipsets = Ipsets::empty();
+    ipsets.tcp.insert("198.51.100.0/24".to_string());
+    let stream = build_setup_stream_with_ipsets(&cfg, &ipsets);
+    let lines: Vec<&str> = stream.lines().collect();
+    let fastpath = lines.iter().position(|l| l.contains("WHITELIST") && l.contains("conntrack") && l.contains("ESTABLISHED,RELATED")).expect("fastpath line");
+    let grant = lines.iter().position(|l| l.contains("-A WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports")).expect("grant line");
+    let tail_reject = lines.iter().position(|l| l.contains("-A WHITELIST") && l.ends_with("-j REJECT")).expect("tail reject");
+    let subnet = lines.iter().position(|l| l.contains("-A WHITELIST") && l.contains("-s 192.168.43.0/24")).expect("subnet rule");
+    assert!(grant > fastpath, "grants below the fastpath");
+    assert!(grant < subnet && grant < tail_reject, "grants above subnet + tail rules");
+    // empty sets -> stream byte-identical to the wrapper
+    assert_eq!(build_setup_stream(&cfg), build_setup_stream_with_ipsets(&cfg, &Ipsets::empty()));
+}
+
 // --- raw-table drops (RawTableDropTests in test_daemon_security.py) ---
 
 #[test]

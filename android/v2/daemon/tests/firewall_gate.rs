@@ -244,9 +244,15 @@ mod tests {
     use super::fake::*;
     use dns_whitelist_daemon::daemon_loop::wait_for_firewall_ready;
     use dns_whitelist_daemon::executor::{Iptables, Supervisor};
+    use dns_whitelist_daemon::iptables::Ipsets;
     use dns_whitelist_daemon::listeners::StopFlag;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    fn empty_ipsets()
+    -> std::sync::Arc<std::sync::Mutex<Ipsets>> {
+        Arc::new(std::sync::Mutex::new(Ipsets::empty()))
+    }
 
 
 
@@ -258,7 +264,7 @@ mod tests {
         let cfg = make_cfg();
         let (log, _lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        dns_whitelist_daemon::daemon_loop::init_firewall(&ipt, &cfg);
+        dns_whitelist_daemon::daemon_loop::init_firewall(&ipt, &cfg, &Ipsets::empty());
     }
 
     /// 1. Reproduces the pre-fix hang: after an AFWall+ flush, polling
@@ -270,7 +276,7 @@ mod tests {
         let cfg = make_cfg();
         let (log, _lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         assert!(sup.watchdog_cycle(), "ready straight after bring-up");
 
         env.flush_builtin_chains();
@@ -289,7 +295,7 @@ mod tests {
         let cfg = make_cfg();
         let (log, _lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         assert!(sup.watchdog_cycle());
 
         env.flush_builtin_chains();
@@ -308,7 +314,7 @@ mod tests {
         let cfg = make_cfg();
         let (log, lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         assert!(sup.watchdog_cycle());
 
         env.flush_all();
@@ -318,7 +324,7 @@ mod tests {
         let stop = StopFlag::new();
         let started = Instant::now();
         assert!(
-            wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log),
+            wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log, &empty_ipsets()),
             "the gate must recover after a full flush"
         );
         assert!(started.elapsed() < Duration::from_secs(120));
@@ -336,11 +342,11 @@ mod tests {
         let cfg = make_cfg();
         let (log, _lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         env.flush_all();
         let stop = StopFlag::new();
         stop.set();
-        assert!(!wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log));
+        assert!(!wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log, &empty_ipsets()));
     }
 
     /// 3. The per-query gate reads the shared readiness flag: queries are
@@ -429,9 +435,14 @@ mod flush_repair {
     use dns_whitelist_daemon::config::Config;
     use dns_whitelist_daemon::daemon_loop::{handle_flush_repair, init_firewall};
     use dns_whitelist_daemon::executor::{Iptables, Supervisor};
+    use dns_whitelist_daemon::iptables::Ipsets;
     use dns_whitelist_daemon::pipeline::{PairInsert, Pipeline};
     use std::collections::HashSet;
     use std::sync::{Arc, Mutex};
+
+    fn empty_ipsets() -> Arc<Mutex<Ipsets>> {
+        Arc::new(Mutex::new(Ipsets::empty()))
+    }
 
     struct CountingSink {
         inserts: Arc<Mutex<Vec<(String, String)>>>,
@@ -445,7 +456,7 @@ mod flush_repair {
     fn bring_up_marked(env: &FakeEnv, cfg: &Config) {
         let (log, _lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        init_firewall(&ipt, cfg);
+        init_firewall(&ipt, cfg, &Ipsets::empty());
     }
 
 
@@ -462,7 +473,7 @@ mod flush_repair {
 
         let (log, lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         assert!(sup.watchdog_cycle(), "ready after bring-up");
         // warm-up cycle: the first cycle after bring-up re-asserts the
         // inline INPUT baseline copies (the atomic stream puts the
@@ -557,14 +568,19 @@ mod midrun_recovery {
     use dns_whitelist_daemon::config::Config;
     use dns_whitelist_daemon::daemon_loop::{handle_flush_repair, init_firewall};
     use dns_whitelist_daemon::executor::{Iptables, Supervisor};
+    use dns_whitelist_daemon::iptables::Ipsets;
     use dns_whitelist_daemon::pipeline::Pipeline;
     use std::collections::HashSet;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
+
+    fn empty_ipsets() -> Arc<Mutex<Ipsets>> {
+        Arc::new(Mutex::new(Ipsets::empty()))
+    }
 
     fn bring_up_marked(env: &FakeEnv, cfg: &Config) {
         let (log, _lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        init_firewall(&ipt, cfg);
+        init_firewall(&ipt, cfg, &Ipsets::empty());
     }
 
     /// Full flush mid-run: flush_detected fires, the bring-up re-run
@@ -580,7 +596,7 @@ mod midrun_recovery {
 
         let (log, lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         assert!(sup.watchdog_cycle(), "ready after bring-up");
         sup.watchdog_cycle(); // warm-up (inline baseline copies)
         assert!(!sup.flush_detected);
@@ -594,7 +610,7 @@ mod midrun_recovery {
         assert!(sup.flush_detected, "flush signal must fire");
 
         // === the watchdog thread's recovery block ===
-        init_firewall(&ipt, &cfg);
+        init_firewall(&ipt, &cfg, &Ipsets::empty());
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
 
         assert!(pipeline.dns_seen_v4.is_empty(), "pair state cleared");
@@ -627,6 +643,65 @@ mod midrun_recovery {
         );
     }
 
+    /// B: static IP-whitelist grants survive an AFWall flush — the
+    /// re-bring-up (setup stream carries the grants) and the watchdog
+    /// -C cycle (per-call self-heal) both reinstall them.
+    #[test]
+    fn ipset_grants_reassert_after_full_flush() {
+        let env = FakeEnv::new();
+        let mut cfg = make_cfg();
+        cfg.comment_mark = true;
+
+        let mut ipsets = Ipsets::empty();
+        ipsets.tcp.insert("198.51.100.0/24".to_string());
+        ipsets.udp.insert("192.0.2.10/32".to_string());
+
+        // bring-up WITH the grants (the production path once the signed
+        // files load): the setup stream carries the ipset ACCEPTs
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        init_firewall(&ipt, &cfg, &ipsets);
+
+        let grant_present = || {
+            ipt.run_gated(&(
+                "v4",
+                vec![
+                    "-C".into(),
+                    "WHITELIST".into(),
+                    "-s".into(),
+                    "198.51.100.0/24".into(),
+                    "-p".into(),
+                    "tcp".into(),
+                    "-m".into(),
+                    "multiport".into(),
+                    "--dports".into(),
+                    "22,80,123,443,1025:65535".into(),
+                    "-j".into(),
+                    "ACCEPT".into(),
+                ],
+            ))
+        };
+        assert!(grant_present(), "grants installed at bring-up");
+
+        // AFWall full flush wipes the dedicated chains
+        env.flush_all();
+        assert!(!grant_present(), "flush wiped the grants");
+
+        // recovery 1: the flush path's re-bring-up reinstalls the grants
+        init_firewall(&ipt, &cfg, &ipsets);
+        assert!(grant_present(), "grants re-asserted after re-init");
+
+        // recovery 2: the watchdog -C cycle alone re-inserts a missing
+        // grant (no re-init needed)
+        env.flush_all();
+        assert!(!grant_present(), "flush wiped the grants again");
+        let sup_ipsets = Arc::new(Mutex::new(ipsets.clone()));
+        let mut sup = Supervisor::new(&ipt, &cfg, sup_ipsets);
+        let _ = sup.watchdog_cycle();
+        sup.watchdog_cycle();
+        assert!(grant_present(), "watchdog cycle re-asserted the grants");
+    }
+
     /// Non-flush persistent failure (jumps displaced beyond the per-call
     /// fix): every 3rd failed cycle escalates to a bring-up re-run.
     #[test]
@@ -638,7 +713,7 @@ mod midrun_recovery {
 
         let (log, lines) = log_sink();
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
-        let mut sup = Supervisor::new(&ipt, &cfg);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
         assert!(sup.watchdog_cycle());
         sup.watchdog_cycle(); // warm-up
 
@@ -657,7 +732,7 @@ mod midrun_recovery {
                 // (the escalation block lives in the daemon's watchdog
                 // thread; here we assert the counter semantics by
                 // re-running init_firewall directly)
-                init_firewall(&ipt, &cfg);
+                init_firewall(&ipt, &cfg, &Ipsets::empty());
             }
         }
         let joined = lines.lock().unwrap().join("\n");

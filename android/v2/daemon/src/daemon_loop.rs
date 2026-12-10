@@ -129,6 +129,12 @@ pub struct Shared {
     pub rate_limiter_udp: Arc<RateLimiter>,
     pub rate_limiter_tcp: Arc<RateLimiter>,
     pub firewall_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Static IP-whitelist grants (the signed ipset handoff files),
+    /// swapped by load_signed_state on startup and on a verified change;
+    /// the Supervisor reads them fresh every cycle. Mutations happen
+    /// ONLY in load_signed_state (single writer), reads clone under the
+    /// lock.
+    pub ipsets: Arc<Mutex<crate::iptables::Ipsets>>,
     /// Latest VERIFIED teardown policy: the config hot-reload swaps this
     /// (policy-only diffs hot-swap; shape diffs clean-restart), teardown
     /// reads it — a Settings change applies on the next close without a
@@ -364,7 +370,7 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
 /// -N/-F precondition of the whitelist chain, (3) ONE iptables-restore
 /// per table (raw, nat, filter) — kernel-atomic per table. Falls back
 /// to the legacy per-call path when restore fails.
-pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
+pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ipsets) {
     (ipt.log)("[*] Setting up iptables chains...".to_string());
     // Four dedicated chains (Stage 5 architecture): every rule we own
     // lives in one of WHITELIST / WHITELIST_IN / WHITELIST_NAT /
@@ -395,12 +401,14 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config) {
         };
         ipt.run_gated(&("v4", flush));
     }
-    let stream = crate::iptables::build_setup_stream(cfg);
+    let stream = crate::iptables::build_setup_stream_with_ipsets(cfg, ipsets);
     if ipt.run_restore(&stream, false) {
         (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
     } else {
         (ipt.log)("[!] restore failed; falling back to per-call setup".to_string());
-        for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
+        for (family, cmd) in
+            crate::iptables::build_iptables_commands_with_ipsets(cfg, ipsets)
+        {
             ipt.run_gated(&(family, cmd));
         }
     }
@@ -538,6 +546,16 @@ static UNPAIRED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static LAST_LOADED_WHITELIST: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Versions of the last successfully loaded per-proto ipset files (0 =
+/// none yet). A version change joins the whitelist restart lane — ANY
+/// config change stops the daemon for a clean supervisor respawn and a
+/// fresh bring-up (no hot-swap: there is no diff/swap machinery by
+/// design; the atomic bring-up rebuilds everything from current state).
+static LAST_LOADED_IPSET_TCP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static LAST_LOADED_IPSET_UDP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Restart decision: first load (prev 0) and same-version reloads never
 /// restart; a version change does. Pure + unit-testable.
 pub fn should_restart(prev: u64, new: u64) -> bool {
@@ -547,15 +565,19 @@ pub fn should_restart(prev: u64, new: u64) -> bool {
 pub fn load_signed_state(
     poller: &Poller,
     pipeline: &mut Pipeline,
+    ipsets: &Arc<Mutex<crate::iptables::Ipsets>>,
     log: &Arc<dyn Fn(String) + Send + Sync>,
     request_restart: &dyn Fn(),
 ) {
     load_signed_state_once(
         poller,
         pipeline,
+        ipsets,
         log,
         &UNPAIRED_LOGGED,
         &LAST_LOADED_WHITELIST,
+        &LAST_LOADED_IPSET_TCP,
+        &LAST_LOADED_IPSET_UDP,
         request_restart,
     )
 }
@@ -611,9 +633,12 @@ fn log_rate_limited(
 pub fn load_signed_state_once(
     poller: &Poller,
     pipeline: &mut Pipeline,
+    ipsets: &Arc<Mutex<crate::iptables::Ipsets>>,
     log: &Arc<dyn Fn(String) + Send + Sync>,
     logged_unpaired: &std::sync::atomic::AtomicBool,
     last_loaded: &std::sync::atomic::AtomicU64,
+    last_ipset_tcp: &std::sync::atomic::AtomicU64,
+    last_ipset_udp: &std::sync::atomic::AtomicU64,
     request_restart: &dyn Fn(),
 ) {
     let mut wl_state = None;
@@ -658,18 +683,40 @@ pub fn load_signed_state_once(
             (log)("[*] whitelist not loaded (unpaired or rejected); serving empty".to_string());
         }
     }
-    for proto_base in ["tcp/whitelist_cidrs", "udp/whitelist_cidrs"] {
+    for (proto_base, last_ipset) in [
+        ("tcp/whitelist_cidrs", last_ipset_tcp),
+        ("udp/whitelist_cidrs", last_ipset_udp),
+    ] {
         let mut st = None;
         let (_, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
         if let Some((version, nets)) = loaded {
             poller.persist_version(proto_base, version);
+            let set: std::collections::HashSet<String> = nets.into_iter().collect();
+            let proto = if proto_base.starts_with("tcp") { "tcp" } else { "udp" };
+            let count = set.len();
+            // swap the grant state BEFORE the restart decision: the
+            // in-memory state is always the latest verified set, and on a
+            // version change the clean restart re-reads it fresh anyway.
+            {
+                let mut ip = ipsets.lock().unwrap();
+                if proto == "tcp" {
+                    ip.tcp = set;
+                } else {
+                    ip.udp = set;
+                }
+            }
             (log)(format!(
                 "[+] {} v{} loaded ({} networks)",
-                proto_base, version, nets.len()
+                proto_base, version, count
             ));
-            // pipeline keeps per-proto ipsets for pair-time matching? The
-            // current python design inserts ipset rules directly; rule
-            // insertion happens via PairSink below (not yet wired here).
+            let prev = last_ipset.swap(version, Ordering::SeqCst);
+            if should_restart(prev, version) {
+                (log)(format!(
+                    "[*] {} changed v{} → v{}; restarting for fresh rules",
+                    proto_base, prev, version
+                ));
+                request_restart();
+            }
         }
     }
 }
@@ -742,6 +789,7 @@ pub fn wait_for_firewall_ready(
     cfg: &Config,
     stop: &StopFlag,
     log: &Arc<dyn Fn(String) + Send + Sync>,
+    ipsets: &Arc<Mutex<crate::iptables::Ipsets>>,
 ) -> bool {
     let mut logged_waiting = false;
     let mut failed_cycles: u32 = 0;
@@ -759,7 +807,7 @@ pub fn wait_for_firewall_ready(
                 "[*] per-call re-assert insufficient (chains flushed?); re-running atomic bring-up"
                     .to_string(),
             );
-            init_firewall(ipt, cfg);
+            init_firewall(ipt, cfg, &ipsets.lock().unwrap().clone());
         }
         if stop.wait(Duration::from_millis(500)) {
             return false;
@@ -867,7 +915,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         (log)("[!] xt_comment unavailable; shared-chain rules unmarked (fail_open sweep falls back to shape matching)".to_string());
     }
 
-    init_firewall(&ipt, &cfg);
+    init_firewall(&ipt, &cfg, &crate::iptables::Ipsets::empty());
 
     // fail-closed gate: block until the firewall is confirmed, RUNNING THE
     // WATCHDOG while we wait (AFWall-startup race): AFWall+ flushes all
@@ -880,8 +928,15 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // settling, so the daemon picks up the firewall when it starts. The
     // tether plane stays fail-closed the whole time either way: our
     // WHITELIST chain tail is REJECT by construction.
-    let mut supervisor = Supervisor::new(&ipt, &cfg);
-    if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log) {
+    // static IP-whitelist grants: the Arc is created BEFORE the bring-up
+    // (the Supervisor reads it every cycle) and moves into Shared below.
+    // Empty at first bring-up — the signed load runs after the firewall
+    // gate, so grants materialize via the watchdog cycle ~1-10s into the
+    // run (fail-closed direction: unavailability = blocked, never open).
+    let ipsets: Arc<Mutex<crate::iptables::Ipsets>> =
+        Arc::new(Mutex::new(crate::iptables::Ipsets::empty()));
+    let mut supervisor = Supervisor::new(&ipt, &cfg, ipsets.clone());
+    if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log, &ipsets) {
         teardown_firewall(&ipt, &cfg);
         return;
     }
@@ -899,6 +954,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         cfg: cfg.clone(),
         stop: StopFlag::new(),
         log: log.clone(),
+        ipsets,
         teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
     });
     // the shared stop is separate from the outer run stop? Keep one:
@@ -907,7 +963,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     {
         let mut pipeline = shared.pipeline.lock().unwrap();
         // startup load: no restart possible (fresh process, fresh state)
-        load_signed_state(&poller, &mut pipeline, &log, &|| {});
+        load_signed_state(&poller, &mut pipeline, &ipsets, &log, &|| {});
     }
     // baseline the mtimes so the watchdog's fast-path doesn't re-load
     // (and re-verify) the unchanged files on its first tick
@@ -957,7 +1013,7 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
         let poller = poller.clone();
         handles.push(std::thread::spawn(move || {
             let ipt = Iptables::new(shared.log.clone());
-            let mut supervisor = Supervisor::new(&ipt, &shared.cfg);
+            let mut supervisor = Supervisor::new(&ipt, &shared.cfg, shared.ipsets.clone());
             let mut tick = 0u64;
             // consecutive failed firewall-ready cycles (no flush detected):
             // 3 in a row → escalate to a full atomic bring-up re-run (the
@@ -977,7 +1033,7 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                         let mut pipeline = shared.pipeline.lock().unwrap();
                         // whitelist change → own clean stop → supervisor
                         // respawns (fresh pair state; existing backoff)
-                        load_signed_state(&poller, &mut pipeline, &shared.log, &|| {
+                        load_signed_state(&poller, &mut pipeline, &shared.ipsets, &shared.log, &|| {
                             shared.stop.set()
                         });
                     }
@@ -1025,7 +1081,7 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                             "[*] flush detected; re-running atomic bring-up (dedicated chains rebuilt)"
                                 .to_string(),
                         );
-                        init_firewall(&ipt, &shared.cfg);
+                        init_firewall(&ipt, &shared.cfg, &shared.ipsets.lock().unwrap().clone());
                         // re-assert the baseline transition state: the
                         // re-init ran INSIDE a cycle that already flagged
                         // baseline_missing; the NEXT cycle re-checks from
@@ -1045,7 +1101,7 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>) -> Vec<s
                                 "[*] per-call re-assert insufficient; re-running atomic bring-up"
                                     .to_string(),
                             );
-                            init_firewall(&ipt, &shared.cfg);
+                            init_firewall(&ipt, &shared.cfg, &shared.ipsets.lock().unwrap().clone());
                             let mut pipeline = shared.pipeline.lock().unwrap();
                             handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
                         }

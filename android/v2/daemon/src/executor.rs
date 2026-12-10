@@ -268,6 +268,11 @@ pub fn forward_jump_owner(rules: &[&str], whitelist_chain: &str) -> bool {
 pub struct Supervisor<'a> {
     pub ipt: &'a Iptables,
     pub cfg: &'a crate::config::Config,
+    /// Static IP-whitelist grants (the signed ipset handoff files): read
+    /// fresh at every cycle so a file change (version change → clean
+    /// restart, but also the startup load racing the first cycle) is
+    /// picked up without re-constructing the Supervisor.
+    pub ipsets: Arc<std::sync::Mutex<crate::iptables::Ipsets>>,
     pub baseline_repaired: bool,
     /// one-time warning flag: xt_comment unavailable → conntrack
     /// fast-path re-assert disabled (see reassert_conntrack_fastpath)
@@ -282,10 +287,15 @@ pub struct Supervisor<'a> {
 }
 
 impl<'a> Supervisor<'a> {
-    pub fn new(ipt: &'a Iptables, cfg: &'a crate::config::Config) -> Self {
+    pub fn new(
+        ipt: &'a Iptables,
+        cfg: &'a crate::config::Config,
+        ipsets: Arc<std::sync::Mutex<crate::iptables::Ipsets>>,
+    ) -> Self {
         Supervisor {
             ipt,
             cfg,
+            ipsets,
             baseline_repaired: false,
             fastpath_warned: false,
             flush_detected: false,
@@ -294,13 +304,20 @@ impl<'a> Supervisor<'a> {
 
     /// One watchdog cycle. Parity: Daemon.watchdog.
     pub fn watchdog_cycle(&mut self) -> bool {
+        // fresh read every cycle: a startup load racing the first tick, a
+        // signed-file change mid-run — the cycle re-asserts whatever the
+        // CURRENT grant state says (missing rules inserted, extras left
+        // to the restart path — there is no hot-swap by design)
+        let ipsets = self.ipsets.lock().unwrap().clone();
         let mut check_failed = false;
         let mut baseline_missing = false;
         self.flush_detected = false;
         // pending afwall RETURN -S snapshots (the "-S <chain>" sentinel
         // followed by the -I insert — see build_iptables_commands)
         let mut afwall_snapshot: Option<String> = None;
-        for (family, cmd) in crate::iptables::build_iptables_commands(self.cfg) {
+        for (family, cmd) in
+            crate::iptables::build_iptables_commands_with_ipsets(self.cfg, &ipsets)
+        {
             let op = cmd_op(&cmd);
             if op == "-N" || op == "-F" {
                 continue;
