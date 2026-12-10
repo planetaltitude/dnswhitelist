@@ -64,6 +64,21 @@ object DeviceStore {
             ?: DEFAULT_SERVER
     }
 
+    /**
+     * The daemon_enabled flag's LAST-KNOWN UI state (the signed file is
+     * the authority; this prefs mirror is written at the same gated
+     * moment and read by the toggle before the daemon's own load).
+     * Absent pref = enabled (pre-flag installs).
+     */
+    fun readDaemonEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean("daemon_enabled", true)
+
+    fun setDaemonEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean("daemon_enabled", enabled).apply()
+    }
+
     /** Set the active server: pref mirror + the tracked binding file. */
     fun setActiveServer(context: Context, server: String) {
         val id = sanitize(server)

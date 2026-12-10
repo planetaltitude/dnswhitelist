@@ -124,6 +124,7 @@ fn candidate_filter_uses_shared_predicate() {
         dns_pairs: [("172.18.175.128".to_string(), "40.89.244.232".to_string())]
             .into_iter()
             .collect(),
+        self_addrs: std::collections::HashSet::new(),
     };
     // blocked (unlearned dst): candidate
     let blocked = CtEntry {

@@ -165,3 +165,15 @@ pub fn canonical_domain_list(domains: &std::collections::HashSet<String>) -> Str
 pub fn gateway_from_subnet(subnet: &str) -> String {
     subnet.split('/').next().unwrap_or("").to_string()
 }
+
+/// Parse the daemon_enabled flag body: "on"/"off" (trimmed,
+/// case-insensitive). Anything else = None (the caller treats garbage
+/// as disabled — fail-closed: a malformed flag file must never leave
+/// the firewall running).
+pub fn parse_enabled_flag(body: &str) -> Option<bool> {
+    match body.trim().to_ascii_lowercase().as_str() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }
+}

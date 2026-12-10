@@ -38,13 +38,16 @@ fn assert_app_parseable_shape(line: &str) {
     let body = line
         .trim_start_matches(|c| c != '[')
         .strip_prefix("[-] ")
-        .unwrap_or_else(|| panic!("fixture line lacks '[-] ' prefix: {}", line));
+        .or_else(|| line.trim_start_matches(|c| c != '[').strip_prefix("[.] "))
+        .unwrap_or_else(|| panic!("fixture line lacks '[-]'/'[.]' prefix: {}", line));
     let (tagged, rest) = body
         .split_once(':')
         .unwrap_or_else(|| panic!("fixture line lacks ':' separator: {}", line));
-    // tagged = "Raw block (raw53)" | "Raw block (?)" | "Raw block"
+    // tagged = "Raw block (raw53)" | "Raw block (?)" | "Flow (conntrack)" ...
     assert!(
-        tagged.starts_with("Raw block") || tagged.starts_with("Tail reject"),
+        tagged.starts_with("Raw block")
+            || tagged.starts_with("Tail reject")
+            || tagged.starts_with("Flow"),
         "fixture line has unexpected tag: {}",
         line
     );

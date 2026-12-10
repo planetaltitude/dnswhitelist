@@ -121,6 +121,10 @@ pub struct AllowState {
     pub ipsets_udp: HashSet<String>,
     /// learned DNS pairs (the Pipeline's own table, cloned under lock)
     pub dns_pairs: HashSet<(String, String)>,
+    /// the server's own interface addresses (the daemon's DNS service
+    /// lives here): flows TO these = infrastructure (the client's DNS
+    /// queries to :5353) — never blocked candidates
+    pub self_addrs: HashSet<String>,
 }
 
 impl AllowState {
@@ -151,6 +155,11 @@ impl AllowState {
 /// the table in-memory before the kernel rules exist).
 pub fn is_blocked_candidate(e: &CtEntry, allow: &AllowState) -> bool {
     if !allow.in_tether(&e.src) {
+        return false;
+    }
+    // the server's own addrs: the client's DNS/infra flows to the
+    // daemon itself — never blocks (the daemon SERVES these)
+    if allow.self_addrs.contains(&e.dst) {
         return false;
     }
     if e.connmark != 0 || e.assured {
@@ -261,7 +270,31 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
             .keys()
             .cloned()
             .collect(),
+        self_addrs: local_iface_addrs(),
     }
+}
+
+/// The local machine's own IPv4 addrs (one procfs read per cycle: the
+/// gateway's iface addrs move with vpnhotspot renumbering).
+fn local_iface_addrs() -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(text) = std::fs::read_to_string("/proc/net/fib_trie") {
+        // the fib_trie's LOCAL table hosts the iface addrs: the
+        // "x.x.x.x /32 host LOCAL" lines — parse the ip token
+        for line in text.lines() {
+            let l = line.trim();
+            if l.contains("/32 host LOCAL") {
+                if let Some(ip) = l.split_whitespace().next() {
+                    if ip.parse::<std::net::Ipv4Addr>().is_ok()
+                        && !ip.starts_with("127.")
+                    {
+                        out.insert(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Cycle-time gate: parse + predicate over `lines` synthetic entries must
@@ -277,6 +310,7 @@ pub fn cycle_cost_check(text: &str, budget: std::time::Duration) -> bool {
         ipsets_tcp: HashSet::new(),
         ipsets_udp: HashSet::new(),
         dns_pairs: HashSet::new(),
+        self_addrs: HashSet::new(),
     };
     let n_blocked = entries.iter().filter(|e| is_blocked_candidate(e, &allow)).count();
     let _ = n_blocked;

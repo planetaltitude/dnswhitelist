@@ -35,14 +35,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        // swipe-away/back-out close: teardown UNLESS keep_alive (the
-        // daemon keeps running by user choice)
-        val prefs = getSharedPreferences("settings", 0)
-        val mode = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
-        if (isFinishing && mode != "keep_alive") {
-            stopService(Intent(this, DaemonSupervisorService::class.java)
-                .setAction(DaemonSupervisorService.ACTION_STOP))
-        }
+        // keep_alive machinery ALWAYS (the daemon survives app closes;
+        // START_STICKY revives the supervisor). The only way to stop =
+        // the Settings daemon toggle (Gatekeeper-gated signed flag).
         super.onDestroy()
     }
 

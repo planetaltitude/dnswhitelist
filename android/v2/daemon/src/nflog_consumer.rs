@@ -301,6 +301,104 @@ pub fn format_block_line(prefix: Option<&str>, src: &str, dst: &str) -> String {
     format!("[-] {} ({}): {} -> {}", tag, tap, src, dst)
 }
 
+/// The event's proto byte → the contract's proto label.
+pub fn proto_name_num(p: u8) -> &'static str {
+    match p {
+        1 => "icmp",
+        6 => "tcp",
+        17 => "udp",
+        _ => "other",
+    }
+}
+
+/// The conntrack EVENT line (`[.] Flow (conntrack): src -> dst:port
+/// (proto)`) — informational flow observability (the subsys-1 CT
+/// frames this daemon receives: NEW/UPDATE/DESTROY for confirmed
+/// flows). NOT a block label: most events are allowed/infra flows
+/// (the client's DNS to the daemon, whitelisted-domain conns); the
+/// app's isRawBlockLine excludes them from the IPs page.
+pub fn format_flow_line(src: &str, dst: &str, dport: u16, proto: &str) -> String {
+    format!("[.] Flow (conntrack): {} -> {}:{} ({})", src, dst, dport, proto)
+}
+
+/// Is this datagram a CTNETLINK event (subsys 1)? The device's
+/// nfnetlink.h: NFNL_SUBSYS_CTNETLINK=1 (NFLOG=4, NFQUEUE=3) — the
+/// subsys lives in the nlmsg_type's HIGH byte.
+fn is_ct_event(raw: &[u8]) -> bool {
+    raw.len() >= 6 && u16::from_le_bytes([raw[4], raw[5]]) >> 8 == 1
+}
+
+/// Minimal CTA walk for the event's identity: the FIRST nested
+/// CTA_TUPLE_ORIG (attr 4? — the event message's TLVs: the tuple
+/// attrs nest CTA_TUPLE_IP(1) {CTA_IP_V4_SRC(1), CTA_IP_V4_DST(2)}
+/// + CTA_TUPLE_PROTO(2) {CTA_PROTO_NUM(1), DST_PORT(3)}).
+/// Returns (src, dst, proto_num, dport) — best-effort; None for
+/// frames without a v4 tuple (v6 rows are out of scope by design).
+pub fn parse_ct_event(raw: &[u8]) -> Option<(String, String, u8, u16)> {
+    if !is_ct_event(raw) {
+        return None;
+    }
+    let nl_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+    if nl_len > raw.len() || raw.len() < 20 {
+        return None;
+    }
+    let body = &raw[20..nl_len];
+    let mut src = None;
+    let mut dst = None;
+    let mut proto = 0u8;
+    let mut dport = 0u16;
+
+    // iterative walk (depth ≤ 4): tuple attrs may nest deeper; collect
+    // the plain CTA_IP_V4_SRC(1)/V4_DST(2) 4-byte TLVs + the proto/
+    // port TLVs wherever they appear inside a TUPLE_ORIG subtree
+    let mut stack = vec![(body, 0u8)];
+    while let Some((buf, depth)) = stack.pop() {
+        if depth > 4 {
+            continue;
+        }
+        let mut off = 0usize;
+        while off + 4 <= buf.len() {
+            let alen = u16::from_le_bytes([buf[off], buf[off + 1]]) as usize;
+            let atype = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) & 0x3FFF;
+            let nested = u16::from_le_bytes([buf[off + 2], buf[off + 3]]) & 0x8000 != 0;
+            if alen < 4 || off + alen > buf.len() {
+                break;
+            }
+            let val = &buf[off + 4..off + alen];
+            match (atype, nested) {
+                (4, true) => stack.push((val, depth + 1)), // CTA_TUPLE_ORIG
+                (1, true) => stack.push((val, depth + 1)), // CTA_TUPLE_IP
+                (2, true) => stack.push((val, depth + 1)), // CTA_TUPLE_PROTO
+                (1, false) if val.len() == 4 => {
+                    // CTA_IP_V4_SRC
+                    if src.is_none() {
+                        src = Some(format!("{}.{}.{}.{}", val[0], val[1], val[2], val[3]));
+                    }
+                }
+                (2, false) if val.len() == 4 => {
+                    // CTA_IP_V4_DST
+                    if dst.is_none() {
+                        dst = Some(format!("{}.{}.{}.{}", val[0], val[1], val[2], val[3]));
+                    }
+                }
+                (1, false) if val.len() == 1 => proto = val[0], // CTA_PROTO_NUM (in PROTO subtree)
+                (3, false) if val.len() == 2 => {
+                    // CTA_PROTO_DST_PORT
+                    dport = u16::from_be_bytes([val[0], val[1]]);
+                }
+                _ => {}
+            }
+            off += (alen + 3) & !3;
+        }
+    }
+    // the walk visits ALL nested TLVs — a DESTROY event's payload also
+    // carries CTA_TUPLE_REPLY (the reply tuple): its IPs would overwrite
+    // the orig's... the reply's src/dst are SWAPPED: prefer the FIRST
+    // seen (orig comes first in the message — the None-guards above
+    // already keep the first)
+    Some((src?, dst?, proto, dport))
+}
+
 /// Run the consumer loop until `stop` is set. `log_raw_block` receives the
 /// formatted message; failures degrade (return) without panicking.
 ///
@@ -321,6 +419,26 @@ pub fn run_consumer(
         match recv_nflog(fd, 1.0) {
             Ok(Some(raw)) => {
                 if raw.is_empty() || raw.len() > RECV_BUF {
+                    continue;
+                }
+                // ROUTE BY SUBSYSTEM: the subsys-1 frames = CTNETLINK
+                // events (flow observability — mostly allowed/infra
+                // flows), NOT blocks; NFLOG frames (subsys 4) = the
+                // block taps (none delivered on this kernel, but the
+                // path stays for stock kernels). Labeling honesty:
+                // events emit [.] Flow lines; blocks keep [-].
+                if is_ct_event(&raw) {
+                    if let Some((src, dst, proto, dport)) = parse_ct_event(&raw) {
+                        let now = Instant::now();
+                        if dedup.should_log(&src, &dst, now) {
+                            log_raw_block(format_flow_line(
+                                &src,
+                                &dst,
+                                dport,
+                                proto_name_num(proto),
+                            ));
+                        }
+                    }
                     continue;
                 }
                 let parsed = match parse_nfulnl_packet(&raw) {

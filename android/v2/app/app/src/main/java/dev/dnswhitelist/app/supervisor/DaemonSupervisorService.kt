@@ -34,7 +34,7 @@ class DaemonSupervisorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val prefs = getSharedPreferences("settings", 0)
-        val keepAlive = (prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") == "keep_alive"
+                val keepAlive = true // the only close-policy now
         when (intent?.action) {
             ACTION_STOP -> {
                 stopDaemon()
@@ -50,6 +50,18 @@ class DaemonSupervisorService : Service() {
                 stopping = false
                 stopDaemon()
                 spawnDaemon()
+            }
+            ACTION_DISABLE -> {
+                // The signed daemon_enabled flag = off: the daemon
+                // self-tears-down (fail_open) on its own mtime watch;
+                // here: the monitor stands down (no respawn) + the
+                // foreground UI clears. The daemon's exit completes the
+                // disable. The guard already ran in spawnDaemon (if a
+                // respawn was pending).
+                stopping = true
+                monitorThread?.interrupt()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                // NOT stopSelf: the toggle may re-enable → ACTION_RESTART
             }
             else -> spawnDaemon()
         }
@@ -71,14 +83,9 @@ class DaemonSupervisorService : Service() {
      * every other policy tears down exactly like ACTION_STOP.
      */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        val mode = getSharedPreferences("settings", 0)
-            .getString("teardown_policy", "fail_closed") ?: "fail_closed"
-        if (mode != "keep_alive") {
-            stopping = true
-            stopDaemon() // idempotent: daemonPid-null guard + SIGTERM grace
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
+        // keep_alive machinery always: the daemon keeps enforcing
+        // headless on swipe; the supervisor stays. The only stop =
+        // the Settings daemon toggle (the signed flag).
         super.onTaskRemoved(rootIntent)
     }
 
@@ -99,7 +106,30 @@ class DaemonSupervisorService : Service() {
 
 
 
+    /** The signed daemon_enabled flag (the last publish's content);
+     *  true = enabled (also when the file is absent = pre-flag install).
+     *  Garbage = disabled (fail-closed parity with the daemon). */
+    private fun daemonEnabledByFlag(): Boolean {
+        val f = java.io.File(
+            dev.dnswhitelist.app.store.DeviceStore.serverDir(this, activeServerName()),
+            "daemon_enabled",
+        )
+        if (!f.exists()) return true // pre-flag install
+        val raw = runCatching { f.readBytes() }.getOrNull() ?: return false
+        if (raw.size < 8) return false
+        val body = String(raw, 8, raw.size - 8, Charsets.US_ASCII).trim()
+        return body.equals("on", ignoreCase = true)
+    }
+
+    private fun activeServerName(): String =
+        dev.dnswhitelist.app.store.DeviceStore.activeServer(this)
+
     private fun spawnDaemon() {
+        if (!daemonEnabledByFlag()) {
+            logToDaemonLog("[*] daemon disabled by signed config; not starting")
+            updateNotif("Daemon disabled (enable in Settings)")
+            return
+        }
         if (daemonPid != null) return
         stopping = false
         if (adoptHealthyDaemon()) return
@@ -281,6 +311,10 @@ class DaemonSupervisorService : Service() {
                     return@Thread
                 }
                 if (stopping) return@Thread
+                if (!daemonEnabledByFlag()) {
+                    logToDaemonLog("[*] daemon disabled by signed config; monitor standing down")
+                    return@Thread
+                }
                 daemonPid = null
                 spawnDaemon()
                 val newPid = daemonPid
@@ -365,10 +399,7 @@ class DaemonSupervisorService : Service() {
         nm.notify(REOPEN_NOTIF_ID, notif)
     }
 
-    private fun keepAliveMode(): Boolean {
-        val prefs = getSharedPreferences("settings", 0)
-        return (prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") == "keep_alive"
-    }
+    private fun keepAliveMode(): Boolean = true // keep_alive is the only policy now
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -380,6 +411,7 @@ class DaemonSupervisorService : Service() {
         const val REOPEN_NOTIF_ID = 2
         const val ACTION_STOP = "dev.dnswhitelist.app.STOP_DAEMON"
         const val ACTION_RESTART = "dev.dnswhitelist.app.RESTART_DAEMON"
+        const val ACTION_DISABLE = "dev.dnswhitelist.app.DISABLE_DAEMON"
         /** The daemon's UDP/TCP proxy port (matches buildConfig's
          *  PROXY_LISTEN_PORT); the port-clear guard checks this. */
         const val PORT = 5353

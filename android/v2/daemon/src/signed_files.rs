@@ -652,6 +652,7 @@ impl Poller {
             "tcp/whitelist_cidrs",
             "udp/whitelist_cidrs",
             "config",
+            "daemon_enabled",
         ];
         for base in bases {
             let path = self.handoff_dir.join(base);

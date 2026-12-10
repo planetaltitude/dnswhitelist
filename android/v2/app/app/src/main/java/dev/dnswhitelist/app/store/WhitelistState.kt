@@ -242,8 +242,9 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
         context: android.content.Context,
         server: String = serverName,
     ): HandoffStore.Entry {
-        val prefs = context.getSharedPreferences("settings", 0)
-        val policy = prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed"
+        // keep_alive is the ONLY close policy now (the daemon survives
+        // app closes; disabling = the separate signed daemon_enabled flag)
+        val policy = "keep_alive"
         // per-server config: the HANDOFF_DIR baked into the body must be
         // THAT server's dir (the daemon spawns pointing at one server)
         val body = DeviceStore.daemonConfigBodyFor(context, server, policy)

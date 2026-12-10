@@ -892,6 +892,57 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // network between runs and static subnets blackholed client DNS.
     crate::config::resolve_tether_subnets(&mut cfg, log.as_ref());
 
+    // SIGNED DAEMON-ENABLED FLAG (Gatekeeper-gated in the app): "off" =
+    // the fail_open teardown (our rules removed, other apps' rules
+    // intact) + exit — the explicit user disable outranks everything
+    // (keep_alive included). Missing/unreadable: treated as disabled
+    // UNTIL the flag file exists? NO: missing = ENABLED (the pre-flag
+    // deployments' compatibility — the flag file appears on the first
+    // toggle; absent = the user never disabled). Garbage body = OFF
+    // (fail-closed: a malformed flag never leaves the firewall running).
+    let mut flag_state: Option<SignedFileState> = None;
+    let daemon_enabled = match bootstrap_poller.poll("daemon_enabled", &mut flag_state, &|raw| {
+        // the grammar probe: the 8-byte version header + an on/off body
+        let body = std::str::from_utf8(&raw[8..]).ok()?;
+        crate::grammar::parse_enabled_flag(body).map(|_| vec![body.trim().to_string()])
+    }) {
+        (LoadOutcome::Loaded, Some((version, lines))) => {
+            bootstrap_poller.persist_version("daemon_enabled", version);
+            let on = crate::grammar::parse_enabled_flag(lines.first().map(|s| s.as_str()).unwrap_or(""))
+                .unwrap_or(false);
+            (log)(format!(
+                "[*] daemon_enabled flag: {} (v{})",
+                if on { "on" } else { "off" },
+                version
+            ));
+            on
+        }
+        (LoadOutcome::Unpaired, _) => {
+            (log)("[*] daemon_enabled flag: unpaired — treating as enabled (pre-flag install)".to_string());
+            true
+        }
+        _ => {
+            // absent (no file yet) = enabled (pre-flag compat); a
+            // malformed/rejected flag = OFF (fail-closed)
+            let flag_path = bootstrap_poller.handoff_dir.join("daemon_enabled");
+            if !flag_path.exists() {
+                (log)("[*] daemon_enabled flag: absent — enabled (pre-flag install)".to_string());
+                true
+            } else {
+                (log)("[!] daemon_enabled flag: unreadable/malformed — FAIL-CLOSED: daemon disabled".to_string());
+                false
+            }
+        }
+    };
+    if !daemon_enabled {
+        (log)("[*] daemon disabled by signed config — running the fail_open teardown and exiting".to_string());
+        let mut off_cfg = cfg.clone();
+        off_cfg.teardown_policy = "fail_open".to_string();
+        teardown_firewall(&ipt, &off_cfg);
+        (log)("[*] Stopped (disabled)".to_string());
+        return;
+    }
+
     // one-line effective tether map: "which interfaces does the running
     // daemon serve, at which addresses" is the first thing to check when
     // a tether's DNS misbehaves — make it always answerable from the log.
@@ -1084,6 +1135,45 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
                     // no restart); shape diffs → clean restart for fresh
                     // rules (same mechanism as whitelist changes)
                     load_signed_config(&poller, &shared);
+                    // daemon_enabled mid-run: off → the fail_open teardown
+                    // + exit (the explicit user disable outranks everything,
+                    // keep_alive included); on→off→on re-enable rides the
+                    // supervisor's respawn path (the app publishes + the
+                    // daemon exits; the supervisor respawns on the next
+                    // open or monitor tick — for the enabled case the
+                    // app's toggle ALSO triggers ACTION_RESTART directly)
+                    {
+                        let mut flag_state: Option<SignedFileState> = None;
+                        let (outcome, loaded) = poller.poll(
+                            "daemon_enabled",
+                            &mut flag_state,
+                            &|raw| {
+                                let body = std::str::from_utf8(&raw[8..]).ok()?;
+                                crate::grammar::parse_enabled_flag(body)
+                                    .map(|_| vec![body.trim().to_string()])
+                            },
+                        );
+                        if let Some((version, lines)) = loaded {
+                            poller.persist_version("daemon_enabled", version);
+                            let on = crate::grammar::parse_enabled_flag(
+                                lines.first().map(|s| s.as_str()).unwrap_or(""),
+                            )
+                            .unwrap_or(false);
+                            if !on {
+                                (shared.log)("[*] daemon disabled by signed config (mid-run) — fail_open teardown + exit".to_string());
+                                let mut off_cfg = shared.cfg.clone();
+                                off_cfg.teardown_policy = "fail_open".to_string();
+                                teardown_firewall(&ipt, &off_cfg);
+                                (shared.log)("[*] Stopped (disabled)".to_string());
+                                shared.stop.set();
+                                return;
+                            } else {
+                                (shared.log)(format!("[*] daemon_enabled flag: on (v{}) — continuing", version));
+                            }
+                        } else if let LoadOutcome::Rejected(reason) = outcome {
+                            (shared.log)(format!("[!] daemon_enabled flag rejected: {} — keeping current state", reason));
+                        }
+                    }
                     poller.note_mtimes_seen();
                 }
                 if tick % 10 == 1 {

@@ -55,138 +55,74 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Text("Settings", style = MaterialTheme.typography.titleLarge)
         Spacer(Modifier.height(12.dp))
 
-        // --- Teardown mode (3-way) ---
-        Text("When app closes", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(4.dp))
-        Row {
-            listOf("fail_closed", "fail_open", "keep_alive").forEach { m ->
-                FilterChip(
-                    selected = mode == m,
-                    onClick = {
-                        val previous = mode
-                        mode = m
-                        if (m == "fail_open" && previous != "fail_open") {
-                            // hold the switch until the confirm dialog:
-                            // keep the chip on the previous mode until
-                            // confirmed (visual honesty — the policy is
-                            // not in effect until signed anyway, but the
-                            // UI must not imply it switched)
-                            mode = previous
-                            confirmFailOpen = m
-                            return@FilterChip
-                        }
-                        prefs.edit().putString("teardown_policy", m).apply()
-                        val act = activity ?: return@FilterChip
-                        // Config change = signed + screenlock-gated (the
-                        // daemon rejects unsigned config): one fresh
-                        // Gatekeeper prompt, same as every whitelist change.
-                        dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                            act,
-                            title = "Config change",
-                            subtitle = "teardown policy: $m",
-                            onSuccess = {
-                                // Shared helper: body + sign + audit commit
-                                // (same path the re-enroll flows use, so
-                                // config can't drift from the other files).
-                                // NOTE: overrides the prefs value with `m`
-                                // first — the toggle IS the policy change.
-                                context.getSharedPreferences("settings", 0)
-                                    .edit().putString("teardown_policy", m).apply()
-                                dev.dnswhitelist.app.store.WhitelistState(
-                                    dev.dnswhitelist.app.store.HandoffStore(
-                                        context,
-                                        dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
-                                    ),
-                                    dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
-                                ).writeSignedConfig(
-                                    { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) },
-                                    context,
-                                ).let { entry ->
-                                    message = "config v${entry.version} signed ($m applies on next app close)"
-                                }
-                            },
-                            onError = { message = "config change failed: $it" },
-                        )
-                    },
-                    label = {
-                        Text(
-                            when (m) {
-                                "fail_closed" -> "Block all"
-                                "fail_open" -> "Allow all"
-                                else -> "Keep alive"
-                            }
-                        )
-                    },
-                )
-                Spacer(Modifier.width(4.dp))
-            }
+        // --- Daemon enable/disable (Gatekeeper-gated signed flag) ---
+        // The ONLY close-behavior control: keep_alive machinery always
+        // (the daemon survives app closes; START_STICKY revives the
+        // supervisor); disabling = the explicit biometric-gated user
+        // action → the signed daemon_enabled flag → the daemon runs the
+        // fail_open teardown and exits; the supervisor idles while off.
+        var daemonEnabled by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.DeviceStore
+                .readDaemonEnabled(context))
         }
-        Text(
-            when (mode) {
-                "fail_closed" -> "Fail-closed: all subnet traffic blocked until the app reopens."
-                "fail_open" -> "Fail-open: closing the app removes ALL whitelist enforcement — tethered clients follow only afwall/vpnhotspot rules."
-                else -> "Keep alive: daemon keeps running with the whitelist enforced; a notification reopens the app if it dies."
-            },
-            style = MaterialTheme.typography.bodySmall,
-        )
-        if (confirmFailOpen != null) {
-            // The one policy that WIDENS the network on close: switching
-            // to it is gated by an explicit warn+confirm before the
-            // Gatekeeper crypto prompt. Cancel = no change at all.
-            androidx.compose.material3.AlertDialog(
-                onDismissRequest = { confirmFailOpen = null },
-                title = { Text("Allow all when closed?") },
-                text = {
-                    Text(
-                        "With fail-open, closing the app removes ALL " +
-                            "whitelist enforcement — tethered clients " +
-                            "follow only afwall/vpnhotspot rules (everything " +
-                            "not blocked there passes, whitelisted or not). " +
-                            "Continue?"
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = {
-                        val m = confirmFailOpen ?: return@TextButton
-                        confirmFailOpen = null
-                        mode = m
-                        prefs.edit().putString("teardown_policy", m).apply()
-                        val act = activity ?: return@TextButton
-                        // the SAME signed-write flow as the other modes
-                        dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                            act,
-                            title = "Config change",
-                            subtitle = "teardown policy: $m",
-                            onSuccess = {
-                                val store = dev.dnswhitelist.app.store.HandoffStore(
-                                    context,
-                                    dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Daemon", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (daemonEnabled) "Running (keeps running when the app closes)." +
+                        " Disabling removes the firewall (whitelist enforcement off)."
+                    else "DISABLED — no whitelist enforcement. Enabling restarts the firewall.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = daemonEnabled,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = if (want) "Enable daemon" else "Disable daemon",
+                        subtitle = if (want) "restores whitelist enforcement"
+                        else "removes ALL whitelist enforcement (fail-open teardown)",
+                        onSuccess = {
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            val entry = store.writeSigned(
+                                "daemon_enabled",
+                                if (want) "on" else "off",
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.DeviceStore.setDaemonEnabled(context, want)
+                            daemonEnabled = want
+                            if (want) {
+                                // on→off→on: the supervisor must re-spawn (the
+                                // daemon exited on disable) — the restart action
+                                context.startForegroundService(
+                                    android.content.Intent(
+                                        context,
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                    ).setAction(
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART
+                                    )
                                 )
-                                val body = dev.dnswhitelist.app.store.DeviceStore
-                                    .daemonConfigBody(context, m)
-                                    ?: return@authenticate
-                                val entry = store.writeSigned(
-                                    "config",
-                                    body,
-                                ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
-                                dev.dnswhitelist.app.store.WhitelistRepo(
-                                    dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
-                                    listOf(
-                                        dev.dnswhitelist.app.store.DeviceStore
-                                            .serverRepoPath(
-                                                dev.dnswhitelist.app.store.DeviceStore
-                                                    .activeServer(context)
-                                            ) + "/config",
-                                    ),
-                                ).commit("config v${entry.version} teardown=$m")
-                                message = "config v${entry.version} signed ($m applies on next app close)"
-                            },
-                            onError = { message = "config change failed: $it" },
-                        )
-                    }) { Text("Allow all") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { confirmFailOpen = null }) { Text("Cancel") }
+                            } else {
+                                // the daemon self-exits on the flag (mtime-watch);
+                                // stop the foreground service UI (no respawn: the
+                                // spawn paths consult the signed flag)
+                                context.startForegroundService(
+                                    android.content.Intent(
+                                        context,
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java,
+                                    ).setAction(
+                                        dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_DISABLE
+                                    )
+                                )
+                            }
+                            message = "${entry.version}: daemon ${if (want) "enabled" else "disabled"}"
+                        },
+                        onError = { message = "daemon toggle failed: $it" },
+                    )
                 },
             )
         }

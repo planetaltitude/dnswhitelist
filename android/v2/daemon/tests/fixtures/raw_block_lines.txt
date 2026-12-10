@@ -43,3 +43,10 @@
 # L2 — the reject-moment log that works on this kernel (NFLOG has no
 # IPv4 backend; NFQUEUE create is blocked). Port-suffixed dst:
 [-] Raw block (tee): 172.18.175.128 -> 151.101.3.42:443 (tcp)
+# conntrack EVENT plane (nflog_consumer::format_flow_line): the subsys-1
+# CT events the daemon receives (NEW/UPDATE/DESTROY for confirmed flows —
+# mostly allowed/infra traffic: the client's DNS to the daemon,
+# whitelisted-domain conns). Informational, NOT blocks — the app's
+# isRawBlockLine excludes them from the IPs page:
+[.] Flow (conntrack): 10.143.16.128 -> 10.143.16.230:53 (udp)
+[.] Flow (conntrack): 10.143.16.128 -> 40.89.244.232:443 (tcp)
