@@ -3031,7 +3031,9 @@ def main() -> int:
     if not args.json:
         print(f"[*] gateway={cfg.gateway} whitelist={cfg.whitelist_domain} "
               f"blocked={cfg.blocked_domain} resolver={cfg.hardcoded_resolver} "
-              f"blocked-ip={cfg.blocked_ip}", file=sys.stderr)
+              f"blocked-ip={cfg.blocked_ip} "
+              f"static-ip={cfg.static_ip or '(unset — static probes skip)'}",
+              file=sys.stderr)
         ns = resolv_conf_nameservers()
         if ns and cfg.gateway not in ns:
             print(f"[!] note: the OS resolver is {', '.join(ns)}, not the gateway — "
