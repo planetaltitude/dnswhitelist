@@ -30,4 +30,29 @@ class CanonicalizerTest {
         val out = Canonicalizer.ipEntries(setOf("# comment", "", "192.0.2.1"))
         assertEquals("192.0.2.1\n", out)
     }
+
+    // ---- entry validation (the import/add path: comma-split + strict filter) ----
+
+    @Test
+    fun `isIpOrCidr validates exactly like the writer filter`() {
+    val cases = listOf(
+        "151.101.3.42" to true,
+        "10.0.0.0/24" to true,
+        "0.0.0.0/0" to true,
+        "255.255.255.255/32" to true,
+        "256.1.1.1" to false,
+        "1.2.3" to false,
+        "1.2.3.4.5" to false,
+        "example.com" to false,
+        "::1" to false,
+        "" to false,
+        "1.2.3.4,5.6.7.8" to false, // a comma-joined line is NOT an IP
+        "1.2.3.4/33" to false,
+        "1.2.3.4/-1" to false,
+        " 1.2.3.4" to false,        // untrimmed input rejected (trim first)
+    )
+    for ((s, ok) in cases) {
+        assertEquals("isIpOrCidr($s)", ok, Canonicalizer.isIpOrCidr(s))
+    }
+}
 }

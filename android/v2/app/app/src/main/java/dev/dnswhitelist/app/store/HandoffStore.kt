@@ -38,7 +38,7 @@ object Canonicalizer {
     }
 
     /** Valid IPv4 dotted-quad, optionally with a /0-32 prefix. */
-    private fun isIpOrCidr(s: String): Boolean {
+    fun isIpOrCidr(s: String): Boolean {
         val (ipPart, prefixOk) = if (s.contains('/')) {
             val (ip, p) = s.split('/', limit = 2).let { it[0] to it.getOrNull(1) }
             val prefix = p?.toIntOrNull() ?: return false

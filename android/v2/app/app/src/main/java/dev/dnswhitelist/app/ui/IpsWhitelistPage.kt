@@ -15,6 +15,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import dev.dnswhitelist.app.security.Gatekeeper
 import dev.dnswhitelist.app.security.SigningKey
+import dev.dnswhitelist.app.store.Canonicalizer
 import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistSigner
 import dev.dnswhitelist.app.store.WhitelistState
@@ -110,9 +111,15 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
                 singleLine = true,
             )
             Spacer(Modifier.width(8.dp))
-            IconButton(onClick = {
+            Button(onClick = {
+                if (activity == null) return@Button
                 val ip = newIp.trim()
-                if (ip.isEmpty() || activity == null) return@IconButton
+                // validate BEFORE the auth ceremony: garbage never reaches
+                // Gatekeeper (the strict IP/CIDR filter = the writer's own)
+                if (!Canonicalizer.isIpOrCidr(ip)) {
+                    message = "not an IP/CIDR: $ip"
+                    return@Button
+                }
                 Gatekeeper.authenticate(
                     activity,
                     title = "Add IP grant",
@@ -200,17 +207,27 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
             )
             Button(onClick = {
                 if (activity == null) return@Button
-                val parsed = importText.lines()
+                // comma-split (paste-tolerant) + strict IP/CIDR filter:
+                // garbage tokens never enter the state; the skip count
+                // surfaces the drops (no silent losses)
+                val tokens = importText.lines().flatMap { it.split(",") }
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.startsWith("#") }
-                    .toSet()
+                val valid = tokens.filter { Canonicalizer.isIpOrCidr(it) }.toSet()
+                val skipped = tokens.size - valid.size
+                if (valid.isEmpty()) {
+                    message = "nothing to import (no valid IPs/CIDRs)"
+                    return@Button
+                }
                 Gatekeeper.authenticate(
                     activity,
                     title = "Import IP grants",
-                    subtitle = "${parsed.size} ips (both protos)",
+                    subtitle = "${valid.size} ips (both protos)" +
+                        if (skipped > 0) " — $skipped skipped: not IPs" else "",
                     onSuccess = {
-                        state.import(emptySet(), parsed, parsed, { v, c -> WhitelistSigner.sign(v, c) }, context)
-                        message = "imported ${parsed.size} ips"
+                        state.import(emptySet(), valid, valid, { v, c -> WhitelistSigner.sign(v, c) }, context)
+                        message = "imported ${valid.size} ips" +
+                            if (skipped > 0) " ($skipped skipped: not IPs)" else ""
                         showImport = false
                     },
                     onError = { message = "import failed: $it" },
