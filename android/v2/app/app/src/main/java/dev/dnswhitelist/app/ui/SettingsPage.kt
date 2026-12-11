@@ -358,6 +358,33 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
 
         Spacer(Modifier.height(24.dp))
+        // --- Requirements ---
+        Text("Requirements", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "• Rooted device (Magisk) — grant the root prompt on first run.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "• VPN Hotspot (github.com/Mygod/VPNHotspot) — the tethering " +
+                "app: ethernet (eth0) or Wi-Fi (wlan1) tether.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "• AFWall+ — phone-wide default-deny firewall (custom script " +
+                "from the repo, per Setup below).",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "• A VPN on this phone (Mullvad, Tailscale, …) — THIS client " +
+                "maintains the VPN tunnel for ALL tethered devices: they " +
+                "get the VPN's egress without configuring anything.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        Spacer(Modifier.height(24.dp))
         // --- Setup (companion apps) ---
         // The tether stack needs two companion apps configured ONCE:
         // vpnhotspot (the tether itself) + AFWall+ (the phone-wide
@@ -438,7 +465,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             "3. Connect a tethering client via ethernet or wireless " +
-                "tethering (VPN Hotspot).",
+                "tethering (VPN Hotspot). Disable any VPN on the CLIENT " +
+                "device — this phone provides the VPN for all tethered " +
+                "clients; a client-side VPN would route its traffic " +
+                "outside the firewall and the shared tunnel.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -453,6 +483,15 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Text(
             "5. Restart the phone to disable the whitelist firewall. " +
                 "Disabling blocks ALL tethering traffic (fail-closed).",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(10.dp))
+        Text(
+            "Note: keep this app's NETWORK permission OFF (GrapheneOS → " +
+                "App permissions) unless you want PTR queries in IP " +
+                "Blocks to resolve names — the firewall itself needs no " +
+                "network access; without the permission IP Blocks shows " +
+                "raw IPs only.",
             style = MaterialTheme.typography.bodySmall,
         )
     }
