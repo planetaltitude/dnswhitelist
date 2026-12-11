@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.launch
 import dev.dnswhitelist.app.security.Gatekeeper
 import dev.dnswhitelist.app.store.DeviceStore
 import dev.dnswhitelist.app.store.WhitelistSigner
@@ -282,19 +283,51 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         // + page reopen re-enables import without a process restart (the
         // old remember{} cached the gate across the wipe)
         val empty = ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context))
+        // keyless (wiped keystore): the import auto-enrolls FIRST — one
+        // ceremony ("Enroll screen lock & restore") creates the key, then
+        // the picker launches; no dead end, no second prompt
+        val keyReady = dev.dnswhitelist.app.security.SigningKey.exists()
+        fun launchRestorePicker() {
+            val act = activity ?: return
+            val err = ExportHelper.restoreBackup(act)
+            if (err != null) {
+                message = err
+            } else {
+                dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
+                    ExportHelper.handleRestoreResult(
+                        act, ExportHelper.REQUEST_RESTORE, resultCode, data,
+                    ) { result -> message = result }
+                }
+            }
+        }
         Button(
             enabled = empty,
             onClick = {
-                if (activity == null) return@Button
-                val err = ExportHelper.restoreBackup(activity)
-                if (err != null) {
-                    message = err
+                val act = activity ?: return@Button
+                if (keyReady) {
+                    launchRestorePicker()
                 } else {
-                    dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
-                        ExportHelper.handleRestoreResult(
-                            activity, ExportHelper.REQUEST_RESTORE, resultCode, data,
-                        ) { result -> message = result }
-                    }
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Enroll screen lock & restore",
+                        subtitle = "creates the signing key, then restores the backup",
+                        onSuccess = {
+                            // keygen ~4s on StrongBox — off main
+                            kotlinx.coroutines.CoroutineScope(
+                                kotlinx.coroutines.Dispatchers.IO
+                            ).launch {
+                                val ok = dev.dnswhitelist.app.security.SigningKey.ensureCreated(context)
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    if (ok) {
+                                        launchRestorePicker()
+                                    } else {
+                                        message = "keygen failed — try again"
+                                    }
+                                }
+                            }
+                        },
+                        onError = { message = "enroll canceled: $it" },
+                    )
                 }
             },
         ) {

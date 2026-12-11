@@ -363,6 +363,25 @@ object ExportHelper {
         @Volatile var uri: android.net.Uri? = null
     }
 
+    /** Restore progress signal (AppNav observes): the interstitial shows
+     *  while [inProgress]; flipping false bumps the observer's store
+     *  epoch (all scoped WhitelistStates rebuild + restore fresh — the
+     *  post-restore blank/partial lists were stale in-memory sets). */
+    object RestoreEvents {
+        val inProgress = androidx.compose.runtime.mutableStateOf(false)
+        var onComplete: (() -> Unit)? = null
+
+        fun begin() {
+            inProgress.value = true
+        }
+
+        fun end() {
+            inProgress.value = false
+            onComplete?.invoke()
+            onComplete = null
+        }
+    }
+
     /**
      * The restore flow, stage 1 (picker): gate FIRST (restore only on
      * an empty config set — repoIsEmpty), then the SAF open dialog.
@@ -370,10 +389,8 @@ object ExportHelper {
      * ([handleRestoreResult], registered via MainActivity.pendingCallbacks).
      */
     fun restoreBackup(activity: Activity): String? {
-        val root: File = DeviceStore.repoRoot(activity)
-        if (!repoIsEmpty(root)) {
-            return "restore is only available on an empty config set — this device already has servers configured"
-        }
+        // (the keyless case no longer dead-ends here: the Settings flow
+        // auto-enrolls via its own ceremony before calling this)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "application/octet-stream"
@@ -455,13 +472,22 @@ object ExportHelper {
                         onSuccess = {
                             Thread {
                                 val outcome = runCatching {
+                                    RestoreEvents.begin()
                                     rebuildFromBackup(context, tmp, servers)
                                 }.fold(
                                     { r -> r },
                                     { e -> "restore failed: ${e.message}" },
                                 )
                                 tmp.deleteRecursively()
-                                activity.runOnUiThread { onResult(outcome) }
+                                // end() flips the interstitial off AND bumps
+                                // the AppNav store epoch (fresh restore of
+                                // every scoped state) — even on failure (a
+                                // partial rebuild is real on disk; the UI
+                                // must show it)
+                                activity.runOnUiThread {
+                                    RestoreEvents.end()
+                                    onResult(outcome)
+                                }
                             }.start()
                         },
                         onError = { msg ->

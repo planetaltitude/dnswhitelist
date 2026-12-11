@@ -1,6 +1,11 @@
 package dev.dnswhitelist.app.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -49,10 +54,16 @@ fun AppNav() {
     var activeServer by remember {
         mutableStateOf(dev.dnswhitelist.app.store.DeviceStore.activeServer(context))
     }
-    val handoff = remember(activeServer) {
+    // STORE EPOCH: bumped when a restore finishes — the scoped stores
+    // re-key (fresh WhitelistStates) and restore() re-reads the disk:
+    // without this the pages held the STALE in-memory sets (blank/partial
+    // lists after a restore until a focus-loss recreation re-ran restore).
+    var storeEpoch by remember { mutableStateOf(0) }
+    val restoring = remember { ExportHelper.RestoreEvents.inProgress }
+    val handoff = remember(activeServer, storeEpoch) {
         dev.dnswhitelist.app.store.HandoffStore(context, activeServer)
     }
-    val state = remember(activeServer) {
+    val state = remember(activeServer, storeEpoch) {
         dev.dnswhitelist.app.store.WhitelistState(handoff, activeServer)
     }
 
@@ -65,7 +76,7 @@ fun AppNav() {
     // first gated edit on the new server would commit the EMPTY state
     // over that server's repo files + handoff (observed live: switching
     // a→b→a then adding a domain wiped a's allowlist).
-    LaunchedEffect(activeServer) {
+    LaunchedEffect(activeServer, storeEpoch) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runCatching {
                 dev.dnswhitelist.app.store.DeviceStore.migrateLegacyIfNeeded(
@@ -87,6 +98,25 @@ fun AppNav() {
              }
          }
      }
+
+    // RESTORE INTERSTITIAL: while the rebuild runs, block the whole
+    // scaffold (navigation mid-rebuild would read half-built stores);
+    // on completion bump the epoch (fresh scoped stores + restore) and
+    // stay on Settings (the restore's result message shows there).
+    LaunchedEffect(Unit) {
+        ExportHelper.RestoreEvents.onComplete = { storeEpoch++ }
+    }
+    if (restoring.value) {
+        Box(
+            Modifier.fillMaxSize(),
+            contentAlignment = androidx.compose.ui.Alignment.Center,
+        ) {
+            androidx.compose.material3.CircularProgressIndicator()
+            Spacer(Modifier.height(12.dp))
+            Text("restoring servers…")
+        }
+        return
+    }
 
     val entries = listOf(
         Triple("domains", "Domains", Icons.Filled.Dns),
