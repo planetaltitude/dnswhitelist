@@ -312,12 +312,19 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         title = "Enroll screen lock & restore",
                         subtitle = "creates the signing key, then restores the backup",
                         onSuccess = {
-                            // keygen ~4s on StrongBox — off main
+                            // keygen ~4s on StrongBox — off main, with the
+                            // interstitial + log (the user sees the 5-10s)
+                            ExportHelper.ProgressEvents.begin("enrolling screen lock…")
+                            ExportHelper.ProgressEvents.logLine("generating RSA-2048 key (StrongBox)…")
                             kotlinx.coroutines.CoroutineScope(
                                 kotlinx.coroutines.Dispatchers.IO
                             ).launch {
                                 val ok = dev.dnswhitelist.app.security.SigningKey.ensureCreated(context)
                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    ExportHelper.ProgressEvents.logLine(
+                                        if (ok) "keygen done" else "keygen FAILED",
+                                    )
+                                    ExportHelper.ProgressEvents.done()
                                     if (ok) {
                                         launchRestorePicker()
                                     } else {

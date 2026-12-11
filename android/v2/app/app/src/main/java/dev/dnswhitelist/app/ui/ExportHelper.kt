@@ -363,20 +363,39 @@ object ExportHelper {
         @Volatile var uri: android.net.Uri? = null
     }
 
-    /** Restore progress signal (AppNav observes): the interstitial shows
-     *  while [inProgress]; flipping false bumps the observer's store
-     *  epoch (all scoped WhitelistStates rebuild + restore fresh — the
-     *  post-restore blank/partial lists were stale in-memory sets). */
-    object RestoreEvents {
-        val inProgress = androidx.compose.runtime.mutableStateOf(false)
+    /** Restore/Enroll progress signal (AppNav observes): the interstitial
+     *  shows while [active]; the title/progress/log-tail render live.
+     *  Flipping false invokes [onComplete] (the restore path bumps the
+     *  AppNav store epoch — fresh scoped states; enroll leaves it unset).
+     *  State writes are thread-safe (Compose snapshots) — the background
+     *  rebuild/keygen threads write directly. */
+    object ProgressEvents {
+        val active = androidx.compose.runtime.mutableStateOf(false)
+        val title = androidx.compose.runtime.mutableStateOf("")
+        val progress = androidx.compose.runtime.mutableStateOf(0)
+        val total = androidx.compose.runtime.mutableStateOf(0) // 0 = indeterminate (spinner)
+        val lines = androidx.compose.runtime.mutableStateOf(listOf<String>())
+
         var onComplete: (() -> Unit)? = null
 
-        fun begin() {
-            inProgress.value = true
+        fun begin(title: String) {
+            this.title.value = title
+            progress.value = 0
+            total.value = 0
+            lines.value = emptyList()
+            active.value = true
         }
 
-        fun end() {
-            inProgress.value = false
+        fun logLine(s: String) {
+            lines.value = (lines.value + s).takeLast(12)
+        }
+
+        fun step() {
+            progress.value += 1
+        }
+
+        fun done() {
+            active.value = false
             onComplete?.invoke()
             onComplete = null
         }
@@ -472,20 +491,22 @@ object ExportHelper {
                         onSuccess = {
                             Thread {
                                 val outcome = runCatching {
-                                    RestoreEvents.begin()
+                                    ProgressEvents.begin("restoring servers…")
+                                    ProgressEvents.logLine("verified: $servers.size server(s) OK")
+                                    ProgressEvents.total.value = servers.size
                                     rebuildFromBackup(context, tmp, servers)
                                 }.fold(
                                     { r -> r },
                                     { e -> "restore failed: ${e.message}" },
                                 )
                                 tmp.deleteRecursively()
-                                // end() flips the interstitial off AND bumps
+                                // end() hides the interstitial AND bumps
                                 // the AppNav store epoch (fresh restore of
                                 // every scoped state) — even on failure (a
                                 // partial rebuild is real on disk; the UI
                                 // must show it)
                                 activity.runOnUiThread {
-                                    RestoreEvents.end()
+                                    ProgressEvents.done()
                                     onResult(outcome)
                                 }
                             }.start()
@@ -515,6 +536,7 @@ object ExportHelper {
         for (s in servers) {
             val name = s.name
             try {
+                ProgressEvents.logLine("$name: importing…")
                 DeviceStore.createServer(context, name)
                 val domains = Canonicalizer.readWireEntries(File(s, "whitelist")) ?: emptySet()
                 val tcp = Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
@@ -523,6 +545,11 @@ object ExportHelper {
                     dev.dnswhitelist.app.store.HandoffStore(context, name), name,
                 )
                 st.import(domains, tcp, udp, signFn, context, replace = true)
+                // full detail: the per-file signed pushes (publish) + the
+                // audit commit landed inside import
+                ProgressEvents.logLine(
+                    "$name: published (${domains.size} domains, ${tcp.size + udp.size} ips)",
+                )
                 // the SAVED flag (the zip's wire-format daemon_enabled file);
                 // garbage/absent → on (restore intent: enforcement comes up)
                 val flagFile = File(s, "daemon_enabled")
@@ -533,8 +560,11 @@ object ExportHelper {
                 val enabled = flagBody != "off"
                 DeviceStore.setDaemonEnabled(context, enabled)
                 lastEnabled = enabled
+                ProgressEvents.logLine("$name: daemon_enabled=${if (enabled) "on" else "off"}")
+                ProgressEvents.step()
                 restored++
             } catch (e: Exception) {
+                ProgressEvents.logLine("$name: FAILED — ${e.message}")
                 throw IllegalStateException("server '$name': ${e.message}", e)
             }
         }

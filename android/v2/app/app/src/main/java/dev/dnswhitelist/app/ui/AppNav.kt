@@ -1,10 +1,13 @@
 package dev.dnswhitelist.app.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.unit.dp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -59,7 +62,7 @@ fun AppNav() {
     // without this the pages held the STALE in-memory sets (blank/partial
     // lists after a restore until a focus-loss recreation re-ran restore).
     var storeEpoch by remember { mutableStateOf(0) }
-    val restoring = remember { ExportHelper.RestoreEvents.inProgress }
+    val restoring = remember { ExportHelper.ProgressEvents.active }
     val handoff = remember(activeServer, storeEpoch) {
         dev.dnswhitelist.app.store.HandoffStore(context, activeServer)
     }
@@ -99,21 +102,56 @@ fun AppNav() {
          }
      }
 
-    // RESTORE INTERSTITIAL: while the rebuild runs, block the whole
-    // scaffold (navigation mid-rebuild would read half-built stores);
-    // on completion bump the epoch (fresh scoped stores + restore) and
-    // stay on Settings (the restore's result message shows there).
+    // RESTORE/ENROLL INTERSTITIAL: while the operation runs, block the
+    // whole scaffold (navigation mid-rebuild would read half-built
+    // stores); a determinate bar when the total is known (restore: per
+    // server), a spinner otherwise (enroll keygen); the log tail below
+    // (monospace, newest at bottom, auto-scrolled). On completion: bump
+    // the epoch (fresh scoped stores + restore) and stay on Settings
+    // (the result message shows there).
     LaunchedEffect(Unit) {
-        ExportHelper.RestoreEvents.onComplete = { storeEpoch++ }
+        ExportHelper.ProgressEvents.onComplete = { storeEpoch++ }
     }
     if (restoring.value) {
+        val scroll = androidx.compose.foundation.rememberScrollState()
+        val lines = ExportHelper.ProgressEvents.lines.value
+        LaunchedEffect(lines.size) {
+            if (lines.isNotEmpty()) scroll.animateScrollTo(scroll.maxValue)
+        }
         Box(
-            Modifier.fillMaxSize(),
+            Modifier.fillMaxSize().padding(24.dp),
             contentAlignment = androidx.compose.ui.Alignment.Center,
         ) {
-            androidx.compose.material3.CircularProgressIndicator()
-            Spacer(Modifier.height(12.dp))
-            Text("restoring servers…")
+            Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                Text(ExportHelper.ProgressEvents.title.value, style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(16.dp))
+                val total = ExportHelper.ProgressEvents.total.value
+                if (total > 0) {
+                    val p = ExportHelper.ProgressEvents.progress.value
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { p.toFloat() / total },
+                        modifier = Modifier.fillMaxSize().height(12.dp),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text("$p / $total", style = MaterialTheme.typography.labelSmall)
+                } else {
+                    androidx.compose.material3.CircularProgressIndicator()
+                }
+                Spacer(Modifier.height(20.dp))
+                Column(
+                    Modifier
+                        .height(230.dp)
+                        .verticalScroll(scroll),
+                ) {
+                    for (line in lines) {
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
         }
         return
     }
