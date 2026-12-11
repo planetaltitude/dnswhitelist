@@ -109,12 +109,23 @@ object ExportHelper {
         return n
     }
 
-    /** The restore gate: TRUE when no server carries a pubkey (the TOFU
-     *  pin's existence = "this device's config set is non-empty"). */
+    /** The restore gate: TRUE when no server carries CONFIGURED state.
+     *  A bare `pubkey` alone does NOT count — the app recreates the TOFU
+     *  pin immediately after a storage wipe (the wiped device must still
+     *  offer import). "Configured" = at least one signed content file
+     *  (whitelist / cidrs / config / daemon_enabled, content or sig). */
+    val SIGNED_CONTENT_NAMES = setOf(
+        "whitelist", "whitelist.sig",
+        "whitelist_cidrs", "whitelist_cidrs.sig",
+        "config", "config.sig",
+        "daemon_enabled", "daemon_enabled.sig",
+    )
+
     fun repoIsEmpty(root: File): Boolean =
-        !(File(root, "servers").listFiles()?.isNotEmpty() ?: false) ||
+        File(root, "servers").listFiles()?.filter { it.isDirectory }
+            .isNullOrEmpty() ||
             File(root, "servers").walkTopDown()
-                .filter { it.name == "pubkey" && it.isFile }
+                .filter { it.isFile && it.name in SIGNED_CONTENT_NAMES }
                 .none()
 
     /** Verify EVERY signed file in the unzipped tree against its own

@@ -259,6 +259,48 @@ class BackupRestoreTest {
         assertFalse(ExportHelper.repoIsEmpty(configured))
     }
 
+    @Test
+    fun `repoIsEmpty - a BARE pubkey (post-wipe scaffold) is still EMPTY`() {
+        // the storage-wipe case: the app recreates the TOFU pin
+        // immediately — pubkey alone must not count as "configured"
+        val wiped = tmp.newFolder("wiped")
+        File(wiped, "servers/server_default").mkdirs()
+        File(wiped, "servers/server_default/pubkey").writeBytes(ByteArray(428))
+        assertTrue(
+            "wiped device (pubkey only) must offer import",
+            ExportHelper.repoIsEmpty(wiped),
+        )
+    }
+
+    @Test
+    fun `repoIsEmpty - pubkey + any signed content file = configured`() {
+        // each of these alone flips the gate (defense against a partial wipe)
+        for (name in listOf(
+            "whitelist", "whitelist.sig",
+            "tcp/whitelist_cidrs", "tcp/whitelist_cidrs.sig",
+            "udp/whitelist_cidrs", "config", "config.sig",
+            "daemon_enabled", "daemon_enabled.sig",
+        )) {
+            val root = tmp.newFolder("cfg-${name.replace('/', '_')}")
+            File(root, "servers/alpha").mkdirs()
+            File(root, "servers/alpha/pubkey").writeBytes(ByteArray(10))
+            File(root, "servers/alpha/$name").let { it.parentFile?.mkdirs(); it.writeBytes(ByteArray(4)) }
+            assertFalse("pubkey + $name = configured", ExportHelper.repoIsEmpty(root))
+        }
+    }
+
+    @Test
+    fun `repoIsEmpty - one configured server among bare ones flips the gate`() {
+        val root = tmp.newFolder("mixed")
+        File(root, "servers/bare").mkdirs()
+        File(root, "servers/bare/pubkey").writeBytes(ByteArray(10))
+        val kp = rsaKeypair()
+        File(root, "servers/full").mkdirs()
+        File(root, "servers/full/pubkey").writeBytes(rsaPubkeyV2(kp))
+        File(root, "servers/full/whitelist").writeBytes(wireMessage(1, "a.com\n"))
+        assertFalse(ExportHelper.repoIsEmpty(root))
+    }
+
     // ── the saved daemon_enabled flag ──
 
     @Test

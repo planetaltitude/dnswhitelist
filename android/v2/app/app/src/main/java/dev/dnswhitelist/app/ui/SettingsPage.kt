@@ -278,7 +278,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Spacer(Modifier.height(16.dp))
         // --- Import (empty config set only) ---
         Text("Import", style = MaterialTheme.typography.titleMedium)
-        val empty = remember { ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context)) }
+        // computed FRESH per recomposition (a cheap walk): a storage wipe
+        // + page reopen re-enables import without a process restart (the
+        // old remember{} cached the gate across the wipe)
+        val empty = ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context))
         Button(
             enabled = empty,
             onClick = {
