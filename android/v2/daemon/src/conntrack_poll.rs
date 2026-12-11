@@ -276,7 +276,7 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
 
 /// The local machine's own IPv4 addrs (one procfs read per cycle: the
 /// gateway's iface addrs move with vpnhotspot renumbering).
-fn local_iface_addrs() -> HashSet<String> {
+pub fn local_iface_addrs() -> HashSet<String> {
     let mut out = HashSet::new();
     if let Ok(text) = std::fs::read_to_string("/proc/net/fib_trie") {
         // the fib_trie's LOCAL table hosts the iface addrs: the

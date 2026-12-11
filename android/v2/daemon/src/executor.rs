@@ -493,10 +493,13 @@ impl<'a> Supervisor<'a> {
         }
         let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
         let marked = crate::iptables::COMMENT_MARK;
-        // marker anchor: any conntrack ACCEPT carrying our marker
+        // marker anchor: any connmark-gated conntrack ACCEPT carrying
+        // our marker (the gen-gated fastpath shape — the plain ctstate
+        // rule no longer exists in our emissions)
         let is_fastpath = |l: &str| -> bool {
             l.contains("--comment") && l.contains(marked)
-                && l.contains("conntrack") && l.ends_with("-j ACCEPT")
+                && l.contains("conntrack") && l.contains("connmark")
+                && l.ends_with("-j ACCEPT")
         };
         match rules.first() {
             Some(first) if is_fastpath(first) => return, // we own position 1
@@ -519,7 +522,8 @@ impl<'a> Supervisor<'a> {
             }
         }
         let mut i = vec!["-I".into(), chain.clone(), "1".into()];
-        i.extend(crate::iptables::conntrack_fastpath_rule_marked(self.cfg));
+        i.extend(crate::iptables::connmark_fastpath_rule(crate::iptables::current_generation()));
+        i.extend(crate::iptables::comment_args(self.cfg));
         self.ipt.run_gated(&("v4", i));
     }
 

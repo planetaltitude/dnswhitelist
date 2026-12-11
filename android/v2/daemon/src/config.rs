@@ -545,3 +545,28 @@ pub fn iface_subnet_sets_differ(
     old.sort();
     now != old
 }
+
+/// The CONFIGURED tether interface names (all_tether_interfaces) —
+/// the anti-spoof egress builder's exclusion list. Static: reads the
+/// last-parsed config's intent (the daemon sets this at parse time);
+/// empty in fresh processes until the first config parse. The tether
+/// ifaces must never appear as uplinks regardless of their up/down
+/// state.
+static TETHER_IFACES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn tether_iface_names() -> Vec<String> {
+    TETHER_IFACES
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+pub fn set_tether_iface_names(ifaces: &[String]) {
+    TETHER_IFACES
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .clone_from(&ifaces.to_vec());
+}

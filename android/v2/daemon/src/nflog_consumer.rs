@@ -115,6 +115,127 @@ pub fn bind_nflog(group: u32) -> Option<i32> {
 pub const NFULNL_COPY_NONE: u8 = 0;
 pub const NFULNL_COPY_META: u8 = 1;
 pub const NFULNL_COPY_PACKET: u8 = 2;
+
+/// Open a plain ctnetlink socket (no group subscription — we only SEND
+/// CT-DELETE and read ACKs). Returns the raw fd or None on failure.
+pub fn open_ctnetlink() -> Option<i32> {
+    unsafe {
+        let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
+        if fd < 0 {
+            return None;
+        }
+        let addr = SockaddrNl {
+            family: AF_NETLINK as u16,
+            pad: 0,
+            pid: 0,
+            groups: 0,
+        };
+        if bind(
+            fd,
+            &addr as *const SockaddrNl as *const core::ffi::c_void,
+            std::mem::size_of::<SockaddrNl>() as u32,
+        ) < 0
+        {
+            close(fd);
+            return None;
+        }
+        Some(fd)
+    }
+}
+
+/// sendto a prebuilt netlink message to the kernel (portid 0).
+pub fn sendto_kernel(fd: i32, msg: &[u8]) -> Result<(), String> {
+    let addr = SockaddrNl {
+        family: AF_NETLINK as u16,
+        pad: 0,
+        pid: 0,
+        groups: 0,
+    };
+    let n = unsafe {
+        sendto(
+            fd,
+            msg.as_ptr() as *const core::ffi::c_void,
+            msg.len(),
+            0,
+            &addr as *const SockaddrNl as *const core::ffi::c_void,
+            std::mem::size_of::<SockaddrNl>() as u32,
+        )
+    };
+    if n < 0 {
+        return Err(format!("{}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Receive one netlink reply with a millisecond timeout. Returns
+/// Ok(errno) for NLMSG_ERROR (0 = ack, >0 = the positive errno), Err on
+/// timeout/socket failure.
+pub fn recv_ack(fd: i32, timeout_ms: u32) -> Result<i32, String> {
+    #[repr(C)]
+    struct Timeval {
+        secs: i64,
+        usecs: i64,
+    }
+    unsafe extern "C" {
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const core::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
+    }
+    const SOL_SOCKET: i32 = 1;
+    const SO_RCVTIMEO: i32 = 20;
+    let tv = Timeval {
+        secs: (timeout_ms / 1000) as i64,
+        usecs: ((timeout_ms % 1000) * 1000) as i64,
+    };
+    unsafe {
+        if setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &tv as *const Timeval as *const core::ffi::c_void,
+            std::mem::size_of::<Timeval>() as u32,
+        ) != 0
+        {
+            return Err(format!("{}", std::io::Error::last_os_error()));
+        }
+        let mut buf = vec![0u8; 256];
+        let mut srclen: u32 = 0;
+        let n = recvfrom(
+            fd,
+            buf.as_mut_ptr() as *mut _,
+            buf.len(),
+            0,
+            std::ptr::null_mut(),
+            &mut srclen,
+        );
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            // EAGAIN = timeout — treated as no-ack (best-effort callers)
+            return Err(format!("{}", err));
+        }
+        if (n as usize) < 20 {
+            return Err("short reply".to_string());
+        }
+        let nlmsg_type = u16::from_le_bytes([buf[4], buf[5]]);
+        if nlmsg_type == 2 {
+            // NLMSG_ERROR: payload = i32 errno (0 = ack)
+            let err = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+            return Ok(err);
+        }
+        Ok(0) // any other reply = the op happened
+    }
+}
+
+/// Close a raw fd (the daemon's consumers own their sockets).
+pub fn close_fd(fd: i32) {
+    unsafe {
+        close(fd);
+    }
+}
 const COPY_MODE_PACKET: u8 = NFULNL_COPY_PACKET;
 /// 64KB — the full NFQUEUE/NFLOG copy ceiling; frames are capped by the
 /// rule's --nflog-size snaplen (512) anyway.

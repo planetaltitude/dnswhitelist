@@ -194,6 +194,25 @@ pub fn run_parent_watchdog(stop: StopFlag, log: Arc<dyn Fn(String) + Send + Sync
 /// only under per-shape teardown where a dead app left no daemon).
 /// If that policy changes, it's a one-line -F toggle here.
 pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
+    teardown_firewall_lane(ipt, cfg, RestartLane::FinalStop)
+}
+
+/// Which teardown is this: a RESTART lane (the supervisor respawns us —
+/// the window drops apply: tether packets must not ride vpnhotspot's
+/// unconditional ACCEPTs through the respawn gap) or a FINAL stop (user
+/// disable / unpaired — a clean full teardown, no window residue: a
+/// permanent tether DROP after disable would be a fail-closed leak of
+/// its own). ESTABLISHED-flow re-judging across restarts is NOT a
+/// teardown concern anymore: the connmark-generation fastpath
+/// (iptables.rs, CONNMARK_GEN_*) invalidates pre-restart entries
+/// per-packet — no conntrack writes needed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RestartLane {
+    Restart,
+    FinalStop,
+}
+
+pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // Policy comes from the caller: the LATEST VERIFIED config (the
     // hot-reload swaps Shared.teardown_policy; the re-read of the file at
     // teardown was the old unsigned mechanism). The verified config can
@@ -207,6 +226,13 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
         (ipt.log)("[*] keep_alive: daemon keeps running".to_string());
         return;
     }
+
+    // (RESTART LANES: the connmark-generation scheme handles
+    // established-flow re-judging at the NEXT bring-up — the new gen
+    // fastpath misses old-marked conns, they re-judge through the fresh
+    // rules, still-allowed flows re-mark seamlessly. The window DROPs go
+    // in at the very END of teardown, below, after the fail_open sweep —
+    // the sweep deletes marked inline rules and would kill the window.)
 
     const CAP: u32 = 8; // jumps: 1 per chain + legacy duplicates
 
@@ -326,6 +352,27 @@ pub fn teardown_firewall(ipt: &Iptables, cfg: &Config) {
         }
     }
 
+    // 3c. RESTART LANES ONLY, LAST OP: arm the restart-window DROPs +
+    //     sweep the anti-spoof OUTPUT rules. The window lives in the
+    //     WHITELIST chain... which fail_open just DELETED, so the window
+    //     rides INLINE in FORWARD (above the vpnhotspot ACCEPTs), marked
+    //     for exact removal. The anti-spoof OUTPUT rules are swept
+    //     because a fresh bring-up re-inserts them (-C gated); leaving
+    //     them through the gap is harmless BUT a final disable that never
+    //     brings up again must not carry stale gateway exemptions — the
+    //     next bring-up rebuilds them anyway. Order: anti-spoof sweep,
+    //     THEN the window (the window must be the last thing inserted so
+    //     nothing after it can fail and leave the gap open).
+    if lane == RestartLane::Restart && !cfg.tether_subnets.is_empty() {
+        for cmd in crate::iptables::build_antispoof_removal(cfg) {
+            ipt.run_gated(&("v4", cmd));
+        }
+        for cmd in crate::iptables::build_restart_window_drops(cfg) {
+            ipt.run_gated(&("v4", cmd));
+        }
+        (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
+    }
+
     // 4. Verify.
     let mut residue = 0u32;
     for (table, chain) in [
@@ -402,6 +449,16 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
         ipt.run_gated(&("v4", flush));
     }
     let planes_armed = crate::tapmirror::tap_armed();
+    // bump the CONNMARK generation for this bring-up: every allow rule
+    // CONNMARKs with THIS gen and the fastpath only accepts conns
+    // carrying it — pre-restart marked conns (the old gen) miss the
+    // fastpath and re-judge through the fresh rules (still-allowed
+    // flows re-mark seamlessly; de-whitelisted ones die at the tail).
+    // Set BEFORE the stream builds: the tail's belt-and-braces conntrack
+    // copy reads the same gen.
+    let gen = crate::iptables::bump_generation(&cfg.state_dir);
+    crate::iptables::set_current_generation(gen);
+    (ipt.log)(format!("[*] connmark generation {} armed (established flows re-judge on change)", gen));
     let stream = crate::iptables::build_setup_stream_with_ipsets(cfg, ipsets, planes_armed);
     if ipt.run_restore(&stream, false) {
         (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
@@ -451,6 +508,20 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
                 .to_string(),
         );
     }
+
+    // LAST OPS: anti-spoof egress rules (-C/-I pairs, idempotent) and
+    // the restart-window DROP removal (the previous teardown's armed
+    // window — the fresh whitelist rules are live NOW, so lifting the
+    // window re-judges every re-SYN by the new state; pre-restart
+    // ESTABLISHED entries were destroyed by the P1a flush at teardown,
+    // so nothing can shelter under the fastpath either).
+    for cmd in crate::iptables::build_antispoof_egress_drops(cfg) {
+        ipt.run_gated(&("v4", cmd));
+    }
+    for cmd in crate::iptables::build_restart_window_removal(cfg) {
+        ipt.run_gated(&("v4", cmd));
+    }
+    (ipt.log)("[*] anti-spoof egress rules armed; restart window lifted (fresh whitelist live)".to_string());
 }
 
 /// Sweep accumulated duplicates of OUR shapes down to at most one
@@ -890,6 +961,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // auto-detect mode (Stage 5): empty TETHER_SUBNETS = resolve from
     // the live interface addresses; vpnhotspot renumbers the tether
     // network between runs and static subnets blackholed client DNS.
+    crate::config::set_tether_iface_names(&cfg.all_tether_interfaces);
     crate::config::resolve_tether_subnets(&mut cfg, log.as_ref());
 
     // SIGNED DAEMON-ENABLED FLAG (Gatekeeper-gated in the app): "off" =
@@ -1004,7 +1076,9 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         Arc::new(Mutex::new(crate::iptables::Ipsets::empty()));
     let mut supervisor = Supervisor::new(&ipt, &cfg, ipsets.clone());
     if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log, &ipsets) {
-        teardown_firewall(&ipt, &cfg);
+        // stop-flag exit during the gate = respawn pending (supervisor
+        // cycle) — restart lane: window + flush cover the respawn gap
+        teardown_firewall_lane(&ipt, &cfg, RestartLane::Restart);
         return;
     }
 
@@ -1049,10 +1123,16 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     }
 
     // teardown honors the LATEST verified policy (config hot-reload swaps
-    // it mid-run — the old file re-read, now signed)
+    // it mid-run — the old file re-read, now signed).
+    // LANE: the main-loop exit is a RESTART in every supervised shape —
+    // config change, subnet change, tap escalation, parent-death, SIGHUP
+    // — the supervisor respawns (keep_alive semantics aside). A FINAL
+    // stop only happens via the daemon_enabled=off paths below, which
+    // run their own fail_open teardown before reaching this line... so
+    // reaching here = respawn pending = window + conntrack flush apply.
     let mut teardown_cfg = cfg.clone();
     teardown_cfg.teardown_policy = shared.teardown_policy.lock().unwrap().clone();
-    teardown_firewall(&ipt, &teardown_cfg);
+    teardown_firewall_lane(&ipt, &teardown_cfg, RestartLane::Restart);
     (log)("[*] Stopped".to_string());
 }
 
