@@ -363,6 +363,24 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         // vpnhotspot (the tether itself) + AFWall+ (the phone-wide
         // default-deny). The full guide lives in the repo.
         val repoUrl = "github.com/planetaltitude/dnswhitelist"
+        Text("How it works", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Traditional setups filter DNS: a custom resolver refuses " +
+                "bad lookups, but once any app learns an IP another way " +
+                "(hardcoded, DoH, a cached answer) it can connect " +
+                "unfiltered. This firewall inverts that: DNS is only the " +
+                "door-knock — the kernel firewall opens an IP hole ONLY " +
+                "for destinations that a whitelisted domain actually " +
+                "resolved to, per client. Everything else is rejected " +
+                "in the forwarding path regardless of how the address " +
+                "was obtained: hardcoded IPs, DoH/DoT bypasses, and " +
+                "lookalike domains all stay dark. The allow-list lives " +
+                "in the kernel (netfilter), not in a resolver that " +
+                "clients can route around — so the enforcement point " +
+                "is the network itself, not an endpoint's DNS settings.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(16.dp))
         Text("Setup", style = MaterialTheme.typography.titleMedium)
         Text(
             "This app needs two companion apps (one-time setup):",
