@@ -423,8 +423,10 @@ object ExportHelper {
                 val failures = verifyBackupDir(tmp)
                 if (failures.isNotEmpty()) {
                     tmp.deleteRecursively()
-                    onResult("restore ABORTED — verification failed:\n" +
-                        failures.take(3).joinToString("\n"))
+                    activity.runOnUiThread {
+                        onResult("restore ABORTED — verification failed:\n" +
+                            failures.take(3).joinToString("\n"))
+                    }
                     return@Thread
                 }
                 // 3. the plan (counts for the gatekeeper subtitle)
@@ -438,33 +440,41 @@ object ExportHelper {
                     ips += (Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.size ?: 0)
                     ips += (Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.size ?: 0)
                 }
-                // 4. ONE gatekeeper ceremony for the whole rebuild
-                dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                    activity as androidx.fragment.app.FragmentActivity,
-                    title = "Restore servers",
-                    subtitle = "${servers.size} server(s), $domains domains, $ips ips — re-signed with this device's key",
-                    onSuccess = {
-                        Thread {
-                            val outcome = runCatching {
-                                rebuildFromBackup(context, tmp, servers)
-                            }.fold(
-                                { r -> r },
-                                { e -> "restore failed: ${e.message}" },
-                            )
+                // 4. ONE gatekeeper ceremony for the whole rebuild.
+                // MAIN THREAD REQUIRED: BiometricPrompt/FragmentManager
+                // state checks throw "must be called by main thread of
+                // fragment host" when constructed off-main (the live
+                // failure). The background thread here hops to main for
+                // the prompt; the callbacks below run on main already
+                // (getMainExecutor), and their heavy work re-hops to IO.
+                activity.runOnUiThread {
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        activity as androidx.fragment.app.FragmentActivity,
+                        title = "Restore servers",
+                        subtitle = "${servers.size} server(s), $domains domains, $ips ips — re-signed with this device's key",
+                        onSuccess = {
+                            Thread {
+                                val outcome = runCatching {
+                                    rebuildFromBackup(context, tmp, servers)
+                                }.fold(
+                                    { r -> r },
+                                    { e -> "restore failed: ${e.message}" },
+                                )
+                                tmp.deleteRecursively()
+                                activity.runOnUiThread { onResult(outcome) }
+                            }.start()
+                        },
+                        onError = { msg ->
                             tmp.deleteRecursively()
-                            activity.runOnUiThread { onResult(outcome) }
-                        }.start()
-                    },
-                    onError = { msg ->
-                        tmp.deleteRecursively()
-                        activity.runOnUiThread { onResult("restore canceled: $msg") }
-                    },
-                )
+                            onResult("restore canceled: $msg")
+                        },
+                    )
+                }
                 null // the outcome flows via onResult above
             } catch (e: Exception) {
                 "restore failed: ${e.message}"
             }
-            if (result != null) onResult(result)
+            if (result != null) activity.runOnUiThread { onResult(result) }
         }.start()
     }
 
