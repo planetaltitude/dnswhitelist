@@ -284,6 +284,9 @@ pub struct Supervisor<'a> {
     /// thread consumes it after the cycle (sweeps pair rules + clears
     /// dns_seen_v4) and the next cycle resets it.
     pub flush_detected: bool,
+    /// Last cycle's WHITELIST chain -A count (the selective-flush
+    /// detector's baseline; None = first cycle, learn only).
+    whitelist_count_seen: Option<u32>,
 }
 
 impl<'a> Supervisor<'a> {
@@ -299,7 +302,18 @@ impl<'a> Supervisor<'a> {
             baseline_repaired: false,
             fastpath_warned: false,
             flush_detected: false,
+            whitelist_count_seen: None,
         }
+    }
+
+    /// One watchdog cycle. Parity: Daemon.watchdog.
+    /// NAT-position-only re-assert (the 1s fast path — see the watchdog's
+    /// split cadence): the same detection + fix as reassert_prerouting_
+    /// position, called EVERY tick so a vpnhotspot take-over costs ~1s of
+    /// dead DNS instead of ~10s. Cheap: one capture + line scan; writes
+    /// rules only when actually displaced.
+    pub fn reassert_nat_position(&mut self) {
+        self.reassert_prerouting_position();
     }
 
     pub fn watchdog_cycle(&mut self) -> bool {        // fresh read every cycle: a startup load racing the first tick, a
@@ -380,6 +394,17 @@ impl<'a> Supervisor<'a> {
         self.reassert_forward_jump();
         self.reassert_conntrack_fastpath();
         self.reassert_ap_isolate_guard();
+        // selective-flush detector: one -S capture on the pair chain;
+        // a material count drop (foreign flush that spared WHITELIST_IN)
+        // fires flush_detected for the repair path
+        let wl_rules = self
+            .ipt
+            .run_capture(&("v4", vec!["-S".into(), self.cfg.whitelist_chain.clone()]));
+        if !wl_rules.is_empty() {
+            self.detect_selective_flush(
+                wl_rules.lines().filter(|l| l.starts_with("-A ")).count() as u32,
+            );
+        }
         let _ = transition;
         self.firewall_ready()
     }
@@ -491,10 +516,13 @@ impl<'a> Supervisor<'a> {
         }
         let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
         let marked = crate::iptables::COMMENT_MARK;
-        // marker anchor: any conntrack ACCEPT carrying our marker
+        // marker anchor: any connmark-gated conntrack ACCEPT carrying
+        // our marker (the gen-gated fastpath shape — the plain ctstate
+        // rule no longer exists in our emissions)
         let is_fastpath = |l: &str| -> bool {
             l.contains("--comment") && l.contains(marked)
-                && l.contains("conntrack") && l.ends_with("-j ACCEPT")
+                && l.contains("conntrack") && l.contains("connmark")
+                && l.ends_with("-j ACCEPT")
         };
         match rules.first() {
             Some(first) if is_fastpath(first) => return, // we own position 1
@@ -517,8 +545,44 @@ impl<'a> Supervisor<'a> {
             }
         }
         let mut i = vec!["-I".into(), chain.clone(), "1".into()];
-        i.extend(crate::iptables::conntrack_fastpath_rule_marked(self.cfg));
+        i.extend(crate::iptables::connmark_fastpath_rule(crate::iptables::current_generation()));
+        i.extend(crate::iptables::comment_args(self.cfg));
         self.ipt.run_gated(&("v4", i));
+    }
+
+    /// SELECTIVE-FLUSH DETECTOR: AFWall/netd can rebuild WHITELIST (or
+    /// flush just the filter table's chains) WITHOUT touching
+    /// WHITELIST_IN — the -C INPUT baseline check still passes, so the
+    /// existing flush signal never fires, dns_seen_v4 keeps asserting
+    /// "learned" for pairs the kernel no longer has, and every re-ask
+    /// of those pairs logs "Matched" with no insert while the client's
+    /// SYNs die at the tail REJECT forever (observed live 2026-12-11:
+    /// alive.github.com → 140.82.112.25 rejected once per minute,
+    /// clockwork, for hours).
+    ///
+    /// Detection: the WHITELIST -A count dropping MATERIALLY below the
+    /// previous cycle's count. Legitimate shrinkage is bounded: pair
+    /// inserts only grow it mid-run (evictions only happen via the
+    /// flush-repair path itself or the teardown), so a drop > PAIR_
+    /// DROP_MARGIN (12 = 2 pairs) cannot come from our own writes.
+    /// One -S capture per cycle (the reasserts already do several);
+    /// zero per-query cost. Fires flush_detected — the existing
+    /// handle_flush_repair (pair sweep + dns_seen_v4 clear) re-learns
+    /// everything on the next DNS answer, ≤10s heal.
+    fn detect_selective_flush(&mut self, rule_count: u32) {
+        match self.whitelist_count_seen {
+            None => {} // first cycle: learn the baseline
+            Some(prev) => {
+                if rule_count + 12 < prev {
+                    (self.ipt.log)(format!(
+                        "[!] WHITELIST chain shrank {} -> {} rules without a teardown — selective flush; clearing learned pairs for re-learning",
+                        prev, rule_count
+                    ));
+                    self.flush_detected = true;
+                }
+            }
+        }
+        self.whitelist_count_seen = Some(rule_count);
     }
 
     /// FORWARD jump reassert: vpnhotspot re-inserts its own jump at
@@ -648,6 +712,9 @@ impl<'a> Supervisor<'a> {
                 self.ipt.run_gated(&("v4", i_cmd));
             }
         }
+        // (the pinned-flow conntrack flush returns in a follow-up commit:
+        // NAT take-over unpin only — whitelist hotswap re-judges per-packet
+        // via the connmark generation, no flush there)
     }
 
     /// Listeners serve nothing until the FORWARD jump, one REDIRECT, and

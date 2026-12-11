@@ -131,12 +131,12 @@ fn test_pair_commands() {
     let joined: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
     // PAIR_INSERT_POSITION (2): every pair insert sits directly below
     // the conntrack fast-path rule at WHITELIST position 1
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport --dports 123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport --sports 123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p icmp -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p icmp -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport --dports 123,443,1025:65535 -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport --sports 123,443,1025:65535 -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p icmp -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p icmp -j WHITELIST_OK"));
     assert_eq!(cmds.len(), 6);
 }
 
@@ -258,11 +258,11 @@ fn test_ipset_reassert_pairs_in_full_command_list() {
     let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
 
     // tcp net: both directions, gated + inserted at position 2
-    assert!(joined.iter().any(|c| c == "-C WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 198.51.100.0/24 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j ACCEPT"));
-    assert!(joined.iter().any(|c| c == "-C WHITELIST -p tcp -m multiport --sports 22,80,123,443,1025:65535 -d 198.51.100.0/24 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-C WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 198.51.100.0/24 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j WHITELIST_OK"));
+    assert!(joined.iter().any(|c| c == "-C WHITELIST -p tcp -m multiport --sports 22,80,123,443,1025:65535 -d 198.51.100.0/24 -j WHITELIST_OK"));
     // udp net: proto-scoped port list
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -p udp -m multiport --sports 123,443,1025:65535 -d 192.0.2.10/32 -j ACCEPT"));
+    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -p udp -m multiport --sports 123,443,1025:65535 -d 192.0.2.10/32 -j WHITELIST_OK"));
     // no cross-proto leakage
     assert!(!joined.iter().any(|c| c.contains("-s 198.51.100.0/24") && c.contains("-p udp")));
     // empty sets -> no ipset ops at all (multiport ACCEPT ops in the
@@ -923,11 +923,14 @@ fn test_setup_stream_fastpath_first_in_whitelist() {
         }
     }
     let first = first_wl_rule.expect("stream must populate WHITELIST");
-    // the plain conntrack fastpath (ESTABLISHED,RELATED ACCEPT) — the
-    // v1.2.3 data path (no gen gating)
+    // the gen-gated fastpath (connmark match) — NOT a plain ctstate
+    // ACCEPT: plain copies would shelter pre-restart conns (the
+    // connmark-generation scheme; see connmark_fastpath_rule)
     assert!(
-        first.contains("--ctstate ESTABLISHED,RELATED") && first.ends_with("-j ACCEPT"),
-        "fast-path must be WHITELIST rule #1, got: {}",
+        first.contains("--ctstate ESTABLISHED,RELATED")
+            && first.contains("-m connmark --mark")
+            && first.ends_with("-j ACCEPT"),
+        "fast-path must be WHITELIST rule #1 and gen-gated, got: {}",
         first
     );
 }
@@ -1012,12 +1015,12 @@ fn test_pair_inserts_marked() {
         // marker BEFORE the target: the kernel lists -m modules before
         // `-j <target>` (validated live), so the target stays terminal
         // and the shape predicates match without stripping
-        let target = joined.rfind("-j ACCEPT").unwrap();
+        let target = joined.rfind("-j WHITELIST_OK").unwrap();
         let marker = joined.rfind("--comment dnswhitelist").unwrap();
         assert!(marker < target, "marker before target: {}", joined);
         assert!(
-            joined.ends_with("-j ACCEPT"),
-            "-j ACCEPT terminal: {}",
+            joined.ends_with("-j WHITELIST_OK"),
+            "-j WHITELIST_OK terminal: {}",
             joined
         );
     }
@@ -1095,7 +1098,7 @@ fn test_pair_sweep_empty_and_unmarked_snapshots() {
     let cfg = make_cfg();
     assert!(build_pair_sweep("").is_empty());
     // legacy unmarked pair: NOT swept (flush kills it anyway)
-    let snap = "-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j WHITELIST_OK"; // legacy gen-chain target
+    let snap = "-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports 22,80,123,443,1025:65535 -j WHITELIST_OK";
     assert!(build_pair_sweep(snap).is_empty());
     // non-pair marked rules: not swept
     let snap2 = "-A WHITELIST -s 192.168.43.0/24 -d 192.168.43.0/24 -p udp -m udp --dport 53 -j ACCEPT -m comment --comment dnswhitelist";
@@ -1103,76 +1106,122 @@ fn test_pair_sweep_empty_and_unmarked_snapshots() {
     let _ = cfg;
 }
 
-// ─── v1.2.3 data-path shapes (post-revert baseline) ───
+// ─── connmark-generation scheme (established-flow re-judging) ───
 
 #[test]
-fn test_conntrack_fastpath_rule_marked_shape() {
-    let mut cfg = make_cfg();
-    cfg.comment_mark = true;
-    let r = conntrack_fastpath_rule_marked(&cfg).join(" ");
-    assert!(r.starts_with("-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"));
-    assert!(r.contains("--comment dnswhitelist"));
+fn test_connmark_fastpath_rule_shape() {
+    let r = connmark_fastpath_rule(5);
+    let joined = r.join(" ");
+    assert_eq!(
+        joined,
+        "-m conntrack --ctstate ESTABLISHED,RELATED -m connmark --mark 0x14000000/0x3C000000 -j ACCEPT"
+            .replace("0x14000000", &format!("{}", 5 << 26))
+    );
+    // gen 0 = the no-shelter-yet shape (still gen-gated: old-marked
+    // conns with foreign bits miss it)
+    let r0 = connmark_fastpath_rule(0).join(" ");
+    assert!(r0.contains("--mark 0/0x3C000000"));
 }
 
 #[test]
-fn test_pair_commands_accept_plain() {
+fn test_connmark_ok_rules_set_then_accept() {
+    let rules = connmark_ok_rules(3);
+    assert_eq!(rules.len(), 2);
+    assert_eq!(
+        rules[0].join(" "),
+        format!("-j CONNMARK --set-xmark {}/{}", 3 << 26, CONNMARK_GEN_MASK)
+    );
+    assert_eq!(rules[1].join(" "), "-j ACCEPT");
+}
+
+#[test]
+fn test_setup_stream_gen_carries_whitelist_ok_and_gated_fastpath() {
+    let cfg = make_cfg();
+    let stream = build_setup_stream_gen(&cfg, &Ipsets::empty(), false, 7);
+    // WHITELIST_OK flushed + populated (the -N precondition lives in
+    // init_firewall — restore streams cannot -N an existing chain:
+    // "line 2 failed" live)
+    assert!(!stream.contains("-N WHITELIST_OK"));
+    assert!(stream.contains("-F WHITELIST_OK"));
+    assert!(stream.contains(&format!("-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}", 7 << 26, CONNMARK_GEN_MASK)));
+    assert!(stream.contains("-A WHITELIST_OK -j ACCEPT"));
+    // the fastpath carries the gen mark
+    assert!(stream.contains(&format!("--mark {}/{}", 7 << 26, CONNMARK_GEN_MASK)));
+    // allow rules JUMP to WHITELIST_OK, never plain ACCEPT (v4 rules;
+    // the INPUT-baseline accepts are terminal by design and excluded)
+    for line in stream.lines() {
+        if !line.starts_with("-A WHITELIST ") {
+            continue;
+        }
+        if line.contains("-m multiport") || (line.contains("-p udp") && line.contains("53") && !line.contains("853")) {
+            assert!(
+                line.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)),
+                "allow rule must target the gen chain: {}",
+                line
+            );
+        }
+    }
+}
+
+#[test]
+fn test_pair_commands_target_gen_chain() {
     let cfg = make_cfg();
     let cmds = build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
-    assert_eq!(cmds.len(), 6);
     for cmd in &cmds {
-        assert_eq!(cmd.last().unwrap(), "ACCEPT", "pair target: {:?}", cmd);
-        assert_eq!(cmd[2], PAIR_INSERT_POSITION);
+        assert_eq!(
+            cmd.last().unwrap(),
+            CONNMARK_OK_CHAIN,
+            "pair rule target: {:?}",
+            cmd
+        );
     }
+    // deletes mirror the inserts exactly (same target)
     let dels = build_pair_delete_commands(&cfg, "10.0.0.9", "1.2.3.4");
     assert_eq!(cmds.len(), dels.len());
     for (c, d) in cmds.iter().zip(dels.iter()) {
+        assert_eq!(c.last(), d.last());
         assert_eq!(d[0], "-D");
-        assert_eq!(c[3..], d[3..]);
     }
 }
 
 #[test]
-fn test_ipset_specs_accept_plain() {
+fn test_ipset_specs_target_gen_chain() {
     for spec in ipset_rule_specs("1.2.3.4/32", "tcp") {
-        assert_eq!(spec.last().unwrap(), "ACCEPT");
+        assert_eq!(spec.last().unwrap(), CONNMARK_OK_CHAIN);
     }
 }
 
 #[test]
-fn test_subnet_dns_rules_accept_plain() {
+fn test_subnet_dns_rules_target_gen_chain() {
     for spec in subnet_dns_rules("192.168.43.0/24") {
-        assert_eq!(spec.last().unwrap(), "ACCEPT");
+        assert_eq!(spec.last().unwrap(), CONNMARK_OK_CHAIN);
     }
 }
 
 #[test]
-fn test_setup_stream_plain_fastpath_no_gen() {
+fn test_whitelisted_chain_rule_matches_gen_shapes() {
     let cfg = make_cfg();
-    let stream = build_setup_stream_with_ipsets(&cfg, &Ipsets::empty(), false);
-    assert!(!stream.contains("connmark"), "no connmark in the v1.2.3 stream");
-    assert!(!stream.contains("WHITELIST_OK"), "no gen chain in the v1.2.3 stream");
-    assert!(stream.contains("-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"));
-}
-
-#[test]
-fn test_whitelisted_chain_rule_accept_and_residue_shapes() {
-    let cfg = make_cfg();
-    // plain fastpath
+    // gen-gated fastpath
     assert!(whitelisted_chain_rule(
-        "-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+        &format!("-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -m connmark --mark {}/{} -j ACCEPT", 7u32 << 26, CONNMARK_GEN_MASK),
         &cfg
     ));
-    // connmark experiment residue must still sweep (old installs)
+    // pair rule jumping to the gen chain
     assert!(whitelisted_chain_rule(
-        &format!("-A WHITELIST -m conntrack --ctstate ESTABLISHED,RELATED -m connmark --mark {}/0x3C000000 -j ACCEPT", 7u32 << 26),
+        &format!("-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports {} -m comment --comment dnswhitelist -j {}", ALLOWED_PORTS_TCP, CONNMARK_OK_CHAIN),
         &cfg
     ));
-    // legacy pair rule to the gen chain still sweeps
+    // icmp pair to gen chain
     assert!(whitelisted_chain_rule(
-        &format!("-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports {} -m comment --comment dnswhitelist -j WHITELIST_OK", ALLOWED_PORTS_TCP),
+        &format!("-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p icmp -m comment --comment dnswhitelist -j {}", CONNMARK_OK_CHAIN),
         &cfg
     ));
-    // foreign MARK rejected
+    // CONNMARK set rule (in WHITELIST_OK; foreign MARK rejected)
+    assert!(whitelisted_chain_rule(
+        &format!("-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}", 7u32 << 26, CONNMARK_GEN_MASK),
+        &cfg
+    ));
+    // foreign MARK still rejected
     assert!(!whitelisted_chain_rule("-A FORWARD -j MARK --set-xmark 1", &cfg));
     // a multiport rule to an unknown chain: NOT ours
     assert!(!whitelisted_chain_rule(
@@ -1182,20 +1231,69 @@ fn test_whitelisted_chain_rule_accept_and_residue_shapes() {
 }
 
 #[test]
-fn test_pair_sweep_accepts_plain_and_gen_residue() {
-    let cfg = make_cfg();
-    // current marked pair (plain ACCEPT): swept
-    let cur = format!(
+fn test_pair_sweep_sweeps_gen_chain_targets() {
+    // current-generation marked pair (jumps to WHITELIST_OK): swept
+    let snap = format!(
+        "-A WHITELIST -s 10.0.0.9/32 -d 1.2.3.4/32 -p tcp -m multiport --dports {} -m comment --comment dnswhitelist -j {}",
+        ALLOWED_PORTS_TCP, CONNMARK_OK_CHAIN
+    );
+    let deletes = build_pair_sweep(&snap);
+    assert_eq!(deletes.len(), 1, "gen-chain pair must sweep: {:?}", deletes);
+    assert_eq!(deletes[0][0], "-D");
+    // legacy plain-ACCEPT marked pair still swept (old generations)
+    let legacy = format!(
         "-A WHITELIST -s 10.0.0.9/32 -d 1.2.3.4/32 -p tcp -m multiport --dports {} -m comment --comment dnswhitelist -j ACCEPT",
         ALLOWED_PORTS_TCP
     );
-    let deletes = build_pair_sweep(&cur);
-    assert_eq!(deletes.len(), 1, "plain pair must sweep: {:?}", deletes);
-    assert_eq!(deletes[0][0], "-D");
-    // legacy gen-chain pair still swept
-    let legacy = format!(
-        "-A WHITELIST -s 10.0.0.9/32 -d 1.2.3.4/32 -p tcp -m multiport --dports {} -m comment --comment dnswhitelist -j WHITELIST_OK",
-        ALLOWED_PORTS_TCP
-    );
     assert_eq!(build_pair_sweep(&legacy).len(), 1);
+}
+
+#[test]
+fn test_bump_generation_monotonic_wraps() {
+    let dir = std::env::temp_dir().join(format!("dnswbump{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sd = dir.to_str().unwrap();
+    assert_eq!(bump_generation(sd), 1); // absent file → last=0 → 1
+    assert_eq!(bump_generation(sd), 2);
+    for _ in 0..13 {
+        bump_generation(sd);
+    }
+    assert_eq!(bump_generation(sd), 0); // wraps at 16
+    assert_eq!(bump_generation(sd), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_restart_window_shapes_marked_inline() {
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
+    let drops = build_restart_window_drops(&cfg);
+    assert_eq!(drops.len(), 2);
+    for d in &drops {
+        let j = d.join(" ");
+        assert!(j.starts_with("-I FORWARD 1 -s 192.168.4"), "shape: {}", j);
+        assert!(j.ends_with("-j DROP"), "target terminal: {}", j);
+        // kernel-canonical order: comment BEFORE the target (validated
+        // live — comment-after-target -C/-D never match their inserts;
+        // the anti-spoof rules accumulated 59 copies through this bug)
+        let marker = j.find("--comment dnswhitelist").expect("window must be marked");
+        let target = j.rfind("-j DROP").unwrap();
+        assert!(marker < target, "comment before target: {}", j);
+    }
+    let removal = build_restart_window_removal(&cfg);
+    assert_eq!(removal.len(), 2);
+    for (check, del) in &removal {
+        // CHECK-then-remove: the -C precedes the -D (keep_alive lanes
+        // never arm the window — the -C fails, the -D is skipped, no
+        // per-bring-up "Bad rule" noise)
+        assert_eq!(check[0], "-C", "check first: {:?}", check);
+        assert_eq!(del[0], "-D", "then delete: {:?}", del);
+        assert_eq!(check[1..], del[1..], "-C must match the -D exactly");
+        let j = del.join(" ");
+        assert!(j.starts_with("-D FORWARD -s 192.168.4"), "shape: {}", j);
+        assert!(j.ends_with("-j DROP"), "target terminal: {}", j);
+        let marker = j.find("--comment dnswhitelist").expect("removal must be marked");
+        let target = j.rfind("-j DROP").unwrap();
+        assert!(marker < target, "comment before target (exact -D): {}", j);
+    }
 }

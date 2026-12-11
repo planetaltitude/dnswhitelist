@@ -680,7 +680,7 @@ mod midrun_recovery {
                     "--dports".into(),
                     "22,80,123,443,1025:65535".into(),
                     "-j".into(),
-                    "ACCEPT".into(),
+                    "WHITELIST_OK".into(),
                 ],
             ))
         };
