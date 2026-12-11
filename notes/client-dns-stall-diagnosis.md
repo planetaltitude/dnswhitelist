@@ -66,9 +66,25 @@ Closed.
 
 ## Fix order
 
-1. Threaded UDP serve loop (per-query worker or small pool) so a slow
-   upstream can't stall the listener. ← THE robustness fix
-2. Verify connectivity.
-3. Re-apply SO_NO_CHECK (verified r8152 workaround).
-4. Verify connectivity.
-5. Re-apply connmark-generation fastpath. Verify.
+1. ✅ Threaded UDP serve loop (commit `ee95616`) — VERIFIED LIVE: the
+   running daemon answers 5/5 with 30ms median, Recv-Q stays 0.
+2. ✅ Verify connectivity — gateway DNS is healthy post-fix.
+3. Re-apply SO_NO_CHECK (verified r8152 workaround). ← pending
+4. Re-apply connmark-generation fastpath. ← pending
+
+## Appendix: the "initially works, then stalls" residual (14:45)
+
+After the threaded-loop fix the gateway DNS path is fully healthy
+(queries→replies 100%, p50 30ms, Recv-Q 0, Matched domains all have
+their kernel pair rules). The remaining client-visible "stall" is the
+CLIENT'S OWN HARDCODED DNS BYPASS: the client phone sends
+connectivity checks directly to 8.8.8.8 / 8.8.4.4 (DNS + ICMP echo)
+instead of the gateway. Those flows match no pair, hit the WHITELIST
+tail REJECT (~1/s on the counter), and Android's captive-portal check
+declares "no internet" — the OS then downgrades/throttles app
+connectivity, which feels like DNS stalling.
+
+Not a daemon bug: allowing the hardcoded-DNS bypass would defeat the
+whitelist gate. Client-side remedy: disable Private DNS/hardcoded DNS
+on the tether client, or accept the OS connectivity flag while the
+gateway path serves the real traffic.
