@@ -1,5 +1,4 @@
 pub mod config;
-pub mod conntrack_dns_flush;
 pub mod conntrack_poll;
 pub mod dns_wire;
 pub mod grammar;

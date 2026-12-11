@@ -320,11 +320,6 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
 /// the target terminal), so the `ends_with("-j ACCEPT")` shape
 /// predicates in whitelisted_chain_rule match marked pair rules
 /// without any stripping.
-///
-/// Target = WHITELIST_OK (not ACCEPT): the allow chain CONNMARKs the
-/// conn with the current generation before accepting — established-
-/// flow re-judging across restarts (the connmark-generation scheme;
-/// see connmark_fastpath_rule).
 pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> Vec<Vec<String>> {
     let chain = &cfg.whitelist_chain;
     let mut cmds = Vec::new();
@@ -343,7 +338,7 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
         let mut cmd = vec!["-I".to_string(), chain.clone(), PAIR_INSERT_POSITION.into()];
         cmd.extend(spec.iter().map(|s| s.to_string()));
         cmd.extend(comment_args(cfg));
-        cmd.extend(["-j".to_string(), CONNMARK_OK_CHAIN.to_string()]);
+        cmd.extend(["-j".to_string(), "ACCEPT".to_string()]);
         cmds.push(cmd);
     }
     cmds
@@ -392,8 +387,8 @@ impl Ipsets {
 pub fn ipset_rule_specs(network: &str, proto: &str) -> Vec<Vec<String>> {
     let ports = if proto == "tcp" { ALLOWED_PORTS_TCP } else { ALLOWED_PORTS_UDP };
     vec![
-        v(&["-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", CONNMARK_OK_CHAIN]),
-        v(&["-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", CONNMARK_OK_CHAIN]),
+        v(&["-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", "ACCEPT"]),
+        v(&["-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", "ACCEPT"]),
     ]
 }
 
@@ -549,33 +544,12 @@ pub fn build_setup_stream(cfg: &Config) -> String {
 }
 
 pub fn build_setup_stream_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes_armed: bool) -> String {
-    build_setup_stream_gen(cfg, ipsets, planes_armed, crate::iptables::current_generation())
-}
-
-/// `gen`-parameterized form: `gen` = the connmark generation for this
-/// bring-up (see connmark_fastpath_rule). The plain form reads the
-/// process-global CURRENT gen (set by init_firewall just before the
-/// stream builds).
-pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool, gen: u32) -> String {
     let mut nat_ops: Vec<String> = Vec::new();
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
     let chain = &cfg.whitelist_chain;
     let (in_chain, nat_chain, raw_chain) = chain_names();
     let port = cfg.proxy_listen_port.to_string();
-
-    // the gen-bearing allow chain: -F (fresh set+accept ops carry THIS
-    // bring-up's gen), then the two ops. The -N precondition is init_
-    // firewall's job (restore streams cannot -N — Stage 5 lesson: the
-    // chain must exist before the stream runs; the live failure was
-    // "iptables-restore: line 14 failed" = the -N op rejected).
-    // Lives in filter (the pairs/grants that jump to it are v4 filter).
-    filter_ops.push(restore_op_line(&v(&["-F", CONNMARK_OK_CHAIN])).unwrap_or_default());
-    for op in connmark_ok_rules(gen) {
-        let mut a = vec!["-A".to_string(), CONNMARK_OK_CHAIN.to_string()];
-        a.extend(op);
-        filter_ops.push(restore_op_line(&a).unwrap());
-    }
 
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
@@ -686,8 +660,7 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
     // the marker is the re-assert's identification anchor (exact match,
     // immune to ctstate-order normalization).
     let mut fastpath = vec!["-A".to_string(), chain.clone()];
-    fastpath.extend(connmark_fastpath_rule(gen));
-    fastpath.extend(comment_args(cfg));
+    fastpath.extend(conntrack_fastpath_rule_marked(cfg));
     filter_ops.push(restore_op_line(&fastpath).unwrap());
     // Static IP-whitelist grants: appended AFTER the fastpath, BEFORE the
     // subnet/dot/tail rules (stream append order = final chain layout; an
@@ -931,8 +904,8 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
 
 pub fn subnet_dns_rules(subnet: &str) -> Vec<Vec<String>> {
     vec![
-        v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", CONNMARK_OK_CHAIN]),
-        v(&["-d", subnet, "-p", "udp", "--sport", "53", "-j", CONNMARK_OK_CHAIN]),
+        v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
+        v(&["-d", subnet, "-p", "udp", "--sport", "53", "-j", "ACCEPT"]),
     ]
 }
 
@@ -985,99 +958,6 @@ pub fn conntrack_fastpath_rule_swapped() -> Vec<String> {
     v(&["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"])
 }
 
-// ─── CONNMARK GENERATION: established-flow re-judging without conntrack
-// ─── writes (the P1a alternative — chosen over the netlink CT-DELETE
-// ─── flush: zero kernel-write permissions needed, and still-allowed
-// ─── flows SURVIVE a restart seamlessly instead of being killed).
-//
-// The shelter problem: the conntrack fastpath accepts on ctstate alone,
-// so a pre-restart ESTABLISHED entry (tcp-established ≈ 5 days) keeps
-// riding `-m conntrack --ctstate ESTABLISHED -j ACCEPT` even after the
-// whitelist changed — judged by the OLD verdict, not the new rules.
-//
-// The fix: every allow rule jumps to WHITELIST_OK, which CONNMARKs the
-// conn with the current GENERATION before accepting; the fastpath only
-// accepts conns carrying the CURRENT gen. After a restart (new gen),
-// stale-marked conns miss the fastpath and fall through to the rules:
-//   - still allowed → matches an allow rule → re-marked, seamless
-//   - no longer allowed → tail REJECT, conn dies
-// The stale state self-invalidates per-packet. No ctnetlink, no procfs
-// enumeration, no kernel-write permission (connmark match+target both
-// probed available on-device 2026-12-10).
-//
-// Mark-bit budget: netd's accounting marks observed up to 0x20000 (bit
-// 17). Gen lives in bits 26-29 (mask 0x3C000000) — clear of netd, 4
-// bits = gen mod 16 (enough: a restart that flips 4 bits of gen while
-// the old conn is STILL ALIVE would need 8 same-timer-window restarts;
-// a collision only delays the re-judge by one gen cycle, fail-visible
-// in the log). --set-xmark with the mask preserves foreign bits.
-
-/// The connmark mask (bits 26-29) and the gen-bearing chain name.
-pub const CONNMARK_GEN_MASK: &str = "0x3C000000";
-pub const CONNMARK_OK_CHAIN: &str = "WHITELIST_OK";
-
-/// Process-global CURRENT generation (set once per bring-up by
-/// init_firewall before the stream builders run; read by tail_rules and
-/// the watchdog-cycle re-asserts). u32 AtomicU32; 0 = pre-init (the
-/// plain fastpath shape — matches the pre-connmark kernels/behavior).
-static CURRENT_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-pub fn set_current_generation(g: u32) {
-    CURRENT_GEN.store(g, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn current_generation() -> u32 {
-    CURRENT_GEN.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// The fastpath rule for gen `g`: established conns marked with the
-/// CURRENT generation pass in one rule; anything else falls through to
-/// re-judging. Kept the conntrack ctstate guard: only ESTABLISHED/RELATED
-/// conns consult the mark (NEW conns always walk the rules).
-pub fn connmark_fastpath_rule(g: u32) -> Vec<String> {
-    v(&[
-        "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED",
-        "-m", "connmark", "--mark", &format!("{}/{}", g << 26, CONNMARK_GEN_MASK),
-        "-j", "ACCEPT",
-    ])
-}
-
-/// The gen-bearing allow chain's two ops: set the conn's gen bits, then
-/// accept. Every allow rule (pairs, ipset grants, subnet DNS) targets
-/// this chain instead of ACCEPT directly. The chain is flushed/recreated
-/// by each bring-up — the SET op is gen-parameterized, so the gen is
-/// baked in at bring-up and refreshed by every restart.
-///
-/// NOTE: callers must emit these INSIDE their own `-A WHITELIST_OK`
-/// op wrapper (the bare -j forms are op-less and only meaningful as
-/// chain bodies).
-pub fn connmark_ok_rules(g: u32) -> Vec<Vec<String>> {
-    vec![
-        v(&["-j", "CONNMARK", "--set-xmark", &format!("{}/{}", g << 26, CONNMARK_GEN_MASK)]),
-        v(&["-j", "ACCEPT"]),
-    ]
-}
-
-/// Monotonic generation counter: `state_dir/connmark_gen` = last gen.
-/// Bring-up reads, adds 1 mod 16, persists. Crash between iptables apply
-/// and persist = the same gen reused once — harmless (the old conns with
-/// that gen are at most one restart stale; the window drops covered the
-/// gap). Wrapped mod 16 to fit the 4-bit budget; collision window is
-/// negligible and fail-visible.
-pub fn bump_generation(state_dir: &str) -> u32 {
-    let path = std::path::Path::new(state_dir).join("connmark_gen");
-    let last: u32 = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0);
-    let next = (last + 1) % 16;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(&path, next.to_string());
-    next
-}
-
 /// Position pair rules are inserted at: 2 = directly below the
 /// conntrack fast-path (which owns position 1). Keeps established
 /// traffic at a single-rule match while new pairs stay first among
@@ -1110,14 +990,7 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
     // marked: same marker anchor as the position-1 fast-path — an
     // unmarked tail copy would accumulate one per bring-up (each
     // generation's copy unremovable by the marker-keyed sweeps).
-    // GEN-GATED (same as the position-1 fastpath): a plain ctstate
-    // copy here would re-shelter pre-restart conns that fell past a
-    // displaced position-1 rule — the tail copy must re-judge too.
-    // The gen comes from the process-global (set by init_firewall
-    // BEFORE the stream builds; the per-call builder reads the same
-    // value — both copies of one bring-up always agree).
-    let mut conntrack = connmark_fastpath_rule(current_generation());
-    conntrack.extend(comment_args(cfg));
+    let mut conntrack = conntrack_fastpath_rule_marked(cfg);
     let mut out = Vec::new();
     if include_conntrack {
         out.push(conntrack);
@@ -1154,65 +1027,6 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
         out.push(rej);
     }
     out
-}
-
-/// The RESTART-WINDOW DROP: inserted at teardown (restart lanes only),
-/// removed by the next bring-up's last op. It outlives the daemon's
-/// exit (iptables persists) and kills every tether-client packet in
-/// the respawn gap — pre-restart ESTABLISHED flows cannot shelter
-/// under the fresh bring-up's conntrack fastpath: every tether flow
-/// is re-judged by the NEW whitelist state. The phone's own
-/// connections are untouched (tether-subnet-scoped src).
-///
-/// INLINE IN FORWARD (not the WHITELIST chain): the fail_open teardown
-/// deletes the owned chains BEFORE the window goes in (it must be the
-/// last teardown op — see teardown_firewall_lane). Marked for exact
-/// removal; ABOVE the vpnhotspot_acl ACCEPTs (position 1).
-///
-/// ARGV ORDER: comment BEFORE the target — the kernel canonicalizes
-/// `-m comment` ahead of `-j <target>` in every -S listing (validated
-/// live), and -C/-D matching is order-sensitive. Comment-after-target
-/// argvs never match their own inserts (the anti-spoof OUTPUT rules
-/// accumulated 59 copies through exactly this bug before removal).
-pub fn build_restart_window_drops(cfg: &Config) -> Vec<Vec<String>> {
-    cfg.tether_subnets
-        .iter()
-        .map(|sub| {
-            let mut r = vec!["-I".to_string(), cfg.main_chain.clone(), "1".to_string()];
-            r.extend(["-s".to_string(), sub.clone()]);
-            r.extend(comment_args(cfg));
-            r.extend(["-j".to_string(), "DROP".to_string()]);
-            r
-        })
-        .collect()
-}
-
-/// The restart-window DROP's removal (init_firewall's last op — the
-/// fresh rules are live before this runs, so re-SYNs after it are
-/// judged by the new whitelist). CHECK-then-remove: a `-C` pair precedes
-/// every `-D` — the window is frequently absent (keep_alive lanes never
-/// arm it — their teardown returns before section 3c — so a fresh
-/// respawn usually finds nothing to remove), and an unconditional -D
-/// logged a benign "Bad rule" once per bring-up. Callers gate the -D on
-/// the -C result (run_gated's rc).
-///
-/// Argv order: comment BEFORE the target (kernel canonical — validated
-/// live; the comment-after-target form never matches its own insert).
-pub fn build_restart_window_removal(cfg: &Config) -> Vec<(Vec<String>, Vec<String>)> {
-    cfg.tether_subnets
-        .iter()
-        .map(|sub| {
-            let mut c = vec!["-C".to_string(), cfg.main_chain.clone()];
-            c.extend(["-s".to_string(), sub.clone()]);
-            c.extend(comment_args(cfg));
-            c.extend(["-j".to_string(), "DROP".to_string()]);
-            let mut d = vec!["-D".to_string(), cfg.main_chain.clone()];
-            d.extend(["-s".to_string(), sub.clone()]);
-            d.extend(comment_args(cfg));
-            d.extend(["-j".to_string(), "DROP".to_string()]);
-            (c, d)
-        })
-        .collect()
 }
 
 /// The uplink interfaces: the default-route ifaces + rmnet*/wlan0 (the
@@ -1546,10 +1360,10 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     let body = body
         .replace(" --reject-with icmp-port-unreachable", "")
         .replace("--ctstate RELATED,ESTABLISHED", "--ctstate ESTABLISHED,RELATED");
-    // GEN-GATED fastpath shapes (position-1 + tail copy): connmark
-    // match between the ctstate and the target — the plain ctstate
-    // ACCEPT no longer exists in our emissions (kept for legacy
-    // generations still to sweep)
+    // fastpath shapes (position-1 + tail copy): the plain ctstate
+    // ACCEPT (kept for legacy generations still to sweep) and the
+    // connmark-gated form (connmark-generation experiment residue —
+    // sweeps must be able to remove it)
     if body == "-m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" {
         return true;
     }
@@ -1559,13 +1373,11 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     {
         return true;
     }
-    // the gen-bearing allow chain's own ops (-N/-F/its set+accept rules
-    // ride inside WHITELIST_OK, not here — but the -S listing of the
-    // chain header counts as ours)
-    if body == "-j CONNMARK --set-xmark" || body.contains("-j CONNMARK") && body.contains("--set-xmark") {
+    // the connmark allow chain's own ops (experiment residue)
+    if body.contains("-j CONNMARK") && body.contains("--set-xmark") {
         return true;
     }
-    if body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)) {
+    if body.ends_with("-j WHITELIST_OK") {
         // allow rules JUMPING to the allow chain: pair rules (multiport),
         // ipset grants (multiport), subnet DNS (udp 53), icmp pairs
         if body.contains("-m multiport")
@@ -1869,24 +1681,22 @@ fn is_pair_rule_line(line: &str) -> bool {
     let tcp_s = format!("--sports {}", ALLOWED_PORTS_TCP);
     let udp = format!("--dports {}", ALLOWED_PORTS_UDP);
     let udp_s = format!("--sports {}", ALLOWED_PORTS_UDP);
-    // BOTH targets: current-generation pair rules jump to the
-    // gen-bearing allow chain (CONNMARK_OK); legacy generations ended
-    // in plain ACCEPT. Either shape is provably a pair rule (marked
-    // already checked by the caller).
+    // BOTH targets: current-generation pair rules ended in plain
+    // ACCEPT; legacy WHITELIST_OK targets (the connmark-generation
+    // experiment) must still sweep. Either shape is provably a pair
+    // rule (marked already checked by the caller).
     let multiport_pair = body.contains("-m multiport")
         && (body.contains(&tcp)
             || body.contains(&tcp_s)
             || body.contains(&udp)
             || body.contains(&udp_s));
     if multiport_pair
-        && (body.ends_with("-j ACCEPT")
-            || body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)))
+        && (body.ends_with("-j ACCEPT") || body.ends_with("-j WHITELIST_OK"))
     {
         return true;
     }
     if body.contains("-p icmp")
-        && (body.ends_with("-j ACCEPT")
-            || body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)))
+        && (body.ends_with("-j ACCEPT") || body.ends_with("-j WHITELIST_OK"))
         && !has_foreign_match_module(&body)
     {
         return true;

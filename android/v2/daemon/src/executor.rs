@@ -302,16 +302,6 @@ impl<'a> Supervisor<'a> {
         }
     }
 
-    /// One watchdog cycle. Parity: Daemon.watchdog.
-    /// NAT-position-only re-assert (the 1s fast path — see the watchdog's
-    /// split cadence): the same detection + fix as reassert_prerouting_
-    /// position, called EVERY tick so a vpnhotspot take-over costs ~1s of
-    /// dead DNS instead of ~10s. Cheap: one capture + line scan; writes
-    /// rules only when actually displaced.
-    pub fn reassert_nat_position(&mut self) {
-        self.reassert_prerouting_position();
-    }
-
     pub fn watchdog_cycle(&mut self) -> bool {        // fresh read every cycle: a startup load racing the first tick, a
         // signed-file change mid-run — the cycle re-asserts whatever the
         // CURRENT grant state says (missing rules inserted, extras left
@@ -501,13 +491,10 @@ impl<'a> Supervisor<'a> {
         }
         let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
         let marked = crate::iptables::COMMENT_MARK;
-        // marker anchor: any connmark-gated conntrack ACCEPT carrying
-        // our marker (the gen-gated fastpath shape — the plain ctstate
-        // rule no longer exists in our emissions)
+        // marker anchor: any conntrack ACCEPT carrying our marker
         let is_fastpath = |l: &str| -> bool {
             l.contains("--comment") && l.contains(marked)
-                && l.contains("conntrack") && l.contains("connmark")
-                && l.ends_with("-j ACCEPT")
+                && l.contains("conntrack") && l.ends_with("-j ACCEPT")
         };
         match rules.first() {
             Some(first) if is_fastpath(first) => return, // we own position 1
@@ -530,8 +517,7 @@ impl<'a> Supervisor<'a> {
             }
         }
         let mut i = vec!["-I".into(), chain.clone(), "1".into()];
-        i.extend(crate::iptables::connmark_fastpath_rule(crate::iptables::current_generation()));
-        i.extend(crate::iptables::comment_args(self.cfg));
+        i.extend(crate::iptables::conntrack_fastpath_rule_marked(self.cfg));
         self.ipt.run_gated(&("v4", i));
     }
 
@@ -662,21 +648,6 @@ impl<'a> Supervisor<'a> {
                 self.ipt.run_gated(&("v4", i_cmd));
             }
         }
-        // the pinned-flow cleanup: flows ESTABLISHED while the foreign
-        // DNAT sat on top are conntrack-pinned to the foreign dnsmasq —
-        // moving our rules back doesn't re-route them. Destroy the
-        // tether-DNS entries (all just DNS lookups; clients retransmit).
-        let tether_ips: Vec<[u8; 4]> = self
-            .cfg
-            .tether_subnets
-            .iter()
-            .filter_map(|sub| {
-                sub.split('/').next().and_then(|ip| {
-                    ip.split('.').map(|o| o.parse::<u8>().unwrap_or(0)).collect::<Vec<u8>>().try_into().ok()
-                })
-            })
-            .collect();
-        crate::conntrack_dns_flush::flush_tether_dns_conntrack(&|m: String| (self.ipt.log)(m), &tether_ips);
     }
 
     /// Listeners serve nothing until the FORWARD jump, one REDIRECT, and
