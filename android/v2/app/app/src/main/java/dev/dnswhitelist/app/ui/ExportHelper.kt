@@ -34,14 +34,17 @@ object ExportHelper {
     /** The BACKUP MANIFEST: the exact per-server file set that zipRepo
      *  emits, verifyBackupDir verifies, and unzipToDir accepts — ONE
      *  definition so export = verified = restored (1:1 guarantee).
-     *  Anything outside this set (legacy strays like the pre-v2
-     *  ips_tcp/ips_udp, editor droppings) never enters the backup and
-     *  never fails verification: those legacy sigs were signed by
-     *  long-retired keys and CANNOT verify against the current pubkey —
-     *  they don't belong in the backup's trust set. */
+     *  Excluded on purpose:
+     *  - connmark_gen: the daemon's per-device RUNTIME counter (never
+     *    signed — the daemon recreates + bumps it every bring-up, wraps
+     *    mod 16); including it demanded a sig that can never exist
+     *    (the live failure "connmark_gen: content without sig").
+     *  - legacy strays (pre-v2 ips_tcp/ips_udp): foreign-key-era sigs
+     *    that can never verify against the current pubkey — they don't
+     *    belong in the backup's trust set. Old zips carrying them stay
+     *    importable: the extraction drops out-of-manifest entries. */
     val BACKUP_SERVER_FILES = setOf(
         "pubkey",
-        "connmark_gen", // the daemon's gen counter (state_dir = server dir)
         "whitelist", "whitelist.sig", "whitelist.version",
         "tcp/whitelist_cidrs", "tcp/whitelist_cidrs.sig", "tcp/whitelist_cidrs.version",
         "udp/whitelist_cidrs", "udp/whitelist_cidrs.sig", "udp/whitelist_cidrs.version",
