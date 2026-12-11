@@ -303,8 +303,16 @@ impl<'a> Supervisor<'a> {
     }
 
     /// One watchdog cycle. Parity: Daemon.watchdog.
-    pub fn watchdog_cycle(&mut self) -> bool {
-        // fresh read every cycle: a startup load racing the first tick, a
+    /// NAT-position-only re-assert (the 1s fast path — see the watchdog's
+    /// split cadence): the same detection + fix as reassert_prerouting_
+    /// position, called EVERY tick so a vpnhotspot take-over costs ~1s of
+    /// dead DNS instead of ~10s. Cheap: one capture + line scan; writes
+    /// rules only when actually displaced.
+    pub fn reassert_nat_position(&mut self) {
+        self.reassert_prerouting_position();
+    }
+
+    pub fn watchdog_cycle(&mut self) -> bool {        // fresh read every cycle: a startup load racing the first tick, a
         // signed-file change mid-run — the cycle re-asserts whatever the
         // CURRENT grant state says (missing rules inserted, extras left
         // to the restart path — there is no hot-swap by design)

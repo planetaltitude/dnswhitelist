@@ -1257,6 +1257,15 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
                     }
                     poller.note_mtimes_seen();
                 }
+                // NAT-REASSERT FAST PATH (the vpnhotspot take-over race):
+                // a tether cycle re-arms vpnhotspot's DNAT rules ON TOP of
+                // our REDIRECTs at any moment; the 10s watchdog gap was up
+                // to 10s of dead DNS for the client. The nat position check
+                // is cheap (one capture + line scan, no rule writes unless
+                // displaced) — run it EVERY tick; the FULL watchdog cycle
+                // (jumps/fastpath/ap-isolate/subnet checks) stays on the
+                // 10s tick. The re-assert's conntrack flush rides along.
+                supervisor.reassert_nat_position();
                 if tick % 10 == 1 {
                     // DST-safe: refresh the timezone offset each cycle
                     // (one `date` spawn per 10s)
