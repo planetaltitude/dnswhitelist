@@ -356,5 +356,40 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Text(it, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary)
         }
+
+        Spacer(Modifier.height(24.dp))
+        // --- Setup (companion apps) ---
+        // The tether stack needs two companion apps configured ONCE:
+        // vpnhotspot (the tether itself) + AFWall+ (the phone-wide
+        // default-deny). The full guide lives in the repo.
+        val repoUrl = "github.com/planetaltitude/dnswhitelist"
+        Text("Setup", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "This app needs two companion apps (one-time setup):",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "1. VPN Hotspot (tethering) — start the tether from its tile " +
+                "after connecting this phone's upstream (Wi-Fi or cell). " +
+                "Subnets are auto-detected; renumbering self-heals.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "2. AFWall+ (phone-wide default-deny) — paste the custom " +
+                "script from the repo (afwall_custom.sh) into AFWall+ → " +
+                "Preferences → Custom script, and start AFWall+. Its " +
+                "per-interface tether DROPs are what fail-closed means " +
+                "when the daemon is off.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Full guide: $repoUrl (android/v2/README.md — setup, " +
+                "troubleshooting, security model).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.secondary,
+        )
     }
 }
