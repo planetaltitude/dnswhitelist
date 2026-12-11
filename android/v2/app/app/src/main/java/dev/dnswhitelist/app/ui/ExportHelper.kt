@@ -479,32 +479,38 @@ object ExportHelper {
     }
 
     /** The rebuild: per server — create, import (fresh v1+ history,
-     *  local pubkey + sigs), signed config, saved daemon_enabled flag. */
+     *  local pubkey + sigs), signed config, saved daemon_enabled flag.
+     *  A failed server is NAMED in the error (the runCatching here used
+     *  to swallow which server died). */
     private fun rebuildFromBackup(context: Context, tmp: File, servers: List<File>): String {
         val signFn = { v: Long, c: ByteArray -> dev.dnswhitelist.app.security.SigningKey.sign(v, c) }
         var restored = 0
         var lastEnabled = true
         for (s in servers) {
             val name = s.name
-            DeviceStore.createServer(context, name)
-            val domains = Canonicalizer.readWireEntries(File(s, "whitelist")) ?: emptySet()
-            val tcp = Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
-            val udp = Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
-            val st = dev.dnswhitelist.app.store.WhitelistState(
-                dev.dnswhitelist.app.store.HandoffStore(context, name), name,
-            )
-            st.import(domains, tcp, udp, signFn, context)
-            // the SAVED flag (the zip's wire-format daemon_enabled file);
-            // garbage/absent → on (restore intent: enforcement comes up)
-            val flagFile = File(s, "daemon_enabled")
-            val flagBody = if (flagFile.exists()) {
-                val entries = Canonicalizer.readWireEntries(flagFile)
-                entries?.firstOrNull()?.lowercase()
-            } else null
-            val enabled = flagBody != "off"
-            DeviceStore.setDaemonEnabled(context, enabled)
-            lastEnabled = enabled
-            restored++
+            try {
+                DeviceStore.createServer(context, name)
+                val domains = Canonicalizer.readWireEntries(File(s, "whitelist")) ?: emptySet()
+                val tcp = Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
+                val udp = Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
+                val st = dev.dnswhitelist.app.store.WhitelistState(
+                    dev.dnswhitelist.app.store.HandoffStore(context, name), name,
+                )
+                st.import(domains, tcp, udp, signFn, context, replace = true)
+                // the SAVED flag (the zip's wire-format daemon_enabled file);
+                // garbage/absent → on (restore intent: enforcement comes up)
+                val flagFile = File(s, "daemon_enabled")
+                val flagBody = if (flagFile.exists()) {
+                    val entries = Canonicalizer.readWireEntries(flagFile)
+                    entries?.firstOrNull()?.lowercase()
+                } else null
+                val enabled = flagBody != "off"
+                DeviceStore.setDaemonEnabled(context, enabled)
+                lastEnabled = enabled
+                restored++
+            } catch (e: Exception) {
+                throw IllegalStateException("server '$name': ${e.message}", e)
+            }
         }
         // the supervisor respawn picks everything up (the ACTIVE server's
         // daemon restarts with its restored state)

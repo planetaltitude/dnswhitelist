@@ -243,6 +243,10 @@ class HandoffStore(private val context: Context, private val serverName: String)
 
     private fun atomicWrite(name: String, content: () -> ByteArray) {
         val tmp = File(dir, "$name.tmp")
+        // nested names (tcp/whitelist_cidrs on a FRESH repo) need the
+        // parent dir — restore-from-zero hit ENOENT here (the old
+        // writeRepoFiles carried the mkdirs guard; its deletion dropped it)
+        tmp.parentFile?.mkdirs()
         tmp.writeBytes(content())
         val dst = File(dir, name)
         if (!tmp.renameTo(dst)) {
