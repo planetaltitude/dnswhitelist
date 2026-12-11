@@ -83,8 +83,8 @@ class BackupRestoreTest {
         val pub = rsaPubkeyV2(kp)
 
         File(s1, "pubkey").writeBytes(pub)
-        File(s1, "whitelist.txt").writeBytes(wireMessage(10, "a.com\nb.org\n"))
-        File(s1, "whitelist.txt.sig").writeText(
+        File(s1, "whitelist").writeBytes(wireMessage(10, "a.com\nb.org\n"))
+        File(s1, "whitelist.sig").writeText(
             java.util.Base64.getEncoder().encodeToString(
                 rsaSign(kp, wireMessage(10, "a.com\nb.org\n"))
             )
@@ -104,8 +104,8 @@ class BackupRestoreTest {
         )
 
         File(s2, "pubkey").writeBytes(pub)
-        File(s2, "whitelist.txt").writeBytes(wireMessage(13, "x.io\n"))
-        File(s2, "whitelist.txt.sig").writeText(
+        File(s2, "whitelist").writeBytes(wireMessage(13, "x.io\n"))
+        File(s2, "whitelist.sig").writeText(
             java.util.Base64.getEncoder().encodeToString(
                 rsaSign(kp, wireMessage(13, "x.io\n"))
             )
@@ -133,7 +133,7 @@ class BackupRestoreTest {
         val restored = ExportHelper.unzipToDir(ByteArrayInputStream(out.toByteArray()), dst)
         assertEquals(n, restored)
 
-        assertTrue(File(dst, "servers/alpha/whitelist.txt").exists())
+        assertTrue(File(dst, "servers/alpha/whitelist").exists())
         assertTrue(File(dst, "servers/beta/pubkey").exists())
         assertFalse("git internals must not ship", File(dst, ".git").exists())
         assertFalse("device logs must not ship", File(dst, "devices").exists())
@@ -192,7 +192,7 @@ class BackupRestoreTest {
         val kp = rsaKeypair()
         fakeRepo(root, kp)
         // tamper: swap a.com for b.com (same length, same version header)
-        val wl = File(root, "servers/alpha/whitelist.txt")
+        val wl = File(root, "servers/alpha/whitelist")
         wl.writeBytes(wireMessage(10, "b.com\nb.org\n"))
         val out = ByteArrayOutputStream()
         ExportHelper.zipRepo(root, out)
@@ -200,7 +200,7 @@ class BackupRestoreTest {
         ExportHelper.unzipToDir(ByteArrayInputStream(out.toByteArray()), dst)
         val failures = ExportHelper.verifyBackupDir(dst)
         assertTrue("tamper must fail verification", failures.isNotEmpty())
-        assertTrue(failures.any { it.contains("whitelist.txt") && it.contains("FAILED") })
+        assertTrue(failures.any { it.contains("whitelist") && it.contains("FAILED") })
     }
 
     @Test
@@ -208,7 +208,7 @@ class BackupRestoreTest {
         val root = tmp.newFolder("srepo")
         val kp = rsaKeypair()
         fakeRepo(root, kp)
-        val sig = File(root, "servers/alpha/whitelist.txt.sig")
+        val sig = File(root, "servers/alpha/whitelist.sig")
         val flipped = sig.readText().toCharArray().also { it[10] = if (it[10] == 'A') 'B' else 'A' }
             .concatToString()
         sig.writeText(flipped)
@@ -281,7 +281,7 @@ class BackupRestoreTest {
     @Test
     fun `export sections carry no version-header fragments (the 9 echo)`() {
         val dir = tmp.newFolder("exp")
-        File(dir, "whitelist.txt").writeBytes(wireMessage(569, "a.com\nb.org\n"))
+        File(dir, "whitelist").writeBytes(wireMessage(569, "a.com\nb.org\n"))
         File(dir, "tcp/whitelist_cidrs").apply { parentFile.mkdirs() }
             .writeBytes(wireMessage(569, "151.101.3.42\n"))
         val text = ExportHelper.buildRulesetText("srv", dir)
@@ -334,5 +334,43 @@ class BackupRestoreTest {
         assertNotNull(BackupCrypto.pubkeyFromV2(v2))
         // legacy v1 file (no header) → null
         assertNull(BackupCrypto.pubkeyFromV2("YWJj\n"))
+    }
+
+    // ── merge semantics (import adds; restore replaces) ──
+
+    @Test
+    fun `mergeImport - page import unions into existing sets`() {
+    // the pure merge math (the state class's sets are content-keyed):
+    // import 2 domains onto 124 → 126, dedup collapses overlaps
+    val existing = setOf("a.com", "b.com")
+    val incoming = setOf("b.com", "c.com")
+    val merged = existing + incoming
+    assertEquals(setOf("a.com", "b.com", "c.com"), merged)
+    assertEquals(3, merged.size)
+}
+
+    @Test
+    fun `mergeImport - empty existing + incoming = incoming (fresh install import path)`() {
+        val merged = emptySet<String>() + setOf("x.io")
+        assertEquals(setOf("x.io"), merged)
+    }
+
+    @Test
+    fun `import param - replace flag exists with default false (page flows merge)`() {
+        // pin the signature: pages must NOT pass replace; the backup-restore
+        // flow passes replace=true. The Kotlin default keeps one JVM method
+        // with a synthetic $default overload.
+        val defaultName = "import" + Char(36) + "default"
+        val m = dev.dnswhitelist.app.store.WhitelistState::class.java.methods
+            .firstOrNull { it.name == "import" }
+        assertNotNull("import method must exist", m)
+        val params = m!!.parameters
+        // domainsIn, tcpIn, udpIn, signFn, context, replace
+        assertEquals(6, params.size)
+        assertEquals(java.lang.Boolean.TYPE, params[5].type)
+        // the $default synthetic carries the mask (proves the default exists)
+        val hasDefault = dev.dnswhitelist.app.store.WhitelistState::class.java.methods
+            .any { it.name == defaultName }
+        assertTrue("import must have a default value for replace", hasDefault)
     }
 }

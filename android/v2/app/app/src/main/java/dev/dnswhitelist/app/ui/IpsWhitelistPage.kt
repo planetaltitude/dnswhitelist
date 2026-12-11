@@ -226,12 +226,22 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
                                         subtitle = "${valid.size} ips (both protos)" +
                                             if (skipped > 0) " — $skipped skipped: not IPs" else "",
                                         onSuccess = {
-                                            state.import(
-                                                emptySet(), valid, valid,
-                                                { v, c -> WhitelistSigner.sign(v, c) }, context,
-                                            )
-                                            message = "imported ${valid.size} ips" +
-                                                if (skipped > 0) " ($skipped skipped: not IPs)" else ""
+                                            // publish+commit off-main (same
+                                            // as the domains import — the
+                                            // main-thread JGit block was
+                                            // dropping list recomposition)
+                                            kotlinx.coroutines.CoroutineScope(
+                                                kotlinx.coroutines.Dispatchers.IO
+                                            ).launch {
+                                                state.import(
+                                                    emptySet(), valid, valid,
+                                                    { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                                )
+                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                    message = "imported ${valid.size} ips" +
+                                                        if (skipped > 0) " ($skipped skipped: not IPs)" else ""
+                                                }
+                                            }
                                         },
                                         onError = { message = "import failed: $it" },
                                     )

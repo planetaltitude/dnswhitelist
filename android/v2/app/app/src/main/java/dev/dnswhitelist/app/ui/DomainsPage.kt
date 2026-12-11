@@ -189,11 +189,22 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                                         title = "Import whitelist",
                                         subtitle = "${parsed.size} domains",
                                         onSuccess = {
-                                            state.import(
-                                                parsed, emptySet(), emptySet(),
-                                                { v, c -> WhitelistSigner.sign(v, c) }, context,
-                                            )
-                                            message = "imported ${parsed.size} domains"
+                                            // publish+commit = JGit disk IO —
+                                            // off-main (the main-thread block
+                                            // during navigation was dropping
+                                            // the list's recomposition: blank
+                                            // until focus loss)
+                                            kotlinx.coroutines.CoroutineScope(
+                                                kotlinx.coroutines.Dispatchers.IO
+                                            ).launch {
+                                                state.import(
+                                                    parsed, emptySet(), emptySet(),
+                                                    { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                                )
+                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                    message = "imported ${parsed.size} domains"
+                                                }
+                                            }
                                         },
                                         onError = { message = "import failed: $it" },
                                     )

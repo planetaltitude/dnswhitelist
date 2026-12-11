@@ -47,7 +47,7 @@ object ExportHelper {
         val sb = StringBuilder()
         sb.appendLine("# server: $server (exported)")
         sb.appendLine("# --- whitelist ---")
-        sb.append(readSectionForExport(File(dir, "whitelist.txt")))
+        sb.append(readSectionForExport(File(dir, "whitelist")))
         sb.appendLine("# --- tcp/whitelist_cidrs ---")
         sb.append(readSectionForExport(File(dir, "tcp/whitelist_cidrs")))
         sb.appendLine("# --- udp/whitelist_cidrs ---")
@@ -385,7 +385,7 @@ object ExportHelper {
                 var domains = 0
                 var ips = 0
                 for (s in servers) {
-                    domains += Canonicalizer.readWireEntries(File(s, "whitelist.txt"))?.size ?: 0
+                    domains += Canonicalizer.readWireEntries(File(s, "whitelist"))?.size ?: 0
                     ips += (Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.size ?: 0)
                     ips += (Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.size ?: 0)
                 }
@@ -428,7 +428,7 @@ object ExportHelper {
         for (s in servers) {
             val name = s.name
             DeviceStore.createServer(context, name)
-            val domains = Canonicalizer.readWireEntries(File(s, "whitelist.txt")) ?: emptySet()
+            val domains = Canonicalizer.readWireEntries(File(s, "whitelist")) ?: emptySet()
             val tcp = Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
             val udp = Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
             val st = dev.dnswhitelist.app.store.WhitelistState(

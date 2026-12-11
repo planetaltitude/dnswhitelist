@@ -20,7 +20,7 @@ import java.io.File
  * aborted the import inside the biometric onSuccess path before the
  * handoff publish.
  */
-class WhitelistRepo(private val repoDir: File, private val filePatterns: List<String> = listOf("whitelist.txt")) {
+class WhitelistRepo(private val repoDir: File, private val filePatterns: List<String> = listOf("whitelist")) {
 
     init { repoDir.mkdirs() }
 
@@ -77,7 +77,7 @@ class WhitelistRepo(private val repoDir: File, private val filePatterns: List<St
 class WhitelistState(internal val handoff: HandoffStore, private val serverName: String) {
 
     // Per-server folder in the shared repo (linux shape, singular heads):
-    //   server/<id>/whitelist.txt, udp/whitelist_cidrs, tcp/whitelist_cidrs
+    //   server/<id>/whitelist (signed wire file, no extension), udp/whitelist_cidrs, tcp/whitelist_cidrs
     // The server dir IS the handoff dir (daemon reads/writes floors there).
     private val serverDir: File = handoff.dir
     private val serverRepoPath: String = DeviceStore.serverRepoPath(serverName)
@@ -98,7 +98,7 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
         WhitelistRepo(
             handoff.repoDir(),
             listOf(
-                "$serverRepoPath/whitelist.txt",
+                "$serverRepoPath/whitelist",
                 "$serverRepoPath/udp/whitelist_cidrs",
                 "$serverRepoPath/tcp/whitelist_cidrs",
                 "$serverRepoPath/config",
@@ -118,15 +118,36 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
         // pure reorder (publish now runs BEFORE commit).
     }
 
-    /** Import (F0 step 5): replaces state, commit, new signature. */
-    fun import(domainsIn: Set<String>, tcpIn: Set<String>, udpIn: Set<String>, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
-        domains = domainsIn
-        ipsTcp = tcpIn
-        ipsUdp = udpIn
+    /**
+     * Import: page flows MERGE (add to the existing state — "import these
+     * too"); backup-restore REPLACES (rebuild from zero). [replace] picks.
+     * Audit messages disambiguate: "import+ (N merged)" vs "import (N)".
+     */
+    fun import(
+        domainsIn: Set<String>,
+        tcpIn: Set<String>,
+        udpIn: Set<String>,
+        signFn: (Long, ByteArray) -> ByteArray,
+        context: android.content.Context,
+        replace: Boolean = false,
+    ) {
+        if (replace) {
+            domains = domainsIn
+            ipsTcp = tcpIn
+            ipsUdp = udpIn
+        } else {
+            domains = domains + domainsIn
+            ipsTcp = ipsTcp + tcpIn
+            ipsUdp = ipsUdp + udpIn
+        }
         val n = domains.size + ipsTcp.size + ipsUdp.size
         val v = handoff.currentVersion() + 1
         publish(signFn, context)
-        commit("v$v: import ($n entries) (server: $serverName)")
+        if (replace) {
+            commit("v$v: import ($n entries) (server: $serverName)")
+        } else {
+            commit("v$v: import+ ($n merged) (server: $serverName)")
+        }
     }
 
     /**
@@ -180,7 +201,13 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
      * v1s and published dummy signatures on every DomainsPage visit).
      */
     fun restore(): Boolean {
-        val wl = File(serverDir, "whitelist.txt")
+        // THE SIGNED WIRE FILE is `whitelist` (no extension — publish()
+        // writes `writeSigned("whitelist", ...)`). The old restore read
+        // `whitelist.txt` — the LEGACY raw-text repo file, which nothing
+        // has written since the writeRepoFiles deletion: every activity
+        // recreation resurrected the stale pre-import list over the
+        // imported state (the "domains blank / old list returns" bug).
+        val wl = File(serverDir, "whitelist")
         if (!wl.exists()) return false
         var dirty = false
 
