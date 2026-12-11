@@ -294,6 +294,14 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
 
         Spacer(Modifier.height(8.dp))
+        // the disabled button swallows taps silently — explain why
+        if (!empty) {
+            Text(
+                "import available only when app storage is cleared.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         Text(
             "Exports go to Downloads via the system save dialog.",
             style = MaterialTheme.typography.labelSmall,

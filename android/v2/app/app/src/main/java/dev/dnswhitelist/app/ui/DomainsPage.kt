@@ -189,7 +189,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                     },
                     onError = { message = "import failed: $it" },
                 )
-            }) { Text("import domains (gated)") }
+            }) { Text("import domains") }
         }
     }
 }

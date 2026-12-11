@@ -231,7 +231,7 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
                     },
                     onError = { message = "import failed: $it" },
                 )
-            }) { Text("import ips (gated)") }
+            }) { Text("import ips") }
         }
     }
 }
