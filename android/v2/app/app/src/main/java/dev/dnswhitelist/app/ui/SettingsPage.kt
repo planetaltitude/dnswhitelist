@@ -262,7 +262,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Text("Rulesets", style = MaterialTheme.typography.titleMedium)
         Row {
             Button(onClick = { ExportHelper.backupRepo(context, activeServer) }) {
-                Text("export rulesets")
+                Text("export")
             }
             Spacer(Modifier.width(8.dp))
             val empty = remember { ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context)) }
@@ -282,7 +282,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     }
                 },
             ) {
-                Text("restore")
+                Text("import")
             }
         }
 
