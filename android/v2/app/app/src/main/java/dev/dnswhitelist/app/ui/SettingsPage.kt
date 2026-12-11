@@ -390,36 +390,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         // vpnhotspot (the tether itself) + AFWall+ (the phone-wide
         // default-deny). The full guide lives in the repo.
         val repoUrl = "github.com/planetaltitude/dnswhitelist"
-        Text("How it works", style = MaterialTheme.typography.titleMedium)
-        Text(
-            "Traditional setups filter DNS: a custom resolver refuses " +
-                "bad lookups, but once any app learns an IP another way " +
-                "(hardcoded, DoH, a cached answer) it can connect " +
-                "unfiltered. This firewall inverts that: DNS is only the " +
-                "door-knock — the kernel firewall opens an IP hole ONLY " +
-                "for destinations that a whitelisted domain actually " +
-                "resolved to, per client. Everything else is rejected " +
-                "in the forwarding path regardless of how the address " +
-                "was obtained: hardcoded IPs, DoH/DoT bypasses, and " +
-                "lookalike domains all stay dark. The allow-list lives " +
-                "in the kernel (netfilter), not in a resolver that " +
-                "clients can route around — so the enforcement point " +
-                "is the network itself, not an endpoint's DNS settings.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "Every configuration change is signed with a hardware-bound " +
-                "key: the signing key lives in the phone's secure " +
-                "element and each edit (whitelist, IPs, settings, " +
-                "enable/disable) requires your screen-lock " +
-                "fingerprint/PIN. The daemon rejects any config it " +
-                "cannot verify — even root-level tampering with the " +
-                "config files cannot change the firewall without the " +
-                "key ceremony.",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        Spacer(Modifier.height(16.dp))
         Text("Setup", style = MaterialTheme.typography.titleMedium)
         Text(
             "This app needs two companion apps (one-time setup):",
@@ -441,15 +411,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "when the daemon is off.",
             style = MaterialTheme.typography.bodySmall,
         )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            "Full guide: $repoUrl (android/v2/README.md — setup, " +
-                "troubleshooting, security model).",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.secondary,
-        )
 
         Spacer(Modifier.height(24.dp))
+
         // --- Use (daily flow) ---
         Text("Use", style = MaterialTheme.typography.titleMedium)
         Text(
@@ -459,7 +423,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "2. Set up AFWall+ and Mullvad per the Setup section above.",
+            "2. Set up AFWall+ and your VPN (Mullvad, Tailscale, …) per the " +
+                "Requirements/Setup sections above.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -493,6 +458,45 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "network access; without the permission IP Blocks shows " +
                 "raw IPs only.",
             style = MaterialTheme.typography.bodySmall,
+        )
+
+        Spacer(Modifier.height(24.dp))
+        Text("How it works", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Traditional setups filter DNS: a custom resolver refuses " +
+                "bad lookups, but once any app learns an IP another way " +
+                "(hardcoded, DoH, a cached answer) it can connect " +
+                "unfiltered. This firewall inverts that: DNS is only the " +
+                "door-knock — the kernel firewall opens an IP hole ONLY " +
+                "for destinations that a whitelisted domain actually " +
+                "resolved to, per client. Everything else is rejected " +
+                "in the forwarding path regardless of how the address " +
+                "was obtained: hardcoded IPs, DoH/DoT bypasses, and " +
+                "lookalike domains all stay dark. The allow-list lives " +
+                "in the kernel (netfilter), not in a resolver that " +
+                "clients can route around — so the enforcement point " +
+                "is the network itself, not an endpoint's DNS settings.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Every configuration change is signed with a hardware-bound " +
+                "key: the signing key lives in the phone's secure " +
+                "element and each edit (whitelist, IPs, settings, " +
+                "enable/disable) requires your screen-lock " +
+                "fingerprint/PIN. The daemon rejects any config it " +
+                "cannot verify — even root-level tampering with the " +
+                "config files cannot change the firewall without the " +
+                "key ceremony.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "Full guide: $repoUrl (android/v2/README.md — setup, " +
+                "troubleshooting, security model).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.secondary,
         )
     }
 }
