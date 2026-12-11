@@ -514,8 +514,13 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // the window re-judges every re-SYN by the new state; pre-restart
     // ESTABLISHED conns re-judge via the connmark generation: stale
     // marks miss the fastpath, still-allowed flows re-mark seamlessly).
-    for cmd in crate::iptables::build_restart_window_removal(cfg) {
-        ipt.run_gated(&("v4", cmd));
+    // CHECK-then-remove: keep_alive lanes never arm the window, so the
+    // -C usually fails — skip the -D silently (no per-bring-up "Bad
+    // rule" noise).
+    for (check, del) in crate::iptables::build_restart_window_removal(cfg) {
+        if ipt.run_gated(&("v4", check)) {
+            ipt.run_gated(&("v4", del));
+        }
     }
     (ipt.log)("[*] restart window lifted (fresh whitelist live)".to_string());
 }

@@ -1282,8 +1282,14 @@ fn test_restart_window_shapes_marked_inline() {
     }
     let removal = build_restart_window_removal(&cfg);
     assert_eq!(removal.len(), 2);
-    for d in &removal {
-        let j = d.join(" ");
+    for (check, del) in &removal {
+        // CHECK-then-remove: the -C precedes the -D (keep_alive lanes
+        // never arm the window — the -C fails, the -D is skipped, no
+        // per-bring-up "Bad rule" noise)
+        assert_eq!(check[0], "-C", "check first: {:?}", check);
+        assert_eq!(del[0], "-D", "then delete: {:?}", del);
+        assert_eq!(check[1..], del[1..], "-C must match the -D exactly");
+        let j = del.join(" ");
         assert!(j.starts_with("-D FORWARD -s 192.168.4"), "shape: {}", j);
         assert!(j.ends_with("-j DROP"), "target terminal: {}", j);
         let marker = j.find("--comment dnswhitelist").expect("removal must be marked");

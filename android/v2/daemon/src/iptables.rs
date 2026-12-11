@@ -1189,18 +1189,28 @@ pub fn build_restart_window_drops(cfg: &Config) -> Vec<Vec<String>> {
 
 /// The restart-window DROP's removal (init_firewall's last op — the
 /// fresh rules are live before this runs, so re-SYNs after it are
-/// judged by the new whitelist). Exact -D in the kernel's canonical
-/// argv order (comment before target — the live failure was
-/// "Bad rule" on the comment-after-target form).
-pub fn build_restart_window_removal(cfg: &Config) -> Vec<Vec<String>> {
+/// judged by the new whitelist). CHECK-then-remove: a `-C` pair precedes
+/// every `-D` — the window is frequently absent (keep_alive lanes never
+/// arm it — their teardown returns before section 3c — so a fresh
+/// respawn usually finds nothing to remove), and an unconditional -D
+/// logged a benign "Bad rule" once per bring-up. Callers gate the -D on
+/// the -C result (run_gated's rc).
+///
+/// Argv order: comment BEFORE the target (kernel canonical — validated
+/// live; the comment-after-target form never matches its own insert).
+pub fn build_restart_window_removal(cfg: &Config) -> Vec<(Vec<String>, Vec<String>)> {
     cfg.tether_subnets
         .iter()
         .map(|sub| {
+            let mut c = vec!["-C".to_string(), cfg.main_chain.clone()];
+            c.extend(["-s".to_string(), sub.clone()]);
+            c.extend(comment_args(cfg));
+            c.extend(["-j".to_string(), "DROP".to_string()]);
             let mut d = vec!["-D".to_string(), cfg.main_chain.clone()];
             d.extend(["-s".to_string(), sub.clone()]);
             d.extend(comment_args(cfg));
             d.extend(["-j".to_string(), "DROP".to_string()]);
-            d
+            (c, d)
         })
         .collect()
 }
