@@ -104,15 +104,34 @@ fun AppNav() {
 
     // RESTORE/ENROLL INTERSTITIAL: while the operation runs, block the
     // whole scaffold (navigation mid-rebuild would read half-built
-    // stores); a determinate bar when the total is known (restore: per
-    // server), a spinner otherwise (enroll keygen); the log tail below
-    // (monospace, newest at bottom, auto-scrolled). On completion: bump
-    // the epoch (fresh scoped stores + restore) and stay on Settings
-    // (the result message shows there).
+    // stores). LOG-ONLY feedback (no bar — the per-server log lines ARE
+    // the progress): title + monospace tail, newest at bottom,
+    // auto-scrolled. On completion the interstitial STAYS UP through the
+    // post-epoch reload: done() bumps the epoch → fresh (EMPTY) scoped
+    // states → restore() re-reads the disk — dropping the interstitial
+    // at done() composed the pages against the empty instances (the
+    // blank-list flash); the reload phase covers that window.
+    var reloading by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
-        ExportHelper.ProgressEvents.onComplete = { storeEpoch++ }
+        ExportHelper.ProgressEvents.onComplete = {
+            storeEpoch++
+            reloading = true
+        }
     }
-    if (restoring.value) {
+    // the reload: the store-epoch LaunchedEffect above already re-runs
+    // state.restore() for the fresh keys — wait for the active-server
+    // restore to finish by observing the same state it populates; the
+    // simplest robust gate: re-run restore here on the fresh state and
+    // drop the interstitial when it returns
+    LaunchedEffect(storeEpoch) {
+        if (reloading) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                state.restore()
+            }
+            reloading = false
+        }
+    }
+    if (restoring.value || reloading) {
         val scroll = androidx.compose.foundation.rememberScrollState()
         val lines = ExportHelper.ProgressEvents.lines.value
         LaunchedEffect(lines.size) {
@@ -123,24 +142,17 @@ fun AppNav() {
             contentAlignment = androidx.compose.ui.Alignment.Center,
         ) {
             Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
-                Text(ExportHelper.ProgressEvents.title.value, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    if (reloading) "loading restored state…"
+                    else ExportHelper.ProgressEvents.title.value,
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 Spacer(Modifier.height(16.dp))
-                val total = ExportHelper.ProgressEvents.total.value
-                if (total > 0) {
-                    val p = ExportHelper.ProgressEvents.progress.value
-                    androidx.compose.material3.LinearProgressIndicator(
-                        progress = { p.toFloat() / total },
-                        modifier = Modifier.fillMaxSize().height(12.dp),
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text("$p / $total", style = MaterialTheme.typography.labelSmall)
-                } else {
-                    androidx.compose.material3.CircularProgressIndicator()
-                }
+                androidx.compose.material3.CircularProgressIndicator()
                 Spacer(Modifier.height(20.dp))
                 Column(
                     Modifier
-                        .height(230.dp)
+                        .height(280.dp)
                         .verticalScroll(scroll),
                 ) {
                     for (line in lines) {
