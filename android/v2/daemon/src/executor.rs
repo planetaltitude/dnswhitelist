@@ -649,11 +649,26 @@ impl<'a> Supervisor<'a> {
                         break;
                     }
                 }
-                let mut i_cmd = vec!["-t".to_string(), "nat".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+                let mut i_cmd = vec!["-t".into(), "nat".into(), "-I".into(), "PREROUTING".into(), "1".into()];
                 i_cmd.extend(marked);
                 self.ipt.run_gated(&("v4", i_cmd));
             }
         }
+        // the pinned-flow cleanup: flows ESTABLISHED while the foreign
+        // DNAT sat on top are conntrack-pinned to the foreign dnsmasq —
+        // moving our rules back doesn't re-route them. Destroy the
+        // tether-DNS entries (all just DNS lookups; clients retransmit).
+        let tether_ips: Vec<[u8; 4]> = self
+            .cfg
+            .tether_subnets
+            .iter()
+            .filter_map(|sub| {
+                sub.split('/').next().and_then(|ip| {
+                    ip.split('.').map(|o| o.parse::<u8>().unwrap_or(0)).collect::<Vec<u8>>().try_into().ok()
+                })
+            })
+            .collect();
+        crate::conntrack_dns_flush::flush_tether_dns_conntrack(&|m: String| (self.ipt.log)(m), &tether_ips);
     }
 
     /// Listeners serve nothing until the FORWARD jump, one REDIRECT, and
