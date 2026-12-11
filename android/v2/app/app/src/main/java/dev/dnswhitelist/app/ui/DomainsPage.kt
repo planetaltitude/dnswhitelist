@@ -36,9 +36,8 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
     var message by remember { mutableStateOf<String?>(null) }
     var keyReady by remember { mutableStateOf(SigningKey.exists()) }
 
-    // import path (F0 step 5): paste canonical content
-    var importText by remember { mutableStateOf("") }
-    var showImport by remember { mutableStateOf(false) }
+    // import path: SAF file pick (the paste field is gone — the picked
+    // file flows through the REQUEST_IMPORT_DOMAINS callback)
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text("Whitelist domains", style = MaterialTheme.typography.titleLarge)
@@ -165,31 +164,48 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
         }
 
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = { showImport = !showImport }) {
-            Text(if (showImport) "hide import" else "import domains")
-        }
-        if (showImport) {
-            OutlinedTextField(
-                value = importText,
-                onValueChange = { importText = it },
-                label = { Text("example.com, x.org, example.org") },
-                modifier = Modifier.fillMaxWidth().height(120.dp),
-            )
-            Button(onClick = {
-                if (activity == null) return@Button
-                val parsed = WhitelistState.tokenizeImport(importText).toSet()
-                Gatekeeper.authenticate(
-                    activity,
-                    title = "Import whitelist",
-                    subtitle = "${parsed.size} domains",
-                    onSuccess = {
-                        state.import(parsed, emptySet(), emptySet(), { v, c -> WhitelistSigner.sign(v, c) }, context)
-                        message = "imported ${parsed.size} domains"
-                        showImport = false
-                    },
-                    onError = { message = "import failed: $it" },
-                )
-            }) { Text("import domains") }
+        // import = SAF file pick (no paste field): read → guard →
+        // tokenize → gate → import. One button, one flow.
+        OutlinedButton(onClick = {
+            if (activity == null) return@OutlinedButton
+            dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_IMPORT_DOMAINS] = { resultCode, data ->
+                if (resultCode == android.app.Activity.RESULT_OK && data != null) {
+                    val uri = data.data
+                    if (uri != null) {
+                        val text = ExportHelper.readTextFromUri(
+                            context, uri,
+                        ) { reason -> message = reason }
+                        if (text != null) {
+                            val tokens = ExportHelper.capTokens(
+                                WhitelistState.tokenizeImport(text),
+                            ) { reason -> message = reason }
+                            if (tokens != null) {
+                                val parsed = tokens.toSet()
+                                if (parsed.isEmpty()) {
+                                    message = "no domains found in file"
+                                } else {
+                                    Gatekeeper.authenticate(
+                                        activity,
+                                        title = "Import whitelist",
+                                        subtitle = "${parsed.size} domains",
+                                        onSuccess = {
+                                            state.import(
+                                                parsed, emptySet(), emptySet(),
+                                                { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                            )
+                                            message = "imported ${parsed.size} domains"
+                                        },
+                                        onError = { message = "import failed: $it" },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ExportHelper.openTextFile(activity, ExportHelper.REQUEST_IMPORT_DOMAINS)
+        }) {
+            Text("import domains")
         }
     }
 }

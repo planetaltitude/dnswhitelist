@@ -269,6 +269,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 Text("logs")
             }
         }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Exports go to Downloads via the system save dialog.",
+            style = MaterialTheme.typography.labelSmall,
+        )
 
         Spacer(Modifier.height(16.dp))
         // --- Import (empty config set only) ---
@@ -282,7 +287,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 if (err != null) {
                     message = err
                 } else {
-                    dev.dnswhitelist.app.MainActivity.restoreCallback = { resultCode, data ->
+                    dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
                         ExportHelper.handleRestoreResult(
                             activity, ExportHelper.REQUEST_RESTORE, resultCode, data,
                         ) { result -> message = result }
@@ -302,10 +307,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 color = MaterialTheme.colorScheme.error,
             )
         }
-        Text(
-            "Exports go to Downloads via the system save dialog.",
-            style = MaterialTheme.typography.labelSmall,
-        )
 
         message?.let {
             Spacer(Modifier.height(8.dp))

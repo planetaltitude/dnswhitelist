@@ -179,6 +179,82 @@ object ExportHelper {
 
     const val REQUEST_SAVE = 4201
     const val REQUEST_RESTORE = 4202
+    const val REQUEST_IMPORT_DOMAINS = 4203
+    const val REQUEST_IMPORT_IPS = 4204
+
+    // Import file guards (the picked file is UNTRUSTED input):
+    const val IMPORT_MAX_BYTES: Long = 1 shl 20 // 1 MiB — megabyte lists are absurd; a multi-GB file must not OOM the app
+    const val IMPORT_MAX_TOKENS = 10_000        // token-flood cap (the state sets cap well below this already)
+
+    /** Launch the text-file picker (the page imports). The caller
+     *  registers its continuation in MainActivity.pendingCallbacks
+     *  keyed by [requestCode]. */
+    fun openTextFile(activity: Activity, requestCode: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/*"
+        }
+        activity.startActivityForResult(intent, requestCode)
+    }
+
+    /**
+     * Read + guard an untrusted picked text file. Returns null when the
+     * file must be rejected (reason via [error]):
+     *  - unreadable / provider failure
+     *  - size > [IMPORT_MAX_BYTES] (checked via the stream BEFORE any
+     *    allocation — a multi-GB pick must not OOM)
+     *  - invalid UTF-8 (binary payloads — zips, executables — decode
+     *    with replacement chars; any U+FFFD → reject, this is a TEXT import)
+     * Control chars beyond \n/\r/\t survive decoding (they may be
+     * legitimate separators) — the tokenizer's line-split + the pages'
+     * garbage filters handle them; the U+FFFD check is the binary tripwire.
+     */
+    fun readTextFromUri(context: Context, uri: android.net.Uri, error: (String) -> Unit): String? {
+        val bytes = try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                // size guard BEFORE allocation: read up to max+1, not the whole stream
+                val cap = IMPORT_MAX_BYTES + 1
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(chunk, 0, minOf(chunk.size.toLong(), cap - buf.size()).toInt())
+                    if (n < 0) break
+                    buf.write(chunk, 0, n)
+                    if (buf.size() > IMPORT_MAX_BYTES) {
+                        error("file too large (max ${IMPORT_MAX_BYTES / 1024} KiB)")
+                        return null
+                    }
+                }
+                buf.toByteArray()
+            } ?: run {
+                error("cannot open file")
+                return null
+            }
+        } catch (_: Exception) {
+            error("cannot read file")
+            return null
+        }
+        val text = runCatching { bytes.toString(Charsets.UTF_8) }.getOrNull() ?: run {
+            error("not a text file")
+            return null
+        }
+        if (text.contains('\uFFFD')) {
+            error("not a text file (binary content)")
+            return null
+        }
+        return text
+    }
+
+    /** Token-flood guard: the tokenizer output is capped — a file of
+     *  millions of 1-char tokens must not spin the main thread or blow
+     *  the state sets. Returns null (rejected) when over the cap. */
+    fun capTokens(tokens: List<String>, error: (String) -> Unit): List<String>? {
+        if (tokens.size > IMPORT_MAX_TOKENS) {
+            error("too many entries (max $IMPORT_MAX_TOKENS)")
+            return null
+        }
+        return tokens
+    }
 
     /** Full backup: zip of the servers tree (all servers). Binary-safe: the
      *  zip bytes flow through PendingWrite.bytes (NOT the String holder
@@ -242,7 +318,7 @@ object ExportHelper {
      * The restore flow, stage 1 (picker): gate FIRST (restore only on
      * an empty config set — repoIsEmpty), then the SAF open dialog.
      * Stage 2 (verification + rebuild) runs at the result callback
-     * ([handleRestoreResult], registered via MainActivity.restoreCallback).
+     * ([handleRestoreResult], registered via MainActivity.pendingCallbacks).
      */
     fun restoreBackup(activity: Activity): String? {
         val root: File = DeviceStore.repoRoot(activity)

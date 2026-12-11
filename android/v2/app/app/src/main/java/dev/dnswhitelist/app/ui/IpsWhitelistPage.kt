@@ -42,9 +42,8 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
     var message by remember { mutableStateOf<String?>(null) }
     var keyReady by remember { mutableStateOf(SigningKey.exists()) }
 
-    // import path (mirrors the Domains page)
-    var importText by remember { mutableStateOf("") }
-    var showImport by remember { mutableStateOf(false) }
+    // import path: SAF file pick (the paste field is gone — the picked
+    // file flows through the REQUEST_IMPORT_IPS callback)
 
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         Text(
@@ -195,43 +194,56 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
         }
 
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(onClick = { showImport = !showImport }) {
-            Text(if (showImport) "hide import" else "import ips")
-        }
-        if (showImport) {
-            OutlinedTextField(
-                value = importText,
-                onValueChange = { importText = it },
-                label = { Text("151.101.3.42, 10.0.0.0/24") },
-                modifier = Modifier.fillMaxWidth().height(120.dp),
-            )
-            Button(onClick = {
-                if (activity == null) return@Button
-                // flexible separators (lines/commas/tabs/urls) via the
-                // shared tokenizer; port-bearing tokens come back
-                // rejected and surface in the skipped count. Strict
-                // IP/CIDR filter: garbage tokens never enter the state.
-                val tokens = WhitelistState.tokenizeImport(importText)
-                val valid = tokens.filter { Canonicalizer.isIpOrCidr(it) }.toSet()
-                val skipped = tokens.size - valid.size
-                if (valid.isEmpty()) {
-                    message = "nothing to import (no valid IPs/CIDRs)"
-                    return@Button
+        // import = SAF file pick (no paste field): read → guard →
+        // tokenize → strict IP/CIDR filter → gate → import. One button.
+        OutlinedButton(onClick = {
+            if (activity == null) return@OutlinedButton
+            dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_IMPORT_IPS] = { resultCode, data ->
+                if (resultCode == android.app.Activity.RESULT_OK && data != null) {
+                    val uri = data.data
+                    if (uri != null) {
+                        val text = ExportHelper.readTextFromUri(
+                            context, uri,
+                        ) { reason -> message = reason }
+                        if (text != null) {
+                            val rawTokens = ExportHelper.capTokens(
+                                WhitelistState.tokenizeImport(text),
+                            ) { reason -> message = reason }
+                            if (rawTokens != null) {
+                                // flexible separators via the tokenizer;
+                                // port-bearing tokens are rejected inside
+                                // it. Strict IP/CIDR filter: garbage never
+                                // enters the state; the skip count surfaces
+                                // the drops (no silent losses).
+                                val valid = rawTokens.filter { Canonicalizer.isIpOrCidr(it) }.toSet()
+                                val skipped = rawTokens.size - valid.size
+                                if (valid.isEmpty()) {
+                                    message = "nothing to import (no valid IPs/CIDRs)"
+                                } else {
+                                    Gatekeeper.authenticate(
+                                        activity,
+                                        title = "Import IP grants",
+                                        subtitle = "${valid.size} ips (both protos)" +
+                                            if (skipped > 0) " — $skipped skipped: not IPs" else "",
+                                        onSuccess = {
+                                            state.import(
+                                                emptySet(), valid, valid,
+                                                { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                            )
+                                            message = "imported ${valid.size} ips" +
+                                                if (skipped > 0) " ($skipped skipped: not IPs)" else ""
+                                        },
+                                        onError = { message = "import failed: $it" },
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
-                Gatekeeper.authenticate(
-                    activity,
-                    title = "Import IP grants",
-                    subtitle = "${valid.size} ips (both protos)" +
-                        if (skipped > 0) " — $skipped skipped: not IPs" else "",
-                    onSuccess = {
-                        state.import(emptySet(), valid, valid, { v, c -> WhitelistSigner.sign(v, c) }, context)
-                        message = "imported ${valid.size} ips" +
-                            if (skipped > 0) " ($skipped skipped: not IPs)" else ""
-                        showImport = false
-                    },
-                    onError = { message = "import failed: $it" },
-                )
-            }) { Text("import ips") }
+            }
+            ExportHelper.openTextFile(activity, ExportHelper.REQUEST_IMPORT_IPS)
+        }) {
+            Text("import ips")
         }
     }
 }

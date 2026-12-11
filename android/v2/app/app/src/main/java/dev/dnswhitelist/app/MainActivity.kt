@@ -44,15 +44,16 @@ class MainActivity : AppCompatActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         ExportHelper.handleSaveResult(this, requestCode, data)
-        // the restore flow's verification + rebuild run in AppNav's
-        // registered callback (the store + Gatekeeper live there)
-        restoreCallback?.invoke(resultCode, data)
-        restoreCallback = null
+        // one-shot per-request-code callbacks (restore + the page import
+        // pickers): the flow that launched the picker registered its
+        // continuation here; consume and clear
+        pendingCallbacks.remove(requestCode)?.invoke(resultCode, data)
     }
 
     companion object {
-        /** One-shot restore-result callback (set by the Settings page's
-         *  restore flow; consumed by the next onActivityResult). */
-        @Volatile var restoreCallback: ((Int, Intent?) -> Unit)? = null
+        /** One-shot SAF-result callbacks, keyed by request code (the
+         *  restore flow + the domains/ips import pickers). ConcurrentHashMap
+         *  is thread-safe; the map reference itself never changes. */
+        val pendingCallbacks = java.util.concurrent.ConcurrentHashMap<Int, (Int, Intent?) -> Unit>()
     }
 }
