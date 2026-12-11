@@ -59,15 +59,15 @@ class WhitelistRepoTest {
     }
 
     @Test
-    fun `parseEntries normalizes and tolerates garbage`() {
+    fun `parseLegacyFiltered normalizes and tolerates garbage`() {
         val f = File(tmp.newFolder(), "whitelist.txt")
         f.writeText("  B.COM.  \n\n# comment\na.com\nB.com\n")
-        assertEquals(setOf("b.com", "a.com"), WhitelistState.parseEntries(f))
+        assertEquals(setOf("b.com", "a.com"), WhitelistState.parseLegacyFiltered(f, ipFilter = false))
     }
 
     @Test
-    fun `parseEntries missing file is empty not crash`() {
-        assertEquals(emptySet<String>(), WhitelistState.parseEntries(File("/nonexistent/x.txt")))
+    fun `parseLegacyFiltered missing file is empty not crash`() {
+        assertEquals(emptySet<String>(), WhitelistState.parseLegacyFiltered(File("/nonexistent/x.txt"), ipFilter = false))
     }
 
     @Test

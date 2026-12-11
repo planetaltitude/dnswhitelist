@@ -37,6 +37,50 @@ object Canonicalizer {
         return if (sorted.isEmpty()) "" else sorted.joinToString("\n") + "\n"
     }
 
+    /**
+     * Parse a handoff file: EXACTLY the wire format
+     * `version_le64 || content` — the same bytes the daemon verifies
+     * (signed_files.rs: version parsed at [0..8), body at [8..]).
+     *
+     * ONE FORMAT, no dual-read: a legacy raw-text file (the pre-fix
+     * writeRepoFiles output — canonical text with NO header) fails the
+     * header sanity check ([wireHeaderPlausible]) and returns null; the
+     * caller MIGRATES it (reads as text, filters, republishes via the
+     * normal gated path) rather than guessing per read. The check:
+     * a real version ≤ 1M (the repo commit count; 1000 commits/day for
+     * 3 years barely reaches it). Legacy text's first 8 bytes are ASCII
+     * ("151.101." → little-endian u64 ≈ 4.8e17) — astronomically above.
+     *
+     * Returns null when: file unreadable, < 8 bytes, implausible header
+     * (legacy text — caller migrates), or read error. Empty body is a
+     * valid wire file (an empty whitelist) → empty set.
+     */
+    fun readWireEntries(f: File): Set<String>? = runCatching {
+        if (!f.exists()) return@runCatching null
+        val bytes = f.readBytes()
+        if (bytes.size < 8) return@runCatching null
+        var v = 0L
+        for (i in 7 downTo 0) {
+            v = (v shl 8) or (bytes[i].toLong() and 0xFF)
+        }
+        if (v < 0 || v > 1_000_000L) return@runCatching null
+        val body = String(bytes, 8, bytes.size - 8, Charsets.ISO_8859_1)
+        body.lines()
+            .map { it.trim().lowercase().trimEnd('.') }
+            .filter { it.isNotEmpty() && !it.startsWith("#") }
+            .toSet()
+    }.getOrNull()
+
+    /** The header sanity check, exposed for the migration path. */
+    fun wireHeaderPlausible(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        var v = 0L
+        for (i in 7 downTo 0) {
+            v = (v shl 8) or (bytes[i].toLong() and 0xFF)
+        }
+        return v in 0..1_000_000L
+    }
+
     /** Valid IPv4 dotted-quad, optionally with a /0-32 prefix. */
     fun isIpOrCidr(s: String): Boolean {
         val (ipPart, prefixOk) = if (s.contains('/')) {

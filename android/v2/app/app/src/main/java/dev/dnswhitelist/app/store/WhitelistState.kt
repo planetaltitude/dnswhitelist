@@ -107,13 +107,15 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
     }
 
     private fun writeRepoFiles() {
-        val repoDir = handoff.repoDir()
-        serverDir.mkdirs()
-        File(serverDir, "whitelist.txt").writeText(Canonicalizer.domains(domains))
-        ipFile("udp").parentFile?.mkdirs()
-        File(serverDir, "udp/whitelist_cidrs").writeText(Canonicalizer.ipEntries(ipsUdp))
-        ipFile("tcp").parentFile?.mkdirs()
-        File(serverDir, "tcp/whitelist_cidrs").writeText(Canonicalizer.ipEntries(ipsTcp))
+        // NO-OP REMOVED (the dual-format bug): this used to write RAW
+        // TEXT over the same files publish() writes in WIRE format
+        // (version_le64 || content). restore() then ingested the version
+        // header as an entry — the "9" row (0x39 = '9', first byte of
+        // version 569), garbage rows, and the -ip <garbage> audit
+        // commits. ONE FORMAT now: the wire bytes publish() writes ARE
+        // the repo files (JGit stages them); nothing writes raw text.
+        // Kept as a stub so the historical call sites' removal is a
+        // pure reorder (publish now runs BEFORE commit).
     }
 
     /** Import (F0 step 5): replaces state, commit, new signature. */
@@ -121,11 +123,10 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
         domains = domainsIn
         ipsTcp = tcpIn
         ipsUdp = udpIn
-        writeRepoFiles()
         val n = domains.size + ipsTcp.size + ipsUdp.size
         val v = handoff.currentVersion() + 1
-        commit("v$v: import ($n entries) (server: $serverName)")
         publish(signFn, context)
+        commit("v$v: import ($n entries) (server: $serverName)")
     }
 
     /**
@@ -159,35 +160,73 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
     }
 
     /**
-     * Read-only restore: load the in-memory sets from the repo files.
-     * NO commit, NO publish — version counters live in prefs already.
-     * (The old restore-as-import path committed a duplicate v1 and
-     * published dummy 0-byte signatures on every DomainsPage visit.)
+     * Read-only restore: load the in-memory sets from the handoff files
+     * (WIRE format — `version_le64 || content`, the same bytes the
+     * daemon verifies; the version header is stripped, never parsed as
+     * an entry: the "9" row was 0x39, byte 0 of version 569).
+     *
+     * ONE-TIME MIGRATION: a file failing the wire header check
+     * ([Canonicalizer.wireHeaderPlausible] — the pre-fix writeRepoFiles
+     * raw-text output, or garbage from the legacy binary-import era) is
+     * parsed as legacy text WITH the garbage filter (control chars /
+     * U+FFFD lines dropped; cidrs additionally strict-IP), and the
+     * in-memory result is left DIRTY (migrationDirty = true) so the
+     * caller's next gated publish rewrites the file cleanly in wire
+     * format. No version bump, no silent republish — the repair rides
+     * the user's next explicit change (fail-closed: a legacy file with
+     * no subsequent edit stays readable, never auto-modified).
+     * NO commit, NO publish on the clean path (version counters live in
+     * prefs already; the old restore-as-import path committed duplicate
+     * v1s and published dummy signatures on every DomainsPage visit).
      */
     fun restore(): Boolean {
         val wl = File(serverDir, "whitelist.txt")
         if (!wl.exists()) return false
-        domains = parseEntries(wl)
-        ipsTcp = parseEntries(ipFile("tcp"))
-        ipsUdp = parseEntries(ipFile("udp"))
+        var dirty = false
+
+        val wlParsed = Canonicalizer.readWireEntries(wl)
+        domains = if (wlParsed != null) {
+            wlParsed
+        } else {
+            dirty = true
+            parseLegacyFiltered(wl, ipFilter = false)
+        }
+
+        for ((file, isIp) in listOf(ipFile("tcp") to true, ipFile("udp") to true)) {
+            val parsed = Canonicalizer.readWireEntries(file)
+            val set = if (parsed != null) {
+                parsed
+            } else {
+                dirty = true
+                parseLegacyFiltered(file, ipFilter = true)
+            }
+            if (file == ipFile("tcp")) ipsTcp = set else ipsUdp = set
+        }
+        migrationDirty = dirty
         return true
     }
+
+    /** Set by restore() when any file needed legacy parsing — the NEXT
+     *  gated publish rewrites everything in wire format (the migration
+     *  ride-along). Read by the pages' gated flows via needsMigration(). */
+    @Volatile
+    private var migrationDirty: Boolean = false
+
+    fun needsMigration(): Boolean = migrationDirty
 
     /** Gated change (F2): edit → commit → sign → handoff. */
     fun addDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         domains = domains + domain.trim().lowercase().trimEnd('.')
-        writeRepoFiles()
         val v = handoff.currentVersion() + 1
-        commit("v$v: +$domain (${now()}) (server: $serverName)")
         publish(signFn, context)
+        commit("v$v: +$domain (${now()}) (server: $serverName)")
     }
 
     fun removeDomain(domain: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         domains = domains - domain.trim().lowercase().trimEnd('.')
-        writeRepoFiles()
         val v = handoff.currentVersion() + 1
-        commit("v$v: -$domain (${now()}) (server: $serverName)")
         publish(signFn, context)
+        commit("v$v: -$domain (${now()}) (server: $serverName)")
     }
 
     fun addIp(network: String, proto: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
@@ -196,19 +235,17 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
             "udp" -> ipsUdp = ipsUdp + network
             else -> { ipsTcp = ipsTcp + network; ipsUdp = ipsUdp + network }
         }
-        writeRepoFiles()
         val v = handoff.currentVersion() + 1
-        commit("v$v: +ip $network ($proto) (${now()}) (server: $serverName)")
         publish(signFn, context)
+        commit("v$v: +ip $network ($proto) (${now()}) (server: $serverName)")
     }
 
     fun removeIp(network: String, proto: String, signFn: (Long, ByteArray) -> ByteArray, context: android.content.Context) {
         ipsTcp = ipsTcp - network
         ipsUdp = ipsUdp - network
-        writeRepoFiles()
         val v = handoff.currentVersion() + 1
-        commit("v$v: -ip $network ($proto) (${now()}) (server: $serverName)")
         publish(signFn, context)
+        commit("v$v: -ip $network ($proto) (${now()}) (server: $serverName)")
     }
 
     /** Sign + write all three handoff files (each file carries its own
@@ -260,12 +297,18 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
         java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss").format(java.util.Date())
 
     companion object {
-        /** Line parser shared by restore (repo files use canonical form,
-         *  but tolerate garbage defensively — empty on parse failure). */
-        fun parseEntries(f: File): Set<String> = runCatching {
-            f.readText().lines()
+        /** Legacy-text fallback (the migration path): parse the whole
+         *  file as lines, dropping garbage — any line carrying a control
+         *  char (below 0x20) or U+FFFD (the UTF-8 replacement the legacy
+         *  binary-import era produced) is dropped; cidrs files
+         *  additionally strict-IP filter. [ipFilter] = isIpOrCidr gate. */
+        fun parseLegacyFiltered(f: File, ipFilter: Boolean): Set<String> = runCatching {
+            val text = f.readBytes().toString(Charsets.ISO_8859_1)
+            text.lines()
                 .map { it.trim().lowercase().trimEnd('.') }
                 .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .filter { line -> !line.any { c -> c.code < 0x20 || c == 'ÿ'.code.toChar() || c == '\uFFFD' } }
+                .filter { !ipFilter || Canonicalizer.isIpOrCidr(it) }
                 .toSet()
         }.getOrDefault(emptySet())
 
