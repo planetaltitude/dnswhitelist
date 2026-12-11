@@ -564,10 +564,12 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
     let (in_chain, nat_chain, raw_chain) = chain_names();
     let port = cfg.proxy_listen_port.to_string();
 
-    // the gen-bearing allow chain: -N (tolerated existing), -F (fresh
-    // set+accept ops carry THIS bring-up's gen), then the two ops.
+    // the gen-bearing allow chain: -F (fresh set+accept ops carry THIS
+    // bring-up's gen), then the two ops. The -N precondition is init_
+    // firewall's job (restore streams cannot -N — Stage 5 lesson: the
+    // chain must exist before the stream runs; the live failure was
+    // "iptables-restore: line 14 failed" = the -N op rejected).
     // Lives in filter (the pairs/grants that jump to it are v4 filter).
-    filter_ops.push(restore_op_line(&v(&["-N", CONNMARK_OK_CHAIN])).unwrap_or_default());
     filter_ops.push(restore_op_line(&v(&["-F", CONNMARK_OK_CHAIN])).unwrap_or_default());
     for op in connmark_ok_rules(gen) {
         let mut a = vec!["-A".to_string(), CONNMARK_OK_CHAIN.to_string()];
@@ -1045,6 +1047,10 @@ pub fn connmark_fastpath_rule(g: u32) -> Vec<String> {
 /// this chain instead of ACCEPT directly. The chain is flushed/recreated
 /// by each bring-up — the SET op is gen-parameterized, so the gen is
 /// baked in at bring-up and refreshed by every restart.
+///
+/// NOTE: callers must emit these INSIDE their own `-A WHITELIST_OK`
+/// op wrapper (the bare -j forms are op-less and only meaningful as
+/// chain bodies).
 pub fn connmark_ok_rules(g: u32) -> Vec<Vec<String>> {
     vec![
         v(&["-j", "CONNMARK", "--set-xmark", &format!("{}/{}", g << 26, CONNMARK_GEN_MASK)]),
@@ -1107,7 +1113,10 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
     // GEN-GATED (same as the position-1 fastpath): a plain ctstate
     // copy here would re-shelter pre-restart conns that fell past a
     // displaced position-1 rule — the tail copy must re-judge too.
-    let mut conntrack = connmark_fastpath_rule(crate::iptables::current_generation());
+    // The gen comes from the process-global (set by init_firewall
+    // BEFORE the stream builds; the per-call builder reads the same
+    // value — both copies of one bring-up always agree).
+    let mut conntrack = connmark_fastpath_rule(current_generation());
     conntrack.extend(comment_args(cfg));
     let mut out = Vec::new();
     if include_conntrack {
@@ -1159,14 +1168,20 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
 /// deletes the owned chains BEFORE the window goes in (it must be the
 /// last teardown op — see teardown_firewall_lane). Marked for exact
 /// removal; ABOVE the vpnhotspot_acl ACCEPTs (position 1).
+///
+/// ARGV ORDER: comment BEFORE the target — the kernel canonicalizes
+/// `-m comment` ahead of `-j <target>` in every -S listing (validated
+/// live), and -C/-D matching is order-sensitive. Comment-after-target
+/// argvs never match their own inserts (the anti-spoof OUTPUT rules
+/// accumulated 59 copies through exactly this bug before removal).
 pub fn build_restart_window_drops(cfg: &Config) -> Vec<Vec<String>> {
     cfg.tether_subnets
         .iter()
         .map(|sub| {
-            let mut r = v(&[
-                "-I", &cfg.main_chain, "1", "-s", sub, "-j", "DROP",
-            ]);
+            let mut r = vec!["-I".to_string(), cfg.main_chain.clone(), "1".to_string()];
+            r.extend(["-s".to_string(), sub.clone()]);
             r.extend(comment_args(cfg));
+            r.extend(["-j".to_string(), "DROP".to_string()]);
             r
         })
         .collect()
@@ -1174,133 +1189,25 @@ pub fn build_restart_window_drops(cfg: &Config) -> Vec<Vec<String>> {
 
 /// The restart-window DROP's removal (init_firewall's last op — the
 /// fresh rules are live before this runs, so re-SYNs after it are
-/// judged by the new whitelist). Snapshot + exact -D from the kernel
-/// listing: `-I 1` never shows in -S, but the kernel prints the rule as
-/// an -A line whose shape matches; deletion is by spec, not position.
+/// judged by the new whitelist). Exact -D in the kernel's canonical
+/// argv order (comment before target — the live failure was
+/// "Bad rule" on the comment-after-target form).
 pub fn build_restart_window_removal(cfg: &Config) -> Vec<Vec<String>> {
     cfg.tether_subnets
         .iter()
-        .flat_map(|sub| {
-            let mut spec = vec!["-s".to_string(), sub.clone(), "-j".to_string(), "DROP".to_string()];
-            spec.extend(comment_args(cfg));
-            // -D attempts: exact spec (kernel may normalize — comment
-            // position varies; the marked form matches our own insert)
+        .map(|sub| {
             let mut d = vec!["-D".to_string(), cfg.main_chain.clone()];
-            d.extend(spec.iter().cloned());
-            vec![d]
+            d.extend(["-s".to_string(), sub.clone()]);
+            d.extend(comment_args(cfg));
+            d.extend(["-j".to_string(), "DROP".to_string()]);
+            d
         })
         .collect()
 }
 
-/// The anti-spoof OUTPUT rules' removal (teardown restart lanes — the
-/// next bring-up re-inserts them with -C gating; sweeping here keeps
-/// the gap's posture clean and stale gateway exemptions from piling up
-/// across ifaces that renumber).
-pub fn build_antispoof_removal(cfg: &Config) -> Vec<Vec<String>> {
-    let self_addrs = crate::conntrack_poll::local_iface_addrs();
-    let mut out = Vec::new();
-    for sub in &cfg.tether_subnets {
-        let Some((net, mask)) = parse_subnet_u32(sub) else {
-            continue;
-        };
-        for addr in &self_addrs {
-            let Some(a) = addr.parse::<std::net::Ipv4Addr>().ok() else { continue };
-            let a = u32::from(a);
-            if a & mask != net & mask {
-                continue;
-            }
-            let mut d = v(&[
-                "-t", "filter", "-D", "OUTPUT", "-s", addr.as_str(), "-j", "ACCEPT",
-            ]);
-            d.extend(comment_args(cfg));
-            out.push(d);
-        }
-        let mut d = v(&[
-            "-t", "filter", "-D", "OUTPUT", "-s", sub.as_str(), "-j", "DROP",
-        ]);
-        d.extend(comment_args(cfg));
-        out.push(d);
-    }
-    out
-}
-
-/// The ANTI-SPOOF EGRESS DROP: the phone must never emit packets whose
-/// src = a tether-client address. Closes the tee-mirror leak (the
-/// clones carry the client's src and would otherwise egress the uplink
-/// — blocked SYNs reaching destinations as the phone's connection
-/// attempts; the SYN-ACK dies at the whitelist, but the metadata leak
-/// is real) and hardens generally against spoofed-source egress.
-///
-/// INVERTED form (per the design review): a single `-s <subnet> -j DROP`
-/// with NO `-o` — tether traffic is FORWARDED, never OUTPUT; a packet
-/// leaving via OUTPUT with a tether-client src is spoofed/mirrored by
-/// definition. Covers ALL uplinks (wlan0/rmnet/USB-dongle/unforeseen),
-/// immune to uplink-derivation gaps. Two rules per subnet, ORDERED:
-///   1. ACCEPT our own server addr (the gateway IP lives INSIDE the
-///      tether subnet — the daemon's DNS replies carry it as src; the
-///      bare drop would kill every reply = tether dark)
-///   2. DROP the subnet src
-/// Server addrs come from fib_trie's LOCAL /32 rows (same source as
-/// AllowState.self_addrs) — includes the tether gateway addrs and the
-/// uplink addrs; only the ones inside a tether subnet matter here.
-///
-/// Subnet string ("10.143.16.0/24") → (network, mask) host-order u32s.
-/// Local to the anti-spoof pair (self-addr membership tests only).
-pub fn parse_subnet_u32(s: &str) -> Option<(u32, u32)> {
-    let (ip, prefix) = s.split_once('/')?;
-    let prefix: u32 = prefix.parse().ok()?;
-    if prefix > 32 {
-        return None;
-    }
-    let octets: Vec<u8> = ip.split('.').map(|o| o.parse().ok()).collect::<Option<Vec<u8>>>()?;
-    if octets.len() != 4 {
-        return None;
-    }
-    let a = u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]]);
-    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
-    Some((a & mask, mask))
-}
-
-pub fn build_antispoof_egress_drops(cfg: &Config) -> Vec<Vec<String>> {
-    let self_addrs = crate::conntrack_poll::local_iface_addrs();
-    let mut out = Vec::new();
-    for sub in &cfg.tether_subnets {
-        let Some((net, mask)) = parse_subnet_u32(sub) else {
-            continue;
-        };
-        // 1. the self-exempt (-C/-I pair; inserted FIRST so it sits above
-        // the drop)
-        for addr in &self_addrs {
-            let Some(a) = addr.parse::<std::net::Ipv4Addr>().ok() else { continue };
-            let a = u32::from(a);
-            if a & mask != net & mask {
-                continue; // not in this tether subnet: irrelevant
-            }
-            for op in ["-C", "-I"] {
-                let mut r = v(&[
-                    "-t", "filter", op, "OUTPUT", "-s", addr.as_str(), "-j", "ACCEPT",
-                ]);
-                r.extend(comment_args(cfg));
-                out.push(r);
-            }
-        }
-        // 2. the subnet drop (no -o: covers every uplink)
-        for op in ["-C", "-I"] {
-            let mut r = v(&[
-                "-t", "filter", op, "OUTPUT", "-s", sub.as_str(), "-j", "DROP",
-            ]);
-            r.extend(comment_args(cfg));
-            out.push(r);
-        }
-    }
-    out
-}
-
 /// The uplink interfaces: the default-route ifaces + rmnet*/wlan0 (the
 /// phone's own data/wifi paths). Read live from /proc/net/route +
-/// /proc/net/dev. RETAINED for diagnostics/other callers; the anti-spoof
-/// builder no longer depends on it (the inverted `-s subnet` drop needs
-/// no uplink enumeration — see build_antispoof_egress_drops).
+/// /proc/net/dev. RETAINED for diagnostics/other callers.
 pub fn uplink_interfaces() -> Vec<String> {
     let tether: Vec<String> = crate::config::tether_iface_names();
     let mut out = Vec::new();

@@ -1138,8 +1138,10 @@ fn test_connmark_ok_rules_set_then_accept() {
 fn test_setup_stream_gen_carries_whitelist_ok_and_gated_fastpath() {
     let cfg = make_cfg();
     let stream = build_setup_stream_gen(&cfg, &Ipsets::empty(), false, 7);
-    // WHITELIST_OK created, flushed, populated with set+accept
-    assert!(stream.contains("-N WHITELIST_OK"));
+    // WHITELIST_OK flushed + populated (the -N precondition lives in
+    // init_firewall — restore streams cannot -N an existing chain:
+    // "line 2 failed" live)
+    assert!(!stream.contains("-N WHITELIST_OK"));
     assert!(stream.contains("-F WHITELIST_OK"));
     assert!(stream.contains(&format!("-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}", 7 << 26, CONNMARK_GEN_MASK)));
     assert!(stream.contains("-A WHITELIST_OK -j ACCEPT"));
@@ -1262,61 +1264,30 @@ fn test_bump_generation_monotonic_wraps() {
 }
 
 #[test]
-fn test_parse_subnet_u32() {
-    let (net, mask) = parse_subnet_u32("10.143.16.0/24").unwrap();
-    assert_eq!(net, u32::from_be_bytes([10, 143, 16, 0]));
-    assert_eq!(mask, 0xFFFFFF00);
-    assert!(parse_subnet_u32("1.2.3.4/33").is_none());
-    assert!(parse_subnet_u32("nope").is_none());
-    assert!(parse_subnet_u32("1.2.3.x/24").is_none());
-    assert_eq!(parse_subnet_u32("0.0.0.0/0").unwrap().1, 0);
-    let (net32, mask32) = parse_subnet_u32("10.0.0.9/32").unwrap();
-    assert_eq!(net32, u32::from_be_bytes([10, 0, 0, 9]));
-    assert_eq!(mask32, u32::MAX);
-}
-
-#[test]
-fn test_antispoof_pair_order_self_first() {
-    // inject a fake self addr inside the subnet: the self-ACCEPT must
-    // appear BEFORE the subnet DROP in the builder output
-    let cfg = make_cfg(); // subnets 192.168.43.0/24, 192.168.42.0/24
-    // local_iface_addrs reads fib_trie — on the test host it yields
-    // loopback-filtered addrs; the builder must be robust to empty
-    let cmds = build_antispoof_egress_drops(&cfg);
-    assert!(!cmds.is_empty());
-    // every subnet yields exactly one -C and one -I for the drop (no
-    // self addr in-subnet on the test host)
-    let joined = cmds.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
-    assert!(joined.contains("-t filter -C OUTPUT -s 192.168.43.0/24 -j DROP"));
-    assert!(joined.contains("-t filter -I OUTPUT -s 192.168.43.0/24 -j DROP"));
-    assert!(joined.contains("-t filter -C OUTPUT -s 192.168.42.0/24 -j DROP"));
-    // NO -o qualifier (the inverted form — covers all uplinks)
-    assert!(!joined.contains("-o "), "anti-spoof must not depend on uplink enumeration: {}", joined);
-}
-
-#[test]
 fn test_restart_window_shapes_marked_inline() {
-    let cfg = make_cfg();
+    let mut cfg = make_cfg();
+    cfg.comment_mark = true;
     let drops = build_restart_window_drops(&cfg);
     assert_eq!(drops.len(), 2);
     for d in &drops {
         let j = d.join(" ");
-        assert!(j.starts_with("-I FORWARD 1 -s 192.168.4"));
-        assert!(j.ends_with("-j DROP"));
+        assert!(j.starts_with("-I FORWARD 1 -s 192.168.4"), "shape: {}", j);
+        assert!(j.ends_with("-j DROP"), "target terminal: {}", j);
+        // kernel-canonical order: comment BEFORE the target (validated
+        // live — comment-after-target -C/-D never match their inserts;
+        // the anti-spoof rules accumulated 59 copies through this bug)
+        let marker = j.find("--comment dnswhitelist").expect("window must be marked");
+        let target = j.rfind("-j DROP").unwrap();
+        assert!(marker < target, "comment before target: {}", j);
     }
     let removal = build_restart_window_removal(&cfg);
     assert_eq!(removal.len(), 2);
     for d in &removal {
         let j = d.join(" ");
-        assert!(j.starts_with("-D FORWARD -s 192.168.4"));
-        assert!(j.ends_with("-j DROP"));
+        assert!(j.starts_with("-D FORWARD -s 192.168.4"), "shape: {}", j);
+        assert!(j.ends_with("-j DROP"), "target terminal: {}", j);
+        let marker = j.find("--comment dnswhitelist").expect("removal must be marked");
+        let target = j.rfind("-j DROP").unwrap();
+        assert!(marker < target, "comment before target (exact -D): {}", j);
     }
-}
-
-#[test]
-fn test_antispoof_removal_shapes() {
-    let cfg = make_cfg();
-    let removal = build_antispoof_removal(&cfg);
-    let joined = removal.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n");
-    assert!(joined.contains("-t filter -D OUTPUT -s 192.168.43.0/24 -j DROP"));
 }

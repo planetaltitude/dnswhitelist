@@ -352,21 +352,17 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
         }
     }
 
-    // 3c. RESTART LANES ONLY, LAST OP: arm the restart-window DROPs +
-    //     sweep the anti-spoof OUTPUT rules. The window lives in the
-    //     WHITELIST chain... which fail_open just DELETED, so the window
-    //     rides INLINE in FORWARD (above the vpnhotspot ACCEPTs), marked
-    //     for exact removal. The anti-spoof OUTPUT rules are swept
-    //     because a fresh bring-up re-inserts them (-C gated); leaving
-    //     them through the gap is harmless BUT a final disable that never
-    //     brings up again must not carry stale gateway exemptions — the
-    //     next bring-up rebuilds them anyway. Order: anti-spoof sweep,
-    //     THEN the window (the window must be the last thing inserted so
-    //     nothing after it can fail and leave the gap open).
+    // 3c. RESTART LANES ONLY, LAST OP: arm the restart-window DROPs.
+    //     The window rides INLINE in FORWARD (above the vpnhotspot
+    //     ACCEPTs), marked for exact removal in the kernel's canonical
+    //     argv order (comment before target). It must be the last thing
+    //     inserted so nothing after it can fail and leave the gap open.
+    //     (The anti-spoof OUTPUT rules were REMOVED from the design:
+    //     their benefit was never observed, and the inverted subnet drop
+    //     killed the phone's own DHCP/DNS replies — the gateway IP lives
+    //     INSIDE the tether subnet — accumulating 59 copies through the
+    //     comment-order normalization bug before the tether died.)
     if lane == RestartLane::Restart && !cfg.tether_subnets.is_empty() {
-        for cmd in crate::iptables::build_antispoof_removal(cfg) {
-            ipt.run_gated(&("v4", cmd));
-        }
         for cmd in crate::iptables::build_restart_window_drops(cfg) {
             ipt.run_gated(&("v4", cmd));
         }
@@ -434,6 +430,10 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // the nat/raw chains are v4-only
     ipt.run_gated(&("v6", vec!["-N".into(), in_chain.into()]));
     ipt.run_gated(&("v6", vec!["-F".into(), in_chain.into()]));
+    // WHITELIST_OK: the connmark-generation allow chain (filter). The
+    // setup stream cannot -N it (restore streams cannot create chains —
+    // live failure: "iptables-restore: line 14 failed").
+    ipt.run_gated(&("v4", vec!["-N".into(), crate::iptables::CONNMARK_OK_CHAIN.into()]));
     for (table, c) in [("filter", in_chain), ("nat", nat_chain), ("raw", raw_chain)] {
         let args: Vec<String> = if table == "filter" {
             vec!["-N".into(), c.into()]
@@ -509,19 +509,15 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
         );
     }
 
-    // LAST OPS: anti-spoof egress rules (-C/-I pairs, idempotent) and
-    // the restart-window DROP removal (the previous teardown's armed
-    // window — the fresh whitelist rules are live NOW, so lifting the
-    // window re-judges every re-SYN by the new state; pre-restart
-    // ESTABLISHED entries were destroyed by the P1a flush at teardown,
-    // so nothing can shelter under the fastpath either).
-    for cmd in crate::iptables::build_antispoof_egress_drops(cfg) {
-        ipt.run_gated(&("v4", cmd));
-    }
+    // LAST OP: the restart-window DROP removal (the previous teardown's
+    // armed window — the fresh whitelist rules are live NOW, so lifting
+    // the window re-judges every re-SYN by the new state; pre-restart
+    // ESTABLISHED conns re-judge via the connmark generation: stale
+    // marks miss the fastpath, still-allowed flows re-mark seamlessly).
     for cmd in crate::iptables::build_restart_window_removal(cfg) {
         ipt.run_gated(&("v4", cmd));
     }
-    (ipt.log)("[*] anti-spoof egress rules armed; restart window lifted (fresh whitelist live)".to_string());
+    (ipt.log)("[*] restart window lifted (fresh whitelist live)".to_string());
 }
 
 /// Sweep accumulated duplicates of OUR shapes down to at most one
