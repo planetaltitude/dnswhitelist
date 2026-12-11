@@ -380,6 +380,18 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "is the network itself, not an endpoint's DNS settings.",
             style = MaterialTheme.typography.bodySmall,
         )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Every configuration change is signed with a hardware-bound " +
+                "key: the signing key lives in the phone's secure " +
+                "element and each edit (whitelist, IPs, settings, " +
+                "enable/disable) requires your screen-lock " +
+                "fingerprint/PIN. The daemon rejects any config it " +
+                "cannot verify — even root-level tampering with the " +
+                "config files cannot change the firewall without the " +
+                "key ceremony.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Spacer(Modifier.height(16.dp))
         Text("Setup", style = MaterialTheme.typography.titleMedium)
         Text(
