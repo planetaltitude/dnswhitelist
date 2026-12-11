@@ -123,9 +123,13 @@ class BackupRestoreTest {
     // ── zipRepo / unzipToDir ──
 
     @Test
-    fun `zip round trip - all server files survive, git and devices excluded`() {
+    fun `zip round trip - manifest files survive, git devices legacy excluded`() {
         val root = tmp.newFolder("repo")
-        fakeRepo(root, rsaKeypair())
+        val kp = rsaKeypair()
+        fakeRepo(root, kp)
+        // a LEGACY STRAY (pre-v2 ips_tcp, foreign-key era): must not ship
+        File(root, "servers/alpha/ips_tcp").writeBytes(wireMessage(27, ""))
+        File(root, "servers/alpha/ips_tcp.sig").writeText("AAAA")
         val out = ByteArrayOutputStream()
         val n = ExportHelper.zipRepo(root, out)
 
@@ -137,6 +141,12 @@ class BackupRestoreTest {
         assertTrue(File(dst, "servers/beta/pubkey").exists())
         assertFalse("git internals must not ship", File(dst, ".git").exists())
         assertFalse("device logs must not ship", File(dst, "devices").exists())
+        assertFalse(
+            "legacy strays must not ship (their sigs can never verify)",
+            File(dst, "servers/alpha/ips_tcp").exists(),
+        )
+        // 1:1: what zipRepo emits = what unzip accepts = what verify checks
+        assertTrue(ExportHelper.verifyBackupDir(dst).isEmpty())
     }
 
     @Test

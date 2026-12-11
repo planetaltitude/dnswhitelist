@@ -31,6 +31,24 @@ object ExportHelper {
 
     // ─── Pure helpers (JVM-testable) ────────────────────────────────
 
+    /** The BACKUP MANIFEST: the exact per-server file set that zipRepo
+     *  emits, verifyBackupDir verifies, and unzipToDir accepts — ONE
+     *  definition so export = verified = restored (1:1 guarantee).
+     *  Anything outside this set (legacy strays like the pre-v2
+     *  ips_tcp/ips_udp, editor droppings) never enters the backup and
+     *  never fails verification: those legacy sigs were signed by
+     *  long-retired keys and CANNOT verify against the current pubkey —
+     *  they don't belong in the backup's trust set. */
+    val BACKUP_SERVER_FILES = setOf(
+        "pubkey",
+        "connmark_gen", // the daemon's gen counter (state_dir = server dir)
+        "whitelist", "whitelist.sig", "whitelist.version",
+        "tcp/whitelist_cidrs", "tcp/whitelist_cidrs.sig", "tcp/whitelist_cidrs.version",
+        "udp/whitelist_cidrs", "udp/whitelist_cidrs.sig", "udp/whitelist_cidrs.version",
+        "config", "config.sig", "config.version",
+        "daemon_enabled", "daemon_enabled.sig", "daemon_enabled.version",
+    )
+
     /** One export section's body from a handoff file: WIRE-aware (the
      *  version_le64 header is stripped, never emitted). Missing file =
      *  empty string. The old readText() leaked header bytes (the "9"
@@ -55,36 +73,38 @@ object ExportHelper {
         return sb.toString()
     }
 
-    /** Zip the repo's servers/ tree (relative paths) into `out`. Skips
-     *  .git/ (bulk; a restore builds fresh history) and devices/
-     *  (multi-MB daemon logs; device head, not config). Returns the
-     *  entry count. Deterministic order (sorted walk) — re-zipping the
-     *  same tree yields byte-identical archives minus timestamps. */
+    /** Zip the repo's per-server BACKUP MANIFEST files into `out`
+     *  (relative paths; dirs created for structure). One definition with
+     *  verifyBackupDir/unzipToDir — export = verified = restored (1:1).
+     *  Excludes .git/, devices/, and anything outside the manifest
+     *  (legacy strays: pre-v2 ips_tcp/ips_udp whose foreign-era sigs
+     *  could never verify). Returns the entry count. */
     fun zipRepo(root: File, out: OutputStream): Int {
         val zos = ZipOutputStream(out)
         var n = 0
-        val base = root.absolutePath
-        root.walkTopDown()
-            .onEnter { dir -> dir.name != ".git" && dir.name != "devices" }
-            .filter { it.isFile }
-            .sortedBy { it.absolutePath }
-            .forEach { f ->
-                val rel = f.absolutePath.removePrefix(base).trimStart('/')
-                zos.putNextEntry(ZipEntry(rel))
+        val servers = File(root, "servers").listFiles()?.filter { it.isDirectory } ?: emptyList()
+        for (server in servers.sortedBy { it.name }) {
+            for (rel in BACKUP_SERVER_FILES.sorted()) {
+                val f = File(server, rel)
+                if (!f.isFile) continue
+                zos.putNextEntry(ZipEntry("servers/${server.name}/$rel"))
                 f.inputStream().use { it.copyTo(zos) }
                 zos.closeEntry()
                 n++
             }
+        }
         zos.finish()
         zos.flush()
         return n
     }
 
-    /** Extract a zip into dst (entries land at their relative paths,
-     *  dirs created). ZIP-SLIP GUARD: an entry whose resolved path
-     *  escapes dst (../ tricks, absolute names) aborts the whole
-     *  extraction (partial state deleted by the caller). Returns the
-     *  file count; throws on any slip attempt. */
+    /** Extract a backup zip into dst. MANIFEST-FILTERED: only entries
+     *  matching the per-server backup manifest (servers/<id>/<file>)
+     *  are written — legacy strays (pre-v2 ips_tcp/ips_udp with
+     *  foreign-key sigs) and unknown files never reach the restored
+     *  repo. Dirs created for structure. ZIP-SLIP GUARD: an entry whose
+     *  resolved path escapes dst aborts the whole extraction (partial
+     *  state deleted by the caller). Returns the file count. */
     fun unzipToDir(input: java.io.InputStream, dst: File): Int {
         dst.mkdirs()
         val canonDst = dst.canonicalFile
@@ -95,6 +115,16 @@ object ExportHelper {
                 val out = File(canonDst, e.name)
                 if (!out.canonicalFile.path.startsWith(canonDst.path + File.separator)) {
                     throw SecurityException("zip-slip entry: ${e.name}")
+                }
+                // manifest filter: servers/<id>/<manifest-rel> only —
+                // manifest rels can be nested ("tcp/whitelist_cidrs")
+                val inManifest = e.name.split('/').let { p ->
+                    p.size >= 3 && p[0] == "servers" &&
+                        p.drop(2).joinToString("/") in BACKUP_SERVER_FILES
+                }
+                if (!inManifest) {
+                    zis.closeEntry()
+                    continue
                 }
                 if (e.isDirectory) {
                     out.mkdirs()
@@ -128,14 +158,17 @@ object ExportHelper {
                 .filter { it.isFile && it.name in SIGNED_CONTENT_NAMES }
                 .none()
 
-    /** Verify EVERY signed file in the unzipped tree against its own
-     *  server's zipped pubkey. Returns the failure list (empty = all
+    /** Verify the BACKUP MANIFEST files in the unzipped tree against
+     *  each server's zipped pubkey. ONLY manifest files are verified —
+     *  legacy strays (pre-v2 ips_tcp/ips_udp: foreign-key-era sigs that
+     *  can never verify) are not part of the trust set; unzipToDir
+     *  already dropped them. Returns the failure list (empty = all
      *  good; each entry "server/file: reason"). All-or-nothing: the
      *  caller aborts on ANY failure. Checks:
      *  - servers/ exists with ≥1 server
      *  - each server's pubkey parses (v2 format, known tag)
-     *  - every present *.sig's sibling file verifies against the
-     *    pubkey (message = the file's raw bytes = version_le64||content)
+     *  - every manifest content file with a present .sig verifies
+     *    (message = the file's raw bytes = version_le64||content)
      *  - the daemon_enabled flag body parses (on/off) when sig'd */
     fun verifyBackupDir(tmp: File): List<String> {
         val failures = mutableListOf<String>()
@@ -156,30 +189,32 @@ object ExportHelper {
                 failures.add("${server.name}/pubkey: unparseable (not v2 / unknown tag)")
                 continue
             }
-            val sigs = server.listFiles()?.filter { it.name.endsWith(".sig") } ?: emptyList()
-            for (sig in sigs) {
-                val contentFile = File(server, sig.name.removeSuffix(".sig"))
-                if (!contentFile.exists()) {
-                    failures.add("${server.name}/${sig.name}: sig without content")
+            for (rel in BACKUP_SERVER_FILES) {
+                if (rel.endsWith(".sig") || rel == "pubkey" || rel.endsWith(".version")) continue
+                val contentFile = File(server, rel)
+                val sig = File(server, "$rel.sig")
+                if (!contentFile.exists()) continue          // optional section
+                if (!sig.exists()) {
+                    failures.add("${server.name}/$rel: content without sig")
                     continue
                 }
                 val sigRaw = WireFormat.decode(sig.readText())
                 if (sigRaw == null) {
-                    failures.add("${server.name}/${sig.name}: sig not base64")
+                    failures.add("${server.name}/$rel.sig: sig not base64")
                     continue
                 }
                 // daemon_enabled: body sanity (on/off) before verify
                 if (contentFile.name == "daemon_enabled") {
                     val body = contentFile.readBytes().drop(8)
                         .toByteArray().toString(Charsets.ISO_8859_1).trim()
-                    if (body != "on" && body != "off") {
+                if (body != "on" && body != "off") {
                         failures.add("${server.name}/daemon_enabled: body not on/off")
                         continue
                     }
                 }
                 val ok = BackupCrypto.verify(pub, contentFile.readBytes(), sigRaw)
                 if (!ok) {
-                    failures.add("${server.name}/${contentFile.name}: signature verification FAILED")
+                    failures.add("${server.name}/$rel: signature verification FAILED")
                 }
             }
         }
