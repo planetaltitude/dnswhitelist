@@ -166,21 +166,18 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
 
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = { showImport = !showImport }) {
-            Text(if (showImport) "hide import" else "import canonical list")
+            Text(if (showImport) "hide import" else "import domains")
         }
         if (showImport) {
             OutlinedTextField(
                 value = importText,
                 onValueChange = { importText = it },
-                label = { Text("paste whitelist.txt content") },
+                label = { Text("example.com, x.org, example.org") },
                 modifier = Modifier.fillMaxWidth().height(120.dp),
             )
             Button(onClick = {
                 if (activity == null) return@Button
-                val parsed = importText.lines()
-                    .map { it.trim().lowercase().trimEnd('.') }
-                    .filter { it.isNotEmpty() && !it.startsWith("#") }
-                    .toSet()
+                val parsed = WhitelistState.tokenizeImport(importText).toSet()
                 Gatekeeper.authenticate(
                     activity,
                     title = "Import whitelist",
@@ -192,7 +189,7 @@ fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String
                     },
                     onError = { message = "import failed: $it" },
                 )
-            }) { Text("import (gated)") }
+            }) { Text("import domains (gated)") }
         }
     }
 }

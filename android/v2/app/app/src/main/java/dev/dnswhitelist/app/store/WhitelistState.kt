@@ -297,6 +297,32 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
         java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss").format(java.util.Date())
 
     companion object {
+        /** Flexible import tokenizer (both import pages): lines, commas,
+         *  tabs, semicolons, and whitespace runs all separate entries.
+         *  URL-ish tokens lose their scheme/path; PORT-BEARING tokens
+         *  are REJECTED (no port input supported — they come back empty
+         *  and the caller's filter counts them skipped). Punctuation
+         *  trimmed (quotes, angle brackets, trailing dots), lowercased,
+         *  '#' comments and empties dropped. */
+        fun tokenizeImport(text: String): List<String> =
+            text
+                .lines()
+                .filter { !it.trim().startsWith("#") } // whole-line comments drop BEFORE tokenizing
+                .flatMap { it.split('\n', ',', '\t', ';') }
+                .flatMap { it.split(Regex("\\s+")) }
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .map { raw ->
+                    val hadScheme = raw.startsWith("http://") || raw.startsWith("https://")
+                    val noScheme = raw.removePrefix("http://").removePrefix("https://")
+                    if (noScheme.contains(':')) "" // port-bearing: rejected
+                    else (if (hadScheme) noScheme.substringBefore('/') else noScheme)
+                        .trim('.', '"', '\'', '>', '<')
+                        .lowercase()
+                        .trimEnd('.')
+                }
+                .filter { it.isNotEmpty() }
+
         /** Legacy-text fallback (the migration path): parse the whole
          *  file as lines, dropping garbage — any line carrying a control
          *  char (below 0x20) or U+FFFD (the UTF-8 replacement the legacy

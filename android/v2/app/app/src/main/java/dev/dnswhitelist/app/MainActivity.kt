@@ -44,5 +44,15 @@ class MainActivity : AppCompatActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         ExportHelper.handleSaveResult(this, requestCode, data)
+        // the restore flow's verification + rebuild run in AppNav's
+        // registered callback (the store + Gatekeeper live there)
+        restoreCallback?.invoke(resultCode, data)
+        restoreCallback = null
+    }
+
+    companion object {
+        /** One-shot restore-result callback (set by the Settings page's
+         *  restore flow; consumed by the next onActivityResult). */
+        @Volatile var restoreCallback: ((Int, Intent?) -> Unit)? = null
     }
 }

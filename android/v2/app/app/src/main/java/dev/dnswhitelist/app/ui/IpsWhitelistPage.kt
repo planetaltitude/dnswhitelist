@@ -196,23 +196,22 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
 
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = { showImport = !showImport }) {
-            Text(if (showImport) "hide import" else "import ip list")
+            Text(if (showImport) "hide import" else "import ips")
         }
         if (showImport) {
             OutlinedTextField(
                 value = importText,
                 onValueChange = { importText = it },
-                label = { Text("paste ip/cidr list (one per line)") },
+                label = { Text("151.101.3.42, 10.0.0.0/24") },
                 modifier = Modifier.fillMaxWidth().height(120.dp),
             )
             Button(onClick = {
                 if (activity == null) return@Button
-                // comma-split (paste-tolerant) + strict IP/CIDR filter:
-                // garbage tokens never enter the state; the skip count
-                // surfaces the drops (no silent losses)
-                val tokens = importText.lines().flatMap { it.split(",") }
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.startsWith("#") }
+                // flexible separators (lines/commas/tabs/urls) via the
+                // shared tokenizer; port-bearing tokens come back
+                // rejected and surface in the skipped count. Strict
+                // IP/CIDR filter: garbage tokens never enter the state.
+                val tokens = WhitelistState.tokenizeImport(importText)
                 val valid = tokens.filter { Canonicalizer.isIpOrCidr(it) }.toSet()
                 val skipped = tokens.size - valid.size
                 if (valid.isEmpty()) {
@@ -232,7 +231,7 @@ fun IpsWhitelistPage(handoff: HandoffStore, state: WhitelistState, serverName: S
                     },
                     onError = { message = "import failed: $it" },
                 )
-            }) { Text("import (gated)") }
+            }) { Text("import ips (gated)") }
         }
     }
 }

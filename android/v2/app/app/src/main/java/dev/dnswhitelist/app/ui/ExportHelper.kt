@@ -3,37 +3,206 @@ package dev.dnswhitelist.app.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import dev.dnswhitelist.app.security.BackupCrypto
+import dev.dnswhitelist.app.store.Canonicalizer
 import dev.dnswhitelist.app.store.DeviceStore
+import dev.dnswhitelist.app.store.WireFormat
 import java.io.File
+import java.io.OutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 /**
- * Export helpers (Settings): ruleset (active server's canonical files)
- * and daemon log (device head), written via the system save dialog
- * (SAF CreateDocument — no storage permission, user picks the name).
+ * Export helpers (Settings):
+ *  - plaintext ruleset (active server's canonical files, one text file)
+ *  - daemon log (device head)
+ *  - FULL backup (zip of the servers tree — all servers' configs; restore
+ *    rebuilds every server from scratch, fresh git history, re-signed
+ *    with THIS device's key — after VERIFYING the zipped pubkey/sigs)
+ * All user-facing flows ride the system dialogs (SAF — no storage
+ * permission); the heavy lifting lives in PURE helpers below so the
+ * JVM test suite covers the real logic (BackupRestoreTest).
  */
 object ExportHelper {
 
     private const val MIME_TEXT = "text/plain"
+    private const val MIME_ZIP = "application/zip"
 
-    /** Combined ruleset: whitelist + both IP files, labeled sections. */
-    fun exportRuleset(context: Context, activeServer: String) {
-        val activity = context as? android.app.Activity ?: return
-        val dir: java.io.File = DeviceStore.serverDir(context, activeServer)
+    // ─── Pure helpers (JVM-testable) ────────────────────────────────
+
+    /** One export section's body from a handoff file: WIRE-aware (the
+     *  version_le64 header is stripped, never emitted). Missing file =
+     *  empty string. The old readText() leaked header bytes (the "9"
+     *  fragment) into the exported file. */
+    fun readSectionForExport(f: File): String {
+        if (!f.exists()) return ""
+        val entries = Canonicalizer.readWireEntries(f) ?: return ""
+        return if (entries.isEmpty()) "" else entries.sorted().joinToString("\n") + "\n"
+    }
+
+    /** Assemble the plaintext ruleset text (the export producer — used
+     *  by exportRuleset AND the round-trip tests). */
+    fun buildRulesetText(server: String, dir: File): String {
         val sb = StringBuilder()
-        sb.appendLine("# server: $activeServer (exported)")
+        sb.appendLine("# server: $server (exported)")
         sb.appendLine("# --- whitelist ---")
-        sb.appendLine(File(dir, "whitelist.txt").takeIf { it.exists() }?.readText() ?: "")
+        sb.append(readSectionForExport(File(dir, "whitelist.txt")))
         sb.appendLine("# --- tcp/whitelist_cidrs ---")
-        sb.appendLine(File(dir, "tcp/whitelist_cidrs").takeIf { it.exists() }?.readText() ?: "")
+        sb.append(readSectionForExport(File(dir, "tcp/whitelist_cidrs")))
         sb.appendLine("# --- udp/whitelist_cidrs ---")
-        sb.appendLine(File(dir, "udp/whitelist_cidrs").takeIf { it.exists() }?.readText() ?: "")
-        save(activity, sb.toString(), "dnswhitelist-$activeServer-ruleset.txt", MIME_TEXT)
+        sb.append(readSectionForExport(File(dir, "udp/whitelist_cidrs")))
+        return sb.toString()
+    }
+
+    /** Zip the repo's servers/ tree (relative paths) into `out`. Skips
+     *  .git/ (bulk; a restore builds fresh history) and devices/
+     *  (multi-MB daemon logs; device head, not config). Returns the
+     *  entry count. Deterministic order (sorted walk) — re-zipping the
+     *  same tree yields byte-identical archives minus timestamps. */
+    fun zipRepo(root: File, out: OutputStream): Int {
+        val zos = ZipOutputStream(out)
+        var n = 0
+        val base = root.absolutePath
+        root.walkTopDown()
+            .onEnter { dir -> dir.name != ".git" && dir.name != "devices" }
+            .filter { it.isFile }
+            .sortedBy { it.absolutePath }
+            .forEach { f ->
+                val rel = f.absolutePath.removePrefix(base).trimStart('/')
+                zos.putNextEntry(ZipEntry(rel))
+                f.inputStream().use { it.copyTo(zos) }
+                zos.closeEntry()
+                n++
+            }
+        zos.finish()
+        zos.flush()
+        return n
+    }
+
+    /** Extract a zip into dst (entries land at their relative paths,
+     *  dirs created). ZIP-SLIP GUARD: an entry whose resolved path
+     *  escapes dst (../ tricks, absolute names) aborts the whole
+     *  extraction (partial state deleted by the caller). Returns the
+     *  file count; throws on any slip attempt. */
+    fun unzipToDir(input: java.io.InputStream, dst: File): Int {
+        dst.mkdirs()
+        val canonDst = dst.canonicalFile
+        var n = 0
+        ZipInputStream(input).use { zis ->
+            while (true) {
+                val e = zis.nextEntry ?: break
+                val out = File(canonDst, e.name)
+                if (!out.canonicalFile.path.startsWith(canonDst.path + File.separator)) {
+                    throw SecurityException("zip-slip entry: ${e.name}")
+                }
+                if (e.isDirectory) {
+                    out.mkdirs()
+                } else {
+                    out.parentFile?.mkdirs()
+                    out.outputStream().use { zis.copyTo(it) }
+                    n++
+                }
+                zis.closeEntry()
+            }
+        }
+        return n
+    }
+
+    /** The restore gate: TRUE when no server carries a pubkey (the TOFU
+     *  pin's existence = "this device's config set is non-empty"). */
+    fun repoIsEmpty(root: File): Boolean =
+        !(File(root, "servers").listFiles()?.isNotEmpty() ?: false) ||
+            File(root, "servers").walkTopDown()
+                .filter { it.name == "pubkey" && it.isFile }
+                .none()
+
+    /** Verify EVERY signed file in the unzipped tree against its own
+     *  server's zipped pubkey. Returns the failure list (empty = all
+     *  good; each entry "server/file: reason"). All-or-nothing: the
+     *  caller aborts on ANY failure. Checks:
+     *  - servers/ exists with ≥1 server
+     *  - each server's pubkey parses (v2 format, known tag)
+     *  - every present *.sig's sibling file verifies against the
+     *    pubkey (message = the file's raw bytes = version_le64||content)
+     *  - the daemon_enabled flag body parses (on/off) when sig'd */
+    fun verifyBackupDir(tmp: File): List<String> {
+        val failures = mutableListOf<String>()
+        val serversDir = File(tmp, "servers")
+        val servers = serversDir.listFiles()?.filter { it.isDirectory } ?: emptyList()
+        if (servers.isEmpty()) {
+            failures.add("servers/: no servers in backup")
+            return failures
+        }
+        for (server in servers.sortedBy { it.name }) {
+            val pubText = File(server, "pubkey").takeIf { it.exists() }?.readText()
+            if (pubText == null) {
+                failures.add("${server.name}/pubkey: missing")
+                continue
+            }
+            val pub = BackupCrypto.pubkeyFromV2(pubText)
+            if (pub == null) {
+                failures.add("${server.name}/pubkey: unparseable (not v2 / unknown tag)")
+                continue
+            }
+            val sigs = server.listFiles()?.filter { it.name.endsWith(".sig") } ?: emptyList()
+            for (sig in sigs) {
+                val contentFile = File(server, sig.name.removeSuffix(".sig"))
+                if (!contentFile.exists()) {
+                    failures.add("${server.name}/${sig.name}: sig without content")
+                    continue
+                }
+                val sigRaw = WireFormat.decode(sig.readText())
+                if (sigRaw == null) {
+                    failures.add("${server.name}/${sig.name}: sig not base64")
+                    continue
+                }
+                // daemon_enabled: body sanity (on/off) before verify
+                if (contentFile.name == "daemon_enabled") {
+                    val body = contentFile.readBytes().drop(8)
+                        .toByteArray().toString(Charsets.ISO_8859_1).trim()
+                    if (body != "on" && body != "off") {
+                        failures.add("${server.name}/daemon_enabled: body not on/off")
+                        continue
+                    }
+                }
+                val ok = BackupCrypto.verify(pub, contentFile.readBytes(), sigRaw)
+                if (!ok) {
+                    failures.add("${server.name}/${contentFile.name}: signature verification FAILED")
+                }
+            }
+        }
+        return failures
+    }
+
+    // ─── User-facing flows (SAF) ────────────────────────────────────
+
+    const val REQUEST_SAVE = 4201
+    const val REQUEST_RESTORE = 4202
+
+    /** Full backup: zip of the servers tree (all servers). Binary-safe: the
+     *  zip bytes flow through PendingWrite.bytes (NOT the String holder
+     *  — a zip through UTF-8 round-trips corrupts it). */
+    fun backupRepo(context: Context, activeServer: String) {
+        val activity = context as? android.app.Activity ?: return
+        val root: File = DeviceStore.repoRoot(context)
+        val sb = java.io.ByteArrayOutputStream()
+        val n = zipRepo(root, sb)
+        val name = "dnswhitelist-backup-$activeServer.zip"
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = MIME_ZIP
+            putExtra(Intent.EXTRA_TITLE, name)
+        }
+        activity.startActivityForResult(intent, REQUEST_SAVE)
+        PendingWrite.bytes = sb.toByteArray()
+        PendingWrite.content = null
     }
 
     /** Log export: the device head's daemon.log (root-owned; read via su). */
     fun exportLog(context: Context) {
         val activity = context as? android.app.Activity ?: return
-        val f: java.io.File = DeviceStore.logFile(context)
+        val f: File = DeviceStore.logFile(context)
         val content = try {
             val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat ${f.absolutePath}"))
             p.inputStream.bufferedReader().readText()
@@ -56,22 +225,174 @@ object ExportHelper {
         PendingWrite.content = content
     }
 
-    const val REQUEST_SAVE = 4201
-
-    /** Static holder for the SAF result flow (small payloads only). */
+    /** Static holder for the SAF result flow. `content` = text payloads
+     *  (ruleset/log); `bytes` = binary payloads (the backup zip) — a
+     *  zip through a String round-trip corrupts it. */
     object PendingWrite {
         @Volatile var content: String? = null
+        @Volatile var bytes: ByteArray? = null
+    }
+
+    /** Holder for the picked backup file (read at the result callback). */
+    object PendingRestore {
+        @Volatile var uri: android.net.Uri? = null
+    }
+
+    /**
+     * The restore flow, stage 1 (picker): gate FIRST (restore only on
+     * an empty config set — repoIsEmpty), then the SAF open dialog.
+     * Stage 2 (verification + rebuild) runs at the result callback
+     * ([handleRestoreResult], registered via MainActivity.restoreCallback).
+     */
+    fun restoreBackup(activity: Activity): String? {
+        val root: File = DeviceStore.repoRoot(activity)
+        if (!repoIsEmpty(root)) {
+            return "restore is only available on an empty config set — this device already has servers configured"
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(MIME_ZIP, MIME_TEXT))
+        }
+        activity.startActivityForResult(intent, REQUEST_RESTORE)
+        return null // picker launched; the callback continues
+    }
+
+    data class RestorePlan(val servers: Int, val domains: Int, val ips: Int, val daemonEnabled: Boolean)
+
+    /**
+     * The restore flow, stage 2 (the result callback): unzip → VERIFY
+     * (all-or-nothing) → Gatekeeper → rebuild. Runs OUTSIDE the compose
+     * tree (MainActivity), so the store instances are created here.
+     *
+     * Verification BEFORE any state change: every zipped server's
+     * signed files must verify against ITS OWN zipped pubkey — proving
+     * authenticity (originating device's key) + integrity. Then ONE
+     * Gatekeeper ceremony re-signs everything with THIS device's key:
+     * fresh git history from v1, local pubkey pinned, the zipped
+     * daemon_enabled flag honored (saved values carried over).
+     * [onResult] reports the outcome line (main thread).
+     */
+    fun handleRestoreResult(
+        activity: Activity,
+        requestCode: Int,
+        resultCode: Int,
+        data: Intent?,
+        onResult: (String) -> Unit,
+    ) {
+        if (requestCode != REQUEST_RESTORE) return
+        val uri = data?.data
+        if (resultCode != Activity.RESULT_OK || uri == null) return
+        val context = activity
+        Thread {
+            val result = try {
+                // 1. unzip to a scratch dir
+                val tmp = File(context.cacheDir, "restore-tmp")
+                tmp.deleteRecursively()
+                tmp.mkdirs()
+                val n = context.contentResolver.openInputStream(uri)?.use {
+                    unzipToDir(it, tmp)
+                } ?: throw IllegalArgumentException("cannot read backup")
+                if (n == 0) throw IllegalArgumentException("backup is empty")
+                // 2. VERIFY (all-or-nothing)
+                val failures = verifyBackupDir(tmp)
+                if (failures.isNotEmpty()) {
+                    tmp.deleteRecursively()
+                    onResult("restore ABORTED — verification failed:\n" +
+                        failures.take(3).joinToString("\n"))
+                    return@Thread
+                }
+                // 3. the plan (counts for the gatekeeper subtitle)
+                val serversDir = File(tmp, "servers")
+                val servers = serversDir.listFiles()?.filter { it.isDirectory }
+                    ?.sortedBy { it.name } ?: emptyList()
+                var domains = 0
+                var ips = 0
+                for (s in servers) {
+                    domains += Canonicalizer.readWireEntries(File(s, "whitelist.txt"))?.size ?: 0
+                    ips += (Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.size ?: 0)
+                    ips += (Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.size ?: 0)
+                }
+                // 4. ONE gatekeeper ceremony for the whole rebuild
+                dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                    activity as androidx.fragment.app.FragmentActivity,
+                    title = "Restore servers",
+                    subtitle = "${servers.size} server(s), $domains domains, $ips ips — re-signed with this device's key",
+                    onSuccess = {
+                        Thread {
+                            val outcome = runCatching {
+                                rebuildFromBackup(context, tmp, servers)
+                            }.fold(
+                                { r -> r },
+                                { e -> "restore failed: ${e.message}" },
+                            )
+                            tmp.deleteRecursively()
+                            activity.runOnUiThread { onResult(outcome) }
+                        }.start()
+                    },
+                    onError = { msg ->
+                        tmp.deleteRecursively()
+                        activity.runOnUiThread { onResult("restore canceled: $msg") }
+                    },
+                )
+                null // the outcome flows via onResult above
+            } catch (e: Exception) {
+                "restore failed: ${e.message}"
+            }
+            if (result != null) onResult(result)
+        }.start()
+    }
+
+    /** The rebuild: per server — create, import (fresh v1+ history,
+     *  local pubkey + sigs), signed config, saved daemon_enabled flag. */
+    private fun rebuildFromBackup(context: Context, tmp: File, servers: List<File>): String {
+        val signFn = { v: Long, c: ByteArray -> dev.dnswhitelist.app.security.SigningKey.sign(v, c) }
+        var restored = 0
+        var lastEnabled = true
+        for (s in servers) {
+            val name = s.name
+            DeviceStore.createServer(context, name)
+            val domains = Canonicalizer.readWireEntries(File(s, "whitelist.txt")) ?: emptySet()
+            val tcp = Canonicalizer.readWireEntries(File(s, "tcp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
+            val udp = Canonicalizer.readWireEntries(File(s, "udp/whitelist_cidrs"))?.filter { Canonicalizer.isIpOrCidr(it) }?.toSet() ?: emptySet()
+            val st = dev.dnswhitelist.app.store.WhitelistState(
+                dev.dnswhitelist.app.store.HandoffStore(context, name), name,
+            )
+            st.import(domains, tcp, udp, signFn, context)
+            // the SAVED flag (the zip's wire-format daemon_enabled file);
+            // garbage/absent → on (restore intent: enforcement comes up)
+            val flagFile = File(s, "daemon_enabled")
+            val flagBody = if (flagFile.exists()) {
+                val entries = Canonicalizer.readWireEntries(flagFile)
+                entries?.firstOrNull()?.lowercase()
+            } else null
+            val enabled = flagBody != "off"
+            DeviceStore.setDaemonEnabled(context, enabled)
+            lastEnabled = enabled
+            restored++
+        }
+        // the supervisor respawn picks everything up (the ACTIVE server's
+        // daemon restarts with its restored state)
+        context.startForegroundService(
+            Intent(context, dev.dnswhitelist.app.supervisor.DaemonSupervisorService::class.java)
+                .setAction(dev.dnswhitelist.app.supervisor.DaemonSupervisorService.ACTION_RESTART),
+        )
+        return "restored $restored server(s) (daemon_enabled: ${if (lastEnabled) "on" else "off"}) — restart issued"
     }
 
     /** Called from MainActivity.onActivityResult. */
     fun handleSaveResult(context: Context, requestCode: Int, data: Intent?) {
         if (requestCode != REQUEST_SAVE) return
         val uri = data?.data ?: return
-        val content = PendingWrite.content ?: return
-        PendingWrite.content = null
         try {
             context.contentResolver.openOutputStream(uri)?.use { os ->
-                os.write(content.toByteArray(Charsets.UTF_8))
+                PendingWrite.bytes?.let { bytes ->
+                    os.write(bytes) // binary payload (the backup zip)
+                    PendingWrite.bytes = null
+                } ?: PendingWrite.content?.let { content ->
+                    os.write(content.toByteArray(Charsets.UTF_8))
+                    PendingWrite.content = null
+                }
             }
         } catch (_: Exception) {
         }

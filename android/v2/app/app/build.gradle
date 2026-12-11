@@ -59,6 +59,11 @@ dependencies {
     implementation 'androidx.biometric:biometric:1.1.0'
     implementation 'com.github.topjohnwu.libsu:core:5.2.2'
     implementation 'org.eclipse.jgit:org.eclipse.jgit:6.10.0.202406032230-r'
+    // Backup-restore signature verification (BackupCrypto): BC is the
+    // vendored crypto — RSA-PSS/ECDSA via its PublicKeyFactory +
+    // ML-DSA-87 via its low-level Dilithium API (JCA ML-DSA needs BC
+    // 1.78+ / API 35; 1.77 is the version JGit's ecosystem pins).
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.77'
     testImplementation 'junit:junit:4.13.2'
 }
 apply from: "copy-daemon.gradle"

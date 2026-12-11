@@ -258,13 +258,37 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        // --- Exports ---
-        Text("Export", style = MaterialTheme.typography.titleMedium)
+        // --- Rulesets (all servers) ---
+        Text("Rulesets", style = MaterialTheme.typography.titleMedium)
         Row {
-            Button(onClick = { ExportHelper.exportRuleset(context, activeServer) }) {
-                Text("ruleset")
+            Button(onClick = { ExportHelper.backupRepo(context, activeServer) }) {
+                Text("export rulesets")
             }
             Spacer(Modifier.width(8.dp))
+            val empty = remember { ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context)) }
+            Button(
+                enabled = empty,
+                onClick = {
+                    if (activity == null) return@Button
+                    val err = ExportHelper.restoreBackup(activity)
+                    if (err != null) {
+                        message = err
+                    } else {
+                        dev.dnswhitelist.app.MainActivity.restoreCallback = { resultCode, data ->
+                            ExportHelper.handleRestoreResult(
+                                activity, ExportHelper.REQUEST_RESTORE, resultCode, data,
+                            ) { result -> message = result }
+                        }
+                    }
+                },
+            ) {
+                Text("restore")
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+        // --- Logs ---
+        Row {
             Button(onClick = { ExportHelper.exportLog(context) }) {
                 Text("logs")
             }
