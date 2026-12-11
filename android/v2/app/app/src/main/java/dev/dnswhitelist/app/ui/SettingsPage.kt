@@ -421,5 +421,39 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.secondary,
         )
+
+        Spacer(Modifier.height(24.dp))
+        // --- Use (daily flow) ---
+        Text("Use", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "1. Set up the phone's upstream: cell service or a " +
+                "Wi-Fi/network link.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "2. Set up AFWall+ and Mullvad per the Setup section above.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "3. Connect a tethering client via ethernet or wireless " +
+                "tethering (VPN Hotspot).",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "4. Monitor traffic (IP Blocks) and whitelist the DNS " +
+                "domains the client needs for each server (add servers " +
+                "as needed). Whitelist IPs sparingly — usually only " +
+                "voice/video streaming setups need them.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "5. Restart the phone to disable the whitelist firewall. " +
+                "Disabling blocks ALL tethering traffic (fail-closed).",
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
