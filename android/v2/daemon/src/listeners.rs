@@ -15,6 +15,7 @@ pub const IP_RECVORIGDSTADDR: i32 = 20; // linux/in.h IP_ORIGDSTADDR
 pub const SOL_IP: i32 = 0;
 pub const SOL_SOCKET: i32 = 1;
 pub const SO_MARK: i32 = 36;
+pub const SO_NO_CHECK: i32 = 11;
 const RECV_BUF: usize = 4096;
 const CMSG_BUF: usize = 512;
 
@@ -88,6 +89,7 @@ impl UdpServer {
         if fwmark != 0 {
             set_so_mark(&sock, fwmark);
         }
+        set_so_no_check(&sock);
         Ok(UdpServer {
             sock,
             rate_limiter: Arc::new(RateLimiter::new(25, 10)),
@@ -130,6 +132,30 @@ pub fn set_so_mark<S: std::os::fd::AsRawFd>(sock: &S, mark: u32) -> bool {
         )
     };
     rc == 0
+}
+
+/// SO_NO_CHECK: send UDP without checksums. THE r8152 (USB ethernet)
+/// NAT-checksum bug: the REDIRECT path's incremental checksum rewrite
+/// produces a WRONG software checksum, and the adapter cannot fix it in
+/// hardware (tx-checksum-ip-generic: off [fixed]) — every DNS reply
+/// reached the client with a corrupt checksum and was DROPPED by its
+/// stack (live: 121 queries in, 0 replies accepted, [bad udp cksum] on
+/// every reply, conntrack [UNREPLIED] throughout). With NO_CHECK the
+/// kernel sends checksum 0 (UDP allows checksumless IPv4); the client's
+/// stack accepts it. DNS-over-UDP tolerates checksumless: the 4-tuple
+/// + DNS header's own id/qname validation (response_matches_query)
+/// carries the integrity role.
+pub fn set_so_no_check<S: std::os::fd::AsRawFd>(sock: &S) -> bool {
+    let one: i32 = 1;
+    unsafe {
+        libc_setsockopt(
+            sock.as_raw_fd(),
+            SOL_SOCKET,
+            SO_NO_CHECK,
+            &one as *const i32 as *const core::ffi::c_void,
+            4,
+        ) == 0
+    }
 }
 
 // Minimal setsockopt declaration (avoids the libc crate; signature is

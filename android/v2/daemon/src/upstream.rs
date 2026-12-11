@@ -23,6 +23,12 @@ pub fn query_upstream(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.set_read_timeout(Some(UPSTREAM_TIMEOUT)).ok()?;
     sock.connect(upstream).ok()?;
+    // SO_NO_CHECK (checksumless UDP — legal IPv4): the reply path's NAT
+    // rewrite + the r8152's missing ip-generic offload corrupt checksums
+    // on the tether side; the upstream side (tun0 + masquerade) has the
+    // same latent hazard. Integrity is the DNS layer's job anyway
+    // (response_matches_query).
+    crate::listeners::set_so_no_check(&sock);
     for _ in 0..UPSTREAM_RETRIES {
         if sock.send(query).is_err() {
             continue;
