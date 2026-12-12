@@ -140,6 +140,20 @@ pub struct Shared {
     /// reads it — a Settings change applies on the next close without a
     /// daemon restart, exactly like the old file re-read but signed.
     pub teardown_policy: Mutex<String>,
+    /// ASYNC PAIR-APPLY QUEUE: the pair kernel writes (6 iptables
+    /// spawns per insert ≈ 120-240ms of toybox latency) move OFF the
+    /// DNS-reply critical path — allow_pair's state mutation stays
+    /// synchronous (dedup/LRU decisions under the pipeline lock, so
+    /// two racing queries can never double-insert), but the sink's
+    /// kernel writes enqueue here and ONE worker drains in order.
+    /// Bounded at PAIR_QUEUE_CAP: overflow drops the OLDEST pending
+    /// insert (fail-closed direction — a dropped insert leaves the
+    /// pair blocked at the tail until the next DNS re-ask, never
+    /// un-allowed). Deletes are NEVER dropped (an un-applied delete
+    /// would leave a stale allow rule = fail-open residue); they
+    /// bypass the cap.
+    pub pair_queue: Arc<Mutex<std::collections::VecDeque<PairOp>>>,
+    pub pair_queue_cv: Arc<std::sync::Condvar>,
 }
 
 impl Shared {
@@ -1098,6 +1112,8 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         log: log.clone(),
         ipsets,
         teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
+        pair_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        pair_queue_cv: Arc::new(std::sync::Condvar::new()),
     });
     // the shared stop is separate from the outer run stop? Keep one:
     let _ = &shared;
@@ -1338,6 +1354,14 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
             }
         }));
     }
+    // pair-apply worker: drains the async pair queue (kernel writes off
+    // the DNS-reply critical path — see Shared.pair_queue docs)
+    {
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            pair_apply_worker(shared);
+        }));
+    }
     // NFLOG consumer
     {
         let shared = shared.clone();
@@ -1533,43 +1557,116 @@ pub fn run_query_split(
     }
 }
 
+/// Cap of pending pair ops in the async queue: bounds memory AND the
+/// kernel-rule overshoot window (a queued insert delays the pair's
+/// arming; a queued delete delays the residue removal). 64 ≈ 10 new
+/// domains' worth of 6-op inserts — far above any observed burst,
+/// far below "unbounded".
+pub const PAIR_QUEUE_CAP: usize = 64;
+
+/// One queued kernel-write batch for the pair worker.
+pub enum PairOp {
+    /// fresh pair learned: the 6 marked inserts
+    Insert { client_ip: String, resolved_ip: String },
+    /// LRU-evicted pair: the exact -D batch of the insert
+    Delete { client_ip: String, resolved_ip: String },
+}
+
+/// The pair-apply worker: drains the queue in order, one iptables
+/// batch at a time (thread-local executor, same as the old inline
+/// path). Exits on the stop flag AFTER draining (a clean shutdown
+/// loses nothing that matters: teardown flushes the chains anyway;
+/// mid-queue inserts die with the process = fail-closed).
+pub fn pair_apply_worker(shared: Arc<Shared>) {
+    let mut ipt: Option<Iptables> = None;
+    loop {
+        let op = {
+            let mut q = shared.pair_queue.lock().unwrap();
+            loop {
+                if let Some(op) = q.pop_front() {
+                    break op;
+                }
+                if shared.stop.is_set() {
+                    return;
+                }
+                q = shared.pair_queue_cv.wait_timeout(q, Duration::from_millis(500)).unwrap().0;
+            }
+        };
+        if ipt.is_none() {
+            ipt = Some(Iptables::new(shared.log.clone()));
+        }
+        let ipt = ipt.as_ref().unwrap();
+        match &op {
+            PairOp::Insert { client_ip, resolved_ip } => {
+                for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip) {
+                    ipt.run_gated(&("v4", cmd));
+                }
+                (shared.log)(format!("[+] Rules inserted: {} ↔ {}", client_ip, resolved_ip));
+            }
+            PairOp::Delete { client_ip, resolved_ip } => {
+                for cmd in crate::iptables::build_pair_delete_commands(&shared.cfg, client_ip, resolved_ip) {
+                    ipt.run_gated(&("v4", cmd));
+                }
+            }
+        }
+        // batch pacing: the spawns are the cost; no sleep needed. A
+        // queue that never drains under sustained load means the rate
+        // limiter is broken — watchdog territory, not ours.
+        if shared.stop.is_set() {
+            let mut q = shared.pair_queue.lock().unwrap();
+            if q.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+/// Enqueue with the fail-closed cap semantics: inserts bound (oldest
+/// dropped), deletes unbounded.
+fn pair_queue_push(shared: &Arc<Shared>, op: PairOp) {
+    let mut q = shared.pair_queue.lock().unwrap();
+    if q.len() >= PAIR_QUEUE_CAP {
+        match &op {
+            // DELETE: never drop (fail-open residue risk) — evict an
+            // INSERT from the front instead to make room
+            PairOp::Delete { .. } => {
+                if let Some(front) = q.iter().position(|o| matches!(o, PairOp::Insert { .. })) {
+                    q.remove(front);
+                    shared.log("[!] pair queue full: dropped oldest INSERT (fail-closed)".to_string());
+                }
+                q.push_back(op);
+            }
+            PairOp::Insert { .. } => {
+                q.pop_front();
+                q.push_back(op);
+                shared.log("[!] pair queue full: dropped oldest INSERT (fail-closed)".to_string());
+            }
+        }
+    } else {
+        q.push_back(op);
+    }
+    shared.pair_queue_cv.notify_one();
+}
+
 struct RuleInsertSink {
     shared: Arc<Shared>,
 }
 
 impl crate::pipeline::PairSink for RuleInsertSink {
     fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) {
-        for cmd in crate::iptables::build_pair_commands(&self.shared.cfg, client_ip, resolved_ip) {
-            // Rule insertion needs the shared Iptables — constructed per call
-            // is wasteful; the executor caches failures. Use a thread-local
-            // executor here (constructed once per thread via lazy init).
-            thread_local! {
-                static IPT: std::cell::RefCell<Option<Iptables>> = const { std::cell::RefCell::new(None) };
-            }
-            IPT.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let ipt = opt.get_or_insert_with(|| Iptables::new(self.shared.log.clone()));
-                ipt.run_gated(&("v4", cmd));
-            });
-        }
-        (self.shared.log)(format!("[+] Rules inserted: {} ↔ {}", client_ip, resolved_ip));
+        // ASYNC: state (dedup/LRU) was already decided synchronously in
+        // allow_pair; only the kernel writes move to the worker. The
+        // pair arms ~100ms later than the DNS reply instead of gating it.
+        pair_queue_push(&self.shared, PairOp::Insert { client_ip: client_ip.to_string(), resolved_ip: resolved_ip.to_string() });
     }
 
     /// LRU-evicted pair: delete the exact -D of the insert commands.
     /// Absent-rule failures are tolerated by the executor ("No
     /// chain/target/match" on -D => fine); a stale half-pair (rare
     /// partial failure) is inert until the next flush-repair sweep.
+    /// Deletes are NEVER queue-dropped (fail-open residue risk).
     fn delete_pair(&mut self, client_ip: &str, resolved_ip: &str) {
-        for cmd in crate::iptables::build_pair_delete_commands(&self.shared.cfg, client_ip, resolved_ip) {
-            thread_local! {
-                static IPT: std::cell::RefCell<Option<Iptables>> = const { std::cell::RefCell::new(None) };
-            }
-            IPT.with(|cell| {
-                let mut opt = cell.borrow_mut();
-                let ipt = opt.get_or_insert_with(|| Iptables::new(self.shared.log.clone()));
-                ipt.run_gated(&("v4", cmd));
-            });
-        }
+        pair_queue_push(&self.shared, PairOp::Delete { client_ip: client_ip.to_string(), resolved_ip: resolved_ip.to_string() });
     }
 }
 

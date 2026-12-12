@@ -123,6 +123,10 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         firewall_ready: Arc::new(AtomicBool::new(true)),
         ipsets: Arc::new(Mutex::new(dns_whitelist_daemon::iptables::Ipsets::empty())),
         teardown_policy: Mutex::new("fail_closed".to_string()),
+        pair_queue: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::new(),
+        )),
+        pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
     });
     (shared, log_lines)
 }

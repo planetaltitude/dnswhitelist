@@ -379,6 +379,10 @@ mod tests {
                     dns_whitelist_daemon::iptables::Ipsets::empty(),
                 )),
                 teardown_policy: std::sync::Mutex::new("fail_closed".to_string()),
+                pair_queue: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
             })
         };
 
