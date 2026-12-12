@@ -1431,6 +1431,18 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         }
     };
     shared.log(format!("[*] UDP resolver listening on :{}", cfg.proxy_listen_port));
+    // THREADED QUERY WORKERS (the v1.2.5 headline — re-apply of
+    // ee95616, lost in 020a6e0's stale-copy re-apply): the serial
+    // loop drained one query per upstream round-trip — a slow
+    // upstream (5s timeout × 2 retries per query) stopped the loop
+    // from recv()-ing and ~1.25MB of client queries piled up unread
+    // in the socket buffer (client-visible: every DNS lookup times
+    // out while the daemon logs happily). Now: the accept loop ONLY
+    // recv()s + rate-checks and hands (data, src) to a detached
+    // worker; replies go out via a cloned socket (UDP send_to needs
+    // no state). Flood-bounded by the rate limiter (25 qps/client,
+    // burst 10 — checked BEFORE the spawn so a flood spawns nothing);
+    // each worker lives one query.
     while !shared.stop.is_set() {
         let (data, src, _orig) = match server.recv() {
             Ok(r) => r,
@@ -1440,24 +1452,31 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             shared.log(format!("[-] Rate limited: {}", src.ip()));
             continue;
         }
-        let log = shared.log.clone();
-        let mut sink = RuleInsertSink { shared: shared.clone() };
-        if let Some(r) = run_query_split(shared, &data, &src.ip().to_string(), cfg.upstream_dns, &mut sink) {
-            if let Err(e) = server.sock.send_to(&r, src) {
-                server.stats.reply_errors.fetch_add(1, Ordering::Relaxed);
-                // full tuple + errno: distinguishes route (ENETUNREACH/
-                // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
-                // failure classes for the wlan1-reply bug
-                log(format!(
-                    "[!] reply send failed: {} -> {} bytes: {} (errno {})",
-                    src,
-                    r.len(),
-                    e,
-                    e.raw_os_error().unwrap_or(-1),
-                ));
+        let shared = shared.clone();
+        let reply_sock = match server.sock.try_clone() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        let stats = server.stats.clone();
+        std::thread::spawn(move || {
+            let log = shared.log.clone();
+            let mut sink = RuleInsertSink { shared: shared.clone() };
+            if let Some(r) = run_query_split(&shared, &data, &src.ip().to_string(), shared.cfg.upstream_dns, &mut sink) {
+                if let Err(e) = reply_sock.send_to(&r, src) {
+                    stats.reply_errors.fetch_add(1, Ordering::Relaxed);
+                    // full tuple + errno: distinguishes route (ENETUNREACH/
+                    // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
+                    // failure classes for the wlan1-reply bug
+                    log(format!(
+                        "[!] reply send failed: {} -> {} bytes: {} (errno {})",
+                        src,
+                        r.len(),
+                        e,
+                        e.raw_os_error().unwrap_or(-1),
+                    ));
+                }
             }
-        }
-        let _ = log;
+        });
     }
 }
 
