@@ -83,3 +83,43 @@ fn test_burst_64_capacity_matches_config() {
     }
     assert_eq!(ok, 64);
 }
+
+// ─── adversarial bounds (the spoofed-source flood class) ───
+
+#[test]
+fn test_prune_bounds_memory_under_rotating_sources() {
+    // 10_000 distinct spoofed sources, then prune: memory must return
+    // to zero (the flood's buckets all go stale together)
+    let rl = RateLimiter::new(25, 10);
+    for i in 0..10_000 {
+        assert!(rl.allow_at(&format!("10.{:.}.0.{}", i / 256, i % 256), at(0.0)));
+    }
+    assert_eq!(rl.bucket_count(), 10_000);
+    rl.prune_at(300.0, at(299.0));
+    assert_eq!(rl.bucket_count(), 10_000, "fresh buckets survive");
+    rl.prune_at(300.0, at(301.0));
+    assert_eq!(rl.bucket_count(), 0, "stale buckets pruned");
+}
+
+#[test]
+fn test_prune_keeps_active_buckets() {
+    // an ACTIVE client (packet 1s ago) must not lose its tokens
+    let rl = RateLimiter::new(25, 10);
+    assert!(rl.allow_at("10.0.0.9", at(0.0)));
+    // a KEEPALIVE packet at 50s: the client is ACTIVE (bucket `last`
+    // moves forward — the flood buckets from t=0 stay stale)
+    assert!(rl.allow_at("10.0.0.9", at(50.0)));
+    rl.prune_at(300.0, at(301.0));
+    assert_eq!(rl.bucket_count(), 1, "the active bucket survives");
+    // the client kept its bucket (tokens refilled to burst by the
+    // 25qps refill since t=50): spend the full burst at ONE instant —
+    // all 10 pass, the 11th bites
+    let mut ok = 0;
+    for _ in 0..10 {
+        if rl.allow_at("10.0.0.9", at(301.0)) {
+            ok += 1;
+        }
+    }
+    assert_eq!(ok, 10, "active client keeps its full burst");
+    assert!(!rl.allow_at("10.0.0.9", at(301.0)), "then the limiter bites");
+}

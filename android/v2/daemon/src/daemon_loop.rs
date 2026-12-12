@@ -154,7 +154,26 @@ pub struct Shared {
     /// bypass the cap.
     pub pair_queue: Arc<Mutex<std::collections::VecDeque<PairOp>>>,
     pub pair_queue_cv: Arc<std::sync::Condvar>,
+    /// GLOBAL concurrent UDP-query-worker count (the adversarial cap):
+    /// the per-client rate limiter bounds ONE client, but a tether-
+    /// adjacent attacker with a raw socket can SPOOF source IPs (new
+    /// bucket per packet = unlimited bursts) → without a global cap,
+    /// thread spawn is unbounded (~8KB stack + upstream socket each;
+    /// 10k pps spoofed = death spiral). Overflow = DROP (fail-closed:
+    /// the client retransmits; DNS tolerates loss) + a rate-limited
+    /// warning. Not a semaphore — a plain counter with CAS increment:
+    /// the accept loop drops when at cap, the worker decrements on exit.
+    pub udp_workers: Arc<std::sync::atomic::AtomicUsize>,
+    /// Suppressed drop count since the last UDP_WORKER drop warning
+    /// (one log line per second max — a flood must not spam the log).
+    pub udp_worker_drops: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
+/// the phone's CPU dies around a few hundred concurrent upstream
+/// fetches anyway, and the pair-apply worker serializes kernel writes
+/// behind this regardless.
+pub const UDP_WORKER_CAP: usize = 64;
 
 impl Shared {
     pub fn log(&self, msg: String) {
@@ -1144,6 +1163,8 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
         pair_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
+        udp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        udp_worker_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     });
     // the shared stop is separate from the outer run stop? Keep one:
     let _ = &shared;
@@ -1316,6 +1337,14 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
                     // DST-safe: refresh the timezone offset each cycle
                     // (one `date` spawn per 10s)
                     refresh_utc_offset(&|m: String| (shared.log)(m));
+                    // RATE-LIMITER BUCKET PRUNE (the adversarial memory
+                    // bound): buckets grow per distinct source IP and
+                    // prune() was never wired — a spoofed-source flood
+                    // (new bucket per packet) grows memory without
+                    // bound. Stale = no packet for 300s. Two locks per
+                    // 10s, nanoscale.
+                    shared.rate_limiter_udp.prune(300.0);
+                    shared.rate_limiter_tcp.prune(300.0);
                     // Subnet change detection (auto-detect mode): the
                     // tether can come up / renumber MID-RUN — the
                     // startup detection is blind to it (Stage 5: client
@@ -1458,6 +1487,40 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             Err(_) => continue,
         };
         let stats = server.stats.clone();
+        // GLOBAL CAP (adversarial spoofed-src protection): CAS increment
+        // — at cap, drop NOW (fail-closed, the client retransmits) and
+        // log at most once per second (flood must not spam the log).
+        if shared
+            .udp_workers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                if n < UDP_WORKER_CAP {
+                    Some(n + 1)
+                } else {
+                    None
+                }
+            })
+            .is_err()
+        {
+            let drops = shared.udp_worker_drops.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let last = UDP_WORKER_DROP_LOGGED.load(Ordering::SeqCst);
+            if now.saturating_sub(last) >= 60
+                && UDP_WORKER_DROP_LOGGED
+                    .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                shared.log(format!(
+                    "[!] UDP worker cap ({}) reached: dropped {} queries since last warning (fail-closed; spoofed-source flood likely)",
+                    UDP_WORKER_CAP,
+                    drops
+                ));
+                shared.udp_worker_drops.store(0, Ordering::Relaxed);
+            }
+            continue;
+        }
         std::thread::spawn(move || {
             let log = shared.log.clone();
             let mut sink = RuleInsertSink { shared: shared.clone() };
@@ -1476,9 +1539,14 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     ));
                 }
             }
+            shared.udp_workers.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
+
+/// Unix-seconds of the last UDP_WORKER-cap drop warning (rate limit).
+static UDP_WORKER_DROP_LOGGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// Split-phase query execution for listener threads: validate under lock,
 /// fetch upstream UNLOCKED (the 5s x2 retry window must never block other

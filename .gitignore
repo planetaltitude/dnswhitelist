@@ -13,3 +13,4 @@ android/v2/app-release-signed.apk.idsig
 android/redteam/app-release-signed.apk
 android/redteam/app-release-signed.apk.idsig
 dist/
+android/v2/daemon/connmark_gen

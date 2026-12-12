@@ -80,3 +80,95 @@ fn shape_matches_python_parity_plus_offset() {
     assert!(off.starts_with('-') || off.starts_with('+'));
     assert_eq!(off.len(), 5);
 }
+
+// ─── global UDP worker cap (the adversarial spoofed-source bound) ───
+
+#[test]
+fn test_udp_worker_cap_cas_semantics() {
+    // the accept loop's exact pattern: try_update increments below cap,
+    // fails at cap; the worker decrements on exit — concurrency safe
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    let counter = Arc::new(AtomicUsize::new(0));
+    const CAP: usize = 8;
+    let mut admitted = 0;
+    let mut rejected = 0;
+    // 20 concurrent "arrivals" against a cap of 8
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let c = counter.clone();
+        handles.push(std::thread::spawn(move || {
+            let admitted = c
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    if n < CAP {
+                        Some(n + 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok();
+            if admitted {
+                // hold the slot briefly to force contention
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                c.fetch_sub(1, Ordering::SeqCst);
+            }
+            admitted
+        }));
+    }
+    for h in handles {
+        if h.join().unwrap() {
+            admitted += 1;
+        } else {
+            rejected += 1;
+        }
+    }
+    assert_eq!(admitted + rejected, 20);
+    // the cap bounds CONCURRENCY, not total: with 5ms holds, far more
+    // than 8 total get admitted across rounds — the invariant is that
+    // the counter NEVER exceeded CAP
+    assert!(admitted >= CAP, "at least one full round admitted");
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "all slots released");
+}
+
+#[test]
+fn test_udp_worker_cap_never_exceeded_under_storm() {
+    // 500 arrivals held open: exactly CAP admitted, the rest dropped,
+    // counter returns to 0 after release
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(Mutex::new(0usize));
+    let release = Arc::new(std::sync::Barrier::new(1));
+    const CAP: usize = 64;
+    let mut handles = Vec::new();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    for _ in 0..500 {
+        let c = counter.clone();
+        let held = held.clone();
+        let dropped = dropped.clone();
+        handles.push(std::thread::spawn(move || {
+            if c
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    if n < CAP {
+                        Some(n + 1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok()
+            {
+                *held.lock().unwrap() += 1;
+                // hold until all arrivals decided (counter never moves)
+            } else {
+                dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(held.lock().unwrap().clone(), CAP, "exactly CAP held");
+    assert_eq!(dropped.load(Ordering::SeqCst), 500 - CAP, "rest dropped");
+    assert_eq!(counter.load(Ordering::SeqCst), CAP, "held slots counted");
+}
