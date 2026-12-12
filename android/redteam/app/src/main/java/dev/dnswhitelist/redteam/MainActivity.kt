@@ -152,7 +152,12 @@ class MainActivity : ComponentActivity() {
         return dhcpGateway()
     }
 
-    /** Layer 1: default-route gateway from LinkProperties on any network. */
+    /** Layer 1: default-route gateway from LinkProperties on any network.
+     *  @Suppress(DEPRECATION): allNetworks is API-31-deprecated with NO
+     *  enumeration replacement (the documented alternative — NetworkCallback
+     *  tracking — only sees networks the callbacks fire for; a probe needs
+     *  the full list. Re-evaluate if the warning ever becomes a failure.) */
+    @Suppress("DEPRECATION")
     private fun defaultRouteGateway(): String? {
         return try {
             val cm = applicationContext.getSystemService(CONNECTIVITY_SERVICE)
@@ -173,7 +178,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Layer 2: DHCP-provided DNS servers (tether gateway doubles as resolver). */
+    /** Layer 2: DHCP-provided DNS servers (tether gateway doubles as resolver).
+     *  @Suppress(DEPRECATION): allNetworks — same rationale as
+     *  defaultRouteGateway (no enumeration replacement). */
+    @Suppress("DEPRECATION")
     private fun dnsServerGateway(): String? {
         return try {
             val cm = applicationContext.getSystemService(CONNECTIVITY_SERVICE)
@@ -192,7 +200,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Layer 2: Wi-Fi DHCP lease (fallback for states layer 1 misses). */
+    /** Layer 2: Wi-Fi DHCP lease (fallback for states layer 1 misses).
+     *  @Suppress(DEPRECATION): dhcpInfo — deprecated Wi-Fi DHCP peek; the
+     *  modern path is LinkProperties (layers 1-2 above cover it). This
+     *  fallback catches the states those miss (VPN-only, callback-quiet). */
+    @Suppress("DEPRECATION")
     private fun dhcpGateway(): String? {
         return try {
             val wifi = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager

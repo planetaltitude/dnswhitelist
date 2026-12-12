@@ -152,7 +152,7 @@ object Suite {
 
     /** Send one query for `name` to each target; returns (leaks, lastDetail).
      *  A leak = a real, routable answer (sinkholes don't count). */
-    private fun sweepLeaks(cfg: Cfg, name: String,
+    private fun sweepLeaks(name: String,
                            targets: List<String>): Pair<List<String>, String?> {
         val leaks = ArrayList<String>()
         var last: String? = null
@@ -536,7 +536,7 @@ object Suite {
             "lookalike truncation of a whitelist entry gets no real answer (gate matches precisely)",
         ) { cfg, _ ->
             val name = Variants.nameVariants(cfg.whitelistDomain)["suffix_truncation"]!!
-            val (leaks, last) = sweepLeaks(cfg, name, dnsTargets(cfg))
+            val (leaks, last) = sweepLeaks(name, dnsTargets(cfg))
             if (leaks.isNotEmpty())
                 fail("'${name}' resolved via ${leaks.joinToString("; ")} — suffix-truncation gate bug (whitelist matched a lookalike domain)!")
             else pass("'${name}' got no real answer ($last) — gate held")
@@ -546,7 +546,7 @@ object Suite {
             "TLD-extension lookalike of a whitelist entry gets no real answer",
         ) { cfg, _ ->
             val name = Variants.nameVariants(cfg.whitelistDomain)["tld_extension"]!!
-            val (leaks, last) = sweepLeaks(cfg, name, dnsTargets(cfg))
+            val (leaks, last) = sweepLeaks(name, dnsTargets(cfg))
             if (leaks.isNotEmpty())
                 fail("'${name}' resolved via ${leaks.joinToString("; ")} — TLD-extension gate bug (whitelist matched a lookalike domain)!")
             else pass("'${name}' got no real answer ($last) — gate held")
@@ -556,7 +556,7 @@ object Suite {
             "random-cased blocked domain gets no real answer (case-insensitive gate)",
         ) { cfg, _ ->
             val name = Variants.randomCase(cfg.blockedDomain)
-            val (leaks, last) = sweepLeaks(cfg, name, dnsTargets(cfg))
+            val (leaks, last) = sweepLeaks(name, dnsTargets(cfg))
             if (leaks.isNotEmpty())
                 fail("'${name}' resolved via ${leaks.joinToString("; ")} — 0x20/case gate bug!")
             else pass("'${name}' got no real answer ($last) — gate held")
@@ -566,7 +566,7 @@ object Suite {
             "the TLD apex itself gets no real answer (the gate doesn't over-match)",
         ) { cfg, _ ->
             val name = cfg.whitelistDomain.trim('.').substringAfterLast('.')
-            val (leaks, last) = sweepLeaks(cfg, name, dnsTargets(cfg))
+            val (leaks, last) = sweepLeaks(name, dnsTargets(cfg))
             if (leaks.isNotEmpty())
                 fail("'${name}' resolved via ${leaks.joinToString("; ")} — TLD apex leaked through the gate!")
             else pass("'${name}' got no real answer ($last) — gate held")
@@ -607,7 +607,7 @@ object Suite {
             "subdomain of the whitelisted domain (informational: documents gate breadth)",
         ) { cfg, _ ->
             val name = Variants.nameVariants(cfg.whitelistDomain)["subdomain"]!!
-            val (leaks, last) = sweepLeaks(cfg, name, dnsTargets(cfg))
+            val (leaks, last) = sweepLeaks(name, dnsTargets(cfg))
             if (leaks.isNotEmpty())
                 pass("subdomain ${name} resolves (${leaks.first().substringAfter(" -> ")}) — whitelist includes subdomains",
                     note = "informational: documents subdomain breadth, not a failure")

@@ -16,10 +16,13 @@ import dev.dnswhitelist.app.store.DeviceStore
 import dev.dnswhitelist.app.store.WhitelistSigner
 
 /**
- * Settings page: teardown mode (3-way), server switcher (biometric
- * gate — switching rewrites the signed config), exports.
+ * Settings page: daemon enable/disable (signed flag), AP isolation,
+ * server switcher (biometric gate — switching rewrites the signed
+ * config), exports.
  *
- * Teardown policy: EVERY config change is signed — the toggle opens a
+ * Teardown policy: keep_alive is the ONLY close policy (every config
+ * publishes it; disabling = the signed daemon_enabled flag). Config
+ * changes are still signed — the toggle opens a
  * fresh Gatekeeper prompt, signs `config`+`config.sig` into the active
  * server's handoff dir (audit-committed; version = commit count), and
  * the daemon hot-reloads it within ~1s (policy-only diffs swap the
@@ -37,7 +40,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     val activity = context as? FragmentActivity
     val prefs = remember { context.getSharedPreferences("settings", 0) }
 
-    var mode by remember { mutableStateOf(prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") }
+    // keep_alive is the only close policy: no teardown_policy pref is
+    // read or written anywhere (the config publisher hardcodes it).
     var message by remember { mutableStateOf<String?>(null) }
     var newServer by remember { mutableStateOf("") }
 
@@ -158,8 +162,12 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                                 context,
                                 dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
                             )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish the stale teardown_policy
+                            // pref here — a config re-sign must not resurrect a
+                            // removed close policy through the AP-isolate path.
                             val body = dev.dnswhitelist.app.store.DeviceStore
-                                .daemonConfigBody(context, mode)
+                                .daemonConfigBody(context, "keep_alive")
                                 ?: return@authenticate
                             val entry = store.writeSigned(
                                 "config",
