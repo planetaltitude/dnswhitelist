@@ -66,8 +66,17 @@ Closed.
 
 ## Fix order
 
+> **Status correction (2026-12-11, post-embed):** fix 1 was verified
+> live but then LOST in the `020a6e0` re-apply — its serial-loop
+> restore clobbered the threaded `serve_udp_forever` byte-for-byte
+> back to v1.2.3 behavior. The shipped v1.2.4 `.so` is SERIAL; the
+> `29d6140` embed commit message wrongly lists threaded UDP workers.
+> Re-apply `ee95616` + re-verify as the FIRST v1.2.5 item.
+
 1. ✅ Threaded UDP serve loop (commit `ee95616`) — VERIFIED LIVE: the
    running daemon answers 5/5 with 30ms median, Recv-Q stays 0.
+   ⚠️ but see the correction above — did not survive into the
+   shipped binary.
 2. ✅ Verify connectivity — gateway DNS is healthy post-fix.
 3. Re-apply SO_NO_CHECK (verified r8152 workaround). ← pending
 4. Re-apply connmark-generation fastpath. ← pending

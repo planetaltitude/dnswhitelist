@@ -36,6 +36,15 @@ The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.
   loop pending the client-DNS diagnosis. The connmark
   fastpath/restart-window drops/selective-flush trio was re-added
   measured (`020a6e0`).
+  - **Follow-up (next release): finish the parallel-UDP experiment.**
+    The threaded accept loop was verified live once (`56299c5`: 5/5
+    replies, 30 ms p50, Recv-Q 0) but lost in the `020a6e0` re-apply —
+    the serial loop it left behind is the diagnosis's cause-#1 stall
+    (1.25 MB unread backlog when upstream is slow). Re-apply
+    `ee95616`'s block, live-verify again, and evaluate SO_NO_CHECK on
+    live bad-checksum evidence. NOTE: the v1.2.4 embed commit
+    (`29d6140`) message wrongly claims the .so carries threaded
+    workers — the binary is serial (its strings match this source).
 
 ### Static IP whitelist grants (daemon + app + redteam)
 - Signed **ipset handoff files** (`8fc1a34`): per-protocol static
