@@ -7,6 +7,103 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
+## v1.2.4
+
+The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.
+
+### Daemon data path: the stall family (the headline)
+- **Threaded UDP query workers** (`ee95616`): the serial query loop
+  stalled under load — one slow upstream serialized every client's
+  DNS. Verified live: 5/5 replies, 30 ms p50, Recv-Q 0.
+- **TTL-bounded pair retention with hot-swap** (`356f3e0`): a
+  whitelist change no longer restarts the daemon — the cached-IP
+  stall (the ".37 hole": previously-seen clients dark after an
+  edit) is gone. Restart-window drops and the connmark fastpath
+  return in the same rebuild (`020a6e0`, `29d6140`).
+- **Async pair-apply worker** (`423cc29`): kernel firewall writes
+  moved off the DNS-reply critical path.
+- **SO_NO_CHECK on the UDP DNS sockets** (`c3a3f13`): r8152
+  checksum-reply corruption fixed.
+- **Take-over recovery ~1s** (`ac8dfc5`): the nat re-assert rides the
+  1s tick (was a 10 s window); the re-assert does a scoped conntrack
+  flush so pinned DNS flows re-route (`e2bb653`).
+- **Loud no-iface WARNING** (`8006ea9`): tether DNS is dead until the
+  subnet detector sees a link (≤10 s) — without the line the symptom
+  was a blank log beside a healthy-looking daemon.
+- The embedded `libdnsdaemon.so` carries all of it (md5 `b68de174`,
+  matching the live deployment device).
+
+### Static IP whitelist grants (daemon + app + redteam)
+- Signed **ipset handoff files** (`8fc1a34`): per-protocol static
+  grants now insert `-I WHITELIST` rules at bring-up and re-assert
+  through the watchdog `-C` cycle after flushes.
+- App: **IP Blocks tabbed hub** (`7d98ca4`) — "Blocks" (live blocked
+  flows, pin-a-pair) and "Whitelist" (static grant manager) tabs;
+  entries validated comma-split + strict IP/CIDR at the door
+  (`a2a7a59`).
+- Red-team companion source gained the **static-IP probe family**
+  (`2ee8b94`: fw.static_ip_tcp/udp/dot853/no_dns + icmp.static_ip +
+  dark-sweep extension; 119 app / 147 linux counts). NOTE: the
+  companion was NOT rebuilt for this release — v0.1.1 binaries ship
+  without it; cut v0.1.2 to ship the probes.
+
+### Backup / restore / import rework
+- **Zip backup + verified restore** (`4648331`): full-server-tree
+  export, signature-verified per file, one Gatekeeper ceremony for
+  the whole rebuild; failures name the server that died.
+- **Imports are merges, restore is replace** (`6fbe04d`): picked-file
+  (SAF) imports replaced the paste fields (`8cb336c`); imports merge
+  into the live lists, restore rebuilds from the SIGNED wire file.
+- Restore hardening: manifest export/verify/restore 1:1
+  (`6667701`), bare-pubkey scaffold rejected (`ca785ab`), restore
+  hops to main before the prompt (`8493087`), interstitial gains a
+  progress bar + live log stream (`6385152`), auto-enroll +
+  store-epoch re-key fixes the post-restore blank list (`f94c599`).
+
+### Signed daemon enable/disable
+- **The toggle** (`3af2d85`): a signed `daemon_enabled` flag — off
+  means the daemon self-tears-down (fail_open) on its own watch; the
+  supervisor idles (no respawn) but the UI can re-enable in place.
+  `keep_alive` is the only close policy now.
+
+### One wire format
+- **ONE wire format for the handoff files** (`78a61a1`): the "9 row"
+  bug died — every reader/writer speaks the same format, legacy
+  raw-text parsing survives only as a migration path.
+
+### Diagnostics + docs
+- NFLOG raw-block logging closed out (`594fa01`…`6ddbcfb`): tap
+  prefixes live, conntrack-events correction, tap-death self-heal,
+  multi-iface taps, trimmed tee tail.
+- The random cloudfront lookups attributed (`83b1c03`): Cape Matrix
+  telemetry (`/v1/logs`) + GrowthBook feature-flag polls — blocked
+  by the gate all along; three-source method (PCAPdroid per-UID,
+  APK strings, GitHub org).
+- Settings gained Requirements / Setup / Use / How-it-works sections
+  (`7f3baf4` and friends): root + VPN Hotspot + AFWall+, the 5-step
+  daily flow, and the signed-config ceremony explained.
+
+### Infrastructure
+- CI: tests workflow (python matrix, cargo test, redteam gradle
+  unit tests) + README badge (`b37fda4`); python-tests pinned to
+  3.14 (`379416f`).
+- v6 residue purge: v6 snapshots via ip6tables, shape-exact dedup,
+  3 regression tests (`26b96be`).
+- App: build-warning cleanup (`d0d6826`) — unused vars/params,
+  deprecated `Notification.setPriority`, dead Settings state.
+
+### Artifacts
+- `dnswhitelist-v1.2.4-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.4-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.1-release.apk` — the red-team companion,
+  hardware-key-signed (carried over from v1.2.3 — its source gained
+  the static-IP probes this cycle, binaries unchanged);
+  `dnswhitelist-redteam-v0.1.1-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
 ## v1.2.3
 
 The v1.2.2 → v1.2.3 delta.
