@@ -1057,6 +1057,14 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // a tether's DNS misbehaves — make it always answerable from the log.
     if cfg.tether_interfaces.is_empty() {
         (log)("[*] tether: (no interfaces up — no tether rules this run)".to_string());
+        // LOUD (the [-] severity puts it in the client-visible warning
+        // filter): a no-iface bring-up means tether DNS is DEAD until
+        // the subnet-change detector sees the iface return (≤10s after
+        // link-up). Without this line the symptom is a silent blank log
+        // with a healthy-looking daemon — cost a diagnosis session
+        // (2026-12-11: "no dns traffic in the logs" while eth0 was
+        // link-down during bring-up).
+        (log)("[-] WARNING: no tether interfaces at bring-up — tether DNS dead until the subnet detector sees a link (checks every 10s)".to_string());
     } else {
         let map = cfg
             .tether_interfaces
