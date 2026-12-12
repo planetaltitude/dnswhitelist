@@ -7,6 +7,19 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
+## v1.2.5 (pending)
+
+The v1.2.4 → v1.2.5 delta. **Threaded UDP query workers re-applied**
+(`2e5894c` on `feature/udp-query-workers-v125`): the shipped v1.2.4
+.so was SERIAL (ee95616 was lost in 020a6e0's stale-copy re-apply —
+see the v1.2.4 corrections below); per-query detached workers via
+try_clone are back, live-verified by arrival-time spread (8 real
+upstream fetches answered within one RTT window). Plus adversarial
+hardening (`601f96d`): a global concurrent-worker cap (64, overflow
+drops = fail-closed, warning ≤1/60s with suppressed count) and the
+rate-limiter prune finally wired (buckets idle >300s die — the
+spoofed-source memory bound).
+
 ## v1.2.4
 
 The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.

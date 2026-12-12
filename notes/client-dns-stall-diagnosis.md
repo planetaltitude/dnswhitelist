@@ -73,8 +73,12 @@ Closed.
 > `29d6140` embed commit message wrongly lists threaded UDP workers.
 > Re-apply `ee95616` + re-verify as the FIRST v1.2.5 item.
 
-1. ✅ Threaded UDP serve loop (commit `ee95616`) — VERIFIED LIVE: the
-   running daemon answers 5/5 with 30ms median, Recv-Q stays 0.
+1. ✅ Threaded UDP serve loop (`ee95616`) — lost in `020a6e0`'s
+   stale-copy re-apply (the v1.2.4 .so shipped SERIAL); RE-APPLIED for
+   v1.2.5 (`2e5894c`, branch feature/udp-query-workers-v125) and
+   verified by behavior: 8 real upstream fetchs answered within one
+   RTT window (arrival spread <15ms). Plus adversarial bounds
+   (`601f96d`): global worker cap 64 + rate-limiter prune wired.
    ⚠️ but see the correction above — did not survive into the
    shipped binary.
 2. ✅ Verify connectivity — gateway DNS is healthy post-fix.
