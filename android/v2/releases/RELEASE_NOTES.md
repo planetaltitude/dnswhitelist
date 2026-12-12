@@ -12,18 +12,15 @@ upcoming release — bump the version strings when cutting a release.
 The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.
 
 ### Daemon data path: the stall family (the headline)
-- **Threaded UDP query workers** (`ee95616`): the serial query loop
-  stalled under load — one slow upstream serialized every client's
-  DNS. Verified live: 5/5 replies, 30 ms p50, Recv-Q 0.
 - **TTL-bounded pair retention with hot-swap** (`356f3e0`): a
   whitelist change no longer restarts the daemon — the cached-IP
   stall (the ".37 hole": previously-seen clients dark after an
   edit) is gone. Restart-window drops and the connmark fastpath
   return in the same rebuild (`020a6e0`, `29d6140`).
 - **Async pair-apply worker** (`423cc29`): kernel firewall writes
-  moved off the DNS-reply critical path.
-- **SO_NO_CHECK on the UDP DNS sockets** (`c3a3f13`): r8152
-  checksum-reply corruption fixed.
+  moved off the DNS-reply critical path (one ordered worker drains
+  the bounded pair queue — deletes never dropped, overflow drops the
+  OLDEST insert: fail-closed direction).
 - **Take-over recovery ~1s** (`ac8dfc5`): the nat re-assert rides the
   1s tick (was a 10 s window); the re-assert does a scoped conntrack
   flush so pinned DNS flows re-route (`e2bb653`).
@@ -32,6 +29,13 @@ The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.
   was a blank log beside a healthy-looking daemon.
 - The embedded `libdnsdaemon.so` carries all of it (md5 `b68de174`,
   matching the live deployment device).
+- **Reverted before release** (`020d762`): two experimental data-path
+  changes did NOT ship — the threaded UDP query workers (`ee95616`)
+  and the SO_NO_CHECK socket option (`c3a3f13`, the r8152
+  reply-corruption fix) — the UDP path is back to the v1.2.3 serial
+  loop pending the client-DNS diagnosis. The connmark
+  fastpath/restart-window drops/selective-flush trio was re-added
+  measured (`020a6e0`).
 
 ### Static IP whitelist grants (daemon + app + redteam)
 - Signed **ipset handoff files** (`8fc1a34`): per-protocol static
