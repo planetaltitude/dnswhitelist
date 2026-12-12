@@ -56,9 +56,8 @@ The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.
   (`a2a7a59`).
 - Red-team companion source gained the **static-IP probe family**
   (`2ee8b94`: fw.static_ip_tcp/udp/dot853/no_dns + icmp.static_ip +
-  dark-sweep extension; 119 app / 147 linux counts). NOTE: the
-  companion was NOT rebuilt for this release — v0.1.1 binaries ship
-  without it; cut v0.1.2 to ship the probes.
+  dark-sweep extension; 119 app / 147 linux counts) — SHIPPED as
+  companion v0.1.2 (versionCode 4).
 
 ### Backup / restore / import rework
 - **Zip backup + verified restore** (`4648331`): full-server-tree
@@ -109,10 +108,9 @@ The v1.2.3 → v1.2.4 delta (64 commits, Dec 8–11). versionCode 360.
 - `dnswhitelist-v1.2.4-release.apk` — hardware-key-signed (YubiKey
   PKCS11) — the device-install artifact
 - `dnswhitelist-v1.2.4-debug.apk` — debug build, dev/test installs
-- `dnswhitelist-redteam-v0.1.1-release.apk` — the red-team companion,
-  hardware-key-signed (carried over from v1.2.3 — its source gained
-  the static-IP probes this cycle, binaries unchanged);
-  `dnswhitelist-redteam-v0.1.1-debug.apk` — debug build
+- `dnswhitelist-redteam-v0.1.2-release.apk` — the red-team companion,
+  hardware-key-signed — first binaries carrying the static-IP probe
+  family; `dnswhitelist-redteam-v0.1.2-debug.apk` — debug build
 - `*.asc` — detached armored GPG signatures; verify:
   `gpg --verify <file>.asc <file>`
 - `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
