@@ -16,7 +16,6 @@ import androidx.fragment.app.FragmentActivity
 import dev.dnswhitelist.app.security.Gatekeeper
 import dev.dnswhitelist.app.security.SigningKey
 import dev.dnswhitelist.app.store.Canonicalizer
-import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistSigner
 import dev.dnswhitelist.app.store.WhitelistState
 import kotlinx.coroutines.launch
@@ -28,7 +27,7 @@ import kotlinx.coroutines.launch
  * infrastructure) is wired.
  */
 @Composable
-fun DomainsPage(handoff: HandoffStore, state: WhitelistState, serverName: String) {
+fun DomainsPage(state: WhitelistState, serverName: String) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
 

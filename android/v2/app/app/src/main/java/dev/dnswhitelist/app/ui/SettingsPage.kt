@@ -38,12 +38,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     val prefs = remember { context.getSharedPreferences("settings", 0) }
 
     var mode by remember { mutableStateOf(prefs.getString("teardown_policy", "fail_closed") ?: "fail_closed") }
-    // fail_open is the one policy that REMOVES enforcement on app close —
-    // switching to it requires an explicit confirm dialog before the
-    // Gatekeeper prompt (two-step: warn, then authenticate)
-    var confirmFailOpen by remember { mutableStateOf<String?>(null) } // pending mode awaiting confirm
     var message by remember { mutableStateOf<String?>(null) }
-    var newDevice by remember { mutableStateOf("") }
     var newServer by remember { mutableStateOf("") }
 
     // listVersion bumps on create/switch so the enumeration refreshes

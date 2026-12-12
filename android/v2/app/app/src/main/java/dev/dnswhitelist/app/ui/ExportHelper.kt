@@ -312,7 +312,7 @@ object ExportHelper {
         val activity = context as? android.app.Activity ?: return
         val root: File = DeviceStore.repoRoot(context)
         val sb = java.io.ByteArrayOutputStream()
-        val n = zipRepo(root, sb)
+        zipRepo(root, sb)
         val name = "dnswhitelist-backup-$activeServer.zip"
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -494,7 +494,7 @@ object ExportHelper {
                                     ProgressEvents.begin("restoring servers…")
                                     ProgressEvents.logLine("verified: $servers.size server(s) OK")
                                     ProgressEvents.total.value = servers.size
-                                    rebuildFromBackup(context, tmp, servers)
+                                    rebuildFromBackup(context, servers)
                                 }.fold(
                                     { r -> r },
                                     { e -> "restore failed: ${e.message}" },
@@ -529,7 +529,7 @@ object ExportHelper {
      *  local pubkey + sigs), signed config, saved daemon_enabled flag.
      *  A failed server is NAMED in the error (the runCatching here used
      *  to swallow which server died). */
-    private fun rebuildFromBackup(context: Context, tmp: File, servers: List<File>): String {
+    private fun rebuildFromBackup(context: Context, servers: List<File>): String {
         val signFn = { v: Long, c: ByteArray -> dev.dnswhitelist.app.security.SigningKey.sign(v, c) }
         var restored = 0
         var lastEnabled = true

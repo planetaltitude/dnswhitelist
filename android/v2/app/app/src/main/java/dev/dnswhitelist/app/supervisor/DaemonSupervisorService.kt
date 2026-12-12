@@ -33,8 +33,7 @@ class DaemonSupervisorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val prefs = getSharedPreferences("settings", 0)
-                val keepAlive = true // the only close-policy now
+        val keepAlive = true // the only close-policy now
         when (intent?.action) {
             ACTION_STOP -> {
                 stopDaemon()
@@ -390,7 +389,6 @@ class DaemonSupervisorService : Service() {
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle("DNS Whitelist daemon stopped")
             .setContentText("Tap to reopen and restart the whitelist firewall")
-            .setPriority(Notification.PRIORITY_MAX)
             .setCategory(Notification.CATEGORY_ALARM)
             .setFullScreenIntent(fullScreen, true)
             .setContentIntent(fullScreen)

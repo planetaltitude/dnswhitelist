@@ -11,7 +11,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import dev.dnswhitelist.app.security.Gatekeeper
-import dev.dnswhitelist.app.store.HandoffStore
 import dev.dnswhitelist.app.store.WhitelistSigner
 import dev.dnswhitelist.app.store.WhitelistState
 import kotlinx.coroutines.Dispatchers
@@ -404,7 +403,7 @@ object NetAccess {
  *   Whitelist = the static-IP grant manager (IpsWhitelistPage)
  */
 @Composable
-fun IpHubPage(handoff: HandoffStore, state: WhitelistState, serverName: String) {
+fun IpHubPage(state: WhitelistState, serverName: String) {
     var tab by remember { mutableStateOf(0) }
     Column(Modifier.fillMaxSize()) {
         TabRow(selectedTabIndex = tab) {
@@ -412,14 +411,14 @@ fun IpHubPage(handoff: HandoffStore, state: WhitelistState, serverName: String) 
             Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Whitelist") })
         }
         when (tab) {
-            0 -> IpsPage(handoff, state)
-            1 -> IpsWhitelistPage(handoff, state, serverName)
+            0 -> IpsPage(state)
+            1 -> IpsWhitelistPage(state, serverName)
         }
     }
 }
 
 @Composable
-fun IpsPage(handoff: HandoffStore, state: WhitelistState) {
+fun IpsPage(state: WhitelistState) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()

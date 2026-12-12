@@ -219,7 +219,8 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
             parseLegacyFiltered(wl, ipFilter = false)
         }
 
-        for ((file, isIp) in listOf(ipFile("tcp") to true, ipFile("udp") to true)) {
+        for (proto in listOf("tcp", "udp")) {
+            val file = ipFile(proto)
             val parsed = Canonicalizer.readWireEntries(file)
             val set = if (parsed != null) {
                 parsed
@@ -227,7 +228,7 @@ class WhitelistState(internal val handoff: HandoffStore, private val serverName:
                 dirty = true
                 parseLegacyFiltered(file, ipFilter = true)
             }
-            if (file == ipFile("tcp")) ipsTcp = set else ipsUdp = set
+            if (proto == "tcp") ipsTcp = set else ipsUdp = set
         }
         migrationDirty = dirty
         return true
