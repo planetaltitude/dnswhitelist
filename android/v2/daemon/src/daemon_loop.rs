@@ -165,7 +165,7 @@ pub struct Shared {
     /// the accept loop drops when at cap, the worker decrements on exit.
     pub udp_workers: Arc<std::sync::atomic::AtomicUsize>,
     /// Suppressed drop count since the last UDP_WORKER drop warning
-    /// (one log line per second max — a flood must not spam the log).
+    /// (one log line per 60s max — a flood must not spam the log).
     pub udp_worker_drops: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -1489,7 +1489,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         let stats = server.stats.clone();
         // GLOBAL CAP (adversarial spoofed-src protection): CAS increment
         // — at cap, drop NOW (fail-closed, the client retransmits) and
-        // log at most once per second (flood must not spam the log).
+        // log at most once per 60s (flood must not spam the log).
         if shared
             .udp_workers
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {

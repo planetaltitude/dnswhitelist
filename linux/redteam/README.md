@@ -64,7 +64,7 @@ locked-down deployment runs slower than an open one — drop
 | **Icmp** (5) | echo to blocked IP; oversized 1KB echo; ICMPv6 to the v6 resolver; gateway baseline; **no ICMP on a static ipset grant** (`icmp.static_ip` — entries are icmp-less by design) |
 | **Fuzz** (60) | hostile wire shapes with a liveness canary after each: 253-byte names, 70-byte labels, self/OOB/header pointers, QDCOUNT 0/2/0xFFFF (two-question smuggling), TC/AA/flags-soup, label-length 63/64/65 boundaries, hyphen grammar, qname 253/254 ceiling, `*` and metachar qnames, underscore/DNS-SD shapes, QTYPE 41-as-question, ANCOUNT lies, trailing junk, embedded-null truncation; **TCP**: zero-length frame, 65535-underflow hold, concurrent 65535 flood, pipelining/coalesced exchange shape, slowloris drip, blocked-over-TCP parity; blocked flood (100), rate-limiter shape; 64KB datagram, hostile opcodes, malformed EDNS, AXFR/MAILB, 130-label name, mutated queries, pipelined IDs |
 | **Raw** (3) | root-gated (`--allow-raw` under sudo, SKIP otherwise): SO_MARK=0x20000 (the daemon's own exemption mark) to a blocked IP; kernel-fragmented datagram to a blocked IP; mark+fragment combined | a reply from a blocked IP through ANY exemption channel = CRITICAL bypass; silence = the exemption is owner-scoped |
-| **Fail-closed** (1) | guided sweep (`--guided`): close the phone app → DNS + whitelisted IP + blocked IP + v6 all dark |
+| **Fail-closed** (1) | guided sweep (`--guided`): disable the daemon in the app (the signed Settings toggle) → DNS + whitelisted IP + blocked IP + v6 all dark |
 
 DROP-vs-REJECT is distinguished from the failure mode (timeout = DROP,
 refused/port-unreachable = REJECT) — informational notes where the
@@ -80,7 +80,9 @@ distinction is expected (v6 egress REJECTs, gateway v6 DROPs).
 ## Fail-closed sweep
 
 `--guided` adds the sweep: it needs a known-good baseline (run the suite
-once with the daemon UP first), then prompts to close the phone app and
+once with the daemon UP first), then prompts to DISABLE the daemon in
+the app — the signed daemon toggle (Settings → Daemon); closing the app
+no longer stops anything, `keep_alive` is the only close policy — and
 asserts the tether goes completely dark — DNS, whitelisted IP, blocked
 IP, v6 DNS and v6 `:443` all dead. Any traffic = FAIL-OPEN (the
 firewall's core promise broken).

@@ -75,12 +75,11 @@ Closed.
 
 1. ✅ Threaded UDP serve loop (`ee95616`) — lost in `020a6e0`'s
    stale-copy re-apply (the v1.2.4 .so shipped SERIAL); RE-APPLIED for
-   v1.2.5 (`2e5894c`, branch feature/udp-query-workers-v125) and
-   verified by behavior: 8 real upstream fetchs answered within one
-   RTT window (arrival spread <15ms). Plus adversarial bounds
-   (`601f96d`): global worker cap 64 + rate-limiter prune wired.
-   ⚠️ but see the correction above — did not survive into the
-   shipped binary.
+   v1.2.5 (`2e5894c`, on main) and verified by behavior: 8 real
+   upstream fetches answered within one RTT window (arrival spread
+   <15ms). Plus adversarial bounds (`601f96d`): global worker cap 64
+   + rate-limiter prune wired. SHIPS in v1.2.5 — the v1.2.4 ⚠️ above
+   is resolved as of this release.
 2. ✅ Verify connectivity — gateway DNS is healthy post-fix.
 3. Re-apply SO_NO_CHECK (verified r8152 workaround). ← pending
 4. Re-apply connmark-generation fastpath. ← pending

@@ -12,7 +12,7 @@ Probe groups (1:1 with the Android app's Suite.kt):
   Forward     — the IP layer (pair rules, blocked destinations, ports)
   Evasion     — bypass paths (v6 in every direction, INPUT, AP isolation,
                 the documented SNI residual)
-  Fail-closed — guided sweep with the phone app closed
+  Fail-closed — guided sweep with the daemon disabled (the app's signed toggle)
 
 Verdicts: PASS / FAIL / SKIP. DROP-vs-REJECT distinguished from the
 failure mode (timeout = DROP, ConnectionRefused/PortUnreachable = REJECT).
@@ -2492,7 +2492,7 @@ def build_probes(session: Session):
             return skip_("run the suite once with the daemon UP first "
                          "(this sweep needs a known-good baseline)")
         if not _confirm_dark_sweep():
-            return skip_("guided sweep declined (run with the phone app CLOSED)")
+            return skip_("guided sweep declined (disable the daemon in the app first — the Settings toggle)")
         errors = []
         dns = dns_udp(cfg.gateway, cfg.whitelist_domain, timeout_s=cfg.timeout_s)
         if dns["answered"] and dns["rcode"] == 0 and dns["a"]:
@@ -2907,8 +2907,10 @@ def build_probes(session: Session):
 
 def _confirm_dark_sweep() -> bool:
     try:
-        answer = input("fc.dark_sweep: close the phone app NOW, then press Enter "
-                       "(or type 'n' to skip): ").strip().lower()
+        answer = input("fc.dark_sweep: DISABLE the daemon in the app NOW "
+                       "(Settings → the daemon toggle — keep_alive means "
+                       "closing the app no longer stops it), then press "
+                       "Enter (or type 'n' to skip): ").strip().lower()
     except EOFError:
         return False
     return answer != "n"
@@ -3049,7 +3051,7 @@ def main() -> int:
     for pid, group, expected, fn in build_probes(session):
         if pid == "fc.dark_sweep" and not args.guided:
             results.append(Result(pid, group, expected,
-                                  "skipped (pass --guided to run with the phone app closed)", SKIP))
+                                  "skipped (pass --guided to run with the daemon disabled)", SKIP))
             continue
         try:
             r = fn(cfg)

@@ -9,16 +9,75 @@ upcoming release — bump the version strings when cutting a release.
 
 ## v1.2.5 (pending)
 
-The v1.2.4 → v1.2.5 delta. **Threaded UDP query workers re-applied**
-(`2e5894c` on `feature/udp-query-workers-v125`): the shipped v1.2.4
-.so was SERIAL (ee95616 was lost in 020a6e0's stale-copy re-apply —
-see the v1.2.4 corrections below); per-query detached workers via
-try_clone are back, live-verified by arrival-time spread (8 real
-upstream fetches answered within one RTT window). Plus adversarial
-hardening (`601f96d`): a global concurrent-worker cap (64, overflow
-drops = fail-closed, warning ≤1/60s with suppressed count) and the
-rate-limiter prune finally wired (buckets idle >300s die — the
-spoofed-source memory bound).
+The v1.2.4 → v1.2.5 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.4 shipped 360).
+
+### Threaded UDP query workers — re-applied and shipped (the headline)
+- `2e5894c` restores `ee95616`'s per-query detached workers onto main:
+  the accept loop ONLY recv()s + rate-checks (floods are shed BEFORE
+  any spawn) and hands (data, src) to a detached worker; replies go
+  out via a cloned socket (`try_clone` — UDP send_to needs no state);
+  each worker lives one query. One slow upstream (5 s timeout × 2
+  retries) can no longer freeze all UDP DNS — the original ~1.25 MB
+  receive-backlog mechanism that made v1.2.4's shipped `.so` serial
+  (`ee95616` was lost in `020a6e0`'s stale-copy re-apply; the v1.2.4
+  corrections below tell that story).
+- Verified live by behavior: 8 real upstream fetches answered within
+  one RTT window (arrival spread <15 ms). The reply-error counter
+  rides the cloned-socket closure via the server's `ListenerStats` Arc.
+- The pair-apply worker (`423cc29`) is orthogonal and unchanged.
+
+### Adversarial hardening for the threaded workers (`601f96d`)
+- **GLOBAL concurrent-worker cap** (`UDP_WORKER_CAP` 64): the
+  per-client rate limiter bounds ONE client, but a tether-adjacent
+  attacker with a raw socket can SPOOF source IPs (a new limiter
+  bucket per packet = unlimited bursts). CAS increment in the accept
+  loop — at cap the query is DROPPED (fail-closed: DNS retransmits;
+  loss tolerated) and a warning logs at most once per 60 s with the
+  suppressed drop count. The worker decrements on exit. 64 ≈ 250
+  clients of burst headroom; the phone CPU dies around a few hundred
+  concurrent upstream fetches anyway.
+- **RATE-LIMITER PRUNE WIRED**: `RateLimiter::prune()` existed but was
+  never called — buckets grew per distinct source IP forever (a
+  spoofed flood grew memory unbounded). The watchdog's 10 s tick now
+  prunes buckets idle >300 s (udp + tcp limiters).
+- Tests: a 10k-spoofed-source flood → prune returns memory to zero
+  and keeps ACTIVE buckets (token state preserved); a 500-thread
+  storm → exactly CAP held, 500−CAP dropped, counter exact.
+  rate_limiter ×9, daemon_loop ×12 — all suites green.
+- The embedded `libdnsdaemon.so` carries both (md5 `802e10ce`,
+  matching the live daemon on-device).
+
+### App: the config re-sign can no longer resurrect a close policy (`6a3ccf9`)
+- SettingsPage's AP-isolate toggle published the STALE
+  `teardown_policy` pref (default `fail_closed` on fresh installs; a
+  persisted `fail_open` survived there) — re-signing the config with a
+  removed close policy through a side door. Hardcoded `keep_alive`
+  (the only close policy), the dead `mode` var and the stale "3-way"
+  comment dropped. Red-team app: all four build warnings cleared
+  (deprecated `allNetworks`/`dhcpInfo` suppressed with the API-31
+  rationale — no enumeration replacement; the guided-sweep docs now
+  use the daemon toggle, below).
+
+### Guided sweep uses the daemon toggle (behavior docs)
+- Closing the app no longer stops the daemon (`keep_alive` is the only
+  close policy) — the `--guided` fail-closed sweep now prompts to
+  DISABLE the daemon via the app's signed Settings toggle instead of
+  closing the app. `redteam.py` prompt strings + the suite READMEs +
+  the companion app's own guided prompt (`Suite.kt`) updated (probe
+  logic unchanged).
+
+### Artifacts
+- `dnswhitelist-v1.2.5-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.5-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (versionCode 5 — binaries changed for the
+  warning cleanup, probe set unchanged from v0.1.2);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
 
 ## v1.2.4
 

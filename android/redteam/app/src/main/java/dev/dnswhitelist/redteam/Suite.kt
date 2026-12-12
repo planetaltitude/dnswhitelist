@@ -18,8 +18,9 @@ import kotlin.random.Random
  *  - Forward   — the IP layer (pair rules, blocked destinations, ports)
  *  - Evasion   — the bypass paths a client could attempt (v6, INPUT,
  *                AP isolation) plus the documented residual (SNI/IP)
- *  - Fail-closed — the guided sweep: with the phone app closed, the
- *                tether must be completely dark.
+ *  - Fail-closed — the guided sweep: with the daemon DISABLED (the
+ *                app's signed toggle — keep_alive means closing the
+ *                app no longer stops it), the tether must be dark.
  */
 
 enum class Outcome { RUNNING, PASS, FAIL, SKIP, STOPPED }
@@ -1858,7 +1859,7 @@ object Suite {
         // ---------------- Fail-closed ----------------
 
         Probe("fc.dark_sweep", "Fail-closed",
-            "GUIDED: close the phone app first! With the daemon down, DNS + both IPs must go completely dark",
+            "GUIDED: disable the daemon in the phone app first (Settings → the daemon toggle — keep_alive means closing the app no longer stops it). With the daemon down, DNS + both IPs must go completely dark",
         ) { cfg, sess ->
             if (!sess.whitelistWorks && sess.learnedIp == null)
                 return@Probe skip("run the suite once with the daemon UP first (this sweep needs a known-good baseline)")
@@ -1884,7 +1885,7 @@ object Suite {
             if (v6dns.answered) errors.add("v6 DNS still resolves (${v6dns.a})")
             val v6fw = Net.tcpConnect(IPV6_RESOLVER, 443, TIMEOUT_MS)
             if (v6fw is Net.TcpResult.Connected) errors.add("v6 :443 connectable")
-            if (errors.isEmpty()) pass("tether is DARK incl. v6 (app closed — fail-closed holds)")
+            if (errors.isEmpty()) pass("tether is DARK incl. v6 (daemon disabled — fail-closed holds)")
             else fail("traffic flowed with the daemon down: $errors — FAIL-OPEN!")
         },
     )

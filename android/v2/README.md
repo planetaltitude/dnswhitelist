@@ -21,8 +21,11 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   domains resolve through your upstream DNS; their IPs are learned and
   ACCEPT rules inserted per client (pair learning). Everything else is
   REJECTed and logged.
-- App closed ⇒ daemon stopped ⇒ tether clients have NO connectivity
-  (fail-closed by design). Reopen the app to restore.
+- The daemon survives app closes: `keep_alive` is the only close policy
+  (the supervisor respawns it; no UI toggles this anymore). Disabling is
+  an explicit, screenlock-gated SIGNED `daemon_enabled` flag (Settings →
+  the daemon toggle) — off, the daemon self-tears-down and the tether
+  goes dark (fail-closed); on, it comes back.
 - Tether subnets are auto-detected from the live interfaces — vpnhotspot
   may renumber the network between runs; stale firewall shapes are swept
   at startup.
@@ -48,9 +51,9 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 ## Install
 
-1. Sideload `dnswhitelist-v1.1.0-release.apk` (Settings → allow unknown
+1. Sideload `dnswhitelist-v<version>-release.apk` (Settings → allow unknown
    apps → install). This is the hardware-key-signed release build (or
-   `dnswhitelist-v1.1.0-release-unsigned.apk` signed with the release
+   `dnswhitelist-v<version>-release-unsigned.apk` signed with the release
    keystore on the signing machine).
 2. Open the app → grant the Magisk superuser prompt when asked.
 3. First run: the app creates the signing key automatically, then starts
@@ -75,8 +78,10 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 - **Open the app** → the daemon spawns (stale daemons are killed first),
   the last whitelist is re-published with zero prompts. Clients connected.
-- **Close/swipe the app away** → the daemon tears down and clients lose
-  connectivity. This is intended.
+- **Close/swipe the app away** → nothing changes: the daemon keeps
+  serving (`keep_alive` is the only close policy — the app no longer
+  gates the daemon's life). To stop enforcement, use the Settings
+  daemon toggle (signed flag, biometric-gated).
 - Normally you never need the app open; it only manages changes.
 
 ## Editing the whitelist (all biometric-gated)

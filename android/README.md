@@ -288,5 +288,7 @@ on-device build needs:
 on a tethered CLIENT and actively verifies the firewall's posture — DNS
 whitelist gate, hardcoded-resolver interception, FORWARD pair rules and
 port policy, IPv6, INPUT/AP isolation, and a guided fail-closed sweep
-(close the phone app, everything must go dark). Each probe reports
-PASS/FAIL with expected vs observed; **Copy report** produces the log.
+(disable the daemon in the app — the signed toggle — everything must go
+dark; `keep_alive` means closing the app no longer stops it). Each probe
+reports PASS/FAIL with expected vs observed; **Copy report** produces the
+log.
