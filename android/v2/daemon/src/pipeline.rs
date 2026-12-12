@@ -7,6 +7,24 @@ use crate::dns_wire::*;
 use crate::grammar::*;
 use std::collections::{HashMap, HashSet};
 
+/// Pairs learned from a whitelisted domain survive a whitelist swap for
+/// THIS long after their learn (fixed TTL cap — see
+/// notes/cached-ip-stall-after-restart.md): real-world answer TTLs
+/// average 60-300s, so 300 covers the cache window without pre-warm.
+/// Fail-closed knob: a pair past retention dies at the next sweep even
+/// if its domain is still whitelisted (the client re-asks; re-learn
+/// refreshes the stamp).
+pub const PAIR_RETENTION_SECS: u64 = 300;
+
+/// Wall-clock seconds (the retention clock; tests inject `now` — this
+/// is only the production source).
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// What the caller does for each learned pair / inserted rule.
 pub trait PairSink {
     fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str);
@@ -46,6 +64,13 @@ pub struct Pipeline {
     /// recently used). Eviction is MEMORY-ONLY at this layer — the
     /// caller deletes the evicted pair's kernel rules (see PairInsert).
     pub dns_seen_v4: HashMap<(String, String), u64>,
+    /// PROVENANCE for the TTL-bounded pair retention: (client, ip) →
+    /// (whitelist BASE that justified the learn, learned_at wall-clock
+    /// secs). Written on insert; consulted by the whitelist-swap
+    /// retention sweep (keep still-whitelisted pairs < PAIR_RETENTION_
+    /// SECS old, delete the rest — fail-closed). In-memory only: a
+    /// restart loses it and every pair re-learns on demand.
+    pub pair_provenance: HashMap<(String, String), (String, u64)>,
     /// monotonic clock for the LRU stamps
     pub lru_clock: u64,
     /// set when firewall gating fails; queries dropped (fail-closed)
@@ -70,6 +95,7 @@ impl Pipeline {
             whitelist,
             max_entries,
             dns_seen_v4: HashMap::new(),
+            pair_provenance: HashMap::new(),
             lru_clock: 0,
             firewall_ready: true,
         }
@@ -85,7 +111,9 @@ impl Pipeline {
     /// The insert happens via PairSink only when the pair is new and
     /// valid; the evicted pair's kernel-rule delete is the caller's job
     /// (I/O stays out of pipeline).
-    pub fn allow_pair(&mut self, sink: &mut dyn PairSink, client_ip: &str, resolved_ip: &str) -> PairInsert {
+    /// `qname`: the queried domain (provenance for the retention sweep —
+    /// the whitelist BASE covering it decides keep/delete on a swap).
+    pub fn allow_pair(&mut self, sink: &mut dyn PairSink, client_ip: &str, resolved_ip: &str, qname: &str) -> PairInsert {
         if client_ip == resolved_ip {
             return PairInsert::SelfPair;
         }
@@ -96,9 +124,14 @@ impl Pipeline {
         self.lru_clock += 1;
         if self.dns_seen_v4.contains_key(&key) {
             // touch: refresh recency, no re-insert (kernel rule still
-            // in place; -C-gated re-learning would be a no-op anyway)
+            // in place; -C-gated re-learning would be a no-op anyway).
+            // Refresh the provenance clock too: a hot pair stays
+            // retention-eligible as long as its answers keep coming.
             let stamp = self.lru_clock;
-            self.dns_seen_v4.insert(key, stamp);
+            self.dns_seen_v4.insert(key.clone(), stamp);
+            if let Some(base) = crate::grammar::whitelist_base_of(qname, &self.whitelist) {
+                self.pair_provenance.insert(key, (base.clone(), crate::pipeline::now_secs()));
+            }
             return PairInsert::Duplicate;
         }
         // Evict the min-stamp entry when at cap. O(n) scan (n <= 500):
@@ -113,13 +146,51 @@ impl Pipeline {
                 .map(|(k, _)| k.clone())
             {
                 self.dns_seen_v4.remove(&victim);
+                self.pair_provenance.remove(&victim);
                 evicted = Some(victim);
             }
         }
         let stamp = self.lru_clock;
-        self.dns_seen_v4.insert(key, stamp);
+        self.dns_seen_v4.insert(key.clone(), stamp);
+        if let Some(base) = crate::grammar::whitelist_base_of(qname, &self.whitelist) {
+            self.pair_provenance
+                .insert(key, (base.clone(), crate::pipeline::now_secs()));
+        }
         sink.insert_pair(client_ip, resolved_ip);
         PairInsert::Inserted { evicted }
+    }
+
+    /// WHITELIST-SWAP RETENTION SWEEP (the cached-IP hole fix): the
+    /// whitelist changed — decide each learned pair's fate by
+    /// provenance instead of restarting for fresh pair state.
+    ///   KEEP   : provenance base still whitelisted AND learned < 300s
+    ///            ago (the fixed TTL cap — the answer's authority).
+    ///            Kernel rule untouched; it targets WHITELIST_OK and
+    ///            re-marks through the NEW gen on first packet (lazy).
+    ///   DELETE : removed domain, expired retention, or NO provenance
+    ///            (pre-upgrade learn / lost map = fail-closed default).
+    /// Returns (kept, removed-keys) — the caller enqueues the kernel
+    /// deletes through the async pair worker (I/O stays out of here).
+    pub fn retention_sweep(&mut self, now: u64) -> (usize, Vec<(String, String)>) {
+        let mut removed = Vec::new();
+        let mut kept = 0usize;
+        let old: Vec<(String, String)> = self.dns_seen_v4.keys().cloned().collect();
+        for key in old {
+            let keep = match self.pair_provenance.get(&key) {
+                Some((base, learned_at)) => {
+                    self.whitelist.contains(base) && now.saturating_sub(*learned_at) < PAIR_RETENTION_SECS
+                }
+                None => false,
+            };
+            if keep {
+                kept += 1;
+            } else {
+                self.dns_seen_v4.remove(&key);
+                self.pair_provenance.remove(&key);
+                removed.push(key);
+            }
+        }
+        (kept, removed)
     }
 
     /// handle_query decision logic (parity: Daemon.handle_query).
@@ -156,8 +227,9 @@ impl Pipeline {
                 let response = strip_aaaa_answers(&upstream_response);
                 // Phase 3: pair learning under the caller's lock
                 if qtype == TYPE_A && client_ip != "127.0.0.1" && client_ip != "::1" {
+                    let qname = qname.clone();
                     for resolved_ip in extract_valid_ips_from_wire(&response) {
-                        let _ = self.allow_pair(sink, client_ip, &resolved_ip);
+                        let _ = self.allow_pair(sink, client_ip, &resolved_ip, &qname);
                     }
                 }
                 QueryOutcome::Forwarded(response)

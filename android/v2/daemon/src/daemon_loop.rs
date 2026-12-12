@@ -666,6 +666,8 @@ pub fn load_signed_state(
         &LAST_LOADED_IPSET_TCP,
         &LAST_LOADED_IPSET_UDP,
         request_restart,
+        None,
+        None,
     )
 }
 
@@ -727,6 +729,8 @@ pub fn load_signed_state_once(
     last_ipset_tcp: &std::sync::atomic::AtomicU64,
     last_ipset_udp: &std::sync::atomic::AtomicU64,
     request_restart: &dyn Fn(),
+    pair_queue: Option<&Arc<Mutex<std::collections::VecDeque<PairOp>>>>,
+    pair_queue_cv: Option<&Arc<std::sync::Condvar>>,
 ) {
     let mut wl_state = None;
     let floor = poller.persisted_version("whitelist");
@@ -741,19 +745,37 @@ pub fn load_signed_state_once(
             "[+] whitelist v{} loaded ({} domains)",
             version, pipeline.whitelist.len()
         ));
-        // Learned pair rules live in WHITELIST and dns_seen_v4 — both
-        // reset on daemon start. A whitelist change (add OR remove)
-        // invalidates the domain→IP justification, so restart for fresh
-        // pair state. Rejected pushes never reach this swap (F5: state
-        // stays at last-valid). Injectable counter (not a static) keeps
-        // the function testable; production passes LAST_LOADED.
+        // Pair-state policy on a whitelist change: the OLD behavior
+        // restarted for fresh pair state (killing ALL pairs — clients
+        // with cached DNS answers then hit tail REJECTs until TTL;
+        // notes/cached-ip-stall-after-restart.md). The retention sweep
+        // replaces the restart: keep pairs whose provenance base is
+        // still whitelisted AND < PAIR_RETENTION_SECS old, enqueue
+        // deletes for the rest through the async pair worker (fail-
+        // closed: removed/expired/no-provenance pairs die immediately).
+        // Kept pairs keep their kernel rules (they target WHITELIST_OK
+        // and re-mark through the NEW gen on first packet — lazy).
+        // NO restart fires for whitelist content anymore (the gen on
+        // the kept pairs' conns is irrelevant: fastpath re-marks on
+        // the first packet through the fresh chain). request_restart
+        // stays wired for the OTHER lanes (grants/config/iface).
         let prev = last_loaded.swap(version, Ordering::SeqCst);
         if should_restart(prev, version) {
+            let (kept, removed) =
+                pipeline.retention_sweep(crate::pipeline::now_secs());
             (log)(format!(
-                "[*] whitelist changed v{} → v{}; restarting for fresh pair state",
-                prev, version
+                "[*] whitelist changed v{} → v{}; pair retention hot-swap: kept {}, deleted {} (no restart)",
+                prev, version, kept, removed.len()
             ));
-            request_restart();        }
+            for (vc, vr) in removed {
+                if let (Some(q), Some(cv)) = (pair_queue, pair_queue_cv) {
+                    pair_queue_push_raw(q, cv, PairOp::Delete {
+                        client_ip: vc,
+                        resolved_ip: vr,
+                    }, log);
+                }
+            }
+        }
     } else {
         // Log the specific reason (bad signature, not base64, rollback…)
         // once per distinct reason — the generic "unpaired" line hides
@@ -1478,7 +1500,7 @@ pub fn run_query_split(
                                 "[.] Matched {}: {} ↔ {}",
                                 qname, client_ip, resolved_ip
                             ));
-                            match pipeline.allow_pair(sink, client_ip, &resolved_ip) {
+                            match pipeline.allow_pair(sink, client_ip, &resolved_ip, &qname) {
                                 crate::pipeline::PairInsert::Inserted { evicted } => {
                                     // LRU eviction: drop the victim's
                                     // kernel rules (memory state already
@@ -1624,7 +1646,16 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
 /// Enqueue with the fail-closed cap semantics: inserts bound (oldest
 /// dropped), deletes unbounded.
 fn pair_queue_push(shared: &Arc<Shared>, op: PairOp) {
-    let mut q = shared.pair_queue.lock().unwrap();
+    pair_queue_push_raw(&shared.pair_queue, &shared.pair_queue_cv, op, &shared.log);
+}
+
+fn pair_queue_push_raw(
+    queue: &Arc<Mutex<std::collections::VecDeque<PairOp>>>,
+    cv: &Arc<std::sync::Condvar>,
+    op: PairOp,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    let mut q = queue.lock().unwrap();
     if q.len() >= PAIR_QUEUE_CAP {
         match &op {
             // DELETE: never drop (fail-open residue risk) — evict an
@@ -1632,20 +1663,20 @@ fn pair_queue_push(shared: &Arc<Shared>, op: PairOp) {
             PairOp::Delete { .. } => {
                 if let Some(front) = q.iter().position(|o| matches!(o, PairOp::Insert { .. })) {
                     q.remove(front);
-                    shared.log("[!] pair queue full: dropped oldest INSERT (fail-closed)".to_string());
+                    log("[!] pair queue full: dropped oldest INSERT (fail-closed)".to_string());
                 }
                 q.push_back(op);
             }
             PairOp::Insert { .. } => {
                 q.pop_front();
                 q.push_back(op);
-                shared.log("[!] pair queue full: dropped oldest INSERT (fail-closed)".to_string());
+                log("[!] pair queue full: dropped oldest INSERT (fail-closed)".to_string());
             }
         }
     } else {
         q.push_back(op);
     }
-    shared.pair_queue_cv.notify_one();
+    cv.notify_one();
 }
 
 struct RuleInsertSink {

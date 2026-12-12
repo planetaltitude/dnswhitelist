@@ -161,6 +161,8 @@ impl H2 {
             &|| {
                 self.restarts.fetch_add(1, Ordering::SeqCst);
             },
+            None,
+            None,
         );
     }
 
@@ -226,7 +228,7 @@ fn loader_integration_restart_on_version_change() {
     h.publish(5, "bing.com\n");
     load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
         h.restarts.fetch_add(1, Ordering::SeqCst);
-    });
+    }, None, None);
     assert_eq!(0, h.restart_count(), "first load must not restart");
     assert!(h.log_contains("v5 loaded"));
 
@@ -235,25 +237,29 @@ fn loader_integration_restart_on_version_change() {
     std::thread::sleep(std::time::Duration::from_millis(15)); // mtime tick
     load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
         h.restarts.fetch_add(1, Ordering::SeqCst);
-    });
+    }, None, None);
     assert_eq!(0, h.restart_count(), "same-version reload must not restart");
 
-    // version change: v5 → v6 — restart requested
+    // version change: v5 → v6 — NO restart (pair-retention hot-swap):
+    // the whitelist content swaps in place; provenance keeps the pairs
+    // whose base is still listed (< PAIR_RETENTION_SECS), deletes the
+    // rest. Restart-on-whitelist-change was the cached-IP stall bug.
     h.publish(6, "bing.com\ngithub.com\n");
     std::thread::sleep(std::time::Duration::from_millis(15));
     load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
         h.restarts.fetch_add(1, Ordering::SeqCst);
-    });
-    assert_eq!(1, h.restart_count(), "version change must request restart");
-    assert!(h.log_contains("restarting for fresh pair state"));
+    }, None, None);
+    assert_eq!(0, h.restart_count(), "version change must hot-swap, not restart");
+    eprintln!("LOG: {:?}", h.log_lines.lock().unwrap());
+    assert!(h.log_contains("pair retention hot-swap"));
 
-    // another change: v6 → v7 — restarts again
+    // another change: v6 → v7 — still no restart
     h.publish(7, "github.com\n");
     std::thread::sleep(std::time::Duration::from_millis(15));
     load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
         h.restarts.fetch_add(1, Ordering::SeqCst);
-    });
-    assert_eq!(2, h.restart_count());
+    }, None, None);
+    assert_eq!(0, h.restart_count());
 }
 
 /// IP whitelist (ipset) lane: first load never restarts, the loaded
@@ -287,6 +293,8 @@ fn loader_integration_ipset_first_load_swaps_state_without_restart() {
             &|| {
                 h.restarts.fetch_add(1, Ordering::SeqCst);
             },
+            None,
+            None,
         );
     };
 
@@ -335,6 +343,8 @@ fn loader_integration_ipset_version_change_restarts() {
             &|| {
                 h.restarts.fetch_add(1, Ordering::SeqCst);
             },
+            None,
+            None,
         );
     };
 

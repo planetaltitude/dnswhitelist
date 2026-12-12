@@ -163,12 +163,12 @@ fn test_lru_evicts_least_recently_used() {
     let mut sink = RecordingSink { pairs: vec![] };
     let upstream = upstream_a_response("google.com", [1, 1, 1, 1], 0x1234);
     // learn A(50), B(51)
-    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1");
-    p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1");
+    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "");
+    p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1", "");
     // touch A (Duplicate refreshes its recency)
-    assert_eq!(p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1"), PairInsert::Duplicate);
+    assert_eq!(p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", ""), PairInsert::Duplicate);
     // insert C: victim must be B (least recent), not A
-    match p.allow_pair(&mut sink, "192.168.43.52", "1.1.1.1") {
+    match p.allow_pair(&mut sink, "192.168.43.52", "1.1.1.1", "") {
         PairInsert::Inserted { evicted } => {
             assert_eq!(evicted, Some(("192.168.43.51".to_string(), "1.1.1.1".to_string())));
         }
@@ -194,8 +194,8 @@ fn test_lru_eviction_carries_victim_for_caller_delete() {
     }
     let mut p = make_pipeline(&["google.com"], 1);
     let mut sink = DeleteSink { deleted: vec![] };
-    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1");
-    let evicted = match p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1") {
+    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "");
+    let evicted = match p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1", "") {
         PairInsert::Inserted { evicted } => evicted,
         other => panic!("expected Inserted with eviction, got {:?}", other),
     };
@@ -268,9 +268,9 @@ fn test_loopback_learns_no_pairs() {
 fn test_allow_pair_rejects_self_and_invalid() {
     let mut p = make_pipeline(&[], 100);
     let mut sink = RecordingSink { pairs: vec![] };
-    assert!(matches!(p.allow_pair(&mut sink, "1.2.3.4", "1.2.3.4"), PairInsert::SelfPair));
-    assert!(matches!(p.allow_pair(&mut sink, "garbage", "1.2.3.4"), PairInsert::InvalidIp(_)));
-    assert!(matches!(p.allow_pair(&mut sink, "1.2.3.4 -j ACCEPT", "5.6.7.8"), PairInsert::InvalidIp(_)));
+    assert!(matches!(p.allow_pair(&mut sink, "1.2.3.4", "1.2.3.4", ""), PairInsert::SelfPair));
+    assert!(matches!(p.allow_pair(&mut sink, "garbage", "1.2.3.4", ""), PairInsert::InvalidIp(_)));
+    assert!(matches!(p.allow_pair(&mut sink, "1.2.3.4 -j ACCEPT", "5.6.7.8", ""), PairInsert::InvalidIp(_)));
     assert!(sink.pairs.is_empty());
 }
 
@@ -294,4 +294,83 @@ fn test_multi_ip_response_learns_all_pairs() {
     assert_eq!(sink.pairs.len(), 2);
     assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
     assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "5.6.7.8".to_string())));
+}
+
+// ─── whitelist-swap pair retention (the cached-IP hole fix) ───
+
+#[test]
+fn test_retention_keeps_fresh_still_whitelisted_pair() {
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let now = now_secs();
+    assert_eq!(
+        p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me"),
+        PairInsert::Inserted { evicted: None }
+    );
+    // whitelist still lists proton.me; learn is fresh → keep
+    let (kept, removed) = p.retention_sweep(now + 299);
+    assert_eq!((kept, removed.len()), (1, 0));
+    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".into(), "185.70.42.37".into())));
+}
+
+#[test]
+fn test_retention_deletes_pair_of_removed_domain() {
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let now = now_secs();
+    let _ = p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me");
+    // swap: proton.me REMOVED
+    p.whitelist = ["github.com".to_string()].into_iter().collect();
+    let (kept, removed) = p.retention_sweep(now + 5);
+    assert_eq!((kept, removed.len()), (0, 1));
+    assert_eq!(removed[0], ("192.168.43.50".to_string(), "185.70.42.37".to_string()));
+    assert!(p.dns_seen_v4.is_empty(), "removed pair must leave dedup state");
+}
+
+#[test]
+fn test_retention_deletes_expired_pair() {
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let now = now_secs();
+    let _ = p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me");
+    // still whitelisted, but past the 300s fixed TTL cap
+    let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS + 1);
+    assert_eq!((kept, removed.len()), (0, 1));
+}
+
+#[test]
+fn test_retention_deletes_pair_without_provenance() {
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let _ = p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "");
+    // empty qname = no provenance (pre-upgrade learn) → fail-closed
+    let (kept, removed) = p.retention_sweep(now_secs());
+    assert_eq!((kept, removed.len()), (0, 1));
+}
+
+#[test]
+fn test_retention_subdomain_provenance_matches_base() {
+    // the learned qname was mail.proton.me; the BASE (proton.me) is what
+    // the sweep matches — a still-listed base keeps subdomain pairs
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let now = now_secs();
+    let _ = p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me");
+    // the swap renames the SUBDOMAIN list but keeps the base
+    p.whitelist = ["proton.me".to_string()].into_iter().collect();
+    let (kept, removed) = p.retention_sweep(now + 10);
+    assert_eq!((kept, removed.len()), (1, 0));
+}
+
+#[test]
+fn test_duplicate_touch_refreshes_retention() {
+    // a hot pair (repeat queries) refreshes the provenance clock —
+    // still-queried domains never expire mid-use
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let now = now_secs();
+    let _ = p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me");
+    p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me");
+    let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS - 1);
+    assert_eq!((kept, removed.len()), (1, 0));
 }

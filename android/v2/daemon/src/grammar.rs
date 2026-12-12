@@ -15,10 +15,21 @@ pub fn sanitize_log_message(msg: &str, max_length: usize) -> String {
 /// Suffix match: exact or subdomain of a whitelisted base
 /// (case-insensitive). Parity: domain_in_whitelist.
 pub fn domain_in_whitelist(domain: &str, whitelist: &std::collections::HashSet<String>) -> bool {
+    whitelist_base_of(domain, whitelist).is_some()
+}
+
+/// The whitelist BASE that covers `domain` (the matched entry itself,
+/// not the queried name): provenance for the pair-retention sweep —
+/// a pair survives a whitelist swap only if its BASE is still listed
+/// (a subdomain rename must not keep a dead base's pairs alive).
+pub fn whitelist_base_of<'a>(
+    domain: &str,
+    whitelist: &'a std::collections::HashSet<String>,
+) -> Option<&'a String> {
     let d = domain.to_lowercase();
     whitelist
         .iter()
-        .any(|base| d == *base || d.ends_with(&format!(".{}", base)))
+        .find(|base| d == **base || d.ends_with(&format!(".{}", base)))
 }
 
 /// Hostname grammar (RFC 1123): letters, digits, hyphen, dot; underscore

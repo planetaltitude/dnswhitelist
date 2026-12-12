@@ -494,8 +494,8 @@ mod flush_repair {
         let inserts = Arc::new(Mutex::new(Vec::new()));
         {
             let mut sink = CountingSink { inserts: inserts.clone() };
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4"), PairInsert::Inserted { evicted: None });
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "5.6.7.8"), PairInsert::Inserted { evicted: None });
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""), PairInsert::Inserted { evicted: None });
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "5.6.7.8", ""), PairInsert::Inserted { evicted: None });
         }
         assert_eq!(pipeline.dns_seen_v4.len(), 2);
         assert_eq!(inserts.lock().unwrap().len(), 2);
@@ -549,13 +549,13 @@ mod flush_repair {
         let inserts = Arc::new(Mutex::new(Vec::new()));
         {
             let mut sink = CountingSink { inserts: inserts.clone() };
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4"), PairInsert::Inserted { evicted: None });
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""), PairInsert::Inserted { evicted: None });
         }
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
         assert!(pipeline.dns_seen_v4.is_empty());
         {
             let mut sink = CountingSink { inserts: inserts.clone() };
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4"), PairInsert::Inserted { evicted: None });
+            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""), PairInsert::Inserted { evicted: None });
         }
         assert_eq!(pipeline.dns_seen_v4.len(), 1);
         assert_eq!(inserts.lock().unwrap().len(), 2, "re-learn re-inserted");
