@@ -219,11 +219,15 @@ troubleshooting table.
 
 ### Desktop (build machine — primary)
 
-The release pipeline runs on the desktop; the Rust daemon is built on-device
-and shipped as the committed `jniLibs` binary (the desktop has no NDK —
-`copy-daemon.gradle` skips the copy when the cargo target binary is absent,
-and `scripts/release.sh build` verifies the packaged `.so` against the
-committed one).
+The release pipeline runs on the desktop; the daemon builds wherever the
+APK builds — `daemon/build-daemon.sh` (invoked automatically at
+`preBuild`) is platform-aware: native cargo on-device (termux, no NDK),
+NDK cross-compile on the desktop (r27c verified; `~/.cargo/bin` probed
+when gradle-spawned envs lack it on PATH). A fresh compile always wins;
+the committed `jniLibs` binary is an advisory fallback for
+toolchain-less machines only, and `scripts/release.sh build` verifies
+the packaged `.so` against the committed one. See `android/v2/README.md`
+("Building from source") for the full per-platform instructions.
 
 ```sh
 # build + stage dist/v<version>/ (release + debug APKs, checksums, notes)
@@ -254,7 +258,7 @@ cd ../app && gradle :app:assembleDebug
 # → app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Tests: `cargo test` (daemon, 238) · `gradle :app:testDebugUnitTest` (app, 86).
+Tests: `cargo test` (daemon, 289) · `gradle :app:testDebugUnitTest` (app, 86).
 
 ### On-device toolchain
 

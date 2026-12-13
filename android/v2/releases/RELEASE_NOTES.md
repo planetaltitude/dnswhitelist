@@ -7,7 +7,78 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
-## v1.2.5 (pending)
+## v1.2.6 (pending)
+
+The v1.2.5 → v1.2.6 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.5 shipped 371). No daemon behavior change — the
+shipped `.so` is rebuilt from the same source (the signature surface
+is unchanged; pairing and upgrades are unaffected).
+
+### Enroll interstitial on the pages' Enroll screen lock buttons
+- The Settings enroll-and-restore ceremony showed the
+  restore/enroll interstitial during the ~4–10 s StrongBox keygen +
+  re-sign window — but the standalone Enroll screen lock buttons on
+  the domains page (the start destination) and the static-ipset page
+  ran the same heavy work inline behind a frozen button with only the
+  final message. Both now run the same `ProgressEvents` ceremony:
+  full-screen interstitial with the live log tail (keygen → re-signed
+  N servers → result) and the post-done store-epoch reload, identical
+  to the Settings flow.
+
+### Daemon cross-compile wired into the app build (`build-daemon.sh`)
+- `preBuild` now runs the new `daemon/build-daemon.sh`,
+  platform-aware: termux builds natively (bionic std, no NDK — the
+  existing on-device flow), Linux/desktop cross-compiles via the
+  Android NDK (minSdk-24 clang wrapper as the linker; NDK found via
+  `$NDK_DIR` → `$ANDROID_NDK_HOME` → `$ANDROID_HOME/ndk/*` →
+  `~/android-sdk/ndk/*`; `~/.cargo/bin` is probed when gradle-spawned
+  environments lack it on PATH). A fresh compile always wins.
+- The committed `jniLibs/.../libdnsdaemon.so` stays in git but is
+  DEMOTED to an advisory fallback for toolchain-less machines (loud
+  deprecation warning). The script removes the stale target binary
+  up front, so a failed build can never masquerade as fresh — the
+  fallback ships only the tracked source-of-truth binary. This is
+  the F-Droid alignment step: the build recipe runs `build-daemon.sh`,
+  so repository builds compile the daemon 100% from source.
+- The desktop is now a full-capability bump machine, verified
+  end-to-end with NDK r27c: fresh cross-compile → jniLibs refreshed →
+  release + debug APKs rebuilt (packaged `.so` md5 == the fresh
+  build).
+
+### Warning cleanup (12 → 0)
+- `cargo fix`: unneeded `mut`s, unused vars (`_y`, `_cfg`), an unused
+  `atomic::Ordering` import.
+- The dead `NFQNL_MSG_*` constants are now USED at their call sites
+  (the magic literals had carried the constant names in comments);
+  the self-questioning "hmm — see below" comment is replaced with the
+  confirmed uapi values. `CADENCE_SKIP_THRESHOLD` (50k) deleted —
+  leftover of an earlier cadence ladder; the implemented skip gate is
+  `CADENCE_WARN_THRESHOLD` (100k), and the conntrack module doc now
+  matches the code (1 s under 5000 / 10 s over 5000 / skip+warn over
+  100k).
+- Daemon test suite grew to 289 (the README said 238) — all green;
+  app unit tests 86, green.
+
+### Repo hygiene
+- The three APKs committed under `android/v2/` (the signed v1.1.1 apk
+  and the app-release-unsigned-173/174 staging snapshots) dropped via
+  `git rm` at HEAD — the release pipeline's own invariant says
+  artifacts are NOT committed into git; history untouched.
+- Full-build instructions (both variants, both platforms) consolidated
+  in `android/v2/README.md`.
+
+### Artifacts
+- `dnswhitelist-v1.2.6-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.6-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
+## v1.2.5
 
 The v1.2.4 → v1.2.5 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.4 shipped 360).

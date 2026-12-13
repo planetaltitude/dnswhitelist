@@ -21,9 +21,12 @@ Trust model summary (details in APK_SCOPE v2 §2):
 ## F0 — Install & enrollment
 
 1. Sideload APK. Magisk superuser prompt → grant to the app (once).
-2. App first run → generates ECDSA P-256 signing key in hardware
+2. App first run → generates the RSA-2048-PSS signing key in hardware
    Keystore (StrongBox when available). Key creation needs no auth;
-   every later USE does.
+   every later USE does. When the key is missing on a later start
+   (fresh install, or post-re-enrollment — F5), the pages'
+   Enroll screen lock button runs the same ceremony behind the
+   full-screen progress interstitial (live log: keygen → re-sign).
 3. App start spawns the Rust daemon as root (libsu). Daemon starts
    UNPAIRED: empty whitelist, no tether connectivity (fail-closed).
    Logs `[*] unpaired — waiting for signed whitelist`.
@@ -93,6 +96,9 @@ Trust model summary (details in APK_SCOPE v2 §2):
    clearing the daemon's pinned pubkey → daemon logs
    `[*] unpaired (re-enroll)` and DROPS TO EMPTY (fail closed — no
    connectivity) until the new key signs fresh content (F0 step 5+).
+   The enroll itself runs behind the full-screen progress interstitial
+   (live log tail: keygen → re-signed N servers → daemon restart) —
+   the ~4-10 s StrongBox keygen window is never a frozen button.
 
 ## F6 — Failure paths (each gets a test)
 

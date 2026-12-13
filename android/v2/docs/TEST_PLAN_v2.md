@@ -101,6 +101,10 @@ and :5353). Sequence:
 - BiometricPrompt denies on lock screen / un-enrolled → no write.
 - Enroll a NEW fingerprint → signing key invalidated → app shows frozen
   banner; daemon keeps serving last-valid; new pushes rejected (bad sig).
+- Enroll screen lock (domains / IPS pages): the full-screen progress
+  interstitial with the live log tail covers the keygen + re-sign
+  window — no frozen button; the result message lands after the
+  post-done reload.
 - Re-pair (unpair + new key) → daemon drops to empty until re-import.
 - Version rollback: hand-editing a handoff file with a lower version →
   rejected (daemon log `[-] rejected ... rollback`).
