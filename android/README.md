@@ -214,9 +214,7 @@ daemon start if your network differs.
 5. Clients get DHCP/DNS from the tether as usual; whitelisted domains work
    immediately, everything else is blocked and logged.
 
-Daily use: opening the app spawns the daemon (stale instances killed first);
-closing/swiping it away tears the daemon down and clients lose connectivity —
-that is intended, not a bug. See [`v2/README.md`](v2/README.md) for the
+Daily use: See [`v2/README.md`](v2/README.md) for the
 editing flows (IP whitelisting, reverse-DNS lookup, log tailing) and the
 troubleshooting table.
 
