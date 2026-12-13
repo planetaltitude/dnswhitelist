@@ -43,6 +43,14 @@ fi
 
 if ! $termux_host; then
     # --- Linux/desktop: NDK cross-compile ---
+    # rustup installs to ~/.cargo/bin, which is on PATH in login shells
+    # but frequently NOT in the env gradle/IDE-spawned processes inherit
+    # — probe the well-known locations before giving up
+    if ! command -v cargo >/dev/null 2>&1; then
+        for dir in "${CARGO_HOME:-$HOME/.cargo}/bin"; do
+            [ -x "$dir/cargo" ] && export PATH="$dir:$PATH" && break
+        done
+    fi
     command -v cargo >/dev/null 2>&1 || {
         echo "build-daemon: cargo missing — install rustup (rustup.rs) then: rustup target add $TARGET" >&2
         exit 1

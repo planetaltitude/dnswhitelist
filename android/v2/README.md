@@ -202,8 +202,10 @@ manual cargo invocation needed. Requirements per platform:
 - **Desktop**: cargo (rustup) with `rustup target add
   aarch64-linux-android` + the Android NDK (~2.5 GB unpacked; discovery
   order `$NDK_DIR` → `$ANDROID_NDK_HOME` → `$ANDROID_HOME/ndk/*` →
-  `~/android-sdk/ndk/*`). The cross-compile itself is verified (r27c,
-  minSdk-24 clang wrapper → arm64 ELF); a full desktop daemon build also
+  `~/android-sdk/ndk/*`). The script also probes `~/.cargo/bin` when
+  gradle/IDE-spawned environments lack it on PATH. The cross-compile is
+  verified end-to-end (r27c, minSdk-24 clang wrapper → arm64 ELF, fresh
+  binary packaged into the APK); a full desktop daemon build also
   needs crates.io access on first build (the registry is cached per
   machine — a machine whose cache predates `Cargo.lock` and blocks
   crates.io egress cannot resolve offline).
