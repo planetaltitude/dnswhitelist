@@ -21,6 +21,13 @@
 #                                               # push, ONE GitHub release with
 #                                               # BOTH apps' artifacts
 #
+# `publish` also AUTO-BUMPS the main app's gradle fallback version
+# constants (def gitCount/gitName in android/v2/app/app/build.gradle —
+# the static values no-git builds use and F-Droid's update check reads)
+# as the final release commit before tagging, so every tag carries
+# constants that describe itself. The only pre-condition: the tree may
+# hold NO uncommitted changes besides that gradle file.
+#
 # Signing layers (per app, identical machinery):
 #   1. The RELEASE APK itself is signed on-device with the hardware
 #      security key (YubiKey OpenPGP via OpenSC/PKCS11 —
@@ -355,6 +362,32 @@ cmd_publish() {
     [ -f "$apk" ] || continue
     [ -s "$apk.asc" ] || die "$(basename "$apk") missing or empty signature — run: scripts/release.sh sign <its-version> <its-app>"
   done
+  # Auto-bump the main app's gradle fallback version constants so the
+  # tagged commit carries constants that describe ITSELF: no-git builds
+  # and F-Droid's update check read versionCode/versionName from them at
+  # the tag. The bump commit becomes HEAD (the commit publish tags), and
+  # its rev-list count IS the gitCount it writes — self-consistent, no
+  # off-by-one. Idempotent: a previous (failed) publish run that already
+  # bumped is detected and skipped.
+  local gradle="$REPO_ROOT/android/v2/app/app/build.gradle"
+  [ -f "$gradle" ] || die "gradle file missing: $gradle"
+  local count; count=$(git -C "$REPO_ROOT" rev-list --count HEAD)
+  if grep -qE "^[[:space:]]*def gitCount = $count[[:space:]]*\$" "$gradle" \
+     && grep -qE "^[[:space:]]*def gitName = \"$MAIN_VERSION\"[[:space:]]*\$" "$gradle"; then
+    echo "[+] gradle fallback constants already name $MAIN_TAG"
+  else
+    local other_dirty
+    other_dirty=$(git -C "$REPO_ROOT" status --porcelain | grep -v "app/app/build.gradle" || true)
+    [ -z "$other_dirty" ] || die "uncommitted changes besides the gradle version constants — commit them first, then re-run publish"
+    sed -i -E "s/^([[:space:]]*def gitCount = )[0-9]+[[:space:]]*\$/\1$((count + 1))/" "$gradle"
+    sed -i -E "s/^([[:space:]]*def gitName = )\"[^\"]*\"[[:space:]]*\$/\1\"$MAIN_VERSION\"/" "$gradle"
+    grep -qE "^[[:space:]]*def gitCount = $((count + 1))[[:space:]]*\$" "$gradle" \
+      || die "failed to patch gitCount in $gradle — patch it by hand and commit"
+    grep -qE "^[[:space:]]*def gitName = \"$MAIN_VERSION\"[[:space:]]*\$" "$gradle" \
+      || die "failed to patch gitName in $gradle — patch it by hand and commit"
+    git -C "$REPO_ROOT" commit -a -m "$MAIN_TAG: gradle fallback version constants" >/dev/null
+    echo "[+] gradle fallback constants bumped to $MAIN_TAG (gitCount = $((count + 1)), gitName = \"$MAIN_VERSION\")"
+  fi
   # One merged SHA256SUMS.txt across both apps — the staged filenames
   # never collide (dnswhitelist-v<ver>-* vs dnswhitelist-redteam-v<ver>-*),
   # so `sha256sum --check` works with every release asset in one folder.
