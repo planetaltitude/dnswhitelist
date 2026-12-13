@@ -529,22 +529,23 @@ cmd_repo() {
   gh_user=$(git -C "$REPO_ROOT" config user.name || echo "dnswhitelist release")
   gh_mail=$(git -C "$REPO_ROOT" config user.email || echo "release@dnswhitelist.invalid")
   if [ -d "$deploy_dir/.git" ]; then
-    git -C "$deploy_dir" fetch origin gh-pages && git -C "$deploy_dir" reset --hard origin/gh-pages
+    git -C "$deploy_dir" fetch origin gh-pages       || die "fetch of gh-pages failed — fix git auth and re-run repo (it resumes)"
+    git -C "$deploy_dir" reset --hard origin/gh-pages
   else
     rm -rf "$deploy_dir"
     if git -C "$REPO_ROOT" ls-remote --heads origin gh-pages | grep -q gh-pages; then
-      git clone -q --branch gh-pages --single-branch "$REPO_ROOT" "$deploy_dir"
+      git clone -q --branch gh-pages --single-branch "$REPO_ROOT" "$deploy_dir"         || die "cloning gh-pages failed — re-run repo (it resumes)"
     else
-      git clone -q "$REPO_ROOT" "$deploy_dir"
+      git clone -q "$REPO_ROOT" "$deploy_dir"         || die "cloning the repo failed — re-run repo (it resumes)"
       git -C "$deploy_dir" checkout -q --orphan gh-pages
       git -C "$deploy_dir" rm -rqf . 2>/dev/null || true
     fi
   fi
   mkdir -p "$deploy_dir/fdroid"
   rm -rf "$deploy_dir/fdroid/repo.new"
-  cp -a "$work/repo" "$deploy_dir/fdroid/repo.new"
+  cp -a "$work/repo" "$deploy_dir/fdroid/repo.new"     || die "staging the repo into the deploy worktree failed — re-run repo (it resumes)"
   rm -rf "$deploy_dir/fdroid/repo"
-  mv "$deploy_dir/fdroid/repo.new" "$deploy_dir/fdroid/repo"
+  mv "$deploy_dir/fdroid/repo.new" "$deploy_dir/fdroid/repo"     || die "repo swap failed — re-run repo (it resumes)"
   git -C "$deploy_dir" add -A
   if git -C "$deploy_dir" -c user.name="$gh_user" -c user.email="$gh_mail" diff --cached --quiet; then
     echo "[=] F-Droid repo unchanged — nothing to deploy"

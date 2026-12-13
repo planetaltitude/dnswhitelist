@@ -644,15 +644,20 @@ main() {
     "t_sign_verify_redteam_leg sign_verify_redteam_leg"
   )
   local t
-  for t in "${tests[@]}"; do
-    [ -n "$only" ] && [ "${t#* }" != "$only" ] && continue
-    run_test $t
-  done
-  if [ "$WANT_REPO" = yes ] || [ "$WANT_CARD" = yes ]; then
-    for t in "${repo_tests[@]}"; do
-      [ -n "$only" ] && [ "${t#* }" != "$only" ] && continue
+  if [ -n "$only" ]; then
+    # targeted run: find the named test wherever it lives (tiers don't apply)
+    for t in "${tests[@]}" "${repo_tests[@]}"; do
+      [ "${t#* }" = "$only" ] && run_test $t
+    done
+  else
+    for t in "${tests[@]}"; do
       run_test $t
     done
+    if [ "$WANT_REPO" = yes ] || [ "$WANT_CARD" = yes ]; then
+      for t in "${repo_tests[@]}"; do
+        run_test $t
+      done
+    fi
   fi
   if [ "$WANT_CARD" = yes ]; then
     run_test t_repo_fingerprint_matches_apk_signer repo_fingerprint_matches_apk_signer

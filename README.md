@@ -71,7 +71,7 @@ daily use): [`android/README.md`](android/README.md).
 ### Red-team verifier (`android/redteam/`)
 
 A standalone, no-root Android app that runs **on a tethered client** (not
-the gateway phone) and actively attacks the firewall from the
+the gateway phone) and actively probes the firewall from the
 least-privileged vantage point: 119 probes across DNS (whitelist-gate
 lookalikes, hardcoded resolvers, DoH/DoT/DoQ, qtype/flag variance, watcher
 evasion), forwarding/port policy, IPv6 leakage, ICMP, and a fuzz suite
