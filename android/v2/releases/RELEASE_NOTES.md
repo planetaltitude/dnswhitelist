@@ -103,6 +103,31 @@ is unchanged; pairing and upgrades are unaffected).
   APKs. (f-droid.org is skipped deliberately: it re-signs with its own
   keys, which would force reinstalls when switching channels.)
 
+### Release tooling hardening (reproducible daemon + test suite)
+- **Byte-reproducible daemon builds**: `android/v2/daemon/rust-toolchain.toml`
+  pins rustc (1.98.1), and `build-daemon.sh` remaps the three absolute-
+  path leaks rustc bakes in (workspace dir, cargo registry sources,
+  OUT_DIR) — the same commit now builds to a byte-identical daemon on
+  any checkout path/machine with the same NDK (verified three ways:
+  two checkout paths + genuine-downloaded vs linked toolchain, all
+  `c0d30b61…`). The committed `jniLibs` binary was refreshed to that
+  reproducible output — the advisory fallback is now the true build.
+- `scripts/test-release.sh` — 20 sandbox tests covering every branch of
+  `scripts/release.sh`: versioning bump/tag semantics, repo staging +
+  index gating, GPG roundtrip with tamper detection, resumable
+  sign/publish, multi-version accumulation, the redteam no-daemon leg.
+  Runs memory-contained (~50 s, systemd scope) with opt-in `--card`
+  (live YubiKey index signing) and `--full` (gradle) suites.
+- `cmd_repo` now enforces two prod invariants on every run: the staged
+  APK's versionCode must equal the release commit's `gitCount` (a stale
+  APK staged under the new release name dies) and the index signing
+  cert must equal the APK signer cert (F-Droid installs stay
+  upgradeable from the GitHub releases).
+- `sign.sh`: build-tools pinned to 35.0.0 (bump in lockstep across the
+  repos' sign scripts).
+- Install docs: F-Droid repo (default) + direct download, QR +
+  fingerprint in `android/v2/README.md` § Install.
+
 ### Artifacts
 - `dnswhitelist-v1.2.6-release.apk` — hardware-key-signed (YubiKey
   PKCS11) — the device-install artifact
