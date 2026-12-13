@@ -61,10 +61,13 @@ installs from either channel upgrade seamlessly (no reinstalls):
 - Fingerprint (pinned on first add): `d3d57795 6234 588b 6a68 eebe
   7370 a3e0 9beb d267 666c ff0b 43b3 f763 637f b2a3`
 
-In the F-Droid app: Settings → Repositories → **+** → paste the URL → OK —
-or scan [fdroid/repo-qr.png](fdroid/repo-qr.png), or open on the phone:
-`fdroidrepo://planetaltitude.github.io/dnswhitelist/fdroid/repo`.
-(Not in the stock F-Droid search — the repo must be added once.)
+In the F-Droid app: **Repositories** (top tab, the package icon) →
+**+** → scan [fdroid/repo-qr.png](fdroid/repo-qr.png) or paste the URL →
+the client shows the repo fingerprint on first add — verify it matches
+the one above → pull to refresh on Apps → install **DNS Whitelist**.
+(Older clients: Settings → Repositories → +; or open on the phone:
+`fdroidrepo://planetaltitude.github.io/dnswhitelist/fdroid/repo`.)
+Not in the stock search — the repo must be added once.
 
 ### 2. Direct download (manual updates)
 

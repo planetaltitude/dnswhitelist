@@ -191,10 +191,12 @@ daemon start if your network differs.
 ### DNS Whitelist
 
 1. Install the app — either channel carries the SAME YubiKey-signed APK:
-   - **F-Droid client (auto-updates)**: add the repo
-     `https://planetaltitude.github.io/dnswhitelist/fdroid/repo`
-     (Settings → Repositories → +; fingerprint pinned on first add;
-     QR + details in [`v2/README.md`](v2/README.md) § Install).
+   - **F-Droid client (auto-updates)**: **Repositories** tab (the
+     package icon) → **+** → scan the QR (`fdroid/repo-qr.png` in the
+     repo) or paste
+     `https://planetaltitude.github.io/dnswhitelist/fdroid/repo` —
+     verify the fingerprint on first add (details in
+     [`v2/README.md`](v2/README.md) § Install).
    - **Direct download**: grab
      `dnswhitelist-v<version>-release.apk` from
      [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest)

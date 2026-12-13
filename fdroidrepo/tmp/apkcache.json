@@ -1,0 +1,448 @@
+{
+  "METADATA_VERSION": 20002,
+  "allow_disabled_algorithms": false,
+  "dnswhitelist-redteam-v0.1.1-release.apk": {
+    "hash": "444bd4903c9a8a6f6a142cb4485123f1fdbdcfe63ebb7c1ee66ddea6f146aaa4",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "dev.dnswhitelist.redteam.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.redteam",
+    "versionCode": 3,
+    "name": "DNS Red Team",
+    "versionName": "0.1.1",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 5957396,
+    "apkName": "dnswhitelist-redteam-v0.1.1-release.apk",
+    "added": 1797191522.0
+  },
+  "dnswhitelist-redteam-v0.1.2-release.apk": {
+    "hash": "67dc0cfe7d99f186235be01e68477ce6558317a910df3361847405569a19103f",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "dev.dnswhitelist.redteam.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.redteam",
+    "versionCode": 4,
+    "name": "DNS Red Team",
+    "versionName": "0.1.2",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 5957396,
+    "apkName": "dnswhitelist-redteam-v0.1.2-release.apk",
+    "added": 1797191523.0
+  },
+  "dnswhitelist-redteam-v0.1.3-release.apk": {
+    "hash": "c80abd350128dab2fc544021489f1942601b532db5727867d0186edaa4685588",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "dev.dnswhitelist.redteam.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.redteam",
+    "versionCode": 5,
+    "name": "DNS Red Team",
+    "versionName": "0.1.3",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 5957396,
+    "apkName": "dnswhitelist-redteam-v0.1.3-release.apk",
+    "added": 1797191523.0
+  },
+  "dnswhitelist-v1.2.1-release.apk": {
+    "hash": "5caa926ca5de82eb3707b044bd018bbced8ce9ba393400bde4e1ec166068eb19",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        null
+      ],
+      [
+        "android.permission.POST_NOTIFICATIONS",
+        null
+      ],
+      [
+        "android.permission.USE_BIOMETRIC",
+        null
+      ],
+      [
+        "android.permission.USE_FINGERPRINT",
+        null
+      ],
+      [
+        "dev.dnswhitelist.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.app",
+    "versionCode": 285,
+    "name": "DNS Whitelist",
+    "versionName": "1.2.1",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "nativecode": [
+      "arm64-v8a"
+    ],
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 13123405,
+    "apkName": "dnswhitelist-v1.2.1-release.apk",
+    "added": 1797191523.0
+  },
+  "dnswhitelist-v1.2.2-release.apk": {
+    "hash": "87667cb40a2ebf3a7cd2d3a7561524a7404af53bdd63885534c5dd3b89fd8732",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        null
+      ],
+      [
+        "android.permission.POST_NOTIFICATIONS",
+        null
+      ],
+      [
+        "android.permission.USE_BIOMETRIC",
+        null
+      ],
+      [
+        "android.permission.USE_FINGERPRINT",
+        null
+      ],
+      [
+        "dev.dnswhitelist.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.app",
+    "versionCode": 290,
+    "name": "DNS Whitelist",
+    "versionName": "1.2.2-2-g59ad082",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "nativecode": [
+      "arm64-v8a"
+    ],
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 13123405,
+    "apkName": "dnswhitelist-v1.2.2-release.apk",
+    "added": 1797191524.0
+  },
+  "dnswhitelist-v1.2.3-release.apk": {
+    "hash": "9c8e3ea7de461e0974c58887fa5488fc7f2f6419bbf3c40c418815f725af28c5",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        null
+      ],
+      [
+        "android.permission.POST_NOTIFICATIONS",
+        null
+      ],
+      [
+        "android.permission.USE_BIOMETRIC",
+        null
+      ],
+      [
+        "android.permission.USE_FINGERPRINT",
+        null
+      ],
+      [
+        "dev.dnswhitelist.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.app",
+    "versionCode": 296,
+    "name": "DNS Whitelist",
+    "versionName": "1.2.3",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "nativecode": [
+      "arm64-v8a"
+    ],
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 13123405,
+    "apkName": "dnswhitelist-v1.2.3-release.apk",
+    "added": 1797191524.0
+  },
+  "dnswhitelist-v1.2.4-release.apk": {
+    "hash": "b3714e0670d09d43a496ea4087abc5a258395f366a2116f4deece07fd8c4742e",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        null
+      ],
+      [
+        "android.permission.POST_NOTIFICATIONS",
+        null
+      ],
+      [
+        "android.permission.USE_BIOMETRIC",
+        null
+      ],
+      [
+        "android.permission.USE_FINGERPRINT",
+        null
+      ],
+      [
+        "dev.dnswhitelist.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.app",
+    "versionCode": 360,
+    "name": "DNS Whitelist",
+    "versionName": "1.2.4",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "nativecode": [
+      "arm64-v8a"
+    ],
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 16126377,
+    "apkName": "dnswhitelist-v1.2.4-release.apk",
+    "added": 1797191524.0
+  },
+  "dnswhitelist-v1.2.5-release.apk": {
+    "hash": "fa1b37d376d5252fbb8f5a8772870fb79aff5a21fc08c1caf62a25d1e3e2e304",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        null
+      ],
+      [
+        "android.permission.POST_NOTIFICATIONS",
+        null
+      ],
+      [
+        "android.permission.USE_BIOMETRIC",
+        null
+      ],
+      [
+        "android.permission.USE_FINGERPRINT",
+        null
+      ],
+      [
+        "dev.dnswhitelist.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.app",
+    "versionCode": 371,
+    "name": "DNS Whitelist",
+    "versionName": "1.2.5",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "nativecode": [
+      "arm64-v8a"
+    ],
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 16126377,
+    "apkName": "dnswhitelist-v1.2.5-release.apk",
+    "added": 1797191525.0
+  },
+  "dnswhitelist-v1.2.6-release.apk": {
+    "hash": "a52b6e55180a2fb6152ae9b34d47f30a5aecdca1b362188e4efdcee131f91576",
+    "hashType": "sha256",
+    "uses-permission": [
+      [
+        "android.permission.INTERNET",
+        null
+      ],
+      [
+        "android.permission.ACCESS_NETWORK_STATE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE",
+        null
+      ],
+      [
+        "android.permission.FOREGROUND_SERVICE_SPECIAL_USE",
+        null
+      ],
+      [
+        "android.permission.POST_NOTIFICATIONS",
+        null
+      ],
+      [
+        "android.permission.USE_BIOMETRIC",
+        null
+      ],
+      [
+        "android.permission.USE_FINGERPRINT",
+        null
+      ],
+      [
+        "dev.dnswhitelist.app.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        null
+      ]
+    ],
+    "uses-permission-sdk-23": [],
+    "features": [],
+    "icons_src": {},
+    "icons": {},
+    "antiFeatures": {},
+    "packageName": "dev.dnswhitelist.app",
+    "versionCode": 395,
+    "name": "DNS Whitelist",
+    "versionName": "1.2.6",
+    "minSdkVersion": 24,
+    "targetSdkVersion": 34,
+    "nativecode": [
+      "arm64-v8a"
+    ],
+    "sig": "22cf68f7635e5992be5d79662fed0c9e",
+    "signer": "d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a",
+    "size": 16142761,
+    "apkName": "dnswhitelist-v1.2.6-release.apk",
+    "added": 1797191525.0
+  }
+}
