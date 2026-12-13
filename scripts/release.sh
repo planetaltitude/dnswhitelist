@@ -526,7 +526,7 @@ cmd_repo() {
 
   [ -n "$index_fp" ] || die "fdroid update did not report the index signing cert — cannot verify the trust chain"
   signer_fp=$("$apksigner_bin" verify --print-certs "$signed_apk" 2>/dev/null | grep -oE "SHA-256 digest: [0-9a-f]+" | head -1 | grep -oE "[0-9a-f]+$") || signer_fp=""
-  [ "$index_fp" = "$signer_fp" ] || die "index signing cert (${index_fp:-none}) != APK signer cert (${signer_fp:-none}) — F-Droid installs would not be upgradeable from the GitHub releases; aborting"
+  [ "${index_fp^^}" = "${signer_fp^^}" ] || die "index signing cert (${index_fp:-none}) != APK signer cert (${signer_fp:-none}) — F-Droid installs would not be upgradeable from the GitHub releases; aborting"
   echo "[+] trust chain OK: index signed by the same key as the APKs (${index_fp:0:16}…)"
 
   # deploy: gh-pages branch of this repo, repo/ under fdroid/repo
