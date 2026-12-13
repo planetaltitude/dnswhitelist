@@ -67,6 +67,17 @@ is unchanged; pairing and upgrades are unaffected).
 - Full-build instructions (both variants, both platforms) consolidated
   in `android/v2/README.md`.
 
+### First F-Droid submission
+- The app is being packaged for F-Droid: the metadata targets this
+  release's source (`build` verified green on the F-Droid CI buildserver,
+  daemon compiled 100% from source there — no prebuilt binaries shipped).
+  The gradle fallback constants (publish auto-bumps them) are what
+  F-Droid's update check reads via `UpdateCheckData`, so tagging a
+  release is the only upstream step for F-Droid updates. Install source
+  widens: GitHub releases + F-Droid (same YubiKey-signed APK on GitHub;
+  F-Droid builds and signs its own from source, so upgrading between
+  the two requires reinstall — signing keys differ by design).
+
 ### Release machinery: publish auto-bumps the gradle version constants
 - `scripts/release.sh publish` now rewrites the static fallback
   constants in `android/v2/app/app/build.gradle` (`def gitCount` /
