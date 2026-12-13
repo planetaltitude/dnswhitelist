@@ -52,18 +52,17 @@ change requires biometric/PIN confirmation.
   <img src="fdroid/repo-qr.png" alt="Add the dnswhitelist F-Droid repo" width="220">
 </p>
 
-or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
-
-**F-Droid repo details** — add
 [https://planetaltitude.github.io/dnswhitelist/fdroid/repo](https://planetaltitude.github.io/dnswhitelist/fdroid/repo)
 (the client pins the fingerprint on first add — verify it matches):
 
 ```
-Fingerprint: d3d57795 6234 588b 6a68 eebe 7370 a3e0 9beb d267
+Fingerprint: d3d5 7795 6234 588b 6a68 eebe 7370 a3e0 9beb d267
              666c ff0b 43b3 f763 637f b2a3
 ```
 
-> **This is the only authoritative source for DNS Whitelist — copies on
+or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
+
+> **This Github repo is the only authoritative source for DNS Whitelist — copies on
 > other servers may be dangerous.**
 
 Install + first-run walkthrough (whitelist import, AFWall+ coexistence,
