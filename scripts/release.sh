@@ -471,6 +471,12 @@ cmd_repo() {
     gpgconf --kill scdaemon
     sleep 1
   fi
+  # the sign.sh machinery, for fdroidserver's internal java calls:
+  # OpenSC must talk to the OpenPGP applet (slot 1 — the default driver
+  # sees only PIV), and Java 21's module encapsulation blocks apksigner's
+  # reflective SunPKCS11 load without the add-exports
+  export OPENSC_DRIVER=openpgp
+  export JDK_JAVA_OPTIONS='--add-exports jdk.crypto.cryptoki/sun.security.pkcs11=ALL-UNNAMED'
 
   # --- prod invariants (checked BEFORE fdroid update) ------------------------
   # 1. the staged release APK must BE the tagged release: its versionCode
@@ -547,6 +553,11 @@ cmd_repo() {
     git -C "$deploy_dir" push -q origin gh-pages || die "push failed — fix git auth and re-run repo (it resumes)"
     echo "[+] F-Droid repo deployed to gh-pages (fdroid/repo)"
   fi
+  # the deploy clone's origin is the LOCAL repo — carry gh-pages the rest
+  # of the way to the real remote (Pages serves from there)
+  git -C "$REPO_ROOT" push -q origin gh-pages \
+    || die "pushing gh-pages to the remote failed — fix git auth and re-run repo (it resumes)"
+  echo "[+] F-Droid repo pushed to the remote (gh-pages)"
   local fp; fp=$(unzip -p "$work/repo/$(basename "$signed_apk")" 2>/dev/null | true)
   echo "    repo URL: $(git -C "$REPO_ROOT" remote get-url origin | sed -E 's#github.com[:/]##;s#\.git\$##;s#^#https://#;s#\$#/fdroid/repo#' 2>/dev/null || echo 'https://planetaltitude.github.io/dnswhitelist/fdroid/repo')"
   echo "    index fingerprint (clients pin this on first add):"

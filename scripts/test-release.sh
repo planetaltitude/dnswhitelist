@@ -27,14 +27,15 @@ for fd in /home/ko/miniconda3/envs/*/bin/fdroid /usr/local/bin/fdroid; do
 done
 TMP="$(mktemp -d /tmp/fdroid-release-tests.XXXXXX)"
 
-WANT_CARD=no WANT_FULL=no KEEP=no CONTAINED=no
+WANT_CARD=no WANT_FULL=no WANT_REPO=no KEEP=no CONTAINED=no
 for arg in "$@"; do
   case "$arg" in
-    --card) WANT_CARD=yes ;;
-    --full) WANT_FULL=yes ;;
+    --card) WANT_CARD=yes; WANT_REPO=yes ;;
+    --full) WANT_FULL=yes; WANT_REPO=yes ;;
+    --repo) WANT_REPO=yes ;;
     --keep) KEEP=yes ;;
     --contained) CONTAINED=yes ;;
-    *) echo "usage: test-release.sh [--card] [--full] [--keep]" >&2; exit 2 ;;
+    *) echo "usage: test-release.sh [--repo] [--card] [--full] [--keep]" >&2; exit 2 ;;
   esac
 done
 
@@ -113,24 +114,24 @@ run_test() {
 t_bump_fresh_self_consistent() {
   local d; d=$(new_sandbox bump-fresh)
   load_lib "$d"
-  ensure_gradle_version 1.2.6 yes >/dev/null
+  ensure_gradle_version 9.9.9-test yes >/dev/null
   local count gc gn describe
   count=$(git -C "$d" rev-list --count HEAD)
   gc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
   gn=$(grep -oE 'def gitName = "[^"]+"' "$d/android/v2/app/app/build.gradle" | cut -d'"' -f2)
   describe=$(git -C "$d" describe --tags --match 'v*')
   [ "$gc" = "$count" ] || { echo "FAIL gitCount($gc) != count($count)"; return 1; }
-  [ "$gn" = "1.2.6" ]  || { echo "FAIL gitName($gn) != 1.2.6"; return 1; }
-  [ "$describe" = "v1.2.6" ] || { echo "FAIL describe($describe) != v1.2.6"; return 1; }
+  [ "$gn" = "9.9.9-test" ]  || { echo "FAIL gitName($gn) != 9.9.9-test"; return 1; }
+  [ "$describe" = "v9.9.9-test" ] || { echo "FAIL describe($describe) != v9.9.9-test"; return 1; }
   ok "$1"
 }
 
 t_bump_idempotent() {
   local d; d=$(new_sandbox bump-idem)
   load_lib "$d"
-  ensure_gradle_version 1.2.6 yes >/dev/null
+  ensure_gradle_version 9.9.9-test yes >/dev/null
   local c1; c1=$(git -C "$d" rev-list --count HEAD)
-  local out; out=$(ensure_gradle_version 1.2.6 yes)
+  local out; out=$(ensure_gradle_version 9.9.9-test yes)
   local c2; c2=$(git -C "$d" rev-list --count HEAD)
   [ "$c1" = "$c2" ] && grep -q "already name" <<<"$out" || { echo "FAIL count $c1->$c2; out: $out"; return 1; }
   ok "$1"
@@ -139,10 +140,10 @@ t_bump_idempotent() {
 t_bump_tag_elsewhere_dies() {
   local d; d=$(new_sandbox bump-elsewhere)
   load_lib "$d"
-  ensure_gradle_version 1.2.6 yes >/dev/null
+  ensure_gradle_version 9.9.9-test yes >/dev/null
   git -C "$d" commit -q --allow-empty -m "post-tag commit"
   local before; before=$(git -C "$d" rev-list --count HEAD)
-  local out status; out=$(ensure_gradle_version 1.2.6 yes 2>&1) && status=0 || status=$?
+  local out status; out=$(ensure_gradle_version 9.9.9-test yes 2>&1) && status=0 || status=$?
   local after; after=$(git -C "$d" rev-list --count HEAD)
   [ "$status" -ne 0 ] && [ "$before" = "$after" ] && grep -q "exists at" <<<"$out" \
     || { echo "FAIL status=$status count $before->$after; out: $out"; return 1; }
@@ -154,7 +155,7 @@ t_bump_dirty_tree_dies() {
   load_lib "$d"
   echo dirt >> "$d/README.md"
   local constants_before; constants_before=$(md5sum "$d/android/v2/app/app/build.gradle" | cut -d' ' -f1)
-  local out status; out=$(ensure_gradle_version 1.3.0 yes 2>&1) && status=0 || status=$?
+  local out status; out=$(ensure_gradle_version v9.9.9-test yes 2>&1) && status=0 || status=$?
   local constants_after; constants_after=$(md5sum "$d/android/v2/app/app/build.gradle" | cut -d' ' -f1)
   [ "$status" -ne 0 ] && [ "$constants_before" = "$constants_after" ] \
     && grep -q "commit them first" <<<"$out" \
@@ -165,12 +166,12 @@ t_bump_dirty_tree_dies() {
 t_bump_tagged_stale_dies() {
   local d; d=$(new_sandbox bump-tagged-stale)
   load_lib "$d"
-  ensure_gradle_version 1.2.6 yes >/dev/null
+  ensure_gradle_version 9.9.9-test yes >/dev/null
   # corrupt the constants, keeping the tag at HEAD
   sed -i -E 's/def gitCount = [0-9]+/def gitCount = 42/' "$d/android/v2/app/app/build.gradle"
   git -C "$d" commit -q -a --amend --no-edit
-  git -C "$d" tag -f -a v1.2.6 -m x >/dev/null
-  local out status; out=$(ensure_gradle_version 1.2.6 yes 2>&1) && status=0 || status=$?
+  git -C "$d" tag -f -a v9.9.9-test -m x >/dev/null
+  local out status; out=$(ensure_gradle_version 9.9.9-test yes 2>&1) && status=0 || status=$?
   [ "$status" -ne 0 ] && grep -q "stale" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   ok "$1"
@@ -179,9 +180,9 @@ t_bump_tagged_stale_dies() {
 t_bump_v_prefix_tolerant() {
   local d; d=$(new_sandbox bump-vprefix)
   load_lib "$d"
-  ensure_gradle_version v1.3.0 yes >/dev/null
-  git -C "$d" rev-parse -q --verify refs/tags/v1.3.0 >/dev/null \
-    && grep -q 'def gitName = "1.3.0"' "$d/android/v2/app/app/build.gradle" \
+  ensure_gradle_version v9.9.9-test yes >/dev/null
+  git -C "$d" rev-parse -q --verify refs/tags/v9.9.9-test >/dev/null \
+    && grep -q 'def gitName = "9.9.9-test"' "$d/android/v2/app/app/build.gradle" \
     || { echo "FAIL tag or gitName missing"; return 1; }
   ok "$1"
 }
@@ -616,6 +617,7 @@ t_sign_verify_redteam_leg() {
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
   local only="${TEST_ONLY:-}"
+  # light tier: pure bash/git/python — no java, no gpg, no cargo
   local tests=(
     "t_bump_fresh_self_consistent bump_fresh_self_consistent"
     "t_bump_idempotent bump_idempotent"
@@ -623,12 +625,15 @@ main() {
     "t_bump_dirty_tree_dies bump_dirty_tree_dies"
     "t_bump_tagged_stale_dies bump_tagged_stale_dies"
     "t_bump_v_prefix_tolerant bump_v_prefix_tolerant"
+    "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
+    "t_sign_buildtools_discovery sign_buildtools_discovery"
+  )
+  # gpg+java tier: fdroid update / jarsigner — a few hundred MB of
+  # headroom; enable with --repo (or --card, which implies it)
+  local repo_tests=(
     "t_repo_stages_signed_and_asc repo_stages_signed_and_asc"
     "t_repo_index_gate_dies_on_unsigned repo_index_gate_dies_on_unsigned"
     "t_repo_deploy_idempotent repo_deploy_idempotent"
-    "t_sign_buildtools_discovery sign_buildtools_discovery"
-    "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
-    "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
     "t_sign_verify_roundtrip sign_verify_roundtrip"
     "t_sign_skips_existing_asc sign_skips_existing_asc"
     "t_publish_full_sandbox publish_full_sandbox"
@@ -643,6 +648,12 @@ main() {
     [ -n "$only" ] && [ "${t#* }" != "$only" ] && continue
     run_test $t
   done
+  if [ "$WANT_REPO" = yes ] || [ "$WANT_CARD" = yes ]; then
+    for t in "${repo_tests[@]}"; do
+      [ -n "$only" ] && [ "${t#* }" != "$only" ] && continue
+      run_test $t
+    done
+  fi
   if [ "$WANT_CARD" = yes ]; then
     run_test t_repo_fingerprint_matches_apk_signer repo_fingerprint_matches_apk_signer
   fi

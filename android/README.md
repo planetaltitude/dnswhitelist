@@ -109,8 +109,25 @@ Confirm with volume down + power, then reboot.
   Custota at `https://planetaltitude.github.io/ota/rootless/` — see upstream
   "Switching between root and rootless".
 
-Verify root: open the Magisk app and check it shows a working install; the
-`su` prompt is what the daemon and AFWall+ will request later.
+### 4. Install the Magisk app
+
+The rooted OTA already contains the Magisk **binary** (patched into the boot
+image by avbroot) — what the phone is missing is the **manager app**:
+
+1. Download `app-release.apk` from the
+   [`topjohnwu/Magisk` releases](https://github.com/topjohnwu/Magisk/releases)
+   — **matching the Magisk version the OTA fork builds with** (stated in the
+   fork's release notes). A version-mismatched app shows "Additional setup
+   required" — don't let it "fix" anything; install the matching version
+   instead.
+2. Install it: download the APK in the **phone's browser** and open the
+   download (approve the unknown-sources prompt for that browser), or
+   `adb install Magisk.apk` from the PC.
+3. Open it → it should show **Installed: <version>** with no setup prompt —
+   the root already lives in the boot image.
+4. Verify root: `adb shell su -c id` → uid 0 (or check the app's status
+   page). This `su` prompt is what the DNS Whitelist daemon and AFWall+
+   will request later.
 
 ### Gotchas
 
