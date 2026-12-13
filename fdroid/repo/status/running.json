@@ -1,12 +1,1 @@
-{
-  "/etc/issue.net": "Debian GNU/Linux 13",
-  "commandLine": [
-    "/home/ko/miniconda3/envs/py3/bin/fdroid update"
-  ],
-  "stages": {
-    "delete_disabled_builds": 1797205407331,
-    "process_apks": 1797205407331
-  },
-  "startTimestamp": 1797234207000,
-  "subcommand": "update"
-}
+{"/etc/issue.net":"Debian GNU/Linux 13","antiFeatures":{},"apksigner":"/home/ko/android-sdk/build-tools/35.0.0/apksigner","archivePolicy0":[],"commandLine":["/home/ko/miniconda3/envs/py3/bin/fdroid update"],"disabled":[],"endTimestamp":1797205420820,"failedBuilds":{},"jarsigner":"/usr/lib/jvm/java-21-openjdk-amd64/bin/jarsigner","keytool":"/usr/lib/jvm/java-21-openjdk-amd64/bin/keytool","needsUpdate":["dev.dnswhitelist.app","dev.dnswhitelist.redteam"],"noPackages":["dev.dnswhitelist.app","dev.dnswhitelist.redteam"],"noUpdateCheck":["dev.dnswhitelist.app","dev.dnswhitelist.redteam"],"stages":{"delete_disabled_builds":1797205407331,"index.make repo":1797205411213,"prepare_apps repo":1797205411212,"process_apks":1797205407331,"read_added_date_from_all_apks":1797205411212,"remove_apks":1797205411211,"scan_repo_files":1797205411211},"startTimestamp":1797234207000,"subcommand":"update"}
