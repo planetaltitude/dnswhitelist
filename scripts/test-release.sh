@@ -43,7 +43,7 @@ done
 # box (this machine: 6.4GB, no swap)
 if [ "$CONTAINED" != yes ] && command -v systemd-run >/dev/null 2>&1 \
    && systemd-run --user --quiet --scope true 2>/dev/null; then
-  exec systemd-run --user --quiet --scope -p MemoryMax=700M -p MemorySwapMax=0 \
+  exec systemd-run --user --quiet --scope -p MemoryMax=900M -p MemorySwapMax=0 \
     env CONTAINED=1 bash "$0" --contained "$@"
 fi
 [ "$KEEP" = yes ] || trap 'rm -rf "$TMP"' EXIT
@@ -539,6 +539,79 @@ t_sign_buildtools_discovery() {
   ok "$1"
 }
 
+t_publish_retag_moves_tag() {
+  local d; d=$(new_sandbox publish-retag)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  # redteam stage + sigs
+  mkdir -p "$d/dist/redteam-v0.1.1-test"
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$d/fdroidrepo/ks.p12" >/dev/null || { echo "FAIL fixture"; return 1; }
+  echo fake > "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk.asc"
+  # tag an OLDER commit on purpose
+  git -C "$d" tag -a v9.9.9-test -m old HEAD~1
+  local old_sha; old_sha=$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})
+  local out
+  out=$(RELEASE_RETAG=1 cmd_publish 9.9.9-test 0.1.1-test 2>&1)
+  local new_sha; new_sha=$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})
+  local head_sha; head_sha=$(git -C "$d" rev-parse HEAD)
+  grep -q "moved to HEAD" <<<"$out" && [ "$new_sha" = "$head_sha" ] && [ "$new_sha" != "$old_sha" ] \
+    || { echo "FAIL out: $out"; return 1; }
+  ok "$1"
+}
+
+t_publish_reuses_tag_without_retag() {
+  local d; d=$(new_sandbox publish-reuse)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  mkdir -p "$d/dist/redteam-v0.1.1-test"
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$d/fdroidrepo/ks.p12" >/dev/null || { echo "FAIL fixture"; return 1; }
+  echo fake > "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk.asc"
+  git -C "$d" tag -a v9.9.9-test -m old HEAD~1
+  local old_sha; old_sha=$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})
+  local p clean=""
+  for p in "${PATH//:/ }"; do [ -x "$p/gh" ] || clean="$clean:$p"; done
+  local out
+  out=$(PATH="${clean#:}" cmd_publish 9.9.9-test 0.1.1-test 2>&1)
+  local now_sha; now_sha=$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})
+  [ "$now_sha" = "$old_sha" ] && grep -q "reusing" <<<"$out" \
+    || { echo "FAIL tag moved or no note; out: $out"; return 1; }
+  ok "$1"
+}
+
+t_repo_accumulates_versions() {
+  local d; d=$(new_sandbox repo-accum)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  load_lib "$d"
+  # an older release alongside the current one — the repo accumulates
+  local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
+  mkdir -p "$d/dist/v9.9.8-test"
+  make_tiny_apk "$d/dist/v9.9.8-test/dnswhitelist-v9.9.8-test-release.apk" $((vc - 1)) "$d/fdroidrepo/ks.p12" >/dev/null \
+    || { echo "FAIL old fixture"; return 1; }
+  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
+  local n
+  n=$(git -C "$d/fdroidrepo/gh-pages" show gh-pages:fdroid/repo/index-v1.json \
+      | python3 -c "import json,sys; print(len(json.load(sys.stdin)['packages']['dev.dnswhitelist.app']['packages']))")
+  [ "$n" -eq 2 ] || { echo "FAIL index has $n versions, want 2"; return 1; }
+  git -C "$d/fdroidrepo/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-test-release.apk" \
+    || { echo "FAIL old apk not deployed"; return 1; }
+  ok "$1"
+}
+
+t_sign_verify_redteam_leg() {
+  local d; d=$(new_sandbox sign-redteam)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  mkdir -p "$d/dist/redteam-v0.1.1-test"
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$d/fdroidrepo/ks.p12" >/dev/null \
+    || { echo "FAIL fixture"; return 1; }
+  cmd_sign 0.1.1-test redteam >/dev/null 2>&1 || { echo "FAIL cmd_sign redteam"; return 1; }
+  cmd_verify 0.1.1-test redteam >/dev/null 2>&1 || { echo "FAIL cmd_verify redteam"; return 1; }
+  ok "$1"
+}
+
 # ----------------------------------------------------------------------------
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
@@ -560,6 +633,10 @@ main() {
     "t_sign_skips_existing_asc sign_skips_existing_asc"
     "t_publish_full_sandbox publish_full_sandbox"
     "t_repo_versioncode_mismatch_dies repo_versioncode_mismatch_dies"
+    "t_publish_retag_moves_tag publish_retag_moves_tag"
+    "t_publish_reuses_tag_without_retag publish_reuses_tag_without_retag"
+    "t_repo_accumulates_versions repo_accumulates_versions"
+    "t_sign_verify_redteam_leg sign_verify_redteam_leg"
   )
   local t
   for t in "${tests[@]}"; do
