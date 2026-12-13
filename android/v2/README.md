@@ -144,22 +144,21 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 ```sh
 # one-time: point sdk.dir at the Android SDK (android/v2/app/local.properties)
 # releases: build → sign (YubiKey) → RESTAGE → gpg → verify → publish
-scripts/release.sh build 1.2.6
+scripts/release.sh build 1.2.6        # FIRST run: bump + tag v1.2.6 + build
 cd android/v2 && ./sign.sh && cd -    # YubiKey PKCS11 — expect the touch
 scripts/release.sh build 1.2.6        # RESTAGE — now stages the signed APK
 scripts/release.sh sign 1.2.6         # gpg --detach-sign every staged APK
 scripts/release.sh verify 1.2.6
-scripts/release.sh publish 1.2.6 0.1.3  # auto-bumps gradle version constants,
-                                        # tags v1.2.6, pushes, GitHub release
+scripts/release.sh publish 1.2.6 0.1.3  # tag reused; push; GitHub release
 ```
 
 `sign.sh` sits between the two `build` runs: gradle emits an UNSIGNED
 release APK, the YubiKey signs it (`app-release-signed.apk`), and the
 restaging `build` picks that up as the primary release artifact. The
 versionCode/versionName are gradle-derived from git (rev-list count /
-`git describe`) — the tag must exist before `build`; `publish` cuts it
-and auto-bumps the gradle fallback constants (the static values no-git
-builds and F-Droid's update check read) as its final release commit.
+`git describe`); the first `build` of a version auto-bumps the gradle
+fallback constants (the static values no-git builds and F-Droid's
+index machinery read) and cuts the tag before compiling.
 
 The build now compiles the daemon from source automatically: `preBuild`
 runs `daemon/build-daemon.sh`, which is platform-aware — on a desktop

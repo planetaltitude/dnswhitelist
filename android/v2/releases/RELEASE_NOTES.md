@@ -80,21 +80,28 @@ is unchanged; pairing and upgrades are unaffected).
 - Not submitted to f-droid.org: that repo re-signs every APK with its
   own keys — shipping there would mean a different signing key than
   the GitHub releases, i.e. reinstalls for anyone switching channels.
-  The gradle fallback version constants (publish auto-bumps them)
+  The gradle fallback version constants (build auto-bumps them at tag time)
   still name every tagged release for no-git builds and any future
   packaging work.
 
-### Release machinery: publish auto-bumps the gradle version constants
-- `scripts/release.sh publish` now rewrites the static fallback
-  constants in `android/v2/app/app/build.gradle` (`def gitCount` /
-  `def gitName` — what no-git builds use and F-Droid's update check
-  reads via `UpdateCheckData`) as its final release commit, right
-  before cutting the tag: the bump commit is the tagged HEAD and its
-  rev-list count IS the gitCount it writes — self-consistent by
-  construction, so tags can never carry stale constants again.
-  Idempotent on re-run; refuses to sweep in unrelated uncommitted
-  changes. (The constants also name every tagged release for no-git
-  builds and any future packaging work.)
+### Release machinery: implicit version bump + tag at build; YubiKey-signed F-Droid repo
+- `scripts/release.sh build` now owns versioning: the FIRST build of a
+  version rewrites the static fallback constants in
+  `android/v2/app/app/build.gradle` (`def gitCount` / `def gitName` —
+  what no-git builds use), commits them, and tags `v<version>` at that
+  commit — the release commit's rev-list count IS the gitCount it
+  writes (self-consistent; restage builds are no-ops; a tag existing
+  elsewhere dies instead of shipping a mismatched versionName).
+  `scripts/release.sh publish` re-checks as a safety net.
+- New `scripts/release.sh repo <main-version> [redteam-version]`:
+  publishes the STAGED, YubiKey-signed APKs as a personal F-Droid repo
+  on GitHub Pages (`fdroid/repo` on the gh-pages branch). fdroid update
+  reads versionCode/versionName from each APK's signing block — nothing
+  is rebuilt or re-signed, and the repo INDEX is signed by the same
+  YubiKey (PKCS11, PIN prompted at runtime) — one key, one trust root;
+  F-Droid client installs upgrade seamlessly from the GitHub-released
+  APKs. (f-droid.org is skipped deliberately: it re-signs with its own
+  keys, which would force reinstalls when switching channels.)
 
 ### Artifacts
 - `dnswhitelist-v1.2.6-release.apk` — hardware-key-signed (YubiKey

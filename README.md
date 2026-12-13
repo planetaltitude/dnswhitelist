@@ -88,10 +88,9 @@ code is CI-able (0 = pass/skip, 1 = any FAIL). Usage and probe tables:
 
 ## Release tooling (`scripts/`)
 
-`scripts/release.sh` builds, signs (YubiKey OpenPGP via PKCS11), GPG-signs,
-verifies and publishes the Android release — publish also auto-bumps the
-gradle fallback version constants (versionCode/versionName for no-git
-builds and F-Droid's update check) before tagging — see
+`scripts/release.sh` builds (first run of a version also bumps the gradle
+fallback version constants + tags), signs (YubiKey OpenPGP via PKCS11),
+GPG-signs, verifies and publishes the Android release — see
 `android/v2/releases/README.md`.
 
 ## License

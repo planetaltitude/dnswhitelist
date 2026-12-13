@@ -145,6 +145,64 @@ verify_packaged_daemon() {
   echo "[+] packaged daemon binary matches the committed jniLibs build"
 }
 
+# -- versioning ----------------------------------------------------------------
+#
+# ensure_gradle_version <version> <auto-tag:yes|no>
+#
+# The gradle fallback constants (def gitCount/gitName in
+# android/v2/app/app/build.gradle — the static values no-git builds use
+# and the F-Droid index machinery can read) MUST name the tagged release
+# itself: the constants' gitCount equals the tagged commit's rev-list
+# count, which is exactly the versionCode gradle derives from git at
+# build time. This helper makes that true and keeps it true:
+#
+#   constants already == (HEAD count, version)  →  no-op
+#   otherwise  →  rewrite to (count+1, version) + commit (the bump commit
+#                 becomes HEAD; its rev count IS the gitCount it writes)
+#
+# With auto-tag=yes (build): if v<version> doesn't exist, tag the
+# (possibly fresh) bump commit — build derives versionName from
+# `git describe`, so the tag must exist before gradle runs. If the tag
+# exists elsewhere, die (the built versionName wouldn't match).
+
+ensure_gradle_version() {
+  local ver="${1#v}" want_tag="$2"
+  local gradle="$REPO_ROOT/android/v2/app/app/build.gradle"
+  [ -f "$gradle" ] || die "gradle file missing: $gradle"
+  local count; count=$(git -C "$REPO_ROOT" rev-list --count HEAD)
+  local tag_ok=no
+  if [ "$want_tag" = yes ] && git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+    # the release tag already exists — it must be AT HEAD, otherwise the
+    # built versionName (git describe) wouldn't match the claimed version
+    local tag_sha head_sha
+    tag_sha=$(git -C "$REPO_ROOT" rev-parse "refs/tags/v$ver^{commit}")
+    head_sha=$(git -C "$REPO_ROOT" rev-parse HEAD)
+    [ "$tag_sha" = "$head_sha" ] || die "tag v$ver exists at ${tag_sha:0:7} but HEAD is ${head_sha:0:7} — check out the release commit (or retag) so the built versionName matches"
+    tag_ok=yes
+  fi
+  if grep -qE "^[[:space:]]*def gitCount = $count[[:space:]]*\$" "$gradle" \
+     && grep -qE "^[[:space:]]*def gitName = \"$ver\"[[:space:]]*\$" "$gradle"; then
+    echo "[+] gradle fallback constants already name v$ver"
+  else
+    local other_dirty
+    other_dirty=$(git -C "$REPO_ROOT" status --porcelain | grep -v "app/app/build.gradle" || true)
+    [ -z "$other_dirty" ] || die "uncommitted changes besides the gradle version constants — commit them first, then re-run"
+    [ "$tag_ok" = yes ] && die "tag v$ver is at HEAD but its gradle fallback constants are stale — delete the tag, then re-run to bump + retag"
+    sed -i -E "s/^([[:space:]]*def gitCount = )[0-9]+[[:space:]]*\$/\1$((count + 1))/" "$gradle"
+    sed -i -E "s/^([[:space:]]*def gitName = )\"[^\"]*\"[[:space:]]*\$/\1\"$ver\"/" "$gradle"
+    grep -qE "^[[:space:]]*def gitCount = $((count + 1))[[:space:]]*\$" "$gradle" \
+      || die "failed to patch gitCount in $gradle — patch it by hand and commit"
+    grep -qE "^[[:space:]]*def gitName = \"$ver\"[[:space:]]*\$" "$gradle" \
+      || die "failed to patch gitName in $gradle — patch it by hand and commit"
+    git -C "$REPO_ROOT" commit -q -a -m "v$ver: gradle fallback version constants"
+    echo "[+] gradle fallback constants bumped: gitCount = $((count + 1)), gitName = \"$ver\""
+  fi
+  if [ "$want_tag" = yes ] && [ "$tag_ok" != yes ]; then
+    git -C "$REPO_ROOT" tag -a "v$ver" -m "dnswhitelist v$ver"
+    echo "[+] tagged v$ver at HEAD"
+  fi
+}
+
 # -- build -------------------------------------------------------------------
 
 cmd_build() {
@@ -156,6 +214,10 @@ cmd_build() {
   esac
   [ -n "$ver" ] || die "usage: scripts/release.sh build <version> [main|redteam]"
   resolve_app "$app" "$ver"
+  # main only: implicit version bump + tag (redteam versions are static)
+  if [ "$app" = main ]; then
+    ensure_gradle_version "$ver" yes
+  fi
   # Machine-local sdk.dir — the redteam project usually gets the same
   # file the main app already has (same SDK); seed it rather than die.
   if [ ! -f "$PROJ/local.properties" ] && [ -f "$REPO_ROOT/android/v2/app/local.properties" ]; then
@@ -370,15 +432,18 @@ cmd_repo() {
 
   command -v fdroid >/dev/null 2>&1 || die "fdroid not on PATH — pip install fdroidserver"
   # The repo index is signed by the YubiKey (keystore NONE + PKCS11).
-  # The card's Signature PIN is "not forced", so the value matters less
-  # than the ceremony — prompt for it, never store or log it.
-  if [ -z "${FDROID_CARD_PIN:-}" ]; then
-    local pin
-    read -rsp "OpenPGP card PIN (repo index signing — empty OK while the PIN is unforced): " pin \
-      || die "PIN prompt needs a TTY (or pre-set FDROID_CARD_PIN)"
+  # ALWAYS prompt for the card PIN and never fall back to a default —
+  # a wrong PIN burns one of the card's 3 verification attempts (at 0
+  # the user PIN locks; only the Admin PIN can reset it). The pin is
+  # used in-process and never stored or logged.
+  local pin=""
+  while [ -z "$pin" ]; do
+    read -rsp "OpenPGP card PIN (repo index signing): " pin || die "the PIN prompt needs a TTY"
     echo >&2
-    export FDROID_CARD_PIN="${pin:-000000}"
-  fi
+    [ -n "$pin" ] || echo "[!] empty PIN — the card counts failed logins; type the real PIN" >&2
+  done
+  export FDROID_CARD_PIN="$pin"
+  unset pin
   # scdaemon (gpg-agent's card daemon) holds the reader exclusively and
   # breaks every PKCS11 op — same dance sign.sh does; gpg respawns it.
   if pgrep -x scdaemon >/dev/null; then
@@ -468,32 +533,10 @@ cmd_publish() {
     [ -f "$apk" ] || continue
     [ -s "$apk.asc" ] || die "$(basename "$apk") missing or empty signature — run: scripts/release.sh sign <its-version> <its-app>"
   done
-  # Auto-bump the main app's gradle fallback version constants so the
-  # tagged commit carries constants that describe ITSELF: no-git builds
-  # and F-Droid's update check read versionCode/versionName from them at
-  # the tag. The bump commit becomes HEAD (the commit publish tags), and
-  # its rev-list count IS the gitCount it writes — self-consistent, no
-  # off-by-one. Idempotent: a previous (failed) publish run that already
-  # bumped is detected and skipped.
-  local gradle="$REPO_ROOT/android/v2/app/app/build.gradle"
-  [ -f "$gradle" ] || die "gradle file missing: $gradle"
-  local count; count=$(git -C "$REPO_ROOT" rev-list --count HEAD)
-  if grep -qE "^[[:space:]]*def gitCount = $count[[:space:]]*\$" "$gradle" \
-     && grep -qE "^[[:space:]]*def gitName = \"$MAIN_VERSION\"[[:space:]]*\$" "$gradle"; then
-    echo "[+] gradle fallback constants already name $MAIN_TAG"
-  else
-    local other_dirty
-    other_dirty=$(git -C "$REPO_ROOT" status --porcelain | grep -v "app/app/build.gradle" || true)
-    [ -z "$other_dirty" ] || die "uncommitted changes besides the gradle version constants — commit them first, then re-run publish"
-    sed -i -E "s/^([[:space:]]*def gitCount = )[0-9]+[[:space:]]*\$/\1$((count + 1))/" "$gradle"
-    sed -i -E "s/^([[:space:]]*def gitName = )\"[^\"]*\"[[:space:]]*\$/\1\"$MAIN_VERSION\"/" "$gradle"
-    grep -qE "^[[:space:]]*def gitCount = $((count + 1))[[:space:]]*\$" "$gradle" \
-      || die "failed to patch gitCount in $gradle — patch it by hand and commit"
-    grep -qE "^[[:space:]]*def gitName = \"$MAIN_VERSION\"[[:space:]]*\$" "$gradle" \
-      || die "failed to patch gitName in $gradle — patch it by hand and commit"
-    git -C "$REPO_ROOT" commit -a -m "$MAIN_TAG: gradle fallback version constants" >/dev/null
-    echo "[+] gradle fallback constants bumped to $MAIN_TAG (gitCount = $((count + 1)), gitName = \"$MAIN_VERSION\")"
-  fi
+  # Safety net: the bump is implicit in `build` (which tags), so this is
+  # a no-op in the normal flow — but publish guarantees it regardless of
+  # how the artifacts were staged.
+  ensure_gradle_version "$MAIN_VERSION" no
   # One merged SHA256SUMS.txt across both apps — the staged filenames
   # never collide (dnswhitelist-v<ver>-* vs dnswhitelist-redteam-v<ver>-*),
   # so `sha256sum --check` works with every release asset in one folder.

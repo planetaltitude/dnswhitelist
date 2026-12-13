@@ -17,12 +17,14 @@ that was the legacy "pull and sign on another machine" flow
   in `dist/redteam-v<version>/`.
 - Versioning: versionCode = `git rev-list --count HEAD` at the build
   commit, versionName = `git describe --tags --match v*` (v-prefix
-  stripped) — both computed by gradle from git at build time, so the
-  tag must exist BEFORE `build`. The static fallback constants in
-  `android/v2/app/app/build.gradle` (`def gitCount/gitName`) name the
-  tagged release itself — no-git builds read them, and F-Droid's
-  update check reads them via `UpdateCheckData`; `publish` auto-bumps
-  them (below), so tags can never carry stale constants.
+  stripped) — both computed by gradle from git at build time. `build`
+  makes that self-consistent automatically: on the first build of a
+  version it bumps the gradle fallback constants
+  (`android/v2/app/app/build.gradle` `def gitCount/gitName` — the
+  static values no-git builds read) to `(count + 1, version)`, commits
+  them, and tags `v<version>` at that commit — the release commit IS
+  the versionCode it writes. Restage builds are no-ops (tag exists at
+  HEAD).
 - The full flow (main app; `sign.sh` sits BETWEEN two `build` runs —
   it turns gradle's unsigned release APK into the hardware-signed
   primary artifact, and the second `build` run stages it):
@@ -35,20 +37,15 @@ that was the legacy "pull and sign on another machine" flow
   scripts/release.sh build 1.2.6        # RESTAGE: now stages the signed
                                         # APK (and drops stale .asc)
   scripts/release.sh sign 1.2.6         # GPG .asc sidecars + verify
-  scripts/release.sh publish 1.2.6 0.1.3  # auto-bump gradle constants,
-                                          # tag v1.2.6, push, GH release
+  scripts/release.sh publish 1.2.6 0.1.3  # safety-net version check; tag
+                                          # reused; push, GH release
   ```
 
-  `publish` AUTO-BUMPS the gradle fallback constants as its final
-  release commit right before tagging: the bump commit becomes HEAD
-  (the tagged commit) and its `git rev-list --count` IS the gitCount
-  it writes — self-consistent by construction. It is idempotent
-  (re-running a failed publish skips the bump when the constants
-  already name HEAD + the passed version), and it refuses to run when
-  the tree holds uncommitted changes besides that one gradle file —
-  commit everything else first. Red-team versioning is fully static
-  (`versionCode 5` / `versionName "0.1.3"` in its build.gradle): bump
-  those by hand as part of the release prep.
+  `build` owns the version bump: the FIRST `build 1.2.6` of a release
+  auto-bumps the gradle fallback constants (self-consistent: the bump
+  commit's rev count IS its gitCount) and tags `v1.2.6` at that commit;
+  restage runs are no-ops. `publish` re-checks as a safety net (and
+  dies if a tag/constant mismatch would ship).
 - Build: `scripts/release.sh build <version>` runs
   `cd android/v2/app && ./gradlew assembleRelease` and stages the
   unsigned APK + the hardware-signed one when
@@ -71,8 +68,8 @@ that was the legacy "pull and sign on another machine" flow
 - GPG detach-sign the staged artifacts:
   `scripts/release.sh sign <version>` (touch; run in YOUR terminal —
   pinentry needs a TTY).
-- Verify: `scripts/release.sh verify <version>`; publish (auto-bump +
-  tag + GitHub release): `scripts/release.sh publish <main-version>
+- Verify: `scripts/release.sh verify <version>`; publish (tag reuse +
+  GitHub release): `scripts/release.sh publish <main-version>
   <redteam-version>`.
 - Verify the packaged daemon binary matches the committed build:
   `unzip -p app-release-unsigned.apk lib/arm64-v8a/libdnsdaemon.so | md5sum`
