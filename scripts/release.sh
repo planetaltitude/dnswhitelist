@@ -517,10 +517,13 @@ cmd_repo() {
   #    (F-Droid installs must stay upgradeable from the GitHub releases)
   local apksigner_bin; apksigner_bin=$(command -v apksigner || ls "$sdk_dir"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
   local index_fp signer_fp
-  # the cert hex prints on the LINE AFTER "this key (SHA256):" — grab it
-  # there; (… ) || var="" keeps pipefail+set -e from exiting silently
-  # when the pattern is missing (the [ -n ] guard below then dies loudly)
-  index_fp=$(grep -A1 "this key (SHA256):" <<<"$upd_out" | tail -1 | grep -oE "[0-9A-F]" | tr -d '[:space:]') || index_fp=""
+  # the cert hex prints on the LINE AFTER "this key (SHA256):" — but that
+  # line carries a log-timestamp prefix ("2026-12-13 15:48:14,025 INFO: D3
+  # D5 …"), so take the LAST spaced-hex-pair run on the line (the cert)
+  # and strip spaces; (…) || var="" keeps pipefail+set -e from exiting
+  # silently when the pattern is missing (the [ -n ] guard then dies loudly)
+  index_fp=$(grep -A1 "this key (SHA256):" <<<"$upd_out" | tail -1 | grep -oE "([0-9A-F]{2} )+[0-9A-F]{2}" | tail -1 | tr -d '[:space:]') || index_fp=""
+
   [ -n "$index_fp" ] || die "fdroid update did not report the index signing cert — cannot verify the trust chain"
   signer_fp=$("$apksigner_bin" verify --print-certs "$signed_apk" 2>/dev/null | grep -oE "SHA-256 digest: [0-9a-f]+" | head -1 | grep -oE "[0-9a-f]+$") || signer_fp=""
   [ "$index_fp" = "$signer_fp" ] || die "index signing cert (${index_fp:-none}) != APK signer cert (${signer_fp:-none}) — F-Droid installs would not be upgradeable from the GitHub releases; aborting"

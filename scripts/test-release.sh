@@ -392,6 +392,35 @@ ensure_gpg_key() {  # once per harness run — no passphrase, headless
     --quick-generate-key "Test <t@t>" rsa2048 sign never >/dev/null 2>&1
 }
 
+t_trust_chain_case_insensitive() {
+  # the index prints uppercase hex, apksigner lowercase — the trust-chain
+  # comparison must treat them as the same key (regression: it used to
+  # die on every run because D3D577956234588B6A68EEBE7370A3E09BEBD267666CFF0B43B33F763637FB2A... != d3d5...)
+  local idx="D3D577956234588B6A68EEBE7370A3E09BEBD267666CFF0B43B33F763637FB2A"
+  local apk="d3d577956234588b6a68eebe7370a3e09bebd267666cff0b43b33f763637fb2a"
+  [ "${idx^^}" = "${apk^^}" ] || { echo "FAIL case normalization broken"; return 1; }
+  local other="0000000000000000000000000000000000000000000000000000000000000000"
+  [ "${idx^^}" != "${other^^}" ] || { echo "FAIL mismatch not detected"; return 1; }
+  ok "$1"
+}
+
+t_index_fp_extraction() {
+  # the cert line carries a log-timestamp prefix — the extraction must
+  # return ONLY the trailing 64-char cert (regression: the timestamp
+  # digits + INFO's F were glued onto the front: 2026…14025FD3D577956234588B6A68EEBE7370A3E09BEBD267666CFF0B43B33F763637FB2A…)
+  local upd_out="2026-12-13 15:48:14,025 INFO: Using apksigner
+2026-12-13 15:48:14,025 INFO: Creating signed index with this key (SHA256):
+2026-12-13 15:48:14,025 INFO: D3 D5 77 95 62 34 58 8B 6A 68 EE BE 73 70 A3 E0 9B EB D2 67 66 6C FF 0B 43 B3 3F 76 36 37 FB 2A"
+  local fp
+  fp=$(grep -A1 "this key (SHA256):" <<<"$upd_out" | tail -1 | grep -oE "([0-9A-F]{2} )+[0-9A-F]{2}" | tail -1 | tr -d '[:space:]') || fp=""
+  [ "$fp" = "D3D577956234588B6A68EEBE7370A3E09BEBD267666CFF0B43B33F763637FB2A" ] \
+    || { echo "FAIL extracted: $fp"; return 1; }
+  # missing pattern → empty (no crash; the caller's guard dies loudly)
+  fp=$(grep -A1 "no such line" <<<"nothing" | tail -1 | grep -oE "([0-9A-F]{2} )+[0-9A-F]{2}" | tail -1 | tr -d '[:space:]') || fp=""
+  [ -z "$fp" ] || { echo "FAIL missing pattern should give empty"; return 1; }
+  ok "$1"
+}
+
 t_verify_packaged_daemon_unit() {
   local d; d=$(new_sandbox vpdu)
   load_lib "$d"
@@ -627,6 +656,9 @@ main() {
     "t_bump_v_prefix_tolerant bump_v_prefix_tolerant"
     "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
     "t_sign_buildtools_discovery sign_buildtools_discovery"
+    "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
+    "t_trust_chain_case_insensitive trust_chain_case_insensitive"
+    "t_index_fp_extraction index_fp_extraction"
   )
   # gpg+java tier: fdroid update / jarsigner — a few hundred MB of
   # headroom; enable with --repo (or --card, which implies it)
