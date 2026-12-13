@@ -221,7 +221,7 @@ its binary differs byte-wise from the committed one — do NOT refresh
 jniLibs from it unless doing a deliberate daemon bump (rebuild + verify
 on-device, commit, release).
 
-Tests: `cargo test` (daemon, 238) · `gradle :app:testDebugUnitTest` (app, 86).
+Tests: `cargo test` (daemon, 289) · `gradle :app:testDebugUnitTest` (app, 86).
 
 ## Docs
 
