@@ -67,16 +67,22 @@ is unchanged; pairing and upgrades are unaffected).
 - Full-build instructions (both variants, both platforms) consolidated
   in `android/v2/README.md`.
 
-### First F-Droid submission
-- The app is being packaged for F-Droid: the metadata targets this
-  release's source (`build` verified green on the F-Droid CI buildserver,
-  daemon compiled 100% from source there — no prebuilt binaries shipped).
-  The gradle fallback constants (publish auto-bumps them) are what
-  F-Droid's update check reads via `UpdateCheckData`, so tagging a
-  release is the only upstream step for F-Droid updates. Install source
-  widens: GitHub releases + F-Droid (same YubiKey-signed APK on GitHub;
-  F-Droid builds and signs its own from source, so upgrading between
-  the two requires reinstall — signing keys differ by design).
+### F-Droid client distribution via our own repo (same signing key)
+- The app ships through an F-Droid-style repo under our control —
+  served from GitHub Pages (`fdroid/`, branch `gh-pages`,
+  `scripts/release.sh repo`) — built from the SAME YubiKey-signed APKs
+  as the GitHub releases. No re-signing, no rebuilds, no reinstall
+  friction: an APK sideloaded from GitHub upgrades seamlessly to
+  repo-served updates, and F-Droid client users get automatic updates
+  after a one-tap repo add (deep link / QR on the docs page — custom
+  repos aren't in the stock client's default search; discovery is via
+  the README).
+- Not submitted to f-droid.org: that repo re-signs every APK with its
+  own keys — shipping there would mean a different signing key than
+  the GitHub releases, i.e. reinstalls for anyone switching channels.
+  The gradle fallback version constants (publish auto-bumps them)
+  still name every tagged release for no-git builds and any future
+  packaging work.
 
 ### Release machinery: publish auto-bumps the gradle version constants
 - `scripts/release.sh publish` now rewrites the static fallback
@@ -87,8 +93,8 @@ is unchanged; pairing and upgrades are unaffected).
   rev-list count IS the gitCount it writes — self-consistent by
   construction, so tags can never carry stale constants again.
   Idempotent on re-run; refuses to sweep in unrelated uncommitted
-  changes. (This unblocks the F-Droid `Tags` + `UpdateCheckData`
-  update check starting with this release.)
+  changes. (The constants also name every tagged release for no-git
+  builds and any future packaging work.)
 
 ### Artifacts
 - `dnswhitelist-v1.2.6-release.apk` — hardware-key-signed (YubiKey

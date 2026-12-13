@@ -16,6 +16,11 @@
 #                                               # app: main (default) | redteam
 #   scripts/release.sh sign    <version> [app]  # gpg --detach-sign --armor each APK
 #   scripts/release.sh verify  <version> [app]  # gpg --verify + checksums
+#   scripts/release.sh repo    <main-version> [redteam-version]
+#                                               # F-Droid repo on GitHub Pages
+#                                               # from the STAGED, YubiKey-signed
+#                                               # APKs (same signature as the
+#                                               # GitHub release assets)
 #   scripts/release.sh publish <main-version> <redteam-version>
 #                                               # commit-check, tag v<main>,
 #                                               # push, ONE GitHub release with
@@ -56,6 +61,9 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_ROOT="$REPO_ROOT/dist"
+# fdroidserver working dir for the personal F-Droid repo (cmd_repo):
+# config.yml + metadata/ committed, repo/ + keystore machine-local
+FDROID_DIR="$REPO_ROOT/fdroidrepo"
 # Strip a leading 'v' so both "v1.2.0" and "1.2.0" work (TAG re-adds it);
 # passing "v1.2.0" used to produce the double-prefixed dist/vv1.2.0 dir.
 DEFAULT_MAIN_VERSION="${RELEASE_VERSION:-1.2.3}"
@@ -337,12 +345,110 @@ cmd_verify() {
   echo "verify OK ($APP)"
 }
 
+# -- repo --------------------------------------------------------------------
+#
+# Publish the staged, YubiKey-signed APKs as a personal F-Droid repo on
+# GitHub Pages (branch gh-pages, path fdroid/repo). fdroid update reads
+# versionCode/versionName straight from each APK's signing block — the
+# served bytes are the staged release artifacts, never rebuilt or
+# re-signed, so installs upgrade seamlessly from either channel.
+#
+#   scripts/release.sh repo <main-version> [redteam-version]
+#
+# The repo index is signed by the SAME YubiKey (PKCS11 — keystore NONE
+# in fdroidrepo/config.yml); the OpenPGP PIN is prompted, never stored.
+
+cmd_repo() {
+  local main_ver="${1:-}" redteam_ver="${2:-}"
+  [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
+  [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
+  resolve_app main "$main_ver"
+  local MAIN_STAGE="$STAGE"
+  [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $main_ver"
+  local signed_apk="$MAIN_STAGE/$(basename "$PREFIX")-release.apk"
+  [ -f "$signed_apk" ] || die "$(basename "$signed_apk") missing — sign and restage first"
+
+  command -v fdroid >/dev/null 2>&1 || die "fdroid not on PATH — pip install fdroidserver"
+  # The repo index is signed by the YubiKey (keystore NONE + PKCS11).
+  # The card's Signature PIN is "not forced", so the value matters less
+  # than the ceremony — prompt for it, never store or log it.
+  if [ -z "${FDROID_CARD_PIN:-}" ]; then
+    local pin
+    read -rsp "OpenPGP card PIN (repo index signing — empty OK while the PIN is unforced): " pin \
+      || die "PIN prompt needs a TTY (or pre-set FDROID_CARD_PIN)"
+    echo >&2
+    export FDROID_CARD_PIN="${pin:-000000}"
+  fi
+  # scdaemon (gpg-agent's card daemon) holds the reader exclusively and
+  # breaks every PKCS11 op — same dance sign.sh does; gpg respawns it.
+  if pgrep -x scdaemon >/dev/null; then
+    echo "[*] killing scdaemon (holds the reader exclusively)..."
+    gpgconf --kill scdaemon
+    sleep 1
+  fi
+
+  local work="$FDROID_DIR"
+  mkdir -p "$work/repo"
+  # stage EVERY signed artifact currently in dist/ — the repo accumulates
+  # all releases; fdroid update re-indexes whatever is present
+  local copied=0 apk
+  for apk in "$DIST_ROOT"/v*/dnswhitelist-v*-release.apk \
+             "$DIST_ROOT"/redteam-v*/dnswhitelist-redteam-v*-release.apk; do
+    [ -f "$apk" ] || continue
+    cp -f "$apk" "$work/repo/"
+    # serve the GPG sidecars next to the APKs when present
+    [ -f "$apk.asc" ] && cp -f "$apk.asc" "$work/repo/"
+    copied=$((copied + 1))
+  done
+  [ "$copied" -gt 0 ] || die "no signed release APKs found under $DIST_ROOT"
+  echo "[*] staging $copied signed APK(s) into the repo, running fdroid update..."
+  ( cd "$work" && fdroid update )
+  # fdroid update SKIPS unsigned/invalid APKs with only a warning — a
+  # silently-emptied repo must not deploy: the main app MUST be indexed
+  grep -q '"dev.dnswhitelist.app"' "$work/repo/index-v1.json" \
+    || die "dev.dnswhitelist.app missing from the generated index — check fdroid update's output (unsigned/invalid APK?)"
+
+  # deploy: gh-pages branch of this repo, repo/ under fdroid/repo
+  local deploy_dir="$work/gh-pages"
+  local gh_user gh_mail
+  gh_user=$(git -C "$REPO_ROOT" config user.name || echo "dnswhitelist release")
+  gh_mail=$(git -C "$REPO_ROOT" config user.email || echo "release@dnswhitelist.invalid")
+  if [ -d "$deploy_dir/.git" ]; then
+    git -C "$deploy_dir" fetch origin gh-pages && git -C "$deploy_dir" reset --hard origin/gh-pages
+  else
+    rm -rf "$deploy_dir"
+    if git -C "$REPO_ROOT" ls-remote --heads origin gh-pages | grep -q gh-pages; then
+      git clone -q --branch gh-pages --single-branch "$REPO_ROOT" "$deploy_dir"
+    else
+      git clone -q "$REPO_ROOT" "$deploy_dir"
+      git -C "$deploy_dir" checkout -q --orphan gh-pages
+      git -C "$deploy_dir" rm -rqf . 2>/dev/null || true
+    fi
+  fi
+  mkdir -p "$deploy_dir/fdroid"
+  rm -rf "$deploy_dir/fdroid/repo.new"
+  cp -a "$work/repo" "$deploy_dir/fdroid/repo.new"
+  rm -rf "$deploy_dir/fdroid/repo"
+  mv "$deploy_dir/fdroid/repo.new" "$deploy_dir/fdroid/repo"
+  git -C "$deploy_dir" add -A
+  if git -C "$deploy_dir" -c user.name="$gh_user" -c user.email="$gh_mail" diff --cached --quiet; then
+    echo "[=] F-Droid repo unchanged — nothing to deploy"
+  else
+    git -C "$deploy_dir" -c user.name="$gh_user" -c user.email="$gh_mail" commit -q -m "F-Droid repo: $main_ver (+redteam $redteam_ver)"
+    git -C "$deploy_dir" push -q origin gh-pages || die "push failed — fix git auth and re-run repo (it resumes)"
+    echo "[+] F-Droid repo deployed to gh-pages (fdroid/repo)"
+  fi
+  local fp; fp=$(unzip -p "$work/repo/$(basename "$signed_apk")" 2>/dev/null | true)
+  echo "    repo URL: $(git -C "$REPO_ROOT" remote get-url origin | sed -E 's#github.com[:/]##;s#\.git\$##;s#^#https://#;s#\$#/fdroid/repo#' 2>/dev/null || echo 'https://planetaltitude.github.io/dnswhitelist/fdroid/repo')"
+  echo "    index fingerprint (clients pin this on first add):"
+  ( cd "$work" && fdroid showfingerprint 2>/dev/null ) || echo "    (run: cd fdroidrepo && fdroid showfingerprint)"
+}
+
 # -- publish -----------------------------------------------------------------
 #
 # The only step that works across BOTH apps: takes the main version and
 # the redteam version, tags v<main>, pushes, and attaches both apps'
 # staged artifacts to ONE GitHub release.
-
 cmd_publish() {
   local main_ver="${1:-}" redteam_ver="${2:-}"
   [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
@@ -454,9 +560,11 @@ case "${1:-}" in
   build)   shift; cmd_build "$@" ;;
   sign)    shift; cmd_sign "$@" ;;
   verify)  shift; cmd_verify "$@" ;;
+  repo)    shift; cmd_repo "$@" ;;
   publish) shift; cmd_publish "$@" ;;
   *) die "usage: scripts/release.sh build <version> [main|redteam]
         scripts/release.sh sign <version> [main|redteam]
         scripts/release.sh verify <version> [main|redteam]
+        scripts/release.sh repo <main-version> [redteam-version]
         scripts/release.sh publish <main-version> <redteam-version>" ;;
 esac

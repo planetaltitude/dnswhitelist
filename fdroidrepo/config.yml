@@ -1,0 +1,32 @@
+# fdroidserver config for the dnswhitelist F-Droid repo.
+#
+# This repo distributes the SAME YubiKey-signed APKs as the GitHub
+# releases — fdroid update reads versionCode/versionName straight out
+# of each APK's signing block; nothing is rebuilt or re-signed here.
+# Managed by scripts/release.sh repo (stages artifacts from dist/,
+# runs fdroid update, deploys repo/ to the gh-pages branch).
+#
+# The repo INDEX is signed by the same YubiKey OpenPGP key that signs
+# the APKs: keystore NONE + smartcardoptions = Java PKCS11 via OpenSC
+# (the sign.sh machinery; expect the same scdaemon dance). The index
+# fingerprint clients pin on first add IS the YubiKey's key — one key,
+# one trust root, no software keystore anywhere. The PIN is prompted
+# for at runtime (or pre-set FDROID_CARD_PIN); never stored.
+
+repo_url: "https://planetaltitude.github.io/dnswhitelist/fdroid/repo"
+repo_name: "dnswhitelist"
+repo_maxage: 7
+
+keystore: "NONE"
+
+smartcardoptions: |
+  -storetype PKCS11
+  -providerClass sun.security.pkcs11.SunPKCS11
+  -providerArg opensc.cfg
+
+repo_keyalias: "SIG certificate"
+
+# PKCS11 keystore password = the OpenPGP card PIN ("Signature PIN:
+# not forced" — any value passes, the card enforces its own policy).
+keystorepass: {env: FDROID_CARD_PIN}
+keypass: {env: FDROID_CARD_PIN}
