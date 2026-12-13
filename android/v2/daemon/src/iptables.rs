@@ -753,12 +753,12 @@ pub fn build_teardown_flush_stream(cfg: &Config, policy: &str) -> String {
     restore_block("filter", &ops)
 }
 
-pub fn build_teardown_flush_stream_nat(cfg: &Config) -> String {
+pub fn build_teardown_flush_stream_nat(_cfg: &Config) -> String {
     let (_, nat_chain, _) = chain_names();
     restore_block("nat", &[format!("-F {}", nat_chain)])
 }
 
-pub fn build_teardown_flush_stream_raw(cfg: &Config) -> String {
+pub fn build_teardown_flush_stream_raw(_cfg: &Config) -> String {
     let (_, _, raw_chain) = chain_names();
     restore_block("raw", &[format!("-F {}", raw_chain)])
 }
@@ -1133,7 +1133,7 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
     // no mirror pile-up when the sniffer is dead; NOT a security gate —
     // the REJECT below blocks regardless).
     if include_tee {
-        let mut tee = v(&["-j", "TEE", "--gateway", "127.0.0.1", "-m", "limit", "--limit", "30/min", "--limit-burst", "30"]);
+        let tee = v(&["-j", "TEE", "--gateway", "127.0.0.1", "-m", "limit", "--limit", "30/min", "--limit-burst", "30"]);
         if cfg.comment_mark {
             let mut marked = comment_args(cfg);
             marked.extend(tee);
@@ -1145,7 +1145,7 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
     // terminal blocker — in-chain AFTER the queue and tee (vpnhotspot
     // fail-open gap: the packet must never return to FORWARD
     // un-terminated)
-    let mut rej = v(&["-j", "REJECT", "--reject-with", "icmp-port-unreachable"]);
+    let rej = v(&["-j", "REJECT", "--reject-with", "icmp-port-unreachable"]);
     if cfg.comment_mark {
         let mut marked = comment_args(cfg);
         marked.extend(rej);

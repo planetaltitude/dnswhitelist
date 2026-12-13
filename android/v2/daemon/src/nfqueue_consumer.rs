@@ -29,7 +29,6 @@
 
 use crate::daemon_loop::Shared;
 use crate::listeners::StopFlag;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 pub const QUEUE_NUM: u32 = 100;
@@ -39,15 +38,13 @@ const NETLINK_NETFILTER: i32 = 12;
 const AF_NETLINK: i32 = 16;
 const SOCK_RAW: i32 = 3;
 
-// message types (NFNL_SUBSYS_QUEUE << 8 | msg)
+// message types (NFNL_SUBSYS_QUEUE << 8 | msg) — uapi nfnetlink_queue.h:
+//   NFQNL_MSG_PACKET=0, NFQNL_MSG_CONFIG=1, NFQNL_MSG_VERDICT=2,
+//   NFQNL_MSG_MAX; the subsys shift: (NFNL_SUBSYS_QUEUE << 8) | msg.
 pub const NFNL_SUBSYS_QUEUE: u16 = 1;
 const NFQNL_MSG_PACKET: u16 = 0;
-const NFQNL_MSG_CONFIG: u16 = 1; // hmm — see below
+const NFQNL_MSG_CONFIG: u16 = 1;
 const NFQNL_MSG_VERDICT: u16 = 2;
-// NOTE: the uapi enum is: NFQNL_MSG_PACKET=0, NFQNL_MSG_CONFIG=1,
-// NFQNL_MSG_VERDICT=2? Correct uapi (nfnetlink_queue.h):
-//   NFQNL_MSG_PACKET, NFQNL_MSG_CONFIG, NFQNL_MSG_VERDICT,
-//   NFQNL_MSG_MAX — ids 0,1,2. The subsys shift: (1<<8)|msg.
 
 // attr types
 pub const NFQA_PACKET_HDR: u16 = 1;
@@ -135,7 +132,8 @@ pub fn parse_packet_msg(raw: &[u8]) -> Option<QueuedPacket> {
     }
     let nl_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
     let nl_type = u16::from_le_bytes([raw[4], raw[5]]);
-    if nl_len > raw.len() || (nl_type & 0xFF00) != (NFNL_SUBSYS_QUEUE << 8) || (nl_type & 0xFF) != 0 {
+    if nl_len > raw.len() || (nl_type & 0xFF00) != (NFNL_SUBSYS_QUEUE << 8)
+        || (nl_type & 0xFF) != NFQNL_MSG_PACKET {
         return None; // not NFQNL_MSG_PACKET
     }
     let body = &raw[20..nl_len];
@@ -208,7 +206,7 @@ pub fn build_verdict_msg(queue: u32, id: u32, verdict: u32) -> Vec<u8> {
     body.push(0u8);
     body.extend_from_slice(&(queue as u16).to_be_bytes());
     body.extend(nla(NFQA_VERDICT_HDR, &vh));
-    let nl_type = (NFNL_SUBSYS_QUEUE << 8) | 2u16; // NFQNL_MSG_VERDICT
+    let nl_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_VERDICT;
     let mut msg = Vec::with_capacity(16 + body.len());
     msg.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
     msg.extend_from_slice(&nl_type.to_le_bytes());
@@ -243,7 +241,7 @@ pub fn build_bind_msg(queue: u32) -> Vec<u8> {
     params.push(NFQNL_COPY_PACKET);
     params.push(0);
     body.extend(nla(NFQA_CFG_PARAMS, &params));
-    let nl_type = (NFNL_SUBSYS_QUEUE << 8) | 1u16; // NFQNL_MSG_CONFIG
+    let nl_type = (NFNL_SUBSYS_QUEUE << 8) | NFQNL_MSG_CONFIG;
     let mut msg = Vec::with_capacity(16 + body.len());
     msg.extend_from_slice(&((16 + body.len()) as u32).to_le_bytes());
     msg.extend_from_slice(&nl_type.to_le_bytes());

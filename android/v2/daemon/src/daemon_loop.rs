@@ -88,7 +88,7 @@ pub fn format_epoch_local(epoch: i64, offset_sec: i32) -> String {
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
+    let _y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp = (5 * doy + 2) / 153; // [0, 11]
     let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
@@ -374,7 +374,7 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
             // argv is ["-D", <chain>, ...spec]; non-filter tables need
             // the -t flag FIRST (iptables argv: -t precedes the op)
             let table = chain_ref.split(':').next().unwrap_or("filter");
-            let mut cmd = if table == "filter" {
+            let cmd = if table == "filter" {
                 argv
             } else {
                 let mut with_t = vec!["-t".to_string(), table.to_string()];
@@ -1730,7 +1730,7 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
         // queue that never drains under sustained load means the rate
         // limiter is broken — watchdog territory, not ours.
         if shared.stop.is_set() {
-            let mut q = shared.pair_queue.lock().unwrap();
+            let q = shared.pair_queue.lock().unwrap();
             if q.is_empty() {
                 return;
             }

@@ -24,8 +24,8 @@
 //!   - 1 s cadence: 5 entries today (~1ms), realistic 100-300 tether
 //!     conns (~1-5ms = 0.1-0.5% of a core), pathological 10k (~50-150ms
 //!     = 5-15% at 1 Hz) → the loop scales its OWN interval by table size
-//!     (see CADENCE): ≥1 s only under 1000 entries, 10 s over 5000,
-//!     skipping + warning over 50k. Memory: O(n) transient per cycle
+//!     (see CADENCE): 1 s under 5000 entries, 10 s over 5000,
+//!     skipping + warning over 100k. Memory: O(n) transient per cycle
 //!     (one string per entry), nothing retained across cycles but the
 //!     previous entry-key set.
 //!
@@ -48,7 +48,6 @@ pub const CONNTRACK_PROC: &str = "/proc/net/nf_conntrack";
 const CADENCE_DEFAULT_SECS: u64 = 1;
 const CADENCE_BACKOFF_SECS: u64 = 10;
 const CADENCE_BACKOFF_THRESHOLD: usize = 5000;
-const CADENCE_SKIP_THRESHOLD: usize = 50_000;
 /// Table sizes over which a cycle is skipped entirely (warn once).
 const CADENCE_WARN_THRESHOLD: usize = 100_000;
 
