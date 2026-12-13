@@ -151,12 +151,18 @@ scripts/release.sh verify 1.1.0
 scripts/release.sh publish 1.1.0
 ```
 
-The desktop build cannot cross-compile the Rust daemon (no NDK there):
-`copy-daemon.gradle` skips the copy when the cargo target binary is
-missing and the committed `jniLibs/arm64-v8a/libdnsdaemon.so` ships
-as-is. `scripts/release.sh build` verifies the packaged `.so` against
-the committed binary — a stale build fails the release. Bump the daemon
-ONLY on a machine that can build it (see below): rebuild, refresh
+The build now compiles the daemon from source automatically: `preBuild`
+runs `daemon/build-daemon.sh`, which is platform-aware — on a desktop
+with cargo + the Android NDK it cross-compiles (`rustup target add
+aarch64-linux-android`; the NDK is found via `$NDK_DIR`,
+`$ANDROID_NDK_HOME`, `$ANDROID_HOME/ndk/*`, or `~/android-sdk/ndk/*`),
+and a fresh binary always wins. A toolchain-less desktop falls back to
+the committed `jniLibs/arm64-v8a/libdnsdaemon.so` with a loud advisory —
+that prebuilt is DEPRECATED (kept as a tracked fallback; the F-Droid
+build recipe runs `build-daemon.sh` so its builds always compile from
+source). `scripts/release.sh build` still verifies the packaged `.so`
+against the committed binary — a stale build fails the release. Bump the
+daemon on a machine that can build it (see below): rebuild, refresh
 jniLibs, commit, then release.
 
 Debug builds work the same way: `cd android/v2/app && ./gradlew
@@ -165,8 +171,10 @@ assembleDebug` (first run downloads Gradle 8.7 via the wrapper).
 ### On-device (Termux — can build the daemon)
 
 ```sh
-cd android/v2/daemon && cargo build --release --target aarch64-linux-android
-# the app build copies the binary into jniLibs
+cd android/v2/daemon && ./build-daemon.sh   # or: cargo build --release --target aarch64-linux-android
+# the app build runs build-daemon.sh itself at preBuild and copies the
+# fresh binary into jniLibs — a manual daemon build is only needed for
+# iterating on the daemon alone
 cd ../app && gradle :app:assembleDebug
 # or, for the release: rebuild the daemon first, refresh jniLibs, commit
 # (the app build auto-detects the Termux aapt2 — no override to maintain)

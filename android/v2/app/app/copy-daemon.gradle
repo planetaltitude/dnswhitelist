@@ -1,19 +1,41 @@
-// Sync the Rust daemon binary into jniLibs (build once in ../daemon, the
-// app build picks it up). Run: ./gradlew -PdaemonOnly copyDaemon
+// Sync the Rust daemon binary into jniLibs. preBuild BUILDS the daemon
+// from source first (../daemon/build-daemon.sh — platform-aware: termux
+// cargo, or NDK cross-compile on Linux/desktop); a fresh compile always
+// wins. Run: ./gradlew -PdaemonOnly copyDaemon
 //
-// When the cargo target binary is missing (e.g. a desktop build machine
-// without the Android NDK), the copy is SKIPPED and the committed
-// jniLibs binary ships as-is — the release freshness check
-// (scripts/release.sh build) verifies the packaged .so against the
-// committed source of truth, so a stale binary fails the release.
+// The committed jniLibs binary remains as an ADVISORY fallback for
+// toolchain-less machines (e.g. a desktop box without cargo/NDK): the
+// script exits 1 with instructions, the copy below prints a loud
+// deprecated-path warning, and the build proceeds with the committed
+// .so. That prebuilt is DEPRECATED — releases should come from a fresh
+// build; scripts/release.sh's freshness check still verifies the
+// packaged .so against the committed source of truth.
 def daemonBin = rootProject.file('../daemon/target/aarch64-linux-android/release/dns_whitelist_daemon')
-if (daemonBin.exists()) {
-    tasks.register('copyDaemon', Copy) {
-        from daemonBin
-        into file('src/main/jniLibs/arm64-v8a')
-        rename { 'libdnsdaemon.so' }
-    }
-    preBuild.dependsOn 'copyDaemon'
-} else {
-    println "copyDaemon: ${daemonBin} missing — using the committed jniLibs libdnsdaemon.so"
+
+tasks.register('buildDaemon', Exec) {
+    workingDir rootProject.file('../daemon')
+    commandLine 'bash', 'build-daemon.sh'
+    // toolchain-less machines: the script exits 1 with setup
+    // instructions; copyDaemon falls back to the committed jniLibs
+    // binary with the advisory below
+    ignoreExitValue true
 }
+
+tasks.register('copyDaemon') {
+    dependsOn 'buildDaemon'
+    doLast {
+        if (daemonBin.exists()) {
+            copy {
+                from daemonBin
+                into file('src/main/jniLibs/arm64-v8a')
+                rename { 'libdnsdaemon.so' }
+            }
+            println 'copyDaemon: packaged the freshly built daemon (build-daemon.sh)'
+        } else {
+            println 'copyDaemon: no fresh daemon build (no cargo/NDK on this machine) — using the committed jniLibs libdnsdaemon.so'
+            println 'copyDaemon: ADVISORY — the committed prebuilt daemon is DEPRECATED; install cargo (+ rustup target add aarch64-linux-android) and the NDK, or build on-device (android/TOOLCHAIN_INSTALLED.md)'
+        }
+    }
+}
+
+preBuild.dependsOn 'copyDaemon'
