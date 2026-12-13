@@ -565,10 +565,12 @@ cmd_repo() {
   git -C "$REPO_ROOT" push -q origin gh-pages \
     || die "pushing gh-pages to the remote failed — fix git auth and re-run repo (it resumes)"
   echo "[+] F-Droid repo pushed to the remote (gh-pages)"
-  local fp; fp=$(unzip -p "$work/repo/$(basename "$signed_apk")" 2>/dev/null | true)
-  echo "    repo URL: $(git -C "$REPO_ROOT" remote get-url origin | sed -E 's#github.com[:/]##;s#\.git\$##;s#^#https://#;s#\$#/fdroid/repo#' 2>/dev/null || echo 'https://planetaltitude.github.io/dnswhitelist/fdroid/repo')"
-  echo "    index fingerprint (clients pin this on first add):"
-  ( cd "$work" && fdroid showfingerprint 2>/dev/null ) || echo "    (run: cd fdroidrepo && fdroid showfingerprint)"
+  # the repo URL comes from config.yml (the remote may be an SSH alias);
+  # the fingerprint is the index cert just verified above
+  local repo_url; repo_url=$(grep -oE '^repo_url: *"?[^" ]+' "$FDROID_DIR/config.yml" | head -1 | cut -d' ' -f2 | tr -d '"')
+  echo "    repo URL: ${repo_url:-https://planetaltitude.github.io/dnswhitelist/fdroid/repo}"
+  echo "    index fingerprint (clients pin this on first add): ${index_fp,,}"
+  echo "    (grouped: $(echo "${index_fp,,}" | fold -w8 | tr '\n' ' '))"
 }
 
 # -- publish -----------------------------------------------------------------
