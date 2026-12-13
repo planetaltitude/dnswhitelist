@@ -18,3 +18,4 @@ android/v2/daemon/connmark_gen
 # fdroidrepo: machine-local fdroidserver state (index keystore, generated index)
 fdroidrepo/repo/
 fdroidrepo/gh-pages/
+fdroidrepo/tmp/
