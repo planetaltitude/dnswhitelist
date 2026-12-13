@@ -231,14 +231,18 @@ the packaged `.so` against the committed one. See `android/v2/README.md`
 
 ```sh
 # build + stage dist/v<version>/ (release + debug APKs, checksums, notes)
-scripts/release.sh build 1.1.0
+scripts/release.sh build 1.2.6
 
-# hardware-sign the release APK (YubiKey PKCS11 — touch + card PIN)
-cd android/v2 && ./sign.sh && cd - && scripts/release.sh build 1.1.0
+# hardware-sign the release APK (YubiKey PKCS11 — touch + card PIN),
+# then RESTAGE so the signed APK becomes the staged release artifact
+cd android/v2 && ./sign.sh && cd - && scripts/release.sh build 1.2.6
 
 # GPG sidecars, verify, tag/push/GitHub release
-scripts/release.sh sign 1.1.0 && scripts/release.sh verify 1.1.0
-scripts/release.sh publish 1.1.0
+scripts/release.sh sign 1.2.6 && scripts/release.sh verify 1.2.6
+scripts/release.sh publish 1.2.6 0.1.3   # publish takes BOTH apps' versions;
+                                         # it auto-bumps the main app's gradle
+                                         # fallback version constants right
+                                         # before tagging
 ```
 
 Debug builds work the same way on the desktop:

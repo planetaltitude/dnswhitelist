@@ -67,6 +67,18 @@ is unchanged; pairing and upgrades are unaffected).
 - Full-build instructions (both variants, both platforms) consolidated
   in `android/v2/README.md`.
 
+### Release machinery: publish auto-bumps the gradle version constants
+- `scripts/release.sh publish` now rewrites the static fallback
+  constants in `android/v2/app/app/build.gradle` (`def gitCount` /
+  `def gitName` — what no-git builds use and F-Droid's update check
+  reads via `UpdateCheckData`) as its final release commit, right
+  before cutting the tag: the bump commit is the tagged HEAD and its
+  rev-list count IS the gitCount it writes — self-consistent by
+  construction, so tags can never carry stale constants again.
+  Idempotent on re-run; refuses to sweep in unrelated uncommitted
+  changes. (This unblocks the F-Droid `Tags` + `UpdateCheckData`
+  update check starting with this release.)
+
 ### Artifacts
 - `dnswhitelist-v1.2.6-release.apk` — hardware-key-signed (YubiKey
   PKCS11) — the device-install artifact
