@@ -1,0 +1,6 @@
+# Pinned so a desktop NDK rebuild at a given commit is byte-reproducible
+# across machines — a different rustc changes codegen. Termux (distro
+# rust, no rustup) ignores this file and builds natively for its own
+# arch — the on-device path is functional, not reproducible-bytes.
+[toolchain]
+channel = "1.98.1"

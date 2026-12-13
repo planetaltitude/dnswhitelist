@@ -85,6 +85,20 @@ else
     echo "build-daemon: termux on-device build (native bionic toolchain)"
 fi
 
+# --- reproducible output (byte-identical across checkout paths/machines) ---
+# rustc bakes absolute paths into panic locations and metadata: the
+# workspace dir, the cargo registry sources (absolute under CARGO_HOME)
+# and OUT_DIR (under ./target). Remap all three to fixed placeholders;
+# same rustc + same Cargo.lock + same NDK -> byte-identical binary.
+# (Termux native builds use a different std/toolchain — reproducibility
+# is a property of the desktop NDK distribution path.) Incremental
+# compilation artifacts are nondeterministic — off in release, forced
+# off here regardless. Cargo.lock pins dependency versions.
+export CARGO_INCREMENTAL=0
+export RUSTFLAGS="\
+ --remap-path-prefix $PWD=/daemon \
+ --remap-path-prefix ${CARGO_HOME:-$HOME/.cargo}/registry/src=/.cargo-registry"
+
 cargo build --release --target "$TARGET"
 [ -f "$BIN" ] || { echo "build-daemon: cargo reported success but $BIN is missing" >&2; exit 1; }
 echo "build-daemon: OK ($BIN)"

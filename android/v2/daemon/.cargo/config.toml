@@ -1,0 +1,5 @@
+# Reproducibility hygiene for hand-run `cargo build` (the canonical
+# entry is build-daemon.sh, which additionally remaps absolute paths —
+# something this static file can't do).
+[profile.release]
+incremental = false
