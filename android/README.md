@@ -77,7 +77,7 @@ fastboot erase avb_custom_key
 fastboot flash avb_custom_key avb_pkmd.bin
 ```
 
-Sideload the OTA itself (avoids `Device is corrupt. It can't be trusted`):
+Sideload the OTA itself (avoids `Device is corrupt. It can't be trusted` and ensures future OTA updates will likely work):
 
 1. `fastboot reboot recovery`
 2. Android icon with "No command" → hold **power**, press **volume up** once
