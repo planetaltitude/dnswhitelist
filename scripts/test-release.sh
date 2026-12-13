@@ -27,15 +27,25 @@ for fd in /home/ko/miniconda3/envs/*/bin/fdroid /usr/local/bin/fdroid; do
 done
 TMP="$(mktemp -d /tmp/fdroid-release-tests.XXXXXX)"
 
-WANT_CARD=no WANT_FULL=no KEEP=no
+WANT_CARD=no WANT_FULL=no KEEP=no CONTAINED=no
 for arg in "$@"; do
   case "$arg" in
     --card) WANT_CARD=yes ;;
     --full) WANT_FULL=yes ;;
     --keep) KEEP=yes ;;
+    --contained) CONTAINED=yes ;;
     *) echo "usage: test-release.sh [--card] [--full] [--keep]" >&2; exit 2 ;;
   esac
 done
+
+# blast-radius containment: run the whole suite inside a memory-capped
+# systemd scope — a runaway test dies alone instead of OOM-killing the
+# box (this machine: 6.4GB, no swap)
+if [ "$CONTAINED" != yes ] && command -v systemd-run >/dev/null 2>&1 \
+   && systemd-run --user --quiet --scope true 2>/dev/null; then
+  exec systemd-run --user --quiet --scope -p MemoryMax=700M -p MemorySwapMax=0 \
+    env CONTAINED=1 bash "$0" --contained "$@"
+fi
 [ "$KEEP" = yes ] || trap 'rm -rf "$TMP"' EXIT
 
 PASS=0 FAIL=0 SKIP=0
@@ -82,12 +92,17 @@ run_test() {
   local fn="$1"
   local name="$2"
   local log="$TMP/log-$name"
-  if ( set -e; export TMP REPO_GIT APKSIGNER SIGNED_FIXTURE; "$fn" "$name" ) >"$log" 2>&1; then
-    PASS=$((PASS+1)); echo "PASS $name"
+  local mem_before mem_after
+  mem_before=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+  if ( set -e; [ -n "${HARNESS_TRACE:-}" ] && set -x
+       export TMP REPO_GIT APKSIGNER SIGNED_FIXTURE; "$fn" "$name" ) >"$log" 2>&1; then
+    mem_after=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+    PASS=$((PASS+1)); echo "PASS $name (avail ${mem_before}→${mem_after}MB)"
   elif grep -q "^SKIP" "$log"; then
     SKIP=$((SKIP+1)); echo "SKIP $name ($(sed -n 's/^SKIP [^ ]* //p' "$log" | head -1))"
   else
-    FAIL=$((FAIL+1)); echo "FAIL $name"; sed 's/^/    | /' "$log" >&2
+    mem_after=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+    FAIL=$((FAIL+1)); echo "FAIL $name (avail ${mem_before}→${mem_after}MB)"; sed 's/^/    | /' "$log" >&2
   fi
 }
 
@@ -284,28 +299,56 @@ t_repo_deploy_idempotent() {
 t_daemon_reproducible_across_paths() {
   command -v cargo >/dev/null 2>&1 || { skip "$1" "no cargo"; return; }
   [ -n "${ANDROID_HOME:-}" ] || { skip "$1" "ANDROID_HOME not set"; return; }
-  local a="$TMP/pathA" b="$TMP/pathB"
-  git clone -q --shared "$REPO_GIT" "$a"
-  git clone -q --shared "$REPO_GIT" "$b"
-  # reduced profile for the TEST builds: LTO off + single-job serial
-  # compiles keep memory/link cost near floor; both builds get the SAME
-  # env, so the path-remap determinism assertion is unchanged (LTO-mode
-  # byte-identity is asserted by the real release pipeline instead)
-  local cheap_env=(
-    env CARGO_PROFILE_RELEASE_LTO=false
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-        CARGO_BUILD_JOBS=1
-  )
-  ( cd "$a/android/v2/daemon" && "${cheap_env[@]}" bash build-daemon.sh >/dev/null 2>&1 ) \
+  # synthetic dependency-free crate in two temp dirs — mirrors
+  # build-daemon.sh's remap flags (asserted below so the mirror can't
+  # drift) at ~150MB peak instead of multi-GB real-daemon builds; the
+  # real daemon's fresh-vs-committed identity is checked at every
+  # release build by verify_packaged_daemon
+  local a="$TMP/pathA" b="$TMP/pathB" dir
+  for dir in "$a" "$b"; do
+    mkdir -p "$dir/src"
+    cat > "$dir/Cargo.toml" <<CARGO
+[package]
+name = "repro_probe"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "repro_probe"
+path = "src/main.rs"
+[profile.release]
+strip = true
+CARGO
+    cat > "$dir/src/main.rs" <<'RUST'
+fn main() {
+    // panic-location metadata is what embeds absolute build paths
+    let here = std::panics::Location::caller();
+    std::hint::black_box((here.file(), here.line()));
+    println!("repro-probe");
+}
+RUST
+  done
+  local ndk; ndk=$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -1)
+  [ -n "$ndk" ] || { skip "$1" "no NDK"; return; }
+  local pre="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+  export CARGO_INCREMENTAL=0
+  export CARGO_BUILD_JOBS=1
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$pre/aarch64-linux-android24-clang"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$pre/llvm-ar"
+  local RUSTFLAGS_A="--remap-path-prefix $a=/daemon"
+  local RUSTFLAGS_B="--remap-path-prefix $b=/daemon"
+  ( cd "$a" && RUSTFLAGS="$RUSTFLAGS_A" cargo build --release --target aarch64-linux-android >/dev/null 2>&1 ) \
     || { skip "$1" "build A failed"; return; }
-  ( cd "$b/android/v2/daemon" && "${cheap_env[@]}" bash build-daemon.sh >/dev/null 2>&1 ) \
+  ( cd "$b" && RUSTFLAGS="$RUSTFLAGS_B" cargo build --release --target aarch64-linux-android >/dev/null 2>&1 ) \
     || { skip "$1" "build B failed"; return; }
   local ma mb leaks
-  ma=$(md5sum "$a/android/v2/daemon/target/aarch64-linux-android/release/dns_whitelist_daemon" | cut -d' ' -f1)
-  mb=$(md5sum "$b/android/v2/daemon/target/aarch64-linux-android/release/dns_whitelist_daemon" | cut -d' ' -f1)
-  leaks=$(strings "$a/android/v2/daemon/target/aarch64-linux-android/release/dns_whitelist_daemon" | grep -F "$a" | head -1)
+  ma=$(md5sum "$a/target/aarch64-linux-android/release/repro_probe" | cut -d' ' -f1)
+  mb=$(md5sum "$b/target/aarch64-linux-android/release/repro_probe" | cut -d' ' -f1)
+  leaks=$(strings "$a/target/aarch64-linux-android/release/repro_probe" | grep -F "$a" | head -1 || true)
   [ "$ma" = "$mb" ] && [ -z "$leaks" ] \
     || { echo "FAIL md5 A=$ma B=$mb; path leak: $leaks"; return 1; }
+  # the mirror can't drift from the prod remap flags
+  grep -q -- '--remap-path-prefix \$PWD=/daemon' "$REPO_GIT/android/v2/daemon/build-daemon.sh" \
+    || { echo "FAIL build-daemon.sh remap flags changed — update this mirror"; return 1; }
   ok "$1"
 }
 
@@ -333,6 +376,132 @@ t_repo_fingerprint_matches_apk_signer() {
     | grep -oE "SHA-256 digest: [0-9a-f]+" | head -1 | grep -oE "[0-9a-f]+$")
   [ -n "$index_fp" ] && [ "$index_fp" = "$apk_fp" ] \
     || { echo "FAIL index fp: ${index_fp:-none} != apk fp: ${apk_fp:-none}"; return 1; }
+  ok "$1"
+}
+
+# ----------------------------------------------------------------------------
+# sign/verify/publish: GPG legs (throwaway key in a temp GNUPGHOME)
+# ----------------------------------------------------------------------------
+
+ensure_gpg_key() {  # once per harness run — no passphrase, headless
+  export GNUPGHOME="$TMP/gnupg"
+  mkdir -m 700 -p "$GNUPGHOME"
+  gpg --batch --list-secret-keys --with-colons 2>/dev/null | grep -q '^sec' && return 0
+  gpg --batch --pinentry-mode loopback --passphrase '' \
+    --quick-generate-key "Test <t@t>" rsa2048 sign never >/dev/null 2>&1
+}
+
+t_verify_packaged_daemon_unit() {
+  local d; d=$(new_sandbox vpdu)
+  load_lib "$d"
+  resolve_app main 9.9.9-test   # sets JNILIBS_SO
+  local so="$JNILIBS_SO"
+  python3 - "$so" "$d/fake-match.apk" <<'PY'
+import sys, zipfile
+so, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, 'w') as z:
+    z.write(so, 'lib/arm64-v8a/libdnsdaemon.so')
+PY
+  local match_out match_status
+  match_out=$(verify_packaged_daemon "$d/fake-match.apk" 2>&1) && match_status=0 || match_status=$?
+  [ "$match_status" -eq 0 ] || { echo "FAIL matching case died: $match_out"; return 1; }
+  python3 -c "
+import zipfile
+with zipfile.ZipFile('$d/fake-mismatch.apk', 'w') as z:
+    z.writestr('lib/arm64-v8a/libdnsdaemon.so', b'\x00' * 1024)"
+  local mm_out mm_status
+  mm_out=$(verify_packaged_daemon "$d/fake-mismatch.apk" 2>&1) && mm_status=0 || mm_status=$?
+  [ "$mm_status" -ne 0 ] && grep -q "!=" <<<"$mm_out" \
+    || { echo "FAIL mismatch case passed: $mm_out"; return 1; }
+  ok "$1"
+}
+
+t_sign_verify_roundtrip() {
+  local d; d=$(new_sandbox sign-verify)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_sign"; return 1; }
+  [ -s "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc" ] \
+    || { echo "FAIL no .asc produced"; return 1; }
+  cmd_verify 9.9.9-test >/dev/null 2>&1 || { echo "FAIL verify after sign"; return 1; }
+  # tamper one byte — the signature must stop verifying, FOR THE GPG REASON
+  # (die uses exit, so run cmd_verify in a command substitution to catch
+  # its status instead of letting it kill this subshell)
+  printf 'X' | dd of="$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" \
+    bs=1 seek=200 conv=notrunc 2>/dev/null
+  local tv_out tv_status
+  tv_out=$(cmd_verify 9.9.9-test 2>&1) && tv_status=0 || tv_status=$?
+  [ "$tv_status" -ne 0 ] && grep -q "GPG signature INVALID" <<<"$tv_out" \
+    || { echo "FAIL tampered apk not caught by gpg (status=$tv_status): $tv_out"; return 1; }
+  ok "$1"
+}
+
+t_sign_skips_existing_asc() {
+  local d; d=$(new_sandbox sign-skip)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first sign"; return 1; }
+  local asc="$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
+  local sig_before; sig_before=$(md5sum "$asc" | cut -d' ' -f1)
+  local out; out=$(cmd_sign 9.9.9-test 2>&1)
+  local sig_after; sig_after=$(md5sum "$asc" | cut -d' ' -f1)
+  # the empty-.asc path: truncating forces a re-sign
+  : > "$asc"
+  cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL re-sign of empty asc"; return 1; }
+  [ -s "$asc" ] || { echo "FAIL empty asc was not re-signed"; return 1; }
+  grep -q "already signed" <<<"$out" && [ "$sig_before" = "$sig_after" ] \
+    || { echo "FAIL out: $out"; return 1; }
+  ok "$1"
+}
+
+t_publish_full_sandbox() {
+  local d; d=$(new_sandbox publish-full)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  # redteam stage (content irrelevant to publish; names must match)
+  local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
+  mkdir -p "$d/dist/redteam-v0.1.1-test"
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" "$vc" "$d/fdroidrepo/ks.p12" \
+    || { echo "FAIL redteam fixture"; return 1; }
+  echo fake > "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk.asc"
+  # 1. missing main .asc must die
+  rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
+  local out status
+  out=$(cmd_publish 9.9.9-test 0.1.1-test 2>&1) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "missing or empty signature" <<<"$out" \
+    || { echo "FAIL publish accepted unsigned staging: $out"; return 1; }
+  # 2. with sigs: full run — gh stripped from PATH (no real upload)
+  echo fake > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
+  local p clean=""
+  for p in "${PATH//:/ }"; do [ -x "$p/gh" ] || clean="$clean:$p"; done
+  export PATH="${clean#:}"
+  cmd_publish 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL publish run"; return 1; }
+  git -C "$d" rev-parse -q --verify "refs/tags/v9.9.9-test^{commit}" >/dev/null \
+    || { echo "FAIL tag not cut"; return 1; }
+  grep -q "dnswhitelist-redteam-v0.1.1-test" "$d/dist/v9.9.9-test/SHA256SUMS.txt" \
+    || { echo "FAIL SHA256SUMS not merged"; return 1; }
+  # 3. resumable: re-run exits 0, tag unchanged
+  local tag_before; tag_before=$(git -C "$d" rev-parse "refs/tags/v9.9.9-test^{commit}")
+  cmd_publish 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL re-run"; return 1; }
+  [ "$tag_before" = "$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})" ] \
+    || { echo "FAIL tag moved on re-run"; return 1; }
+  ok "$1"
+}
+
+t_repo_versioncode_mismatch_dies() {
+  local d; d=$(new_sandbox repo-vc)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  load_lib "$d"
+  # stage an apk whose versionCode does NOT match the release constants
+  sed -i -E 's/def gitCount = [0-9]+/def gitCount = 999999/' "$d/android/v2/app/app/build.gradle"
+  git -C "$d" commit -q -a --amend --no-edit
+  local out status
+  out=$(cmd_repo 9.9.9-test 2>&1) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "stale APK staged" <<<"$out" \
+    || { echo "FAIL status=$status; out: $out"; return 1; }
   ok "$1"
 }
 
@@ -373,23 +542,44 @@ t_sign_buildtools_discovery() {
 # ----------------------------------------------------------------------------
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
-  run_test t_bump_fresh_self_consistent bump_fresh_self_consistent
-  run_test t_bump_idempotent bump_idempotent
-  run_test t_bump_tag_elsewhere_dies bump_tag_elsewhere_dies
-  run_test t_bump_dirty_tree_dies bump_dirty_tree_dies
-  run_test t_bump_tagged_stale_dies bump_tagged_stale_dies
-  run_test t_bump_v_prefix_tolerant bump_v_prefix_tolerant
-  run_test t_repo_stages_signed_and_asc repo_stages_signed_and_asc
-  run_test t_repo_index_gate_dies_on_unsigned repo_index_gate_dies_on_unsigned
-  run_test t_repo_deploy_idempotent repo_deploy_idempotent
-  run_test t_sign_buildtools_discovery sign_buildtools_discovery
+  local only="${TEST_ONLY:-}"
+  local tests=(
+    "t_bump_fresh_self_consistent bump_fresh_self_consistent"
+    "t_bump_idempotent bump_idempotent"
+    "t_bump_tag_elsewhere_dies bump_tag_elsewhere_dies"
+    "t_bump_dirty_tree_dies bump_dirty_tree_dies"
+    "t_bump_tagged_stale_dies bump_tagged_stale_dies"
+    "t_bump_v_prefix_tolerant bump_v_prefix_tolerant"
+    "t_repo_stages_signed_and_asc repo_stages_signed_and_asc"
+    "t_repo_index_gate_dies_on_unsigned repo_index_gate_dies_on_unsigned"
+    "t_repo_deploy_idempotent repo_deploy_idempotent"
+    "t_sign_buildtools_discovery sign_buildtools_discovery"
+    "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
+    "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
+    "t_sign_verify_roundtrip sign_verify_roundtrip"
+    "t_sign_skips_existing_asc sign_skips_existing_asc"
+    "t_publish_full_sandbox publish_full_sandbox"
+    "t_repo_versioncode_mismatch_dies repo_versioncode_mismatch_dies"
+  )
+  local t
+  for t in "${tests[@]}"; do
+    [ -n "$only" ] && [ "${t#* }" != "$only" ] && continue
+    run_test $t
+  done
   if [ "$WANT_CARD" = yes ]; then
     run_test t_repo_fingerprint_matches_apk_signer repo_fingerprint_matches_apk_signer
   fi
   if [ "$WANT_FULL" = yes ]; then
-    # heavy: real builds (cargo + gradle) — run on a machine that can take it
-    run_test t_daemon_reproducible_across_paths daemon_reproducible_across_paths
-    run_test t_full_build_versioncode_matches full_build_versioncode_matches
+    # heavy: a real gradle build — needs real memory; skip politely on
+    # small boxes (the versionCode invariant is gradle's own rev-list
+    # count, already pinned by the versioning tests)
+    local avail
+    avail=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
+    if [ "${avail:-0}" -lt 2500 ]; then
+      SKIP=$((SKIP+1)); echo "SKIP full_build_versioncode_matches (needs >=2.5GB free, have ${avail:-?}MB)"
+    else
+      run_test t_full_build_versioncode_matches full_build_versioncode_matches
+    fi
   fi
   echo "== $PASS pass, $FAIL fail, $SKIP skip"
   [ "$FAIL" -eq 0 ]
