@@ -184,6 +184,41 @@ cd ../app && gradle :app:assembleDebug
 packaged `.so` is fresh, and can install as root: `bash
 android/v2/build_apk.sh -i -r`.
 
+### Full build (both variants, both platforms)
+
+```sh
+cd android/v2/app && ./gradlew assembleRelease assembleDebug
+# outputs: app/build/outputs/apk/{debug,release}/
+```
+
+One-time setup: the Android SDK (`sdk.dir` in `app/local.properties`) +
+JDK 17 (desktop) or the termux packages (`setup_toolchain.sh`). The
+daemon step is automatic (`preBuild` → `daemon/build-daemon.sh`) — no
+manual cargo invocation needed. Requirements per platform:
+
+- **Termux/on-device**: termux `rust` pkg ships the `aarch64-linux-android`
+  std and links bionic natively — no NDK. Verified on-device (the
+  original build path).
+- **Desktop**: cargo (rustup) with `rustup target add
+  aarch64-linux-android` + the Android NDK (~2.5 GB unpacked; discovery
+  order `$NDK_DIR` → `$ANDROID_NDK_HOME` → `$ANDROID_HOME/ndk/*` →
+  `~/android-sdk/ndk/*`). The cross-compile itself is verified (r27c,
+  minSdk-24 clang wrapper → arm64 ELF); a full desktop daemon build also
+  needs crates.io access on first build (the registry is cached per
+  machine — a machine whose cache predates `Cargo.lock` and blocks
+  crates.io egress cannot resolve offline).
+- **No toolchain at all**: the committed `jniLibs` binary ships with the
+  loud DEPRECATED advisory (toolchain-verification-only builds on an
+  offline desktop must not ship — see below).
+
+Freshness: any release goes through `scripts/release.sh build`, which
+fails if the packaged `.so` differs from the committed source-of-truth
+binary — an advisory-path or feature-reduced build cannot ship silently.
+Note the interplay: a desktop fresh build uses the desktop toolchain, so
+its binary differs byte-wise from the committed one — do NOT refresh
+jniLibs from it unless doing a deliberate daemon bump (rebuild + verify
+on-device, commit, release).
+
 Tests: `cargo test` (daemon, 238) · `gradle :app:testDebugUnitTest` (app, 86).
 
 ## Docs
