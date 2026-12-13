@@ -19,3 +19,4 @@ android/v2/daemon/connmark_gen
 fdroidrepo/repo/
 fdroidrepo/gh-pages/
 fdroidrepo/tmp/
+fdroidrepo/update.log
