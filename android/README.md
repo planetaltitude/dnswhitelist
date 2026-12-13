@@ -175,12 +175,12 @@ daemon start if your network differs.
 1. Install the FLOSS
    [VPN Hotspot](https://github.com/Mygod/VPNHotspot) app (F-Droid:
    `be.mygod.vpnhotspot`).
-2. Grant the `su` request on first tether start.
+2. Grant the `su` request on first tether start via Magisk.
 3. Enable tethering — Wi-Fi (`wlan1`) or USB (`eth0`) — while the Mullvad
    tunnel is up. Tethered clients ride the tunnel.
 4. Uplink note: the uplink selection is per-session — after any VPN change
    (toggled off/on, reconnect, Double VPN switch) re-check/re-apply it in
-   VPN Hotspot before clients can reach the tunnel again.
+   VPN Hotspot before clients can reach the tunnel again (Settings -> Upstream network interface -> tun0 or tun1).
 5. Tether subnets themselves are auto-detected from the live interfaces at
    daemon startup, including after vpnhotspot renumbers the network — the
    daemon needs no per-session configuration.
