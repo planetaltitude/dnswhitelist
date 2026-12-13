@@ -133,9 +133,6 @@ Verify root: open the Magisk app and check it shows a working install; the
 
 ## Installing on the rooted phone
 
-Install in this order — it matches the runtime startup order, where each
-layer inherits the posture of the previous one:
-
 | Order | App | Role |
 |---|---|---|
 | 1 | AFWall+ | phone-wide default-deny firewall (the phone's own INPUT) |
