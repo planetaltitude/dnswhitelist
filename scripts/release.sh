@@ -507,8 +507,14 @@ cmd_repo() {
   done
   [ "$copied" -gt 0 ] || die "no signed release APKs found under $DIST_ROOT"
   echo "[*] staging $copied signed APK(s) into the repo, running fdroid update..."
-  local upd_out
-  upd_out=$( ( cd "$work" && fdroid update ) 2>&1 ) || die "fdroid update failed: $upd_out"
+  echo "[*] fdroid update signs TWO artifacts — YubiKey touches #2 and #3 of 3:"
+  echo "    #2 = the repo index (index-v1.jar)   #3 = entry.jar — touch when the key blinks"
+  local upd_log="$work/update.log"
+  if ! ( cd "$work" && fdroid update ) 2>&1 | tee "$upd_log"; then
+    die "fdroid update failed — see its output above"
+  fi
+  upd_out=$(cat "$upd_log")
+  rm -f "$upd_log"
   # fdroid update SKIPS unsigned/invalid APKs with only a warning — a
   # silently-emptied repo must not deploy: the main app MUST be indexed
   grep -q '"dev.dnswhitelist.app"' "$work/repo/index-v1.json" \

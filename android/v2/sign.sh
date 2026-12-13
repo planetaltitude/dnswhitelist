@@ -53,7 +53,9 @@ BT="$SDK/build-tools/35.0.0"
 APKSIGNER="$BT/apksigner"
 [ -x "$APKSIGNER" ] || { echo "[!] apksigner not found at $APKSIGNER" >&2; exit 1; }
 
-echo "[*] Signing the $APP APK with $APKSIGNER (PKCS11 / YubiKey — expect the touch)..."
+echo "[*] Signing the $APP APK with $APKSIGNER (PKCS11 / YubiKey)."
+echo "[*] This is YubiKey touch #1 of 3 in a release: sign.sh (the release APK), then repo's index + entry.jar."
+echo "[*] Expect the touch — the key blinks while signing..."
 # scdaemon (gpg-agent's card daemon) holds the reader exclusively and
 # makes every PKCS11 op fail with CKR_DEVICE_ERROR /
 # CKR_TOKEN_NOT_RECOGNIZED. Kill it for the duration — gpg respawns it
