@@ -190,11 +190,17 @@ daemon start if your network differs.
 
 ### DNS Whitelist
 
-1. Sideload `dnswhitelist-v1.1.0-release.apk` (Settings → allow unknown
-   apps → install) — the release build signed with the hardware security
-   key (YubiKey OpenPGP). Releases are produced by `scripts/release.sh`
-   and also carry detached GPG signatures for verification
-   ([`v2/releases/README.md`](v2/releases/README.md)).
+1. Install the app — either channel carries the SAME YubiKey-signed APK:
+   - **F-Droid client (auto-updates)**: add the repo
+     `https://planetaltitude.github.io/dnswhitelist/fdroid/repo`
+     (Settings → Repositories → +; fingerprint pinned on first add;
+     QR + details in [`v2/README.md`](v2/README.md) § Install).
+   - **Direct download**: grab
+     `dnswhitelist-v<version>-release.apk` from
+     [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest)
+     and sideload (Settings → allow unknown apps → install) — releases
+     also carry detached GPG signatures
+     ([`v2/releases/README.md`](v2/releases/README.md)).
 2. Open the app → grant the Magisk superuser prompt when asked. AFWall+
    does not need to be running yet: while the firewall is un-verified the
    daemon fails closed and picks up the firewall once AFWall+ starts (see

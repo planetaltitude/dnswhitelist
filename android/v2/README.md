@@ -51,10 +51,37 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 
 ## Install
 
-1. Sideload `dnswhitelist-v<version>-release.apk` (Settings → allow unknown
-   apps → install). This is the hardware-key-signed release build (or
-   `dnswhitelist-v<version>-release-unsigned.apk` signed with the release
-   keystore on the signing machine).
+### 1. F-Droid client (auto-updates) — recommended
+
+The app ships through our own F-Droid repo, built from the **same
+YubiKey-signed APKs as the GitHub releases** — one signature, so
+installs from either channel upgrade seamlessly (no reinstalls):
+
+- Repo URL: `https://planetaltitude.github.io/dnswhitelist/fdroid/repo`
+- Fingerprint (pinned on first add): `d3d57795 6234 588b 6a68 eebe
+  7370 a3e0 9beb d267 666c ff0b 43b3 f763 637f b2a3`
+
+In the F-Droid app: Settings → Repositories → **+** → paste the URL → OK —
+or scan [fdroid/repo-qr.png](fdroid/repo-qr.png), or open on the phone:
+`fdroidrepo://planetaltitude.github.io/dnswhitelist/fdroid/repo`.
+(Not in the stock F-Droid search — the repo must be added once.)
+
+### 2. Direct download (manual updates)
+
+1. Grab `dnswhitelist-v<version>-release.apk` from
+   [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest)
+   — the hardware-key-signed release build. Detached GPG signatures and
+   `SHA256SUMS.txt` ship with each release:
+
+   ```sh
+   gpg --verify dnswhitelist-v<version>-release.apk.asc
+   sha256sum --check SHA256SUMS.txt
+   ```
+
+2. Sideload (Settings → allow unknown apps → install, or
+   `pm install -r dnswhitelist-v<version>-release.apk` / adb).
+3. Updates are manual — check the releases page (or add the F-Droid
+   repo above and stop thinking about it).
 2. Open the app → grant the Magisk superuser prompt when asked.
 3. First run: the app creates the signing key automatically, then starts
    the daemon unpaired — the tether is intentionally DARK until a

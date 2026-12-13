@@ -38,7 +38,10 @@ change requires biometric/PIN confirmation.
   development)
 - `android/v2/README.md` — app architecture, security model, troubleshooting
 - `android/v2/docs/` — APK scope, flows, test plan
-- Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish)
+- Install: F-Droid client repo (`planetaltitude.github.io/dnswhitelist/fdroid/repo`,
+  auto-updates) or direct from
+  [releases](https://github.com/planetaltitude/dnswhitelist/releases)
+- Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish → F-Droid repo)
 
 ### Red-team verifier (`android/redteam/`)
 
