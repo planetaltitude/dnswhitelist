@@ -60,6 +60,12 @@ fun IpsWhitelistPage(state: WhitelistState, serverName: String) {
                     title = "Enroll screen lock",
                     subtitle = "creates the signing key (RSA-2048) and re-signs the whitelist",
                     onSuccess = {
+                        // heavy work off-main: keygen ~4s (StrongBox) +
+                        // 30 sign ops. The interstitial (ProgressEvents →
+                        // AppNav) covers the whole window — same ceremony
+                        // as the Settings enroll-and-restore flow.
+                        ExportHelper.ProgressEvents.begin("enrolling screen lock…")
+                        ExportHelper.ProgressEvents.logLine("generating RSA-2048 key (StrongBox)…")
                         kotlinx.coroutines.CoroutineScope(
                             kotlinx.coroutines.Dispatchers.IO
                         ).launch {
@@ -68,10 +74,12 @@ fun IpsWhitelistPage(state: WhitelistState, serverName: String) {
                                 if (!SigningKey.ensureCreated(context)) {
                                     result = "keygen failed — try again"
                                 } else {
+                                    ExportHelper.ProgressEvents.logLine("keygen done")
                                     val n = WhitelistState.reenrollAll(
                                         { v, c -> WhitelistSigner.sign(v, c) }, context,
                                     )
                                     if (n > 0) {
+                                        ExportHelper.ProgressEvents.logLine("re-signed $n server(s)")
                                         context.startForegroundService(
                                             android.content.Intent(
                                                 context,
@@ -89,6 +97,8 @@ fun IpsWhitelistPage(state: WhitelistState, serverName: String) {
                                 result = "enroll failed: ${e.message}"
                             }
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                ExportHelper.ProgressEvents.logLine(result)
+                                ExportHelper.ProgressEvents.done()
                                 message = result
                                 keyReady = SigningKey.exists()
                             }
