@@ -41,15 +41,15 @@ esac
 [ -f "$UNSIGNED" ] || { echo "[!] $UNSIGNED missing — build the release first:" >&2
                          echo "    $BUILD_HINT" >&2; exit 1; }
 
-# Newest build-tools — PINNED to 34.0.0 like linuxpass android/sign.sh
-# (the newest installed build-tools can be a different major with
-# different apksigner behavior).
+# Newest build-tools — PINNED to 35.0.0 (bump in lockstep with the other
+# repos' sign scripts; an unpinned "newest installed" can silently change
+# apksigner behavior between machines).
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 if [ -z "$SDK" ] && [ -f "$LOCAL_PROPS" ]; then
     SDK=$(grep '^sdk.dir' "$LOCAL_PROPS" | cut -d= -f2- | sed 's/\\:/:/g')
 fi
 [ -n "$SDK" ] || { echo "[!] SDK dir unknown — set ANDROID_HOME" >&2; exit 1; }
-BT="$SDK/build-tools/34.0.0"
+BT="$SDK/build-tools/35.0.0"
 APKSIGNER="$BT/apksigner"
 [ -x "$APKSIGNER" ] || { echo "[!] apksigner not found at $APKSIGNER" >&2; exit 1; }
 

@@ -360,6 +360,17 @@ t_full_build_versioncode_matches() {
 }
 
 # ----------------------------------------------------------------------------
+# sign.sh discovery: the pinned build-tools (35.0.0) + apksigner must
+# exist on this machine — a missing pin fails the YubiKey signing step
+# late and cryptically otherwise
+t_sign_buildtools_discovery() {
+  local sdk="${ANDROID_HOME:-$HOME/android-sdk}"
+  [ -x "$sdk/build-tools/35.0.0/apksigner" ] \
+    || { echo "FAIL pinned build-tools 35.0.0 missing in $sdk — sdkmanager \"build-tools;35.0.0\""; return 1; }
+  ok "$1"
+}
+
+# ----------------------------------------------------------------------------
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
   run_test t_bump_fresh_self_consistent bump_fresh_self_consistent
@@ -371,6 +382,7 @@ main() {
   run_test t_repo_stages_signed_and_asc repo_stages_signed_and_asc
   run_test t_repo_index_gate_dies_on_unsigned repo_index_gate_dies_on_unsigned
   run_test t_repo_deploy_idempotent repo_deploy_idempotent
+  run_test t_sign_buildtools_discovery sign_buildtools_discovery
   if [ "$WANT_CARD" = yes ]; then
     run_test t_repo_fingerprint_matches_apk_signer repo_fingerprint_matches_apk_signer
   fi
