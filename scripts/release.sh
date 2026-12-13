@@ -494,6 +494,14 @@ cmd_repo() {
 
   local work="$FDROID_DIR"
   mkdir -p "$work/repo"
+  # the repo icon: committed at fdroidrepo/repo-icons/icon.png, copied
+  # into place (fdroid's default repo_icon location) before update —
+  # kills the "generating placeholder" warning and gives the client a
+  # real icon for the repo itself
+  if [ -f "$FDROID_DIR/repo-icons/icon.png" ]; then
+    mkdir -p "$work/repo/icons"
+    cp "$FDROID_DIR/repo-icons/icon.png" "$work/repo/icons/icon.png"
+  fi
   # stage EVERY signed artifact currently in dist/ — the repo accumulates
   # all releases; fdroid update re-indexes whatever is present
   local copied=0 apk
