@@ -38,10 +38,36 @@ change requires biometric/PIN confirmation.
   development)
 - `android/v2/README.md` — app architecture, security model, troubleshooting
 - `android/v2/docs/` — APK scope, flows, test plan
-- Install: F-Droid client repo (`planetaltitude.github.io/dnswhitelist/fdroid/repo`,
-  auto-updates) or direct from
-  [releases](https://github.com/planetaltitude/dnswhitelist/releases)
 - Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish → F-Droid repo)
+
+### Getting started
+
+**You need:** a rooted phone (Magisk), [AFWall+](https://github.com/ukanth/afwall),
+[VPN Hotspot](https://github.com/Mygod/VPNHotspot) and a VPN client
+(Mullvad, Tailscale or similar).
+
+**Install** — F-Droid client: Repositories → ➕ → scan:
+
+<p align="center">
+  <img src="fdroid/repo-qr.png" alt="Add the dnswhitelist F-Droid repo" width="220">
+</p>
+
+or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
+
+**F-Droid repo details** — add
+[https://planetaltitude.github.io/dnswhitelist/fdroid/repo](https://planetaltitude.github.io/dnswhitelist/fdroid/repo)
+(the client pins the fingerprint on first add — verify it matches):
+
+```
+Fingerprint: d3d57795 6234 588b 6a68 eebe 7370 a3e0 9beb d267
+             666c ff0b 43b3 f763 637f b2a3
+```
+
+> **This is the only authoritative source for DNS Whitelist — copies on
+> other servers may be dangerous.**
+
+Install + first-run walkthrough (whitelist import, AFWall+ coexistence,
+daily use): [`android/README.md`](android/README.md).
 
 ### Red-team verifier (`android/redteam/`)
 
