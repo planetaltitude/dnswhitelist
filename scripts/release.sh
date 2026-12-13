@@ -246,7 +246,20 @@ cmd_build() {
   rm -f "$STAGE"/*.asc
   # The hardware-key-signed release APK (android/v2/sign.sh — the
   # device-install artifact) is the primary release artifact. Without
-  # it only the debug build is staged.
+  # it only the debug build is staged. A signed APK left over from a
+  # PREVIOUS release (sign.sh not yet run for THIS build) would stage
+  # stale bytes — treat it as "not staged yet": warn with the fix and
+  # stage the debug build only.
+  if [ -f "$SIGNED" ] && [ -n "$JNILIBS_SO" ]; then
+    local signed_so jni_md5
+    signed_so=$(unzip -p "$SIGNED" lib/arm64-v8a/libdnsdaemon.so 2>/dev/null | md5sum | cut -d' ' -f1)
+    jni_md5=$(md5sum "$JNILIBS_SO" | cut -d' ' -f1)
+    if [ "$signed_so" != "$jni_md5" ]; then
+      echo "[!] $SIGNED predates this build (daemon $signed_so != $jni_md5) — stale; not staging it."
+      echo "    Run: cd android/v2 && ./sign.sh   (sign the FRESH unsigned apk), then re-run this build."
+      SIGNED=""
+    fi
+  fi
   if [ -f "$SIGNED" ]; then
     cp "$SIGNED" "$STAGE/$PREFIX-release.apk"
     rm -f "$STAGE/$PREFIX-release.apk.asc"
@@ -431,19 +444,26 @@ cmd_repo() {
   [ -f "$signed_apk" ] || die "$(basename "$signed_apk") missing — sign and restage first"
 
   command -v fdroid >/dev/null 2>&1 || die "fdroid not on PATH — pip install fdroidserver"
+  # fdroid update needs apksigner (cryptic KeyError otherwise)
+  if ! command -v apksigner >/dev/null 2>&1 && [ -z "${ANDROID_HOME:-}" ]; then
+    die "apksigner not found and ANDROID_HOME unset — fdroid update needs the Android SDK"
+  fi
   # The repo index is signed by the YubiKey (keystore NONE + PKCS11).
   # ALWAYS prompt for the card PIN and never fall back to a default —
   # a wrong PIN burns one of the card's 3 verification attempts (at 0
   # the user PIN locks; only the Admin PIN can reset it). The pin is
-  # used in-process and never stored or logged.
-  local pin=""
-  while [ -z "$pin" ]; do
-    read -rsp "OpenPGP card PIN (repo index signing): " pin || die "the PIN prompt needs a TTY"
-    echo >&2
-    [ -n "$pin" ] || echo "[!] empty PIN — the card counts failed logins; type the real PIN" >&2
-  done
-  export FDROID_CARD_PIN="$pin"
-  unset pin
+  # used in-process and never stored or logged. Software-keystore
+  # configs (tests) skip the prompt.
+  if grep -qE '^keystore: *"?NONE"?' "$FDROID_DIR/config.yml"; then
+    local pin=""
+    while [ -z "$pin" ]; do
+      read -rsp "OpenPGP card PIN (repo index signing): " pin || die "the PIN prompt needs a TTY"
+      echo >&2
+      [ -n "$pin" ] || echo "[!] empty PIN — the card counts failed logins; type the real PIN" >&2
+    done
+    export FDROID_CARD_PIN="$pin"
+    unset pin
+  fi
   # scdaemon (gpg-agent's card daemon) holds the reader exclusively and
   # breaks every PKCS11 op — same dance sign.sh does; gpg respawns it.
   if pgrep -x scdaemon >/dev/null; then
@@ -451,6 +471,20 @@ cmd_repo() {
     gpgconf --kill scdaemon
     sleep 1
   fi
+
+  # --- prod invariants (checked BEFORE fdroid update) ------------------------
+  # 1. the staged release APK must BE the tagged release: its versionCode
+  #    equals the gradle fallback gitCount (the release commit's rev
+  #    count) — kills the "stale APK staged under the new name" class
+  local gradle="$REPO_ROOT/android/v2/app/app/build.gradle"
+  local sdk_dir="${ANDROID_HOME:-$HOME/android-sdk}"
+  local aapt_bin; aapt_bin=$(ls "$sdk_dir"/build-tools/*/aapt 2>/dev/null | sort -V | tail -1)
+  [ -n "$aapt_bin" ] || die "aapt not found under $sdk_dir/build-tools — Android SDK required"
+  local want_code
+  want_code=$(grep -oE "^[[:space:]]*def gitCount = [0-9]+" "$gradle" | grep -oE "[0-9]+")
+  local apk_vc
+  apk_vc=$("$aapt_bin" dump badging "$signed_apk" 2>/dev/null | grep -oE "versionCode='[0-9]+'" | grep -oE "[0-9]+")
+  [ "$apk_vc" = "$want_code" ] || die "staged $signed_apk is versionCode ${apk_vc:-?}, but the release commit's gradle says $want_code — stale APK staged? re-run: scripts/release.sh build $main_ver (after sign.sh)"
 
   local work="$FDROID_DIR"
   mkdir -p "$work/repo"
@@ -467,11 +501,21 @@ cmd_repo() {
   done
   [ "$copied" -gt 0 ] || die "no signed release APKs found under $DIST_ROOT"
   echo "[*] staging $copied signed APK(s) into the repo, running fdroid update..."
-  ( cd "$work" && fdroid update )
+  local upd_out
+  upd_out=$( ( cd "$work" && fdroid update ) 2>&1 ) || die "fdroid update failed: $upd_out"
   # fdroid update SKIPS unsigned/invalid APKs with only a warning — a
   # silently-emptied repo must not deploy: the main app MUST be indexed
   grep -q '"dev.dnswhitelist.app"' "$work/repo/index-v1.json" \
     || die "dev.dnswhitelist.app missing from the generated index — check fdroid update's output (unsigned/invalid APK?)"
+  # 2. trust chain: the index must be signed by the SAME key as the APKs
+  #    (F-Droid installs must stay upgradeable from the GitHub releases)
+  local apksigner_bin; apksigner_bin=$(command -v apksigner || ls "$sdk_dir"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+  local index_fp signer_fp
+  index_fp=$(grep -oE "this key \(SHA256\):[ 0-9A-F]+" <<<"$upd_out" | head -1 | grep -oE "[0-9A-F]" | tr -d '[:space:]')
+  [ -n "$index_fp" ] || die "fdroid update did not report the index signing cert — cannot verify the trust chain"
+  signer_fp=$("$apksigner_bin" verify --print-certs "$signed_apk" 2>/dev/null | grep -oE "SHA-256 digest: [0-9a-f]+" | head -1 | grep -oE "[0-9a-f]+$")
+  [ "$index_fp" = "$signer_fp" ] || die "index signing cert (${index_fp:-none}) != APK signer cert (${signer_fp:-none}) — F-Droid installs would not be upgradeable from the GitHub releases; aborting"
+  echo "[+] trust chain OK: index signed by the same key as the APKs (${index_fp:0:16}…)"
 
   # deploy: gh-pages branch of this repo, repo/ under fdroid/repo
   local deploy_dir="$work/gh-pages"

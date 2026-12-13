@@ -39,7 +39,18 @@ that was the legacy "pull and sign on another machine" flow
   scripts/release.sh sign 1.2.6         # GPG .asc sidecars + verify
   scripts/release.sh publish 1.2.6 0.1.3  # safety-net version check; tag
                                           # reused; push, GH release
+  scripts/release.sh repo 1.2.6 0.1.3   # YubiKey-signed index → gh-pages
   ```
+
+  Preflight: `scripts/test-release.sh` (~20 s, no card/network) checks
+  the versioning + repo staging/gating logic against a sandbox — run it
+  before cutting a release. `--card` adds the live YubiKey test (index
+  fingerprint == APK signer cert), `--full` the heavy build checks.
+  `cmd_repo` also enforces two prod invariants on every real run: the
+  staged APK's versionCode must equal the release commit's `gitCount`
+  (kills stale-APK-under-new-name) and the index signing cert must
+  equal the APK signer cert (the F-Droid channel stays upgradeable
+  from the GitHub releases).
 
   `build` owns the version bump: the FIRST `build 1.2.6` of a release
   auto-bumps the gradle fallback constants (self-consistent: the bump
