@@ -7,12 +7,42 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
-## v1.2.6 (pending)
+## v1.2.7 (pending)
 
-The v1.2.5 → v1.2.6 delta. versionCode = the rev-list count at the
-tag (monotonic; v1.2.5 shipped 371). No daemon behavior change — the
-shipped `.so` is rebuilt from the same source (the signature surface
-is unchanged; pairing and upgrades are unaffected).
+The v1.2.6 → v1.2.7 delta (30 commits, Dec 13–14). versionCode = the
+rev-list count at the tag (monotonic; v1.2.6 shipped 395).
+
+### Daemon hardening: the unsafe audit + the fuzzer (the headline)
+- **Two crash bugs found and fixed** — both daemon-crashes on malformed
+  input, neither reachable through normal operation but both real:
+  - `parse_ct_event` sliced the body as `raw[20..nl_len]` with a guard
+    that checked `nl_len > raw.len()` but never `nl_len >= 20` — a
+    CT-shaped frame with a 1-byte nlmsghdr length made the slice a
+    REVERSED range and panicked the event reader. The guard now
+    requires the 20-byte minimum.
+  - `parse_pubkey` / `find_sec1_point` scanned `0..=max` for a
+    65-byte SEC1 point — on blobs SHORTER than 65 bytes the loop
+    indexed past the end (`raw[0]` on the empty input, `raw[i..i+65]`
+    one-past-the-end slices). Short blobs now reject cleanly (nothing
+    shorter than a point can contain one).
+- **The fuzz harness** (`android/v2/daemon/fuzz/`): four cargo-fuzz
+  targets over the untrusted-input parsers — DNS wire (client queries +
+  upstream responses), the NFLOG/ctnetlink frame readers, the
+  AF_PACKET mirror-frame parser, the signed-file/pubkey parsers. All
+  safe-Rust surface: a finding is a crash on hostile bytes, not memory
+  unsafety. Bounded runs post-fix: 1.6M–18.8M execs per target, clean.
+  Fuzzing runs on nightly and never ships — the pinned 1.98.1
+  toolchain never fuzzes.
+- **The unsafe policy, enforced**: `deny(unsafe_op_in_unsafe_fn)` +
+  `clippy::undocumented_unsafe_blocks` at the crate root, and a
+  `// SAFETY:` comment on every one of the 28 unsafe sites (all raw
+  syscall shims in five files — socket/netlink/signal; all PARSING
+  stays safe Rust). The comments are the audit: each states the exact
+  C contract the block relies on.
+- The embedded `libdnsdaemon.so` refreshed from the fixed source (md5
+  `d62f3323…`, the byte-reproducible NDK build); daemon suite 291 +
+  the fuzz regression vectors (`tests/fuzz_regressions.rs`) — 26/26
+  suites green.
 
 ### Explicit root request + loud no-root surfacing
 - Root is now requested explicitly on FIRST startup (the supervisor's
@@ -48,6 +78,45 @@ is unchanged; pairing and upgrades are unaffected).
   or rogue gadget traffic would slip past AFWall's NEW drop).
 - App-side only: no daemon code change (the daemon already iterates
   `TETHER_INTERFACES` generically and accepts the names).
+
+### Release machinery: the trust-chain fingerprint fix
+- `cmd_repo`'s index-cert extraction (the "silent killer") — the
+  fingerprint line carries a log-timestamp prefix, and the old
+  extraction glued the timestamp digits onto the cert hex, so the
+  trust-chain invariant could never pass and the F-Droid deploy died
+  after a full index signing. The extraction now takes the LAST
+  spaced-hex run on the line (sandbox-tested in
+  `scripts/test-release.sh`; the daemon's cargo tests also ride the
+  local test suite with the widened config fixture).
+
+### Toolchain: Gradle 8.7 → 8.13 (both apps)
+- Both gradle wrappers move to 8.13 (AGP 8.4.1 unchanged — forward-
+  compatible); one shared dist across this repo and offlinepass.
+
+### Docs
+- README install flow rewritten (the QR + fingerprint + the
+  authoritative-source caveat); the android guide gained the Magisk
+  manager step; the fdroid metadata summaries/descriptions for both
+  apps.
+
+### Artifacts
+- `dnswhitelist-v1.2.7-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.7-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release — no redteam source
+  change; the already-staged signed APK rides both channels);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
+## v1.2.6
+
+The v1.2.5 → v1.2.6 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.5 shipped 371). No daemon behavior change — the
+shipped `.so` is rebuilt from the same source (the signature surface
+is unchanged; pairing and upgrades are unaffected).
 
 ### Enroll interstitial on the pages' Enroll screen lock buttons
 - The Settings enroll-and-restore ceremony showed the
