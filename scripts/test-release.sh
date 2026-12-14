@@ -354,6 +354,27 @@ RUST
 }
 
 # ----------------------------------------------------------------------------
+# daemon: cargo unit tests (the CI 'Rust daemon tests' job — running it
+# HERE too means a daemon regression shows up locally, not on the next
+# push's CI round-trip)
+# ----------------------------------------------------------------------------
+
+t_daemon_cargo_tests() {
+  command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
+  command -v cargo >/dev/null 2>&1 || { skip "$1" "no cargo"; return; }
+  # config.rs's test_load_full_config loads "config.json" relative to
+  # the crate root — cargo test sets that cwd itself
+  local out status
+  out=$(cargo test --manifest-path "$REPO_GIT/android/v2/daemon/Cargo.toml" 2>&1) && status=0 || status=$?
+  [ "$status" -eq 0 ] \
+    || { echo "FAIL cargo test rc=$status: $(grep -E 'FAILED|panicked at' <<<"$out" | head -3)"; return 1; }
+  # an empty "ok" run must not count: assert tests actually ran
+  grep -qE "test result: ok\. [1-9]" <<<"$out" \
+    || { echo "FAIL no tests ran: $(grep 'test result' <<<"$out" | head -2)"; return 1; }
+  ok "$1"
+}
+
+# ----------------------------------------------------------------------------
 # card suite: live YubiKey (PIN prompt + touch)
 # ----------------------------------------------------------------------------
 
@@ -646,7 +667,7 @@ t_sign_verify_redteam_leg() {
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
   local only="${TEST_ONLY:-}"
-  # light tier: pure bash/git/python — no java, no gpg, no cargo
+  # light tier: bash/git/python + cargo — no java, no gpg
   local tests=(
     "t_bump_fresh_self_consistent bump_fresh_self_consistent"
     "t_bump_idempotent bump_idempotent"
@@ -657,6 +678,7 @@ main() {
     "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
     "t_sign_buildtools_discovery sign_buildtools_discovery"
     "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
+    "t_daemon_cargo_tests daemon_cargo_tests"
     "t_trust_chain_case_insensitive trust_chain_case_insensitive"
     "t_index_fp_extraction index_fp_extraction"
   )
