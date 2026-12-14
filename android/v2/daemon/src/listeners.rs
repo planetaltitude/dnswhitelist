@@ -108,6 +108,11 @@ impl UdpServer {
 fn set_ip_recvorigdstaddr(sock: &UdpSocket) {
     use std::os::fd::AsRawFd;
     let one: i32 = 1;
+    // SAFETY: `libc_setsockopt` pass-through (see its note) — fd is a
+    // live UDP socket, optval points at a live `i32` and optlen is
+    // exactly its size; the IP_RECVORIGDSTADDR option is a plain int
+    // on bionic/glibc. The call touches no Rust memory beyond the
+    // referenced local.
     unsafe {
         libc_setsockopt(
             sock.as_raw_fd(),
@@ -120,6 +125,9 @@ fn set_ip_recvorigdstaddr(sock: &UdpSocket) {
 }
 
 pub fn set_so_mark<S: std::os::fd::AsRawFd>(sock: &S, mark: u32) -> bool {
+    // SAFETY: `libc_setsockopt` pass-through (see its note) — fd is a
+    // live socket, optval points at a live `u32`, optlen exactly its
+    // size; SO_MARK is a plain int option on bionic/glibc.
     let rc = unsafe {
         libc_setsockopt(
             sock.as_raw_fd(),
@@ -132,8 +140,10 @@ pub fn set_so_mark<S: std::os::fd::AsRawFd>(sock: &S, mark: u32) -> bool {
     rc == 0
 }
 
-// Minimal setsockopt declaration (avoids the libc crate; signature is
-// stable across bionic/linux).
+// SAFETY (declaration): the extern declaration itself is unchecked —
+// the ABI contract (BSD sockets setsockopt: int fd, int level, int
+// optname, const void* optval, socklen_t optlen) is stable across
+// bionic/linux, and the call sites keep every pointer live + sized.
 unsafe extern "C" {
     fn setsockopt(
         fd: i32,
@@ -144,6 +154,12 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+// Thin pass-through shim (keeps the call sites' unsafe blocks the only
+// unsafe in this file's logic path).
+//
+// SAFETY: pure pass-through to the `setsockopt` declaration above —
+// the callers' contracts (live fd, live + exactly-sized optval)
+// apply unchanged.
 unsafe fn libc_setsockopt(
     fd: i32,
     level: i32,
@@ -151,11 +167,14 @@ unsafe fn libc_setsockopt(
     optval: *const core::ffi::c_void,
     optlen: u32,
 ) -> i32 {
-    setsockopt(fd, level, optname, optval, optlen)
+    // SAFETY: pass-through — the callers' contracts (live fd, live +
+    // exactly-sized optval) apply unchanged.
+    unsafe { setsockopt(fd, level, optname, optval, optlen) }
 }
 
-// recvmsg via extern decl (std has no recvmsg; signature stable on
-// bionic/linux): ssize_t recvmsg(int, struct msghdr*, int).
+// SAFETY (declaration): recvmsg — ssize_t recvmsg(int, struct msghdr*,
+// int). The kernel ABI is stable on bionic/linux; the struct layout
+// contract is upheld at the single call site below.
 unsafe extern "C" {
     fn recvmsg(fd: i32, msg: *mut Msghdr, flags: i32) -> isize;
 }
@@ -208,6 +227,16 @@ pub fn recvmsg_udp(sock: &UdpSocket) -> std::io::Result<(Vec<u8>, SocketAddr, Op
         msg_controllen: control.len(),
         msg_flags: 0,
     };
+    // SAFETY: `recvmsg` per POSIX with one initialized iovec — the
+    // kernel writes AT MOST `iov_len` bytes into `buf` and AT MOST
+    // `msg_namelen` bytes into `addr`, so on return `n ≤ buf.len()`
+    // and the `truncate` below is in-bounds. The `#[repr(C)]` layouts
+    // match the aarch64-linux ABI (msghdr's msg_iovlen/msg_controllen
+    // are size_t; SockaddrIn mirrors sockaddr_in incl. the 8-byte
+    // zero pad). `control` is 1-aligned and stays so: the kernel
+    // memcpy's cmsgs in and we byte-parse them afterwards
+    // (`orig_dst_from_msg` takes a plain slice — no cmsghdr
+    // reinterpret), so no alignment requirement is violated.
     let n = unsafe { recvmsg(sock.as_raw_fd(), &mut msg, 0) };
     if n < 0 {
         return Err(std::io::Error::last_os_error());

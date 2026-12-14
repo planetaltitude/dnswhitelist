@@ -19,6 +19,10 @@ const DEDUP_WINDOW_SECS: f64 = 60.0;
 const DEDUP_CAP: usize = 256;
 
 // netlink socket syscalls (extern decls — no libc crate)
+// SAFETY (declaration): netlink + socket syscall declarations —
+// socket/bind/sendto/recvfrom/close per POSIX/linux, stable on
+// bionic; contracts upheld at the call sites below (bind_nflog,
+// open_ctnetlink, sendto_kernel, recv_ack, recv_nflog, run_consumer).
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
@@ -66,6 +70,13 @@ pub struct SockaddrNl {
 /// config would steal delivery again — the watchdog's bind-check will
 /// surface it as (?) regression).
 pub fn bind_nflog(group: u32) -> Option<i32> {
+    // SAFETY: one syscall sequence over locals — `socket(NETLINK_NETFILTER)`,
+    // `bind` with a fully-initialized `SockaddrNl` of exactly its own
+    // `size_of` (matches sockaddr_nl: 2×u16 + 2×u32), `sendto` of the
+    // `build_mode_config` vector (length = its own len()) to the
+    // kernel peer. The config-send failure is deliberately tolerated
+    // (see the comment inside — the (?) canary catches the degraded
+    // shape). Every early-exit path closes the fd before returning.
     unsafe {
         let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
         if fd < 0 {
@@ -119,6 +130,10 @@ pub const NFULNL_COPY_PACKET: u8 = 2;
 /// Open a plain ctnetlink socket (no group subscription — we only SEND
 /// CT-DELETE and read ACKs). Returns the raw fd or None on failure.
 pub fn open_ctnetlink() -> Option<i32> {
+    // SAFETY: `socket(NETLINK_NETFILTER)` + `bind` of a fully-
+    // initialized `SockaddrNl` of exactly its own `size_of`; the
+    // failure path closes the fd. Read/write access to the fd happens
+    // only through the annotated helpers below.
     unsafe {
         let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
         if fd < 0 {
@@ -151,6 +166,9 @@ pub fn sendto_kernel(fd: i32, msg: &[u8]) -> Result<(), String> {
         pid: 0,
         groups: 0,
     };
+    // SAFETY: `sendto` per POSIX — msg's pointer+len describe a live
+    // read-only buffer, dest is a fully-initialized `SockaddrNl` of
+    // exactly its own `size_of`.
     let n = unsafe {
         sendto(
             fd,
@@ -176,6 +194,8 @@ pub fn recv_ack(fd: i32, timeout_ms: u32) -> Result<i32, String> {
         secs: i64,
         usecs: i64,
     }
+    // SAFETY (declaration): setsockopt — BSD sockets ABI (same shape
+    // as listeners.rs's declaration); contract upheld at the call site.
     unsafe extern "C" {
         fn setsockopt(
             fd: i32,
@@ -191,6 +211,11 @@ pub fn recv_ack(fd: i32, timeout_ms: u32) -> Result<i32, String> {
         secs: (timeout_ms / 1000) as i64,
         usecs: ((timeout_ms % 1000) * 1000) as i64,
     };
+    // SAFETY: setsockopt with a live fd + a live, exactly-sized
+    // Timeval; then recvfrom into a 256-byte Vec (the kernel writes at
+    // most buf.len() bytes) whose fixed-offset reads at 4, 5 and
+    // 16..20 are guarded by the `n >= 20` check on the returned count
+    // — every index stays inside the buffer.
     unsafe {
         if setsockopt(
             fd,
@@ -232,6 +257,8 @@ pub fn recv_ack(fd: i32, timeout_ms: u32) -> Result<i32, String> {
 
 /// Close a raw fd (the daemon's consumers own their sockets).
 pub fn close_fd(fd: i32) {
+    // SAFETY: close(2) on an fd this daemon opened and owns; no alias
+    // (each consumer's fd is single-owner by construction).
     unsafe {
         close(fd);
     }
@@ -301,6 +328,8 @@ pub fn recv_nflog(fd: i32, timeout_secs: f64) -> Result<Option<Vec<u8>>, std::io
         secs: i64,
         usecs: i64,
     }
+    // SAFETY (declaration): setsockopt — BSD sockets ABI (same shape
+    // as listeners.rs's declaration); contract upheld at the call site.
     unsafe extern "C" {
         fn setsockopt(
             fd: i32,
@@ -316,6 +345,10 @@ pub fn recv_nflog(fd: i32, timeout_secs: f64) -> Result<Option<Vec<u8>>, std::io
         secs: timeout_secs as i64,
         usecs: ((timeout_secs - timeout_secs.floor()) * 1_000_000.0) as i64,
     };
+    // SAFETY: setsockopt with a live fd + a live, exactly-sized
+    // Timeval; then recvfrom into a RECV_BUF-sized Vec — the kernel
+    // writes at most buf.len() bytes, so the `truncate(n)` below is
+    // in-bounds (the same bound as listeners.rs's recvmsg).
     unsafe {
         if setsockopt(
             fd,
@@ -596,6 +629,7 @@ pub fn run_consumer(
             Err(_) => break,      // fatal socket error
         }
     }
+    // SAFETY: closing the NFLOG fd this consumer opened and owns.
     unsafe {
         close(fd);
     }

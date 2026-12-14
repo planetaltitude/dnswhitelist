@@ -159,6 +159,10 @@ struct SockaddrLl {
     addr: [u8; 8],
 }
 
+// SAFETY (declaration): AF_PACKET socket syscall declarations —
+// socket/bind/recvfrom/setsockopt/close/if_nametoindex per POSIX/linux,
+// stable on bionic; the contracts are upheld at the call sites below
+// (open_tap + the tap recv loop).
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
@@ -182,6 +186,13 @@ unsafe extern "C" {
 }
 
 fn open_tap(iface: &str) -> Option<i32> {
+    // SAFETY: one syscall sequence over locals — `socket(AF_PACKET,
+    // SOCK_RAW, htons(ETH_P_IP))`, `if_nametoindex` on a NUL-terminated
+    // copy of the iface name (its pointer stays live through the call),
+    // `bind` with a fully-initialized `SockaddrLl` of exactly its own
+    // `size_of` (matches sockaddr_ll: u16+u16+int+u16+u8+u8+8B addr),
+    // `setsockopt(SO_RCVTIMEO)` with a live `Timeval`. Every failure
+    // path closes the fd before returning.
     unsafe {
         // the socket-level protocol filter is also network order
         let fd = socket(AF_PACKET, SOCK_RAW, ETH_P_IP.swap_bytes() as i32);
@@ -352,9 +363,16 @@ fn tap_loop(
             (shared.log)(format!(
                 "[*] tapmirror[{iface}]: stop flag — tap closing (clean) [seen={seen} parsed={parsed} pass={pass} dup={dup} logged={logged}]"
             ));
+            // SAFETY: fd is this thread's live AF_PACKET tap; close
+            // (a valid fd) is unconditionally sound.
             unsafe { close(fd) };
             return;
         }
+        // SAFETY: recvfrom per POSIX — buf is a live `len`-sized
+        // local; src_addr is NULL (Linux ignores addrlen then; the
+        // mirror frame's identity comes from the packet payload, not
+        // the peer — srclen stays 0). The kernel writes at most
+        // buf.len() bytes; `n ≤ buf.len()` bounds every later slice.
         let n = unsafe {
             recvfrom(
                 fd,
@@ -378,6 +396,8 @@ fn tap_loop(
                     (shared.log)(format!(
                         "[!] tapmirror[{iface}]: recv error {err} — rebind attempt {attempt}/3"
                     ));
+                    // SAFETY: closing the tap fd this loop owns (see
+                    // the recvfrom note — valid-fd close is sound).
                     unsafe { close(fd) };
                     std::thread::sleep(Duration::from_secs(5));
                     match open_tap(&iface) {
@@ -401,6 +421,8 @@ fn tap_loop(
                     (shared.log)(format!(
                         "[!] tapmirror[{iface}]: rebind failed 3x — FAIL-CLOSED RESTART: tearing down and exiting for supervisor respawn"
                     ));
+                    // SAFETY: closing the tap fd this loop owns (see
+                    // the recvfrom note — valid-fd close is sound).
                     unsafe { close(fd) };
                     // the daemon's clean-stop path: stop flag → the main
                     // loop exits → teardown_firewall → process exit →

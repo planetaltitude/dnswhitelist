@@ -66,6 +66,10 @@ struct SockaddrNl {
     groups: u32,
 }
 
+// SAFETY (declaration): netlink syscall declarations —
+// socket/bind/sendto/recvfrom (+ the inner setsockopt below) per
+// POSIX/linux, stable on bionic; contracts upheld at the call sites
+// (send_verdict's sendto + run_nfqueue_consumer's setup/recv loop).
 unsafe extern "C" {
     fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
     fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
@@ -291,6 +295,9 @@ fn send_verdict(fd: i32, queue: u32, id: u32) {
         pid: 0,
         groups: 0,
     };
+    // SAFETY: `sendto` per POSIX — the verdict message's pointer+len
+    // describe a live read-only buffer, dest a fully-initialized
+    // `SockaddrNl` of exactly its own `size_of` (the kernel peer).
     unsafe {
         sendto(
             fd,
@@ -306,6 +313,13 @@ fn send_verdict(fd: i32, queue: u32, id: u32) {
 /// Run the queue consumer until `stop`: bind queue 100, read packets,
 /// log each blocked flow, verdict DROP. `shared.log` receives the lines.
 pub fn run_nfqueue_consumer(shared: Arc<Shared>, stop: StopFlag) {
+    // SAFETY: one syscall sequence over locals — `socket`/`bind` of a
+    // fully-initialized `SockaddrNl` of exactly its own `size_of`,
+    // `setsockopt(SO_RCVTIMEO)` with a live exactly-sized `Timeval`,
+    // then the recv loop: `recvfrom` into a 65535-byte array (the
+    // kernel writes at most buf.len() bytes; `n ≤ buf.len()` bounds
+    // the `buf[..n]` slice), `sendto` verdicts through the annotated
+    // send_verdict, `close` of this consumer's own fd on exit.
     unsafe {
         let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
         if fd < 0 {
@@ -359,6 +373,9 @@ pub fn run_nfqueue_consumer(shared: Arc<Shared>, stop: StopFlag) {
             secs: i64,
             usecs: i64,
         }
+        // SAFETY (declaration): setsockopt — BSD sockets ABI (same
+        // shape as listeners.rs's declaration); contract upheld at the
+        // SO_RCVTIMEO call in the enclosing block.
         unsafe extern "C" {
             fn setsockopt(
                 fd: i32,

@@ -1,3 +1,16 @@
+// UNSAFE POLICY (the whole daemon): `unsafe` is confined to raw
+// syscall shims in FIVE files — daemon_loop.rs (signal), listeners.rs
+// (setsockopt/recvmsg), nflog_consumer.rs + nfqueue_consumer.rs
+// (netlink socket setup/recv/send), tapmirror.rs (AF_PACKET tap).
+// Everything else — DNS wire parsing, the NFLOG/NFQUEUE frame readers,
+// the signed-file/crypto verify paths — is safe Rust parsing plain
+// slices. Every unsafe block carries a `// SAFETY:` comment stating
+// the C contract it relies on; new unsafe requires one too
+// (clippy::undocumented_unsafe_blocks is a warning; unsafe fns may not
+// elide their own unsafe ops — deny(unsafe_op_in_unsafe_fn)).
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 pub mod config;
 pub mod conntrack_poll;
 pub mod dns_wire;

@@ -1843,6 +1843,9 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
     }
 }
 
+// SAFETY (declaration): signal() — void (*)(int) handler semantics,
+// stable across bionic/glibc. The installed handler below is
+// async-signal-safe (one atomic store).
 unsafe extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
 }
@@ -1858,6 +1861,11 @@ extern "C" fn on_signal(_sig: i32) {
 
 fn install_signal_handlers(stop: &StopFlag, log: Arc<dyn Fn(String) + Send + Sync>) {
     if SHARED_STOP.set(stop.clone()).is_ok() {
+        // SAFETY: signal() with a handler of the exact C shape
+        // (`extern "C" fn(i32)` coerced through its address) —
+        // `on_signal` only sets an atomic (async-signal-safe), runs
+        // once per process (the OnceLock guard above), and the call
+        // happens at bring-up before the worker threads spawn.
         unsafe {
             signal(15, on_signal as *const () as usize); // SIGTERM
             signal(2, on_signal as *const () as usize); // SIGINT
