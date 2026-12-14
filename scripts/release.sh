@@ -17,10 +17,16 @@
 #   scripts/release.sh sign    <version> [app]  # gpg --detach-sign --armor each APK
 #   scripts/release.sh verify  <version> [app]  # gpg --verify + checksums
 #   scripts/release.sh repo    <main-version> [redteam-version]
-#                                               # F-Droid repo on GitHub Pages
-#                                               # from the STAGED, YubiKey-signed
-#                                               # APKs (same signature as the
-#                                               # GitHub release assets)
+#                                               # F-Droid repo: stage + fdroid
+#                                               # update — the OpenPGP half
+#                                               # (index signed by the SAME
+#                                               # YubiKey as the APKs; PIN +
+#                                               # 2 touches) — STOPS there
+#   scripts/release.sh repo-push [main-version] [redteam-version]
+#                                               # the GitHub half: deploy the
+#                                               # built repo to gh-pages
+#                                               # (SSH touch — the card's SSH
+#                                               # identity; no card PIN)
 #   scripts/release.sh publish <main-version> <redteam-version>
 #                                               # commit-check, tag v<main>,
 #                                               # push, ONE GitHub release with
@@ -444,10 +450,24 @@ cmd_repo() {
   [ -f "$signed_apk" ] || die "$(basename "$signed_apk") missing — sign and restage first"
 
   command -v fdroid >/dev/null 2>&1 || die "fdroid not on PATH — pip install fdroidserver"
-  # fdroid update needs apksigner (cryptic KeyError otherwise)
-  if ! command -v apksigner >/dev/null 2>&1 && [ -z "${ANDROID_HOME:-}" ]; then
-    die "apksigner not found and ANDROID_HOME unset — fdroid update needs the Android SDK"
+  # fdroid update needs apksigner (cryptic KeyError otherwise). The
+  # SDK resolves like everywhere else in this function: $ANDROID_HOME,
+  # else the well-known ~/android-sdk — an unexported env var on a
+  # machine with the SDK at the default location must not kill the run
+  local sdk_dir="${ANDROID_HOME:-$HOME/android-sdk}"
+  if ! command -v apksigner >/dev/null 2>&1 \
+     && ! ls "$sdk_dir"/build-tools/*/apksigner >/dev/null 2>&1; then
+    die "apksigner not found (PATH, \$ANDROID_HOME, $sdk_dir) — fdroid update needs the Android SDK"
   fi
+  # fdroidserver does its OWN apksigner discovery (into its config) and
+  # crashes with KeyError: 'apksigner' at sign_jar when the caller's
+  # shell has no ANDROID_HOME — EXPORT the resolved dir so fdroid's
+  # discovery always succeeds (hit live: the v1 index signed, then
+  # make_v2 died before entry.jar)
+  export ANDROID_HOME="$sdk_dir"
+  # fdroid checks config.yml's mode and warns (it holds the keystore
+  # env indirections): keep it 0600
+  chmod 600 "$FDROID_DIR/config.yml" 2>/dev/null || true
   # The repo index is signed by the YubiKey (keystore NONE + PKCS11).
   # ALWAYS prompt for the card PIN and never fall back to a default —
   # a wrong PIN burns one of the card's 3 verification attempts (at 0
@@ -545,48 +565,83 @@ cmd_repo() {
   [ "${index_fp^^}" = "${signer_fp^^}" ] || die "index signing cert (${index_fp:-none}) != APK signer cert (${signer_fp:-none}) — F-Droid installs would not be upgradeable from the GitHub releases; aborting"
   echo "[+] trust chain OK: index signed by the same key as the APKs (${index_fp:0:16}…)"
 
-  # deploy: gh-pages branch of this repo, repo/ under fdroid/repo
+  # the OpenPGP half ENDS here — the deploy is a separate step because
+  # it authenticates with a DIFFERENT key (the card's SSH identity, a
+  # touch prompt); interleaving the two prompts in one command made the
+  # run a PIN/touch relay race
+  local repo_url; repo_url=$(grep -oE '^repo_url: *"?[^" ]+' "$FDROID_DIR/config.yml" | head -1 | cut -d' ' -f2 | tr -d '"')
+  echo "[+] F-Droid repo built + index signed"
+  echo "    repo URL: ${repo_url:-https://planetaltitude.github.io/dnswhitelist/fdroid/repo}"
+  echo "    index fingerprint (clients pin this on first add): ${index_fp,,}"
+  echo "    (grouped: $(echo "${index_fp,,}" | fold -w8 | tr '\n' ' '))"
+  echo "    next: scripts/release.sh repo-push   (deploys to gh-pages — an SSH touch at the push)"
+}
+
+# -- repo-push ---------------------------------------------------------------
+#
+# The GitHub half of the F-Droid repo deploy: swap the built+signed
+# repo/ (from `scripts/release.sh repo` — the OpenPGP index-signing
+# step) into the gh-pages deploy clone and push. Authenticates with the
+# card's SSH identity (a touch at the push) — no OpenPGP PIN here; the
+# two keys prompt in two separate steps.
+#
+#   scripts/release.sh repo-push [main-version] [redteam-version]
+#
+# The version labels only name the deploy commit; they default to the
+# NEWEST staged release dirs under dist/ (no stale defaults).
+
+cmd_repo_push() {
+  local work="$FDROID_DIR"
+  [ -f "$work/repo/index-v1.json" ] \
+    || die "no built repo under $work/repo — run: scripts/release.sh repo <main-version> [redteam-version] first"
+  local main_ver="${1:-}" redteam_ver="${2:-}"
+  # newest staged versions label the deploy commit (args override)
+  if [ -z "$main_ver" ]; then
+    main_ver=$(ls -1d "$DIST_ROOT"/v*/ 2>/dev/null | sort -V | tail -1)
+    main_ver=${main_ver%/}; main_ver=${main_ver##*/v}
+  fi
+  if [ -z "$redteam_ver" ]; then
+    redteam_ver=$(ls -1d "$DIST_ROOT"/redteam-v*/ 2>/dev/null | sort -V | tail -1)
+    redteam_ver=${redteam_ver%/}; redteam_ver=${redteam_ver##*/redteam-v}
+  fi
+  [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
+  [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
+
   local deploy_dir="$work/gh-pages"
   local gh_user gh_mail
   gh_user=$(git -C "$REPO_ROOT" config user.name || echo "dnswhitelist release")
   gh_mail=$(git -C "$REPO_ROOT" config user.email || echo "release@dnswhitelist.invalid")
   if [ -d "$deploy_dir/.git" ]; then
-    git -C "$deploy_dir" fetch origin gh-pages       || die "fetch of gh-pages failed — fix git auth and re-run repo (it resumes)"
+    git -C "$deploy_dir" fetch origin gh-pages       || die "fetch of gh-pages failed — fix git auth and re-run repo-push (it resumes)"
     git -C "$deploy_dir" reset --hard origin/gh-pages
   else
     rm -rf "$deploy_dir"
     if git -C "$REPO_ROOT" ls-remote --heads origin gh-pages | grep -q gh-pages; then
-      git clone -q --branch gh-pages --single-branch "$REPO_ROOT" "$deploy_dir"         || die "cloning gh-pages failed — re-run repo (it resumes)"
+      git clone -q --branch gh-pages --single-branch "$REPO_ROOT" "$deploy_dir"         || die "cloning gh-pages failed — re-run repo-push (it resumes)"
     else
-      git clone -q "$REPO_ROOT" "$deploy_dir"         || die "cloning the repo failed — re-run repo (it resumes)"
+      git clone -q "$REPO_ROOT" "$deploy_dir"         || die "cloning the repo failed — re-run repo-push (it resumes)"
       git -C "$deploy_dir" checkout -q --orphan gh-pages
       git -C "$deploy_dir" rm -rqf . 2>/dev/null || true
     fi
   fi
   mkdir -p "$deploy_dir/fdroid"
   rm -rf "$deploy_dir/fdroid/repo.new"
-  cp -a "$work/repo" "$deploy_dir/fdroid/repo.new"     || die "staging the repo into the deploy worktree failed — re-run repo (it resumes)"
+  cp -a "$work/repo" "$deploy_dir/fdroid/repo.new"     || die "staging the repo into the deploy worktree failed — re-run repo-push (it resumes)"
   rm -rf "$deploy_dir/fdroid/repo"
-  mv "$deploy_dir/fdroid/repo.new" "$deploy_dir/fdroid/repo"     || die "repo swap failed — re-run repo (it resumes)"
+  mv "$deploy_dir/fdroid/repo.new" "$deploy_dir/fdroid/repo"     || die "repo swap failed — re-run repo-push (it resumes)"
   git -C "$deploy_dir" add -A
   if git -C "$deploy_dir" -c user.name="$gh_user" -c user.email="$gh_mail" diff --cached --quiet; then
     echo "[=] F-Droid repo unchanged — nothing to deploy"
   else
     git -C "$deploy_dir" -c user.name="$gh_user" -c user.email="$gh_mail" commit -q -m "F-Droid repo: $main_ver (+redteam $redteam_ver)"
-    git -C "$deploy_dir" push -q origin gh-pages || die "push failed — fix git auth and re-run repo (it resumes)"
+    git -C "$deploy_dir" push -q origin gh-pages || die "push failed — fix git auth and re-run repo-push (it resumes)"
     echo "[+] F-Droid repo deployed to gh-pages (fdroid/repo)"
   fi
   # the deploy clone's origin is the LOCAL repo — carry gh-pages the rest
   # of the way to the real remote (Pages serves from there)
   git -C "$REPO_ROOT" push -q origin gh-pages \
-    || die "pushing gh-pages to the remote failed — fix git auth and re-run repo (it resumes)"
+    || die "pushing gh-pages to the remote failed — fix git auth and re-run repo-push (it resumes)"
   echo "[+] F-Droid repo pushed to the remote (gh-pages)"
-  # the repo URL comes from config.yml (the remote may be an SSH alias);
-  # the fingerprint is the index cert just verified above
-  local repo_url; repo_url=$(grep -oE '^repo_url: *"?[^" ]+' "$FDROID_DIR/config.yml" | head -1 | cut -d' ' -f2 | tr -d '"')
-  echo "    repo URL: ${repo_url:-https://planetaltitude.github.io/dnswhitelist/fdroid/repo}"
-  echo "    index fingerprint (clients pin this on first add): ${index_fp,,}"
-  echo "    (grouped: $(echo "${index_fp,,}" | fold -w8 | tr '\n' ' '))"
 }
 
 # -- publish -----------------------------------------------------------------
@@ -684,10 +739,12 @@ case "${1:-}" in
   sign)    shift; cmd_sign "$@" ;;
   verify)  shift; cmd_verify "$@" ;;
   repo)    shift; cmd_repo "$@" ;;
+  repo-push) shift; cmd_repo_push "$@" ;;
   publish) shift; cmd_publish "$@" ;;
   *) die "usage: scripts/release.sh build <version> [main|redteam]
         scripts/release.sh sign <version> [main|redteam]
         scripts/release.sh verify <version> [main|redteam]
         scripts/release.sh repo <main-version> [redteam-version]
+        scripts/release.sh repo-push [main-version] [redteam-version]
         scripts/release.sh publish <main-version> <redteam-version>" ;;
 esac

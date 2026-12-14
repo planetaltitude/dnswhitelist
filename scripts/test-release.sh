@@ -250,7 +250,12 @@ t_repo_stages_signed_and_asc() {
   echo debug > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-debug.apk"
   echo stray > "$d/dist/v9.9.9-test/notes.txt"
   load_lib "$d"
+  # the split: cmd_repo builds + signs the index but must NOT deploy —
+  # gh-pages only moves when repo-push runs
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo exited nonzero"; return 1; }
+  git -C "$d" rev-parse -q --verify gh-pages >/dev/null 2>&1 \
+    && { echo "FAIL cmd_repo deployed (the split leaked)"; return 1; }
+  cmd_repo_push >/dev/null 2>&1 || { echo "FAIL cmd_repo_push exited nonzero"; return 1; }
   local repo_dir="$d/fdroidrepo/gh-pages/fdroid/repo"
   [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk" ] \
     && [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk.asc" ] \
@@ -278,6 +283,11 @@ t_repo_index_gate_dies_on_unsigned() {
     || { echo "FAIL status=$status; out: $out"; return 1; }
   git -C "$d" rev-parse -q --verify gh-pages >/dev/null \
     && { echo "FAIL gh-pages deployed despite gate"; return 1; }
+  # and the gate must hold across the split too: repo-push refuses to
+  # deploy a repo the gate never built (the index-v1.json is absent)
+  out=$( cd "$d" && bash scripts/release.sh repo-push 2>&1 ) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "no built repo under" <<<"$out" \
+    || { echo "FAIL repo-push ran without a built repo: $out"; return 1; }
   ok "$1"
 }
 
@@ -286,7 +296,9 @@ t_repo_deploy_idempotent() {
   repo_fixture_setup "$d" || { skip "$1" "no signed fixture"; return; }
   load_lib "$d"
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first run failed"; return 1; }
+  cmd_repo_push >/dev/null 2>&1 || { echo "FAIL first repo-push failed"; return 1; }
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL second run failed"; return 1; }
+  cmd_repo_push >/dev/null 2>&1 || { echo "FAIL second repo-push failed"; return 1; }
   local diff_apks
   diff_apks=$(git -C "$d/fdroidrepo/gh-pages" diff HEAD~1 HEAD --name-only -- '*.apk' | wc -l)
   [ "$diff_apks" -eq 0 ] || { echo "FAIL second run changed APK blobs"; return 1; }
@@ -590,6 +602,20 @@ t_sign_buildtools_discovery() {
   ok "$1"
 }
 
+# the DISPATCH must route repo-push (a dispatch gap shipped it as the
+# usage error: the function existed, the tests called it directly
+# through load_lib, the case statement never learned the name)
+t_repo_push_dispatch_routed() {
+  local d; d=$(new_sandbox repo-push-dispatch)
+  # no repo step ran → the guard's die is the CORRECT failure; the
+  # usage error (the dispatch gap) is the regression this catches
+  local out status
+  out=$( cd "$d" && bash scripts/release.sh repo-push 2>&1 ) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "no built repo under" <<<"$out" \
+    || { echo "FAIL status=$status; out: $out"; return 1; }
+  ok "$1"
+}
+
 t_publish_retag_moves_tag() {
   local d; d=$(new_sandbox publish-retag)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
@@ -641,6 +667,7 @@ t_repo_accumulates_versions() {
   make_tiny_apk "$d/dist/v9.9.8-test/dnswhitelist-v9.9.8-test-release.apk" $((vc - 1)) "$d/fdroidrepo/ks.p12" >/dev/null \
     || { echo "FAIL old fixture"; return 1; }
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
+  cmd_repo_push 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL cmd_repo_push"; return 1; }
   local n
   n=$(git -C "$d/fdroidrepo/gh-pages" show gh-pages:fdroid/repo/index-v1.json \
       | python3 -c "import json,sys; print(len(json.load(sys.stdin)['packages']['dev.dnswhitelist.app']['packages']))")
@@ -677,6 +704,7 @@ main() {
     "t_bump_v_prefix_tolerant bump_v_prefix_tolerant"
     "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
     "t_sign_buildtools_discovery sign_buildtools_discovery"
+    "t_repo_push_dispatch_routed repo_push_dispatch_routed"
     "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
     "t_daemon_cargo_tests daemon_cargo_tests"
     "t_trust_chain_case_insensitive trust_chain_case_insensitive"
