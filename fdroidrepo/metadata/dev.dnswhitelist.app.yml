@@ -1,4 +1,5 @@
 License: GPL-3.0-only
+RequiresRoot: true
 AuthorName: planetaltitude
 SourceCode: https://github.com/planetaltitude/dnswhitelist
 IssueTracker: https://github.com/planetaltitude/dnswhitelist/issues
@@ -6,16 +7,8 @@ Changelog: https://github.com/planetaltitude/dnswhitelist/blob/HEAD/android/v2/r
 
 Summary: Fail-closed DNS whitelist firewall for tethering (root)
 Description: |-
-    Whitelist-only firewall for Android tethering: a root Rust daemon watches
-    DNS queries on the tether network, allows connections only to IPs that a
-    signed domain whitelist resolved to (plus signed IP entries), and blocks
-    everything else — fail-closed.
+    Whitelist-only firewall for Android tethering: a root Rust daemon watches DNS queries on the tether network, allows connections only to IPs that a signed domain whitelist resolved to (plus signed IP entries), and blocks everything else — fail-closed.
 
-    Configuration is done through a Kotlin/Compose app; every whitelist or
-    daemon-config change requires biometric/PIN confirmation. The app signs
-    the whitelist with a key held in hardware Keystore, and the root daemon
-    accepts only signed files — a compromised app process cannot silently
-    change the firewall.
+    Configuration is done through a Kotlin/Compose app; every whitelist or daemon-config change requires biometric/PIN confirmation. The app signs the whitelist with a key held in hardware Keystore, and the root daemon accepts only signed files — a compromised app process cannot silently change the firewall.
 
-    Requires a rooted device (Magisk), AFWall+, VPN Hotspot and a VPN
-    client (Mullvad, Tailscale or similar).
+    Requires a rooted device (Magisk), AFWall+, VPN Hotspot and a VPN client (Mullvad, Tailscale or similar).
