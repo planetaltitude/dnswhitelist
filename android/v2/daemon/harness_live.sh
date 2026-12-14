@@ -17,7 +17,7 @@ mkdir -p "$STATE" "$HANDOFF"
 cat > "$D/harness_config.json" <<CFG
 {
   "dns_whitelist_daemon": {
-    "TETHER_INTERFACES": ["wlan1", "eth0"],
+    "TETHER_INTERFACES": ["wlan1", "eth0", "usb0", "rndis0"],
     "TETHER_SUBNETS": [],
     "PROXY_LISTEN_PORT": 5353,
     "UPSTREAM_DNS": "10.64.0.1",

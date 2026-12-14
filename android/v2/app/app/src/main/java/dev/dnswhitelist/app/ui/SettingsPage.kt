@@ -196,6 +196,89 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
+        // --- USB tethering (client-facing usb0/rndis0; default OFF) ---
+        // Same signed-config flow as AP isolation: TETHER_INTERFACES is a
+        // firewall-shape diff → the daemon's hot-reload clean-restarts.
+        var usbTether by remember {
+            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
+                .USB_TETHER_PREF, false))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("USB tethering", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Cover USB client interfaces (usb0/rndis0) with the " +
+                        "firewall. Default off — prefer ethernet (or Wi-Fi) " +
+                        "tethering; use USB only if necessary. USB network " +
+                        "drivers have a weaker security record, and a " +
+                        "malicious cable or accessory can present itself " +
+                        "as a tether client.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    "If you use this, also uncomment the usb0/rndis0 lines " +
+                        "in the AFWall+ custom script (afwall_custom.sh) — " +
+                        "otherwise USB clients can forward past the phone-wide " +
+                        "default-deny when the daemon is off.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                )
+            }
+            Switch(
+                checked = usbTether,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    // Config-mutating change → signed + screenlock-gated,
+                    // same as every whitelist/AP-isolate change (both
+                    // directions gate: the covered iface set is a
+                    // firewall-shape fact)
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "USB tethering: ON" else "USB tethering: OFF",
+                        onSuccess = {
+                            usbTether = want
+                            prefs.edit().putBoolean(
+                                dev.dnswhitelist.app.store.DeviceStore.USB_TETHER_PREF,
+                                want,
+                            ).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish a stale teardown_policy
+                            // through a config re-sign
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, "keep_alive")
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} usb_tether=$want")
+                            // TETHER_INTERFACES is a firewall-shape diff → the
+                            // daemon's config hot-reload clean-restarts itself
+                            // for fresh FORWARD/tap state (no explicit restart
+                            // intent needed)
+                            message = "config v${entry.version} signed (usb_tether=$want; daemon restarts)"
+                        },
+                        onError = { message = "config change failed: $it" },
+                    )
+                },
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+
         // --- Server switcher ---
         Text("Server (whitelist set)", style = MaterialTheme.typography.titleMedium)
         Text(
@@ -370,7 +453,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             "• VPN Hotspot (github.com/Mygod/VPNHotspot) — the tethering " +
-                "app: ethernet (eth0) or Wi-Fi (wlan1) tether.",
+                "app: ethernet (eth0) or Wi-Fi (wlan1) tether. USB " +
+                "tethering (usb0/rndis0) is optional — Settings toggle, " +
+                "default off; prefer ethernet.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -433,7 +518,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             "3. Connect a tethering client via ethernet or wireless " +
-                "tethering (VPN Hotspot). Disable any VPN on the CLIENT " +
+                "tethering (VPN Hotspot) — or via USB tethering if you " +
+                "enabled it in Settings (not recommended; see that " +
+                "toggle's warning). Disable any VPN on the CLIENT " +
                 "device — this phone provides the VPN for all tethered " +
                 "clients; a client-side VPN would route its traffic " +
                 "outside the firewall and the shared tunnel.",

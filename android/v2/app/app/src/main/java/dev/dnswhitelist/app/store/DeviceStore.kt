@@ -20,18 +20,36 @@ object DeviceStore {
 
     /**
      * Fixed tether interface set (decision): the vpnhotspot Wi-Fi hotspot
-     * (wlan1) and the USB tether (eth0). Extending later = changing this
-     * one constant (or a future UI toggle feeding daemonConfigText's
-     * parameter) — the daemon side is already interface-count-agnostic.
+     * (wlan1) and the ethernet tether (eth0). Extending later = changing
+     * this constant — the daemon side is already interface-count-agnostic.
      *
-     * GATING CONTRACT: if a UI toggle ever mutates this list at runtime,
-     * the change MUST go through [dev.dnswhitelist.app.security.Gatekeeper]
-     * .authenticate (fresh screenlock prompt) before persisting to prefs
-     * and respawning the daemon — same as every whitelist change. The
-     * gate lives where a human chooses WHICH interfaces are covered;
-     * the daemon's mid-run subnet self-heal must stay ungated.
+     * GATING CONTRACT: the USB tethering toggle below mutates the
+     * EFFECTIVE list at runtime, and that change goes through
+     * [dev.dnswhitelist.app.security.Gatekeeper.authenticate] (fresh
+     * screenlock prompt) before persisting to prefs and re-signing the
+     * config — same as every whitelist change. The gate lives where a
+     * human chooses WHICH interfaces are covered; the daemon's mid-run
+     * subnet self-heal must stay ungated.
      */
     val DEFAULT_TETHER_INTERFACES = listOf("wlan1", "eth0")
+
+    /**
+     * Optional USB tether interfaces (Settings toggle, default OFF).
+     * The client-facing gadget iface is `usb0` (most devices) or
+     * `rndis0` (Samsung/Qualcomm) — same role, vendor-dependent name.
+     * Off by default on purpose: USB network drivers have a weaker
+     * security record than ethernet, and a malicious cable or USB
+     * accessory can present itself as a tether client. With the toggle
+     * on but nothing plugged in, the daemon's subnet resolution drops
+     * the unused names (no IPv4 → no rules) — they are inert.
+     */
+    const val USB_TETHER_PREF = "usb_tether"
+    val USB_TETHER_INTERFACES = listOf("usb0", "rndis0")
+
+    /** The list the signed config carries: base + USB when opted in. */
+    fun effectiveTetherInterfaces(usbTetherEnabled: Boolean): List<String> =
+        if (usbTetherEnabled) DEFAULT_TETHER_INTERFACES + USB_TETHER_INTERFACES
+        else DEFAULT_TETHER_INTERFACES
 
     /** Sanitize a user-entered name to a folder-safe id. */
     fun sanitize(name: String): String =
@@ -218,9 +236,12 @@ object DeviceStore {
         val handoff = serverDir(context, server)
         val apIsolate = context.getSharedPreferences("settings", 0)
             .getBoolean("ap_isolate", true)
+        val usbTether = context.getSharedPreferences("settings", 0)
+            .getBoolean(USB_TETHER_PREF, false)
         return daemonConfigText(
             handoff.absolutePath,
             teardownPolicy,
+            tetherInterfaces = effectiveTetherInterfaces(usbTether),
             apIsolate = apIsolate,
         )
     }
