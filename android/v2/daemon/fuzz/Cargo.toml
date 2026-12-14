@@ -1,0 +1,42 @@
+[package]
+name = "dns_whitelist_daemon-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.dns_whitelist_daemon]
+path = ".."
+
+[[bin]]
+name = "fuzz_dns_wire"
+path = "fuzz_targets/fuzz_dns_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_nflog_frames"
+path = "fuzz_targets/fuzz_nflog_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_tapmirror"
+path = "fuzz_targets/fuzz_tapmirror.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_signed_files"
+path = "fuzz_targets/fuzz_signed_files.rs"
+test = false
+doc = false
+bench = false

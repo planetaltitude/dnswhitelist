@@ -498,7 +498,13 @@ fn find_sec1_point(raw: &[u8]) -> Option<Vec<u8>> {
     if raw.len() == 65 && raw[0] == 0x04 {
         return Some(raw.to_vec());
     }
-    let max = raw.len().saturating_sub(65);
+    // anything shorter than a 65-byte uncompressed point can't contain
+    // one — None (the fuzzer found the old `0..=max` loop indexing
+    // past short blobs: raw[0] on empty, raw[i..i+65] OOB slices)
+    if raw.len() < 65 {
+        return None;
+    }
+    let max = raw.len() - 65;
     for i in 0..=max {
         if raw[i] == 0x04 {
             if parse_pubkey(&raw[i..i + 65]).is_some() {
@@ -543,9 +549,15 @@ pub fn parse_pubkey(raw: &[u8]) -> Option<VerifyingKey> {
         let arr: heap_array::HeapArray = heap_array::HeapArray::from_slice(raw);
         return VerifyingKey::from_sec1_bytes(&arr.0).ok();
     }
+    // anything shorter than a 65-byte uncompressed point can't contain
+    // one — None (same short-blob class the fuzzer found in
+    // find_sec1_point: the old 0..=max loop indexed past short blobs)
+    if raw.len() < 65 {
+        return None;
+    }
     // SPKI: scan for an uncompressed point marker; try every offset where a
     // full 65-byte point fits (AndroidKeyStore SPKI headers vary in length)
-    let max = raw.len().saturating_sub(65);
+    let max = raw.len() - 65;
     for i in 0..=max {
         if raw[i] == 0x04 {
             if let Ok(key) = VerifyingKey::from_sec1_bytes(&raw[i..i + 65]) {

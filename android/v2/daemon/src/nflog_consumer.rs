@@ -493,7 +493,10 @@ pub fn parse_ct_event(raw: &[u8]) -> Option<(String, String, u8, u16)> {
         return None;
     }
     let nl_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    if nl_len > raw.len() || raw.len() < 20 {
+    // nl_len must span the 16B nlmsghdr + 4B nfgenmsg and fit the
+    // datagram (a bogus short length would make `raw[20..nl_len]` a
+    // reversed range — the fuzzer found this class in minutes)
+    if nl_len > raw.len() || nl_len < 20 || raw.len() < 20 {
         return None;
     }
     let body = &raw[20..nl_len];
