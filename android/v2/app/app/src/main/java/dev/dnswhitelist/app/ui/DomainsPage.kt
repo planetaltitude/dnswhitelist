@@ -35,6 +35,21 @@ fun DomainsPage(state: WhitelistState, serverName: String) {
     var message by remember { mutableStateOf<String?>(null) }
     var keyReady by remember { mutableStateOf(SigningKey.exists()) }
 
+    // Root state: the supervisor requests the su grant on first startup;
+    // poll cheaply so the banner appears/disappears as the supervisor
+    // updates the process-wide state (same 2s cadence as the Logs page).
+    var rootDenied by remember {
+        mutableStateOf(dev.dnswhitelist.app.supervisor.RootState
+            .state == dev.dnswhitelist.app.supervisor.RootState.State.DENIED)
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(2000)
+            rootDenied = dev.dnswhitelist.app.supervisor.RootState
+                .state == dev.dnswhitelist.app.supervisor.RootState.State.DENIED
+        }
+    }
+
     // import path: SAF file pick (the paste field is gone — the picked
     // file flows through the REQUEST_IMPORT_DOMAINS callback)
 
@@ -47,6 +62,20 @@ fun DomainsPage(state: WhitelistState, serverName: String) {
             color = MaterialTheme.colorScheme.secondary,
         )
         Spacer(Modifier.height(8.dp))
+
+        if (rootDenied) {
+            // No root = the whole firewall is inert (the supervisor
+            // refuses to spawn a non-root daemon). This banner must be
+            // unmissable: a dismissed su prompt used to fail silently.
+            Text(
+                "No root granted — the firewall cannot run. Open " +
+                    "Magisk, grant DNS Whitelist superuser access, " +
+                    "then reopen the app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+            Spacer(Modifier.height(8.dp))
+        }
 
         if (!keyReady) {
             // No usable key: fresh install OR the screen lock re-enrolled

@@ -131,6 +131,21 @@ class DaemonSupervisorService : Service() {
         }
         if (daemonPid != null) return
         stopping = false
+        // Explicit root request (fires the su prompt on FIRST STARTUP —
+        // not lazily mid-spawn). Must precede adopt/kill/spawn: libsu
+        // falls back to a NON-ROOT shell when su is denied, and a
+        // daemon spawned through that shell fails iptables forever
+        // while the notification still reads "Daemon running".
+        RootState.request()
+        if (RootState.state != RootState.State.GRANTED) {
+            logToDaemonLog(
+                "[!] root not granted (su denied or no superuser manager) — " +
+                    "the firewall cannot run. Grant the prompt in Magisk " +
+                    "(or grant DNS Whitelist in the manager app), then reopen."
+            )
+            updateNotif("No root: grant in Magisk, then reopen the app")
+            return
+        }
         if (adoptHealthyDaemon()) return
         killStaleDaemons()
         val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
@@ -168,7 +183,12 @@ class DaemonSupervisorService : Service() {
         val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
         daemonPid = pid
         if (pid == null) {
-            logToDaemonLog("[!] daemon spawn failed (supervisor)")
+            // root already verified above — this is a spawn failure, not
+            // a grant problem (say so in the log; the generic notif stays)
+            logToDaemonLog(
+                "[!] daemon spawn failed (supervisor; root granted, " +
+                    "pid unparsable: '${result.out.lastOrNull()?.trim()?.take(40)}')"
+            )
         }
         updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
         if (pid != null) startMonitor(pid)
@@ -183,7 +203,18 @@ class DaemonSupervisorService : Service() {
         val ts = java.text.SimpleDateFormat("MMM dd HH:mm:ss Z", java.util.Locale.US)
             .format(java.util.Date())
         val f = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
-        Shell.cmd("echo '${ts} $line' >> ${f.absolutePath}").exec()
+        val res = Shell.cmd("echo '${ts} $line' >> ${f.absolutePath}").exec()
+        if (!res.isSuccess) {
+            // No-root fallback: the shell write fails (unprivileged echo
+            // into a root-owned file), which used to swallow supervisor
+            // lines silently. The log lives in the app's private
+            // filesDir — write it directly (works whenever the daemon
+            // never ran as root; its root-owned dirs still need root).
+            runCatching {
+                f.parentFile?.mkdirs()
+                f.appendText("$ts $line\n")
+            }
+        }
     }
 
     /**

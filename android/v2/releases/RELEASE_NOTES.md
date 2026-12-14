@@ -14,6 +14,21 @@ tag (monotonic; v1.2.5 shipped 371). No daemon behavior change — the
 shipped `.so` is rebuilt from the same source (the signature surface
 is unchanged; pairing and upgrades are unaffected).
 
+### Explicit root request + loud no-root surfacing
+- Root is now requested explicitly on FIRST startup (the supervisor's
+  spawn path opens the libsu main shell → the su prompt fires
+  deterministically), not lazily mid-spawn.
+- The silent failure is fixed: libsu falls back to a NON-ROOT shell
+  when su is denied, which used to let the daemon spawn unprivileged
+  and fail iptables forever while the notification read "Daemon
+  running". The supervisor now checks the grant before spawning —
+  refusal logs the reason to daemon.log and posts "No root: grant in
+  Magisk, then reopen the app"; the Domains page shows a persistent
+  banner until granted.
+- Supervisor log lines no longer vanish without root: the daemon.log
+  append falls back to a direct (unprivileged) write when the shell
+  write fails.
+
 ### USB tethering support (opt-in, default off)
 - New Settings toggle "USB tethering": adds the client-facing gadget
   interfaces `usb0` (most devices) and `rndis0` (Samsung/Qualcomm) to
