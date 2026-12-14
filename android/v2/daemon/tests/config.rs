@@ -130,7 +130,9 @@ fn test_missing_required_key_named() {
 #[test]
 fn test_load_full_config() {
     let cfg = dns_whitelist_daemon::config::load("config.json").unwrap();
-    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0"]);
+    // the dev fixture carries the full 4-iface set (base pair + the USB
+    // tether names) — exercises multi-interface parsing
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0", "usb0", "rndis0"]);
     assert_eq!(cfg.proxy_listen_port, 5353);
     assert_eq!(cfg.upstream_dns.to_string(), "10.64.0.1:53");
     assert_eq!(cfg.rate_limit_qps, 25);
