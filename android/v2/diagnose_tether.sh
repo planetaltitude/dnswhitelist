@@ -8,7 +8,8 @@
 #   drop point 2 — tether-INPUT baseline drops a displaced foreign DNAT
 #                  (vpnhotspot position war; policy: fail-closed)
 #
-# Note: interfaces are FIXED names wlan1/eth0; this script surfaces the
+# Note: interfaces are FIXED names wlan1/eth0 (plus usb0/rndis0 when the
+# app's USB-tethering toggle is on); this script surfaces the
 # REAL interface names on the device in case the hotspot is elsewhere.
 set -x
 LOGS=$(ls -d /data/data/dev.dnswhitelist.app/files/devices/*/logs 2>/dev/null | head -1)
@@ -33,7 +34,7 @@ grep -a "Raw block" "$LOGS/daemon.log" 2>/dev/null | tail -6
 # 127.0.0.1:38220 or silence with client queries failing => drop point 2
 
 echo "=== 6. tether-INPUT baseline present per iface? ==="
-iptables -w 5 -S INPUT 2>/dev/null | tr -d '\0' | grep -E "wlan1|eth0|WHITELIST_IN" | head -8
+iptables -w 5 -S INPUT 2>/dev/null | tr -d '\0' | grep -E "wlan1|eth0|usb0|rndis0|WHITELIST_IN" | head -8
 
 echo "=== 7. FORWARD jump: ours at position 1? ==="
 iptables -w 5 -S FORWARD 2>/dev/null | tr -d '\0' | head -6

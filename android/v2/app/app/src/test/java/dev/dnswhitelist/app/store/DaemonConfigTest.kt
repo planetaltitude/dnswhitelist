@@ -71,6 +71,26 @@ class DaemonConfigTest {
     }
 
     @Test
+    fun `usb tether toggle appends usb0 and rndis0 only when on`() {
+        // OFF (default): the config carries the base list unchanged
+        assertEquals(
+            DeviceStore.effectiveTetherInterfaces(false),
+            DeviceStore.DEFAULT_TETHER_INTERFACES,
+        )
+        // ON: usb0/rndis0 appended after the base pair
+        val json = DeviceStore.daemonConfigText(
+            "/x", "fail_closed",
+            tetherInterfaces = DeviceStore.effectiveTetherInterfaces(true),
+        )
+        assertTrue(
+            json.contains(
+                "\"TETHER_INTERFACES\": [\"wlan1\", \"eth0\", \"usb0\", \"rndis0\"]",
+            ),
+        )
+        assertTrue(json.contains("\"TETHER_SUBNETS\": [],"))
+    }
+
+    @Test
     fun `custom tether interfaces serialize in order and subnets stay empty`() {
         val json = DeviceStore.daemonConfigText(
             "/x", "fail_closed",

@@ -14,6 +14,26 @@ tag (monotonic; v1.2.5 shipped 371). No daemon behavior change — the
 shipped `.so` is rebuilt from the same source (the signature surface
 is unchanged; pairing and upgrades are unaffected).
 
+### USB tethering support (opt-in, default off)
+- New Settings toggle "USB tethering": adds the client-facing gadget
+  interfaces `usb0` (most devices) and `rndis0` (Samsung/Qualcomm) to
+  the signed config's `TETHER_INTERFACES`. Default OFF — prefer
+  ethernet (or Wi-Fi) tethering; USB network drivers have a weaker
+  security record and a malicious cable/accessory can present itself
+  as a tether client.
+- Flipping the toggle is a signed config change (Gatekeeper prompt),
+  same as AP isolation; the daemon's hot-reload clean-restarts on the
+  shape diff. Unused names are inert — the daemon's subnet resolution
+  drops interfaces without an IPv4 address, so nothing is generated
+  until a USB client actually appears (the watchdog self-heals it in
+  within ~10 s).
+- `afwall_custom.sh` carries the matching usb0/rndis0 rules as
+  commented-out lines (uncomment when the toggle is on — the INPUT
+  RETURNs must NOT ship enabled while the daemon isn't covering USB,
+  or rogue gadget traffic would slip past AFWall's NEW drop).
+- App-side only: no daemon code change (the daemon already iterates
+  `TETHER_INTERFACES` generically and accepts the names).
+
 ### Enroll interstitial on the pages' Enroll screen lock buttons
 - The Settings enroll-and-restore ceremony showed the
   restore/enroll interstitial during the ~4–10 s StrongBox keygen +

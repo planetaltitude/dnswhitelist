@@ -8,6 +8,9 @@
 #   ends up above tcp/853 and tcp/443, all above AFWall's own afwall rules.
 # - `eth0`/`wlan1` are the tether interfaces (VPN Hotspot); keep them in
 #   sync with TETHER_INTERFACES in the app's config if those ever change.
+#   The optional USB tether ifaces (usb0/rndis0 — Settings toggle, OFF by
+#   default) appear below ONLY as commented-out lines: uncomment them when
+#   the app's "USB tethering" toggle is on.
 # - The daemon inserts its own tether-INPUT baseline at INPUT 1, above the
 #   afwall-input jump, so ordering there is deterministic regardless of
 #   AFWall drift (see v2/docs/APK_SCOPE_v2.md section 5).
@@ -21,6 +24,13 @@ $IPTABLES -A afwall-input -p udp --sport 546 --dport 547 -j RETURN
 $IPTABLES -A afwall-input -p udp --sport 547 --dport 546 -j RETURN
 $IPTABLES -A afwall-input -i eth0 -j RETURN
 $IPTABLES -A afwall-input -i wlan1 -j RETURN
+# USB tethering (Settings toggle, default OFF) — uncomment BOTH lines when
+# the toggle is on; the daemon then covers usb0/rndis0 at INPUT 1 and these
+# RETURNs are belt-and-braces for daemon-down moments. Keep them commented
+# while the toggle is off: a RETURN here would wave rogue USB-gadget traffic
+# past the NEW drop below.
+# $IPTABLES -A afwall-input -i usb0 -j RETURN
+# $IPTABLES -A afwall-input -i rndis0 -j RETURN
 $IPTABLES -A afwall-input -m conntrack --ctstate NEW -j DROP
 $IPTABLES -I afwall 1 -o tun+ -p udp --dport 53 -j RETURN
 $IPTABLES -I afwall 2 -o tun+ -p tcp --dport 53 -j RETURN
@@ -28,4 +38,9 @@ $IPTABLES -I afwall 2 -o tun+ -p tcp --dport 853 -j RETURN
 $IPTABLES -I afwall 2 -o tun+ -p tcp --dport 443 -j RETURN
 $IPTABLES -I FORWARD 2 -i wlan1 -j DROP
 $IPTABLES -I FORWARD 2 -i eth0 -j DROP
+# USB tethering (Settings toggle, default OFF) — uncomment when the toggle
+# is on: keeps USB clients off the LAN/mobile uplink by default; VPN
+# Hotspot's own accepts (inserted at FORWARD 1) ride above.
+# $IPTABLES -I FORWARD 2 -i usb0 -j DROP
+# $IPTABLES -I FORWARD 2 -i rndis0 -j DROP
 $IPTABLES -A afwall-input -j DROP

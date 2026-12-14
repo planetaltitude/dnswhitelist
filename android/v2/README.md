@@ -35,10 +35,15 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - Rooted device (Magisk). Grant the root prompt on first run.
 - FLOSS [vpnhotspot](https://github.com/Mygod/VPNHotspot) for tethering
   (USB `eth0` / Wi-Fi `wlan1`). Interfaces are fixed by the app's config
-  (`TETHER_INTERFACES`, extensible in one place); subnets are always
+  (`TETHER_INTERFACES`); subnets are always
   AUTO-DETECTED from the live interface addresses at daemon start and
   re-detected by the watchdog when vpnhotspot renumbers — never configured
   statically (a drifted static subnet blackholes that interface's DNS).
+  USB tethering (`usb0`/`rndis0`) is OFF by default — a Settings toggle
+  (signed config change, daemon restarts) plus uncommenting the matching
+  lines in `afwall_custom.sh`. Prefer ethernet tethering when you have
+  the choice: USB network drivers have a weaker security record, and a
+  malicious cable/accessory can present itself as a tether client.
 - Android 10+ with biometric hardware or a screen-lock PIN (the signing
   key lives in hardware Keystore / StrongBox when available).
 - An upstream DNS resolver on the LAN the daemon forwards whitelisted
