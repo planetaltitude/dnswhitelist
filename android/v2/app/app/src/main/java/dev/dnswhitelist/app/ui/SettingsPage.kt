@@ -66,6 +66,20 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             mutableStateOf(dev.dnswhitelist.app.store.DeviceStore
                 .readDaemonEnabled(context))
         }
+        // toggle serialization: the switch grays out while a signed
+        // enable/disable write + service action is in flight (confirmed
+        // by the supervisor: running pid / confirmed exit; 15s failsafe)
+        var toggleBusy by remember {
+            mutableStateOf(dev.dnswhitelist.app.supervisor.DaemonSupervisorService.toggleBusy)
+        }
+        LaunchedEffect(Unit) {
+            while (true) {
+                kotlinx.coroutines.delay(2000)
+                val svc = dev.dnswhitelist.app.supervisor.DaemonSupervisorService
+                val stale = System.currentTimeMillis() - svc.toggleBusyAt > 15_000
+                toggleBusy = svc.toggleBusy && !stale
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Daemon", style = MaterialTheme.typography.titleMedium)
@@ -77,8 +91,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 )
             }
             Switch(
+                enabled = !toggleBusy,
                 checked = daemonEnabled,
                 onCheckedChange = { want ->
+                    if (toggleBusy) return@Switch
                     val act = activity ?: return@Switch
                     dev.dnswhitelist.app.security.Gatekeeper.authenticate(
                         act,

@@ -54,6 +54,7 @@ class DaemonSupervisorService : Service() {
                 // new server's handoff dir is baked into the config at
                 // spawn. Adoption is the wrong answer here (it would
                 // keep serving the OLD server's whitelist).
+                beginToggle()
                 stopping = false
                 stopDaemon()
                 spawnDaemon()
@@ -65,12 +66,23 @@ class DaemonSupervisorService : Service() {
                 // foreground UI clears. The daemon's exit completes the
                 // disable. The guard already ran in spawnDaemon (if a
                 // respawn was pending).
+                beginToggle()
                 stopping = true
                 monitorThread?.interrupt()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 // NOT stopSelf: the toggle may re-enable → ACTION_RESTART
             }
-            else -> spawnDaemon()
+            else -> {
+                if (!spawnDaemon()) {
+                    // root refused: nothing to supervise — stop the
+                    // supervisor entirely (the in-app banner carries the
+                    // recovery; the process stops being anchored, so a
+                    // later close/restart rebuilds everything fresh)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
         }
         // keep_alive: STICKY — a system kill revives the supervisor (and
         // thus the daemon): the whitelist keeps being enforced even when
@@ -131,13 +143,18 @@ class DaemonSupervisorService : Service() {
     private fun activeServerName(): String =
         dev.dnswhitelist.app.store.DeviceStore.activeServer(this)
 
-    private fun spawnDaemon() {
+    /** true = the caller may proceed (spawned, adopted, disabled-by-flag,
+     *  or already running); false = ROOT REFUSED — the caller (the
+     *  start path) stops the supervisor, since there is nothing to
+     *  supervise. The monitor's respawn path ignores the return (its
+     *  attempt ladder handles the retry/messaging). */
+    private fun spawnDaemon(): Boolean {
         if (!daemonEnabledByFlag()) {
             logToDaemonLog("[*] daemon disabled by signed config; not starting")
             updateNotif("Daemon disabled (enable in Settings)")
-            return
+            return true
         }
-        if (daemonPid != null) return
+        if (daemonPid != null) return true
         stopping = false
         // Explicit root request (fires the su prompt on FIRST STARTUP —
         // not lazily mid-spawn). Must precede adopt/kill/spawn: libsu
@@ -152,9 +169,10 @@ class DaemonSupervisorService : Service() {
                     "(or grant DNS Whitelist in the manager app), then restart the phone."
             )
             updateNotif("No root: grant in Magisk, then restart the phone")
-            return
+            confirmToggle() // the spawn attempt completed (refused) — unblock the toggle
+            return false
         }
-        if (adoptHealthyDaemon()) return
+        if (adoptHealthyDaemon()) return true
         killStaleDaemons()
         val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
         logFile.parentFile?.mkdirs()
@@ -184,12 +202,13 @@ class DaemonSupervisorService : Service() {
             if (System.currentTimeMillis() <= deadline - 3000) {
                 logToDaemonLog("[!] port $PORT not clear; waiting")
             }
-            try { Thread.sleep(500) } catch (_: InterruptedException) { return }
+            try { Thread.sleep(500) } catch (_: InterruptedException) { return false }
         }
         val cmd = "setsid $bin $handoff $state >> ${logFile.absolutePath} 2>&1 & echo \$!"
         val result = Shell.cmd(cmd).exec()
         val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
         daemonPid = pid
+        if (pid != null) confirmToggle() // the enable/disable is confirmed: the daemon is running
         if (pid == null) {
             // root already verified above — this is a spawn failure, not
             // a grant problem (say so in the log; the generic notif stays)
@@ -200,6 +219,7 @@ class DaemonSupervisorService : Service() {
         }
         updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
         if (pid != null) startMonitor(pid)
+        return true
     }
 
     /** Append a supervisor line to the root-owned daemon.log (the Logs
@@ -253,6 +273,7 @@ class DaemonSupervisorService : Service() {
         if (adopt == null) return false
         daemonPid = adopt
         startMonitor(adopt)
+        confirmToggle() // adopted: the (re)enable is confirmed
         logToDaemonLog("[*] adopted running daemon $adopt (no respawn)")
         updateNotif("Daemon running (pid $adopt)")
         return true
@@ -332,6 +353,7 @@ class DaemonSupervisorService : Service() {
                 }
                 attempt += 1
                 if (attempt > 2) {
+                    confirmToggle() // gave up: the failsafe window ends now
                     if (keepAliveMode()) {
                         // keep_alive reopen ladder: high-priority
                         // notification with full-screen intent (auto-
@@ -350,6 +372,9 @@ class DaemonSupervisorService : Service() {
                 }
                 if (stopping) return@Thread
                 if (!daemonEnabledByFlag()) {
+                    // the daemon exited and the signed flag says off: the
+                    // disable is CONFIRMED (fully torn down + exited)
+                    confirmToggle()
                     logToDaemonLog("[*] daemon disabled by signed config; monitor standing down")
                     return@Thread
                 }
@@ -454,6 +479,25 @@ class DaemonSupervisorService : Service() {
         const val PORT = 5353
 
         @Volatile private var libsuInitialized = false
+
+        /** Toggle serialization: true from the moment a signed
+         *  enable/disable write + service action is issued until the
+         *  daemon CONFIRMS the target state (a running pid / a confirmed
+         *  exit). The Settings switch gates on it — with a 15s failsafe —
+         *  so the two directions cannot overlap (the 16:32 incident: the
+         *  disable's signed write raced a respawn that read the flag as
+         *  absent and spawned anyway). The signed files stay the daemon's
+         *  only ground truth; this gates the USER side only. */
+        @Volatile var toggleBusy: Boolean = false
+        @Volatile var toggleBusyAt: Long = 0L
+        fun beginToggle() {
+            toggleBusy = true
+            toggleBusyAt = System.currentTimeMillis()
+        }
+
+        fun confirmToggle() {
+            toggleBusy = false
+        }
 
         /**
          * libsu's setDefaultBuilder throws "main shell was already created"
