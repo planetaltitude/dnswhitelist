@@ -361,18 +361,31 @@ object ExportHelper {
         sb.append("dnswhitelist bug-report bundle (app v$ver)\n")
         sb.append("exported at: $exportedAt\n")
         sb.append("WARNING: this file is PUBLIC if shared — it contains visited ")
-        sb.append("domains and tether-client IPs. Redact before submitting.\n\n")
+        sb.append("domains, tether-client IPs, and (in the root logcat) ")
+        sb.append("other apps' log lines. Redact before submitting.\n\n")
         sb.append("=== daemon.log ===\n")
         sb.append(daemonLog)
         sb.append("\n")
-        // non-root: an app may read its OWN uid's log buffer
-        val appLog = try {
-            val p = Runtime.getRuntime()
-                .exec(arrayOf("logcat", "-d", "--pid=${android.os.Process.myPid()}"))
-            p.inputStream.bufferedReader().readText()
-        } catch (_: Exception) { "" }
-        sb.append("\n=== logcat (this app, non-root) ===\n")
-        sb.append(appLog.ifEmpty { "(unavailable)" })
+        // the logcat: ROOT first — the FULL device log (all buffers, all
+        // uids: the runtime errors from netd/the tethering stack/the
+        // other components that the app-only capture misses), capped to
+        // a tail so the bundle stays a file; the NON-ROOT fallback reads
+        // the app's own uid buffer (an app may read its own uid's log)
+        val logcat = try {
+            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "logcat -d -b main,system,crash -t 4000"))
+            val out = p.inputStream.bufferedReader().readText()
+            if (out.isBlank()) throw Exception("empty")
+            out
+        } catch (_: Exception) {
+            try {
+                Runtime.getRuntime()
+                    .exec(arrayOf("logcat", "-d", "--pid=${android.os.Process.myPid()}"))
+                    .inputStream.bufferedReader().readText()
+            } catch (_: Exception) { "" }
+        }
+        val logcatLabel = if (logcat.contains("beginning of")) "device (root, all buffers — other apps' lines may appear)" else "this app only (non-root fallback)"
+        sb.append("\n=== logcat ($logcatLabel) ===\n")
+        sb.append(logcat.ifEmpty { "(unavailable)" })
         sb.append("\n")
         // root-gated: the live chain state (empty section when su fails —
         // e.g. the very no-root situation this report may be about)

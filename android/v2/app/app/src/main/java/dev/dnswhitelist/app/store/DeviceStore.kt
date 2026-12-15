@@ -35,8 +35,10 @@ object DeviceStore {
 
     /**
      * Optional USB tether interfaces (Settings toggle, default OFF).
-     * The client-facing gadget iface is `usb0` (most devices) or
-     * `rndis0` (Samsung/Qualcomm) — same role, vendor-dependent name.
+     * The client-facing gadget iface is vendor-dependent: `usb0`
+     * (most devices), `rndis0` (Samsung/Qualcomm legacy RNDIS),
+     * `ncm0` (the modern NCM class — the name RC1's device actually
+     * presented; the RC1 logs' usb0/rndis0 rules never matched it).
      * Off by default on purpose: USB network drivers have a weaker
      * security record than ethernet, and a malicious cable or USB
      * accessory can present itself as a tether client. With the toggle
@@ -45,7 +47,7 @@ object DeviceStore {
      */
     const val USB_TETHER_PREF = "usb_tether"
     const val AP_ISOLATE_PREF = "ap_isolate"
-    val USB_TETHER_INTERFACES = listOf("usb0", "rndis0")
+    val USB_TETHER_INTERFACES = listOf("usb0", "rndis0", "ncm0")
 
     /** The list the signed config carries: base + USB when opted in. */
     fun effectiveTetherInterfaces(usbTetherEnabled: Boolean): List<String> =

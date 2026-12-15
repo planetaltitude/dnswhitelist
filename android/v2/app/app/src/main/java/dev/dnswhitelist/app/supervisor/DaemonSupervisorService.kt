@@ -89,8 +89,13 @@ class DaemonSupervisorService : Service() {
         if (getSharedPreferences("settings", 0)
                 .getBoolean(dev.dnswhitelist.app.store.DeviceStore.USB_TETHER_PREF, false)
         ) {
+            // the three OEM USB-gadget names: usb0 (most devices),
+            // rndis0 (Samsung/Qualcomm legacy RNDIS), ncm0 (the modern
+            // NCM class — the name the RC1 device actually presented;
+            // the RC1 logs' usb0/rndis0 rules never matched it)
             add("usb0")
             add("rndis0")
+            add("ncm0")
         }
     }
 

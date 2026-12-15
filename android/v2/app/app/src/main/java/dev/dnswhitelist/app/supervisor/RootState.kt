@@ -40,7 +40,7 @@ object RootState {
     /**
      * Open a FRESH main shell (fires the su prompt / applies the
      * stored Magisk grant), record the confirmed verdict, then close
-     * the shell — the next invocation reopens one. A shell build
+     * the shell ONLY when denied — the next invocation reopens one. A shell build
      * failure counts as DENIED — nothing privileged can follow.
      */
     fun request(): State {
@@ -49,7 +49,15 @@ object RootState {
             Shell.isAppGrantedRoot() == true
         }.getOrDefault(false)
         state = if (ok) State.GRANTED else State.DENIED
-        runCatching { Shell.getCachedShell()?.close() }
+        if (state == State.DENIED) {
+            // tear down the useless NON-ROOT shell only — the next
+            // request() rebuilds fresh (the stored Magisk grant then
+            // applies). A GRANTED shell is never closed: the close
+            // interrupts every concurrent Shell.cmd user (the RC1
+            // logs' InterruptedIOException noise, racing the monitor's
+            // liveness probes) — the happy path keeps its shell.
+            runCatching { Shell.getCachedShell()?.close() }
+        }
         return state
     }
 }
