@@ -229,7 +229,20 @@ class DaemonSupervisorService : Service() {
      *  start path) stops the supervisor, since there is nothing to
      *  supervise. The monitor's respawn path ignores the return (its
      *  attempt ladder handles the retry/messaging). */
+    /** The spawn serialization: the service's spawn paths (the start
+     *  dispatch, the monitor's respawn ladder, the toggle actions) run
+     *  on different threads and CAN overlap (the sticky revival + the
+     *  monitor + a toggle in the same second) — the in-process half of
+     *  the startup-race fix; the daemon's flock is the cross-process
+     *  half. The lock object guards the spawn decision + the kill/
+     *  adopt/respawn sequence as one critical section. */
+    private val spawnLock = Any()
+
     private fun spawnDaemon(): Boolean {
+        synchronized(spawnLock) { return spawnDaemonLocked() }
+    }
+
+    private fun spawnDaemonLocked(): Boolean {
         if (!daemonEnabledByFlag()) {
             logToDaemonLog("[*] daemon disabled by signed config; not starting")
             updateNotif("Daemon disabled (enable in Settings)")

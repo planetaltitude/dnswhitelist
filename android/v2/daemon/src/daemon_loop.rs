@@ -983,6 +983,43 @@ pub fn wait_for_firewall_ready(
 /// config is the signed handoff file (`config` + `config.sig`, verified
 /// against the TOFU-pinned key) — falling back to
 /// [`crate::config::embedded`] defaults when unpaired/rejected.
+// The startup lock: an exclusive flock on <state_dir>/daemon.lock —
+// kernel-managed, released automatically on process death (no stale
+// locks, no pidfile staleness). The hand-rolled declaration matches
+// this crate's FFI style (listeners.rs et al — no libc crate; the
+// dependency list stays at four).
+const LOCK_EX_NB: i32 = 6; // LOCK_EX(2) | LOCK_NB(4)
+
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+/// Acquire the exclusive startup lock. Ok = this process owns it (the
+/// File is deliberately leaked — the lock must outlive the function and
+/// release on process death). Err = another live daemon holds it.
+pub fn acquire_startup_lock(state_dir: &str, log: &dyn Fn(String)) -> Result<(), String> {
+    use std::os::unix::io::AsRawFd;
+    let path = std::path::Path::new(state_dir).join("daemon.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("the startup lock file unopenable ({}): {e}", path.display()))?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) };
+    if rc != 0 {
+        return Err(
+            "another live daemon holds the startup lock — this instance exits; the supervisor's ladder will retry"
+                .to_string(),
+        );
+    }
+    // hold the File open for the process lifetime (the flock dies with
+    // the fd's owner; forgetting the value keeps it alive deliberately)
+    std::mem::forget(file);
+    (log)("[*] startup lock acquired (this instance owns the daemon role)".to_string());
+    Ok(())
+}
+
 pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + Sync>) {
     // timestamp support: capture the timezone offset before anything
     // logs, and wrap the sink so every line carries "Mon DD HH:MM:SS
@@ -992,6 +1029,14 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         let inner = log;
         Arc::new(move |msg: String| inner(format!("{} {}", timestamp_prefix(), msg)))
     };
+    // the startup lock: FIRST (the double-spawn race — two bring-ups
+    // in the same second, the second's bind hitting EADDRINUSE — dies
+    // here, loudly, before any iptables state is touched; the
+    // supervisor's respawn ladder retries)
+    if let Err(e) = acquire_startup_lock(state_dir, log.as_ref()) {
+        (log)(format!("[!] {e}"));
+        return;
+    }
     let ipt = Iptables::new(log.clone());
     let stop = StopFlag::new();
 
