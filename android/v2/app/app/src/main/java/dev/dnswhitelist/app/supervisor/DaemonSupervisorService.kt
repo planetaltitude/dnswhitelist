@@ -141,9 +141,9 @@ class DaemonSupervisorService : Service() {
             logToDaemonLog(
                 "[!] root not granted (su denied or no superuser manager) — " +
                     "the firewall cannot run. Grant the prompt in Magisk " +
-                    "(or grant DNS Whitelist in the manager app), then reopen."
+                    "(or grant DNS Whitelist in the manager app), then restart the phone."
             )
-            updateNotif("No root: grant in Magisk, then reopen the app")
+            updateNotif("No root: grant in Magisk, then restart the phone")
             return
         }
         if (adoptHealthyDaemon()) return
