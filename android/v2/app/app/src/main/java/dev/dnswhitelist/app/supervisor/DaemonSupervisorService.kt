@@ -108,9 +108,10 @@ class DaemonSupervisorService : Service() {
         val running = daemonPid != null
         val isolate = getSharedPreferences("settings", 0)
             .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
-        runCatching { DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, running, isolate) }
-            .onSuccess { logToDaemonLog("[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied") }
-            .onFailure { logToDaemonLog("[!] firewall guard: apply failed — $it") }
+        val summary = runCatching {
+            DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, running, isolate).describe()
+        }.getOrElse { "apply failed: ${it.message}" }
+        logToDaemonLog("[*] firewall guard: $summary")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {

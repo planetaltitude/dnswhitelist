@@ -142,50 +142,7 @@ object DnswlFirewall {
      * AP-isolate guard churns around position 2 — presence-checked by
      * the daemon, so no war.
      */
-    fun applyConfine(
-        ipt: Ipt,
-        tetherIfaces: List<String>,
-        flagOn: Boolean,
-        daemonRunning: Boolean,
-        apIsolate: Boolean,
-    ) {
-        for (f in Family.entries) {
-            ensureChain(ipt, f, FWD_CONFINE_CHAIN)
-            ensureContents(
-                ipt, f, FWD_CONFINE_CHAIN,
-                confinementRules(flagOn, daemonRunning, apIsolate, tetherIfaces),
-            )
-            ensureConfinementJumps(ipt, f, tetherIfaces)
-        }
-    }
 
-    private fun ensureConfinementJumps(ipt: Ipt, f: Family, tetherIfaces: List<String>) {
-        val forward = dumpRules(ipt, f, "FORWARD")
-        // the daemon's whitelist jump position: dumpRules is 0-based,
-        // iptables -I positions are 1-based — seating BELOW the jump
-        // means inserting at (index + 2) as the -I position; absent → 1
-        val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
-        // seatIdx (0-based): directly below the daemon's whitelist jump;
-        // the -I insert position is seatIdx + 1 (iptables 1-based)
-        val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
-        val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
-        val current = forward.filter { it.contains("-j $FWD_CONFINE_CHAIN") }
-        // the position check is the point: a content-only match would
-        // leave the jumps stranded below VPN Hotspot's accept-alls
-        // (the vpnhotspot-race incident — three dead accepts)
-        if (current.size == desired.size && forward.drop(seatIdx).take(current.size) == desired) return
-        for (spec in current) {
-            val tokens = spec.split(" ")
-            // marked delete first, then the bare variant
-            ipt.run(f, listOf("-D", "FORWARD") + tokens)
-            ipt.run(f, listOf("-D", "FORWARD", "-i", tetherIfaceOf(tokens), "-j", FWD_CONFINE_CHAIN))
-        }
-        var insertAt = seatIdx + 1
-        for (iface in tetherIfaces) {
-            ipt.run(f, listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" "))
-            insertAt++
-        }
-    }
 
     private fun tetherIfaceOf(tokens: List<String>): String {
         val i = tokens.indexOf("-i")
@@ -213,20 +170,47 @@ object DnswlFirewall {
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
-    ) {
+    ): ApplySummary {
+        var restores = 0
+        var restoreFailures = 0
         for (f in Family.entries) {
-            ipt.run(f, listOf("restore", guardStream(f, tetherIfaces, flagOn, daemonRunning, apIsolate)))
+            val r = ipt.run(f, listOf("restore", guardStream(f, tetherIfaces, flagOn, daemonRunning, apIsolate)))
+            restores++
+            if (!r.ok) restoreFailures++
         }
-        // the built-in chains' jumps are NOT in the restore stream (the
-        // restore appends to the built-ins — it can't repair them) —
-        // repair from the save-dumps (one per family)
+        var jumpRepairs = 0
+        var repairFailures = 0
         for (f in Family.entries) {
             val dump = ipt.run(f, listOf("save")).out.joinToString("\n")
-            repairJump(ipt, f, "INPUT", INPUT_CHAIN, dump)
-            repairJump(ipt, f, "OUTPUT", OUTPUT_CHAIN, dump)
-            repairConfinementJumps(ipt, f, tetherIfaces, flagOn, daemonRunning, apIsolate, dump)
+            repairJump(ipt, f, "INPUT", INPUT_CHAIN, dump)?.let { s ->
+                jumpRepairs += s.first
+                repairFailures += s.second
+            }
+            repairJump(ipt, f, "OUTPUT", OUTPUT_CHAIN, dump)?.let { s ->
+                jumpRepairs += s.first
+                repairFailures += s.second
+            }
+            repairConfinementJumps(ipt, f, tetherIfaces, flagOn, daemonRunning, apIsolate, dump)?.let { s ->
+                jumpRepairs += s.first
+                repairFailures += s.second
+            }
         }
+        return ApplySummary(restores, restoreFailures, jumpRepairs, repairFailures)
     }
+
+    /** One lifecycle pass's outcome — the caller logs it; every
+     *  firewall action visible in daemon.log (the RC1 diagnosis's
+     *  lesson: silent firewall failures are undiagnosable). */
+    data class ApplySummary(
+        val restores: Int,
+        val restoreFailures: Int,
+        val jumpRepairs: Int,
+        val repairFailures: Int,
+    ) {
+        fun describe(): String =
+            "restores=$restores (failed $restoreFailures), jump repairs=$jumpRepairs (failed $repairFailures)"
+    }
+
 
     /** The jump repair: the jump must be the FIRST -A rule of the
      *  built-in chain (the forward_jump_owner discipline); displaced or
@@ -237,7 +221,7 @@ object DnswlFirewall {
         builtin: String,
         chain: String,
         dump: String,
-    ) {
+    ): Pair<Int, Int> {
         val forward = dump.lines()
             .filter { it.startsWith("-A $builtin ") }
             .map { it.removePrefix("-A $builtin ") }
@@ -245,12 +229,21 @@ object DnswlFirewall {
         val firstIsOurs = forward.firstOrNull()?.contains("-j $chain") == true
         // exactly one, at the top: done. Otherwise (displaced, missing,
         // or duplicated): delete every variant + re-insert at position 1
-        if (ours.size == 1 && firstIsOurs) return
+        if (ours.size == 1 && firstIsOurs) return 0 to 0
+        var attempted = 0
+        var failed = 0
         for (spec in ours) {
-            ipt.run(f, listOf("-D", builtin) + spec.split(" "))
+            attempted++
+            if (!ipt.run(f, listOf("-D", builtin) + spec.split(" ")).ok) failed++
         }
+        // the bare-variant sweep is best-effort (it only fires when the
+        // exact-spec deletes above missed something, e.g. a mark-less
+        // residue) — its "no such rule" failure is the NORMAL fresh
+        // case, never a repair failure
         ipt.run(f, listOf("-D", builtin, "-j", chain))
-        ipt.run(f, listOf("-I", builtin, "1", "-j", chain) + MARK.split(" "))
+        attempted++
+        if (!ipt.run(f, listOf("-I", builtin, "1", "-j", chain) + MARK.split(" ")).ok) failed++
+        return attempted to failed
     }
 
     /** The confinement jumps' repair: the jumps must sit exactly below
@@ -264,7 +257,7 @@ object DnswlFirewall {
         daemonRunning: Boolean,
         apIsolate: Boolean,
         dump: String,
-    ) {
+    ): Pair<Int, Int> {
         val forward = dump.lines()
             .filter { it.startsWith("-A FORWARD ") }
             .map { it.removePrefix("-A FORWARD ") }
@@ -274,20 +267,22 @@ object DnswlFirewall {
         val current = forward.filter { it.contains("-j $FWD_CONFINE_CHAIN") }
         if (current.size == desired.size &&
             forward.drop(seatIdx).take(current.size) == desired
-        ) return
+        ) return 0 to 0
+        var attempted = 0
+        var failed = 0
         for (spec in current) {
-            ipt.run(f, listOf("-D", "FORWARD") + spec.split(" "))
-            ipt.run(f, listOf("-D", "FORWARD", "-i", tetherIfaceOf(spec.split(" ")), "-j", FWD_CONFINE_CHAIN))
+            attempted++
+            if (!ipt.run(f, listOf("-D", "FORWARD") + spec.split(" ")).ok) failed++
         }
         var insertAt = seatIdx + 1
         for (iface in tetherIfaces) {
-            ipt.run(
-                f,
-                listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) +
-                    MARK.split(" "),
-            )
+            attempted++
+            val cmd = listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) +
+                MARK.split(" ")
+            if (!ipt.run(f, cmd).ok) failed++
             insertAt++
         }
+        return attempted to failed
     }
 
     /** The shape-test convenience: the base rules without the
@@ -378,35 +373,7 @@ object DnswlFirewall {
     fun isApplied(ipt: Ipt): Boolean =
         isApplied(ipt, emptyList(), flagOn = true, daemonRunning = true, apIsolate = false)
 
-    private fun ensureChain(ipt: Ipt, f: Family, chain: String) {
-        // probe via -S: a missing chain fails the dump
-        val probe = ipt.run(f, listOf("-S", chain))
-        if (!probe.ok) ipt.run(f, listOf("-N", chain))
-    }
 
-    private fun dumpRules(ipt: Ipt, f: Family, chain: String): List<String> =
-        ipt.run(f, listOf("-S", chain)).out
-            .filter { it.startsWith("-A $chain ") }
-            .map { it.removePrefix("-A $chain ") }
-
-    private fun ensureContents(ipt: Ipt, f: Family, chain: String, desired: List<String>) {
-        val current = dumpRules(ipt, f, chain)
-        if (current == desired) return
-        ipt.run(f, listOf("-F", chain))
-        for (r in desired) ipt.run(f, listOf("-A", chain) + r.split(" "))
-    }
-
-    private fun ensureJump(ipt: Ipt, f: Family, builtin: String, chain: String) {
-        val rules = dumpRules(ipt, f, builtin)
-        val ours = rules.filter { it.contains("-j $chain") }
-        if (ours.size == 1 && rules.firstOrNull()?.contains("-j $chain") == true) {
-            return // exactly one jump, at position 1: we own the entrance
-        }
-        // displaced, duplicated (racing applies), or missing: collect
-        // every variant, then re-insert exactly one at position 1
-        removeJump(ipt, f, builtin, chain)
-        ipt.run(f, listOf("-I", builtin, "1") + jumpSpec(chain))
-    }
 
     private fun removeJump(ipt: Ipt, f: Family, builtin: String, chain: String) {
         for (spec in listOf(jumpSpec(chain), listOf("-j", chain))) {
