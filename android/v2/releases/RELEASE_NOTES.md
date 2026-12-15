@@ -7,6 +7,67 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
+## v1.2.9 (pending)
+
+The v1.2.8 → v1.2.9 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.8 shipped 430).
+
+### The app-managed firewall (the headline)
+- **AFWall+ becomes optional** — the supervisor applies and re-asserts
+  its own firewall surface directly, layered above AFWall's chains
+  when present, standing alone when not:
+  - `DNSWL_INPUT` — the phone-wide INPUT default-deny (lo,
+    established, DHCP, tether-DNS RETURNs; everything else NEW drops),
+    alive in every daemon state;
+  - `DNSWL_OUTPUT` — the tunnel exemptions (tunnel-bound 53/853/443
+    ACCEPT, above AFWall's jump) — the daemon's upstream egress rides
+    the VPN like everyone else's traffic; **no uid-0 exemption**;
+  - `DNSWL_FWD_CONFINE` — **the tether confinement: tethered clients
+    can only egress via the VPN interface, in both switch states**.
+    Daemon ON: the whitelist governs inside the tunnel (pairs,
+    fail-closed tail). Daemon OFF: the tunnel flows unfiltered (the
+    toggle's promise — the VPN's egress policy governs at the exit)
+    while the confinement holds. The fail-safe: an intended-ON daemon
+    crash leaves the persisting whitelist rules judging — fail-closed
+    and visible.
+- **AFWall+ custom script no longer required** — its INPUT plumbing is
+  superseded by `DNSWL_INPUT`, its tunnel RETURNs by `DNSWL_OUTPUT`,
+  and its per-iface FORWARD drops were dead rules (below VPN Hotspot's
+  accept-all). The script stays optional-legacy for daemon-down
+  hardening.
+- **The USB tethering toggle returns** (parked in v1.2.8): pure signed
+  config — the confinement and the daemon's coverage follow the iface
+  set, no AFWall chore.
+
+### The P2P gate
+- **Client-to-client requires AP-isolate OFF and an explicit static
+  holepunch** (a static IP grant for the peer). The `DNSWL_P2P` gate
+  sits at the top of the whitelist chain — the tether-subnet pairs
+  jump to it BEFORE the cidr/pair rules, so a broad cidr can no longer
+  punch through AP-isolate. Isolation ON = absolute (the gate rejects
+  regardless). The cidr entries become internet-destinations-only.
+
+### Housekeeping
+- The stale-iface sweep: config-shape changes no longer leave orphaned
+  per-iface rules behind (the keep_alive teardown never ran on those).
+- The expected-behavior matrix: `android/v2/docs/FIREWALL_MATRIX.md` —
+  the spec the simulator tests and the on-device ladder both assert.
+- The firewall lifecycle is software-tested: an in-memory iptables
+  simulator (SimIpt) drives the guard's apply/re-assert/teardown
+  lifecycle, the AFWall-displacement war, the crash windows, and the
+  full behavior matrix (the packet evaluator) — 34 tests.
+
+### Artifacts
+- `dnswhitelist-v1.2.9-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.9-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
 ## v1.2.8 (pending)
 
 The v1.2.7 → v1.2.8 delta. versionCode = the rev-list count at the

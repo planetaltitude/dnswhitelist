@@ -595,11 +595,14 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "5. Turn the firewall off with the Settings toggle " +
-                "(biometric-gated): the daemon tears down and tethering " +
-                "flows unfiltered (fail-open). Closing the app while the " +
-                "toggle is ON changes nothing — keep-alive keeps the " +
-                "supervisor (and the whitelist) enforcing.",
+            "5. Turn the whitelist off with the Settings toggle " +
+                "(biometric-gated): the daemon pauses and the tether " +
+                "stays CONFINED to the VPN tunnel — DNS and direct " +
+                "(non-tunnel) egress die; tunnel-bound traffic flows " +
+                "unfiltered (the VPN's egress policy governs). Closing " +
+                "the app while the toggle is ON changes nothing — " +
+                "keep-alive keeps the supervisor (and the confinement) " +
+                "enforcing.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(10.dp))
