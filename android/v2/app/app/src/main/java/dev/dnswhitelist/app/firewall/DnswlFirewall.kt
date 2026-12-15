@@ -108,9 +108,9 @@ object DnswlFirewall {
      *  stream: the three owned chains declared (create/flush), their
      *  contents in final order, COMMIT. The built-in chains are NOT in
      *  the stream (the restore appends to them — the jumps are separate
-     *  ops). */
+     *  ops). The contents are IDENTICAL for both families — the same
+     *  stream is restored into filter v4 and v6. */
     fun guardStream(
-        family: Family,
         tetherIfaces: List<String>,
         flagOn: Boolean,
         daemonRunning: Boolean,
@@ -174,7 +174,7 @@ object DnswlFirewall {
         var restores = 0
         var restoreFailures = 0
         for (f in Family.entries) {
-            val r = ipt.run(f, listOf("restore", guardStream(f, tetherIfaces, flagOn, daemonRunning, apIsolate)))
+            val r = ipt.run(f, listOf("restore", guardStream(tetherIfaces, flagOn, daemonRunning, apIsolate)))
             restores++
             if (!r.ok) restoreFailures++
         }
@@ -182,18 +182,11 @@ object DnswlFirewall {
         var repairFailures = 0
         for (f in Family.entries) {
             val dump = ipt.run(f, listOf("save")).out.joinToString("\n")
-            repairJump(ipt, f, "INPUT", INPUT_CHAIN, dump)?.let { s ->
-                jumpRepairs += s.first
-                repairFailures += s.second
-            }
-            repairJump(ipt, f, "OUTPUT", OUTPUT_CHAIN, dump)?.let { s ->
-                jumpRepairs += s.first
-                repairFailures += s.second
-            }
-            repairConfinementJumps(ipt, f, tetherIfaces, flagOn, daemonRunning, apIsolate, dump)?.let { s ->
-                jumpRepairs += s.first
-                repairFailures += s.second
-            }
+            val input = repairJump(ipt, f, "INPUT", INPUT_CHAIN, dump)
+            val output = repairJump(ipt, f, "OUTPUT", OUTPUT_CHAIN, dump)
+            val confine = repairConfinementJumps(ipt, f, tetherIfaces, dump)
+            jumpRepairs += input.first + output.first + confine.first
+            repairFailures += input.second + output.second + confine.second
         }
         return ApplySummary(restores, restoreFailures, jumpRepairs, repairFailures)
     }
@@ -248,14 +241,13 @@ object DnswlFirewall {
 
     /** The confinement jumps' repair: the jumps must sit exactly below
      *  the daemon's whitelist jump (above VPN Hotspot's accept-all) —
-     *  displaced/mis-populated → delete every variant + re-seat. */
+     *  displaced/mis-populated → delete every variant + re-seat. The
+     *  STATE-dependent part (the chain's contents) is the restore
+     *  stream's job; only the seat is repaired here. */
     private fun repairConfinementJumps(
         ipt: Ipt,
         f: Family,
         tetherIfaces: List<String>,
-        flagOn: Boolean,
-        daemonRunning: Boolean,
-        apIsolate: Boolean,
         dump: String,
     ): Pair<Int, Int> {
         val forward = dump.lines()
