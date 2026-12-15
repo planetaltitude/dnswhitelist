@@ -223,26 +223,22 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text("USB tethering", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Cover USB client interfaces (usb0/rndis0) with the " +
-                        "firewall. PARKED for this release — returns in " +
-                        "v1.2.9 with the app managing its own AFWall+ " +
-                        "rules (no custom-script paste, no manual sync). " +
-                        "Devices with the toggle already ON keep their " +
-                        "signed config; the daemon keeps covering " +
-                        "usb0/rndis0.",
+                    "Cover USB client interfaces (usb0, or rndis0 on " +
+                        "Samsung/Qualcomm) with the firewall. Default " +
+                        "off — prefer ethernet (or Wi-Fi) tethering; USB " +
+                        "network drivers have a weaker security record, " +
+                        "and a malicious cable or accessory can present " +
+                        "itself as a tether client.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "If you use this, also uncomment the usb0/rndis0 lines " +
-                        "in the AFWall+ custom script (afwall_custom.sh) — " +
-                        "otherwise USB clients can forward past the phone-wide " +
-                        "default-deny when the daemon is off.",
+                    "The app manages the usb0/rndis0 firewall rules " +
+                        "itself — no AFWall+ custom-script changes needed.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.tertiary,
                 )
             }
             Switch(
-                enabled = false, // parked for v1.2.8 — returns with the app-managed AFWall+ rules
                 checked = usbTether,
                 onCheckedChange = { want ->
                     val act = activity ?: return@Switch
