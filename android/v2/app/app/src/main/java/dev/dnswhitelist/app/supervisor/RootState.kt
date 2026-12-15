@@ -20,12 +20,16 @@ import com.topjohnwu.superuser.Shell
  * the cached shell forever after the first build. So a denial cached a
  * non-root shell + a false verdict that no mid-session Magisk grant
  * could ever change — the "red text persists after granting" bug. The
- * fix: a DENIED request tears the useless non-root shell down (the
- * next request() rebuilds fresh, and a grant stored in the interim
- * applies); a GRANTED shell is never closed (the close interrupts
- * every concurrent Shell.cmd user — see the RC1 logs). The stale-
- * verdict recovery is otherwise the restart-the-phone instruction the
- * denial strings carry.
+ * fix is UNCONDITIONAL teardown: every request() reads the verdict
+ * from a shell built for THAT request and closes it before returning,
+ * so the next invocation (any command — the next app open's spawn
+ * path) reopens a shell, re-execs su, and a grant stored in the
+ * interim applies. No process-lifetime verdict can go stale, and no
+ * shell is ever opened AS a question (the ask rides the build that the
+ * next real command triggers anyway). Cost: one `su` exec per
+ * request() — i.e. per app open / respawn attempt; the concurrent
+ * Shell.cmd users interrupted by the close are accepted (the commands
+ * retry — the RC1 noise was this, by design).
  */
 object RootState {
     enum class State { PENDING, GRANTED, DENIED }
@@ -46,15 +50,14 @@ object RootState {
             Shell.isAppGrantedRoot() == true
         }.getOrDefault(false)
         state = if (ok) State.GRANTED else State.DENIED
-        if (state == State.DENIED) {
-            // tear down the useless NON-ROOT shell only — the next
-            // request() rebuilds fresh (the stored Magisk grant then
-            // applies). A GRANTED shell is never closed: the close
-            // interrupts every concurrent Shell.cmd user (the RC1
-            // logs' InterruptedIOException noise, racing the monitor's
-            // liveness probes) — the happy path keeps its shell.
-            runCatching { Shell.getCachedShell()?.close() }
-        }
+        // UNCONDITIONAL teardown: the verdict is read from a shell built
+        // for THAT request and the shell is closed on return — the next
+        // app open reopens a shell, re-execs su, and the stored Magisk
+        // grant applies (the app-restart recovery after a grant — the
+        // behavior the user confirmed as wanted). The close interrupts
+        // the concurrent Shell.cmd users — accepted (the commands
+        // retry; the RC1 noise was this, by design).
+        runCatching { Shell.getCachedShell()?.close() }
         return state
     }
 }
