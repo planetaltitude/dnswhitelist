@@ -47,7 +47,7 @@ class SimIpt : Ipt {
     override fun run(family: Family, args: List<String>): IptResult {
         if (args.isEmpty()) return IptResult.fail("empty invocation")
         return when (args[0]) {
-            "-N" -> chainOp(family, args) { name ->
+            "-N" -> chainOp(args) { name ->
                 if (chains.containsKey(family to name)) {
                     IptResult.fail("Chain already exists")
                 } else {
@@ -55,7 +55,7 @@ class SimIpt : Ipt {
                     IptResult.OK
                 }
             }
-            "-X" -> chainOp(family, args) { name ->
+            "-X" -> chainOp(args) { name ->
                 val c = chains[family to name]
                 when {
                     c == null -> IptResult.fail("No such chain")
@@ -67,7 +67,7 @@ class SimIpt : Ipt {
                     }
                 }
             }
-            "-F" -> chainOp(family, args) { name ->
+            "-F" -> chainOp(args) { name ->
                 val c = chains[family to name] ?: return@chainOp IptResult.fail("No such chain")
                 c.rules.clear()
                 IptResult.OK
@@ -89,18 +89,14 @@ class SimIpt : Ipt {
         }
     }
 
-    private inline fun chainOp(
-        family: Family,
-        args: List<String>,
-        block: (String) -> IptResult,
-    ): IptResult = if (args.size < 2) IptResult.fail("missing chain") else block(args[1])
+    private inline fun chainOp(args: List<String>, block: (String) -> IptResult): IptResult =
+        if (args.size < 2) IptResult.fail("missing chain") else block(args[1])
 
     /** -A/-I share the shape `verb CHAIN [pos] <spec…>`; -I's position
      *  token is optional (iptables defaults to 1). */
     private inline fun ruleOp(
         family: Family,
         args: List<String>,
-        needPos: Boolean = args[0] == "-I",
         block: (Chain, String, Int?) -> IptResult,
     ): IptResult {
         if (args.size < 3 && args[0] == "-I") return IptResult.fail("missing rule")
