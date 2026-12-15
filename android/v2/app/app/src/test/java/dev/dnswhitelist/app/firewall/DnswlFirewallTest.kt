@@ -191,6 +191,7 @@ class DnswlFirewallTest {
         val sport: Int = 0,
         val dst: String = "",
         val ctstate: String = "NEW",
+        val connmark: Long = 0,
     )
 
     private sealed interface Verdict {
@@ -211,11 +212,19 @@ class DnswlFirewallTest {
                 "-d" -> if (p.dst.isNotEmpty() && !addrMatch(p.dst, t[i + 1])) return false
                 "-s" -> if (p.src.isNotEmpty() && !addrMatch(p.src, t[i + 1])) return false
                 "--ctstate" -> if (t[i + 1].split(",").none { it == p.ctstate }) return false
+                "--mark" -> {
+                    // "gen/mask": the packet's connmark ANDed with the
+                    // mask must equal the gen
+                    val parts = t[i + 1].split("/")
+                    val gen = parts[0].toLongOrNull() ?: return false
+                    val mask = (parts.getOrNull(1)?.split(":")?.get(0)?.toLongOrNull()) ?: 0xffffffffL
+                    if (p.connmark and mask != gen) return false
+                }
                 "-m", "-j", "-g" -> { /* module/target: handled by caller */ }
             }
             i += when (t[i]) {
                 "-i", "-o", "-p", "--dport", "--sport", "-d", "-s", "--ctstate",
-                "--reject-with", "--comment", "--to-ports" -> 2
+                "--mark", "--reject-with", "--comment", "--to-ports" -> 2
                 else -> 1
             }
         }
@@ -472,6 +481,113 @@ class DnswlFirewallTest {
         // the posture survived the war
         assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
+    }
+
+    /** V6 mirror: the same shapes evaluate identically for v6 packets —
+     *  the INPUT deny, the tether-DNS RETURN, the tunnel exemption. */
+    @Test
+    fun posture_v6_mirror() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        assertTrue(verdict(ipt, Family.V6, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V6, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
+        assertTrue(verdict(ipt, Family.V6, "OUTPUT", Packet(outIf = "tun0", proto = "tcp", dport = 853, sport = 40000)))
+        // no AFWall: the non-tunnel OUTPUT falls to the OS default (the
+        // design's no-AFWall row — the deny-on-this-path is AFWall's job)
+        assertTrue(verdict(ipt, Family.V6, "OUTPUT", Packet(outIf = "rmnet0", proto = "udp", dport = 53, sport = 40000)))
+    }
+
+    /** The state-flip DETECTION (the pass's trigger): after a running-
+     *  state apply, isApplied MUST report the mismatch for the flipped
+     *  state — otherwise the pass would never tighten/loosen. */
+    @Test
+    fun regression_stateFlip_detected() {
+        val ipt = ipt()
+        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true)
+        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = true))
+        // the flip: the daemon died — the OLD state reads as NOT applied
+        assertFalse(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = false))
+        // the repair re-aligns
+        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = false)
+        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = false))
+        assertFalse(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = true))
+    }
+
+    /** The connmark GENERATION semantics (the crash/restart posture):
+     *  the fastpath RETURNs only CURRENT-gen established flows — an
+     *  old-gen established flow re-judges through the pairs/tail. */
+    @Test
+    fun regression_connmarkGeneration_rejudge() {
+        val ipt = SimIpt()
+        // the daemon's whitelist shape with the gen-5 fastpath
+        ipt.run(Family.V4, listOf("-N", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-m", "connmark", "--mark", "5/15", "-j", "RETURN"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-d", "1.2.3.4", "-j", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
+        ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST_OK", "-j", "ACCEPT"))
+        // CURRENT-gen established: the fastpath RETURN → falls through
+        // FORWARD → the confinement (tun RETURN) → the tunnel egress
+        assertTrue(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9", ctstate = "ESTABLISHED", connmark = 5),
+            ),
+        )
+        // OLD-gen established (pre-restart mark): the fastpath misses →
+        // re-judged through the pairs/tail → blocked (the re-judge is
+        // what makes a de-whitelisted destination die promptly)
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9", ctstate = "ESTABLISHED", connmark = 1),
+            ),
+        )
+        // OLD-gen established to a STILL-whitelisted destination:
+        // re-judged → the pair accepts ✓ (still-allowed flows re-mark
+        // seamlessly)
+        assertTrue(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "1.2.3.4", ctstate = "ESTABLISHED", connmark = 1),
+            ),
+        )
+    }
+
+    /** G1b — the CROSS-SUBNET holepunch (multi-tether setups): the
+     *  gate's N² subnet-pair jumps route eth0-client → usb0-client
+     *  through the P2P chain, where the holepunch accepts. */
+    @Test
+    fun integration_p2p_crossSubnet_holepunch() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-N", "DNSWL_P2P"))
+        // two tethers: the gate jumps = 4 ordered subnet pairs
+        for (s in listOf("10.36.1.0/24", "10.155.1.0/24")) {
+            for (d in listOf("10.36.1.0/24", "10.155.1.0/24")) {
+                ipt.run(Family.V4, listOf("-I", "WHITELIST", "1", "-s", s, "-d", d, "-j", "DNSWL_P2P"))
+            }
+        }
+        // the holepunch: the peer's static IP granted as a destination
+        ipt.run(Family.V4, listOf("-A", "DNSWL_P2P", "-d", "10.155.1.50", "-j", "ACCEPT"))
+        ipt.run(Family.V4, listOf("-A", "DNSWL_P2P", "-j", "REJECT"))
+        ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+        DnswlFirewall.apply(ipt, listOf("eth0", "usb0"), daemonRunning = true)
+        // eth0-client → usb0-client (cross-subnet, holepunched): ACCEPT
+        assertTrue(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "usb0", proto = "tcp", dport = 443, sport = 40000, dst = "10.155.1.50", src = "10.36.1.30", ctstate = "NEW"),
+            ),
+        )
+        // a non-holepunched peer in the other subnet: REJECT
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "usb0", proto = "tcp", dport = 443, sport = 40000, dst = "10.155.1.99", src = "10.36.1.30", ctstate = "NEW"),
+            ),
+        )
     }
 
     /** The crash window: the daemon dies WITHOUT teardown — its rules

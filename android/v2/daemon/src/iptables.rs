@@ -1054,7 +1054,7 @@ pub fn stale_inline_deletes(
 
 #[cfg(test)]
 mod p2p_gate_tests {
-    use super::{p2p_chain_rules, p2p_gate_jumps, Ipsets};
+    use super::{build_setup_stream_gen, p2p_chain_rules, p2p_gate_jumps, Ipsets};
     use crate::config::test_cfg;
     use std::collections::HashSet;
 
@@ -1112,6 +1112,52 @@ mod p2p_gate_tests {
         }
         let srcs: HashSet<&String> = jumps.iter().filter_map(|j| j.iter().position(|t| t == "-s").and_then(|p| j.get(p + 1))).collect();
         assert_eq!(srcs.len(), 2);
+    }
+
+    #[test]
+    fn fixture_lockstep_literal_commands() {
+        // THE DRIFT GUARD: the Kotlin posture test
+        // (DnswlFirewallTest.p2pSystemIpt) models THESE literal
+        // commands — a change here must update that fixture in the
+        // same commit, or the software integration test asserts a
+        // shape the daemon no longer builds.
+        let mut cfg = test_cfg();
+        cfg.ap_isolate = false;
+        cfg.tether_subnets = vec!["10.36.1.0/24".into()];
+        let jumps = p2p_gate_jumps(&cfg);
+        assert_eq!(
+            jumps[0],
+            vec![
+                "-I",
+                "WHITELIST",
+                "1",
+                "-s",
+                "10.36.1.0/24",
+                "-d",
+                "10.36.1.0/24",
+                "-j",
+                "DNSWL_P2P",
+                "-m",
+                "comment",
+                "--comment",
+                "dnswhitelist",
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_gate_precedes_cidr_rules() {
+        // the gate jumps must land BEFORE the cidr/pair rules in the
+        // setup stream (stream append order = final chain layout) —
+        // the P2P gate is only authoritative at the whitelist top
+        let mut cfg = test_cfg();
+        cfg.ap_isolate = false;
+        cfg.tether_subnets = vec!["10.36.1.0/24".into()];
+        let ipsets = ipsets(&[("tcp", "1.2.3.4/32")]);
+        let stream = build_setup_stream_gen(&cfg, &ipsets, false, 5);
+        let gate_pos = stream.find("DNSWL_P2P").expect("the gate missing from the stream");
+        let cidr_pos = stream.find("-s 1.2.3.4/32").expect("the cidr rule missing");
+        assert!(gate_pos < cidr_pos, "the P2P gate must precede the cidr rules");
     }
 
     #[test]

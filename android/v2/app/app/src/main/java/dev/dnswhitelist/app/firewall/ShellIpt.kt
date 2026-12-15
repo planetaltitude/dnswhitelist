@@ -13,14 +13,20 @@ class ShellIpt : Ipt {
         val bin = if (family == Family.V4) "iptables" else "ip6tables"
         val cmd = args.joinToString(" ", prefix = "$bin ", postfix = " 2>&1; echo \$?")
         return runCatching {
-            val res = com.topjohnwu.superuser.Shell.cmd(cmd).exec()
-            val out = res.out
-            val last = out.lastOrNull()?.trim()
-            if (last == "0" || last?.toIntOrNull() == 0) {
-                IptResult(true, out.dropLast(1).filter { it.isNotBlank() })
-            } else {
-                IptResult(false, out.dropLast(1).filter { it.isNotBlank() })
-            }
+            parseOutput(com.topjohnwu.superuser.Shell.cmd(cmd).exec().out)
         }.getOrDefault(IptResult.fail("shell unavailable"))
+    }
+
+    companion object {
+        /** The `; echo $?` sentinel contract: the LAST line of the
+         *  output is the exit status — 0 = ok, anything else (including
+         *  a missing/non-numeric sentinel, i.e. a dead shell) = failure.
+         *  The remaining lines are the command's output, blanks
+         *  dropped. Pure for the unit test. */
+        fun parseOutput(lines: List<String>): IptResult {
+            val last = lines.lastOrNull()?.trim()
+            val ok = last == "0" || last?.toIntOrNull() == 0
+            return IptResult(ok, lines.dropLast(1).filter { it.isNotBlank() })
+        }
     }
 }
