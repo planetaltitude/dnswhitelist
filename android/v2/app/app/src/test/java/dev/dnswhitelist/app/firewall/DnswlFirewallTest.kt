@@ -590,6 +590,113 @@ class DnswlFirewallTest {
         )
     }
 
+    /** D1 — the DHCP RETURN is PORT-based ("from anywhere" per the
+     *  matrix): a NON-tether iface's DHCP also survives the deny (the
+     *  phone's own upstream DHCP renewals must not blackhole). */
+    @Test
+    fun documented_dhcpFromAnywhere() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // the phone's own upstream-side DHCP (wlan0 = NOT a tether iface)
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "udp", sport = 67, dport = 68)))
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "udp", sport = 546, dport = 547)))
+    }
+
+    /** D2 — the P2P gate defeats broad CIDR entries (the bug class it
+     *  was built for): a cidr rule covering the two clients would have
+     *  ACCEPTed their traffic inside the whitelist chain, bypassing
+     *  AP-isolate — the gate sits ABOVE the cidrs and rejects first. */
+    @Test
+    fun documented_p2pGate_defeatsBroadCidr() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-N", "DNSWL_P2P"))
+        ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+        // the P2P gate at the whitelist TOP (the Rust builders' shape)
+        ipt.run(Family.V4, listOf("-I", "WHITELIST", "1", "-s", "10.36.1.0/24", "-d", "10.36.1.0/24", "-j", "DNSWL_P2P"))
+        // AP-isolate ON: the gate chain = the bare REJECT (isolation is
+        // absolute)
+        ipt.run(Family.V4, listOf("-A", "DNSWL_P2P", "-j", "REJECT"))
+        // a BROAD cidr the user whitelisted (the whole tether subnet,
+        // all ports) — below the gate
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-s", "10.36.1.0/24", "-m", "conntrack", "--ctstate", "NEW", "-j", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
+        ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST_OK", "-j", "ACCEPT"))
+        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true)
+        // client-to-client with AP-isolate ON: the gate rejects BEFORE
+        // the broad cidr is consulted — no P2P through a cidr loophole
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000, dst = "10.36.1.50", src = "10.36.1.30", ctstate = "NEW"),
+            ),
+        )
+    }
+
+    /** D3 — an UNCONFIGURED tether iface (usb0, the toggle off) while
+     *  the daemon runs: the whitelist is DESTINATION-based (the
+     *  unconditional jump matches every source), so a usb0 client CAN
+     *  use whitelisted destinations — the coverage gap is DNS/bootstrap
+     *  (the REDIRECTs are config-scoped, the daemon never learns its
+     *  queries), not the destination filter. Non-whitelisted
+     *  destinations still die at the tail. (The matrix E row says this
+     *  explicitly.) */
+    @Test
+    fun documented_unconfiguredUsb_destinationBased() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // a whitelisted destination: flows (the whitelist is dst-based)
+        assertTrue(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "usb0", outIf = "tun0", proto = "tcp", dport = 443, dst = "1.2.3.4", sport = 40000, ctstate = "NEW"),
+            ),
+        )
+        // a non-whitelisted destination: the tail rejects
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "usb0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9", sport = 40000, ctstate = "NEW"),
+            ),
+        )
+        // the INPUT side: usb0's new non-DHCP input dies at the baseline
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "INPUT",
+                Packet(inIf = "usb0", proto = "tcp", dport = 8080, sport = 40000, ctstate = "NEW"),
+            ),
+        )
+    }
+
+    /** D4 — the daemon's fail-open teardown does NOT touch the
+     *  supervisor's guard: the disable removes the daemon's rules (the
+     *  whitelist jump, its chains, its baseline rules) while
+     *  DNSWL_INPUT keeps denying — the "safe config with no AFWall"
+     *  requirement, daemon-off branch. */
+    @Test
+    fun documented_daemonTeardown_sparesGuard() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // simulate the daemon's fail_open teardown: its whitelist jump,
+        // its chains, its baseline rules — everything the daemon owns
+        ipt.run(Family.V4, listOf("-D", "FORWARD", "-j", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-F", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-X", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-F", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-X", "WHITELIST_OK"))
+        // the daemon's tether INPUT baseline rules (marked, inline) die
+        ipt.run(Family.V4, listOf("-D", "INPUT", "-i", "eth0", "-p", "udp", "--dport", "5353", "-j", "RETURN"))
+        // the supervisor's guard: UNTOUCHED and still enforcing (the
+        // confinement here was applied with an empty iface set — its
+        // contents are identical for either daemon state)
+        assertTrue(DnswlFirewall.isApplied(ipt, emptyList(), daemonRunning = false))
+        // the phone's INPUT deny survives the daemon's death
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
+        // the tether's DNS to the daemon's port: the listener is gone —
+        // the baseline still RETURNs it (nothing listens → dead), the
+        // firewall's job is only to not-block
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+    }
+
     /** The crash window: the daemon dies WITHOUT teardown — its rules
      *  persist in the kernel (fail-closed), and the supervisor's guard
      *  re-assert still applies (root lives in the app process). */
