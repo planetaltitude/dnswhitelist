@@ -544,9 +544,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "• AFWall+ — phone-wide default-deny firewall (paste the " +
-                "custom script from the repo, afwall_custom.sh, into " +
-                "AFWall+ → Preferences → Custom script).",
+            "• AFWall+ (optional) — per-app OUTPUT policy for the " +
+                "phone's traffic. The app manages its own tether rules " +
+                "directly — no custom script needed. Legacy installs " +
+                "with the old script pasted keep working unchanged.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))

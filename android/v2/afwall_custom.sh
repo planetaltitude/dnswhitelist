@@ -1,7 +1,10 @@
-# AFWall+ custom script (Preferences -> "Custom script") for the
-# dnswhitelist v2 setup. Paste the verbatim rules below into the AFWall+
-# custom-script box on every new install; keep this file as the canonical
-# copy so edits are diffable here.
+# AFWall+ custom script (Preferences -> "Custom script") — OPTIONAL as
+# of the app-managed-firewall release: the supervisor now applies the
+# INPUT default-deny and the tunnel exemptions itself (DNSWL_INPUT /
+# DNSWL_OUTPUT), so a stock AFWall+ (default-deny + per-app OUTPUT
+# policy) needs no custom script. Keep this file for users who want the
+# daemon-down FORWARD drops (see the dead-rule note at the bottom) or
+# as the legacy-setup reference; the app's own rules coexist with these.
 #
 # Rule order matters:
 # - The three `-I afwall 2 ...` inserts stack deliberately: tun+ DNS (53)
