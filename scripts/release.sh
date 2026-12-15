@@ -122,6 +122,20 @@ resolve_app() {
 
 # -- helpers ----------------------------------------------------------------
 
+# Pre-release support: a HYPHEN in the version = a semver pre-release
+# identifier (1.2.9-rc1, 1.2.9-beta.2 — anything after the first
+# hyphen). Pre-releases ship through GitHub releases as FORMAL
+# PRE-RELEASES (--prerelease: the badge, the protected /releases/latest
+# pointer, the semver precedence below the final) and are NEVER pushed
+# to the F-Droid repo (stable-only, by design).
+is_prerelease() { case "$1" in *-*) return 0 ;; *) return 1 ;; esac; }
+
+# The living release-notes doc is keyed by the BASE version: an RC's
+# notes = the upcoming release's section (1.2.9-rc1 → the "## v1.2.9"
+# section — the RC ships the upcoming release's notes).
+notes_base_version() { echo "${1%%-*}"; }
+
+
 die() { echo "release: $*" >&2; exit 1; }
 
 require_stage() {
@@ -292,15 +306,18 @@ cmd_build() {
   if [ "$APP" = main ]; then
     VC_NOTES="$REPO_ROOT/android/v2/releases/RELEASE_NOTES.md"
     if [ -f "$VC_NOTES" ]; then
-      # extract from "## v<ver>" to the next "## " header; strip the
-      # " (pending)" marker the living doc carries pre-release
-      awk -v pat="^## v${ver}([[:space:]]|\$)" '
+      # extract from "## v<notes-ver>" to the next "## " header; strip
+      # the " (pending)" marker. An RC maps to the BASE version's
+      # section (1.2.9-rc1 ships the v1.2.9 section — the upcoming
+      # release's notes).
+      notes_ver=$(notes_base_version "$ver")
+      awk -v pat="^## v${notes_ver}([[:space:]]|\$)" '
         $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
         found && /^## / { exit }
         found { print }
       ' "$VC_NOTES" > "$STAGE/RELEASE_NOTES.md"
       [ -s "$STAGE/RELEASE_NOTES.md" ] \
-        || die "no '## v$ver' section in $VC_NOTES — write the release notes for this version first"
+        || die "no '## v$notes_ver' section in $VC_NOTES — write the release notes for this version first"
     elif [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
       cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
 ## dnswhitelist v2 $VERSION
@@ -454,6 +471,9 @@ cmd_repo() {
   local main_ver="${1:-}" redteam_ver="${2:-}"
   [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
   [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
+  if is_prerelease "$main_ver"; then
+    die "the F-Droid repo is stable-only — pre-release versions ($main_ver) ship through GitHub releases alone; cut the final $main_ver (or a stable build) for the repo"
+  fi
   resolve_app main "$main_ver"
   local MAIN_STAGE="$STAGE"
   [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $main_ver"
@@ -611,6 +631,9 @@ cmd_repo_push() {
     main_ver=$(ls -1d "$DIST_ROOT"/v*/ 2>/dev/null | sort -V | tail -1)
     main_ver=${main_ver%/}; main_ver=${main_ver##*/v}
   fi
+  if is_prerelease "$main_ver"; then
+    die "the F-Droid repo is stable-only — the newest staged release ($main_ver) is a pre-release; it ships through GitHub releases alone"
+  fi
   if [ -z "$redteam_ver" ]; then
     redteam_ver=$(ls -1d "$DIST_ROOT"/redteam-v*/ 2>/dev/null | sort -V | tail -1)
     redteam_ver=${redteam_ver%/}; redteam_ver=${redteam_ver##*/redteam-v}
@@ -727,7 +750,15 @@ cmd_publish() {
           "$RT_STAGE"/"$RT_PREFIX"-*.apk.asc \
           "$MAIN_STAGE"/SHA256SUMS.txt "$MAIN_STAGE"/RELEASE_NOTES.md
       else
-        gh release create "$MAIN_TAG" \
+        # a pre-release version (a hyphen: 1.2.9-rc1) ships as a FORMAL
+        # GitHub pre-release: the badge, the protected /releases/latest
+        # pointer, the semver precedence below the final
+        local prerelease_args=()
+        if is_prerelease "$MAIN_VERSION"; then
+          prerelease_args=(--prerelease)
+          echo "[*] pre-release version — marking the GitHub release as a pre-release (the F-Droid repo is skipped by design)"
+        fi
+        gh release create "$MAIN_TAG" "${prerelease_args[@]}" \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk.asc \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk \

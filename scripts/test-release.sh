@@ -50,6 +50,11 @@ fi
 [ "$KEEP" = yes ] || trap 'rm -rf "$TMP"' EXIT
 
 PASS=0 FAIL=0 SKIP=0
+# the harness shell needs release.sh's PURE helpers (is_prerelease,
+# notes_base_version, …) for the light-tier tests — source the helper
+# section (everything up to the first command dispatch) once
+helpers="$(sed '/^case "${1:-}" in/,$d' "$SELF/release.sh")"
+eval "$helpers"
 # cap every JVM (keytool/jarsigner/apksigner spawned by fdroid update)
 export JAVA_TOOL_OPTIONS="-Xmx192m ${JAVA_TOOL_OPTIONS:-}"
 APKSIGNER="${ANDROID_HOME:-$HOME/android-sdk}/build-tools/35.0.0/apksigner"
@@ -71,7 +76,10 @@ new_sandbox() {
   git init -q --bare "$origin"
   git clone -q --shared "$REPO_GIT" "$d"
   git -C "$d" remote set-url origin "$origin"
-  git -C "$d" push -q origin main
+  # HEAD:main — the sandbox clone's checked-out branch follows the
+  # REPO's current HEAD (a feature branch): push whatever that is to
+  # the origin's main
+  git -C "$d" push -q origin HEAD:main
   git -C "$d" config user.name tester
   git -C "$d" config user.email tester@test
   echo "$d"
@@ -726,6 +734,66 @@ t_sign_verify_redteam_leg() {
 }
 
 # ----------------------------------------------------------------------------
+# pre-release (RC) support: the notes mapping, the fdroid refusal, the
+# detection, the constants' hyphen round-trip
+# ----------------------------------------------------------------------------
+
+t_notes_rc_maps_to_base() {
+    # an RC version maps to the BASE version's living-doc section
+    [ "$(notes_base_version "1.2.9-rc1")" = "1.2.9" ] || { echo "FAIL base mapping"; return 1; }
+    [ "$(notes_base_version "1.2.9")" = "1.2.9" ] || { echo "FAIL stable identity"; return 1; }
+    local doc="$TMP/notes-rc.md"
+    printf '## v1.2.9 (pending)\n\nThe v1.2.9 body.\n\n## v1.2.8\n\nOld.\n' > "$doc"
+    local ver="1.2.9-rc1"
+    local notes_ver; notes_ver=$(notes_base_version "$ver")
+    local out; out=$(awk -v pat="^## v${notes_ver}([[:space:]]|$)" '
+        $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
+        found && /^## / { exit }
+        found { print }
+    ' "$doc")
+    grep -q "The v1.2.9 body" <<<"$out" || { echo "FAIL rc did not map to the base section: $out"; return 1; }
+    ok "$1"
+}
+
+t_prerelease_repo_refused() {
+    # the fdroid repo is stable-only: an RC version dies BEFORE any
+    # fdroid touch (the refusal is the first statement — no fdroid, no
+    # gradle, no device needed)
+    local d; d=$(new_sandbox prerelease-refused)
+    load_lib "$d"
+    local out status
+    out=$(cmd_repo 1.2.9-rc1 0.1.3 2>&1) && status=0 || status=$?
+    [ "$status" -ne 0 ] && grep -q "stable-only" <<<"$out"         || { echo "FAIL rc repo not refused: $out"; return 1; }
+    # repo-push with an RC STAGED: the newest staged version is an RC →
+    # refused (the built-repo guard must pass first: a stub repo)
+    mkdir -p "$d/dist/v1.2.9-rc1" "$d/fdroidrepo/repo"
+    echo '{}' > "$d/fdroidrepo/repo/index-v1.json"
+    out=$(cmd_repo_push 2>&1) && status=0 || status=$?
+    [ "$status" -ne 0 ] && grep -q "stable-only" <<<"$out"         || { echo "FAIL rc repo-push not refused: $out"; return 1; }
+    ok "$1"
+}
+
+t_prerelease_detection() {
+    is_prerelease "1.2.9-rc1" || { echo "FAIL rc not detected"; return 1; }
+    is_prerelease "1.2.9-beta.2" || { echo "FAIL beta not detected"; return 1; }
+    is_prerelease "1.2.9" && { echo "FAIL stable detected as prerelease"; return 1; }
+    [ "$(notes_base_version "1.2.9-rc1")" = "1.2.9" ] || { echo "FAIL base"; return 1; }
+    ok "$1"
+}
+
+t_constants_hyphen_roundtrip() {
+    # the gradle fallback constants carry the hyphenated versionName
+    local d; d=$(new_sandbox constants-rc)
+    load_lib "$d"
+    ensure_gradle_version "1.2.9-rc1" yes >/dev/null
+    local gn; gn=$(grep -oE 'def gitName = "[^"]+"' "$d/android/v2/app/app/build.gradle" | cut -d'"' -f2)
+    [ "$gn" = "1.2.9-rc1" ] || { echo "FAIL gitName($gn) != 1.2.9-rc1"; return 1; }
+    local describe; describe=$(git -C "$d" describe --tags --match 'v*' --always)
+    [ "$describe" = "v1.2.9-rc1" ] || { echo "FAIL describe($describe)"; return 1; }
+    ok "$1"
+}
+
+# ----------------------------------------------------------------------------
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
   local only="${TEST_ONLY:-}"
@@ -741,6 +809,10 @@ main() {
     "t_sign_buildtools_discovery sign_buildtools_discovery"
     "t_repo_push_dispatch_routed repo_push_dispatch_routed"
     "t_notes_only_current_section notes_only_current_section"
+    "t_notes_rc_maps_to_base notes_rc_maps_to_base"
+    "t_prerelease_repo_refused prerelease_repo_refused"
+    "t_prerelease_detection prerelease_detection"
+    "t_constants_hyphen_roundtrip constants_hyphen_roundtrip"
     "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
     "t_daemon_cargo_tests daemon_cargo_tests"
     "t_trust_chain_case_insensitive trust_chain_case_insensitive"
