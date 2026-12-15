@@ -39,13 +39,40 @@ tag (monotonic; v1.2.8 shipped 430).
   config — the confinement and the daemon's coverage follow the iface
   set, no AFWall chore.
 
-### The P2P gate
-- **Client-to-client requires AP-isolate OFF and an explicit static
-  holepunch** (a static IP grant for the peer). The `DNSWL_P2P` gate
-  sits at the top of the whitelist chain — the tether-subnet pairs
-  jump to it BEFORE the cidr/pair rules, so a broad cidr can no longer
-  punch through AP-isolate. Isolation ON = absolute (the gate rejects
-  regardless). The cidr entries become internet-destinations-only.
+### P2P strictly follows the AP-isolate toggle
+- **Client-to-client is governed by the AP-isolate toggle alone** —
+  the whitelist never judges local addresses (the pairs/cidrs/static
+  grants are internet-destinations-only):
+  - AP-isolate OFF: client↔client flows plainly — the whitelist
+    chain's marked early-RETURNs (per tether-subnet pair, at the chain
+    top) hand the packet out before the pairs/cidrs/tail, and the
+    confinement's tether↔tether RETURN passes it on;
+  - AP-isolate ON: blocked — no early-RETURNs (the fail-closed tail),
+    and the FORWARD-2 guard rejects the established fastpath flows.
+- An interim design (a `DNSWL_P2P` holepunch-gate chain) was built and
+  replaced by this simpler strict form during development.
+- The crash exception is structural: an intended-ON daemon that DIES
+  leaves its early-RETURNs in the kernel — the supervisor tightens the
+  confinement on the death detection, so client↔client drops (as with
+  all other traffic) until the daemon returns.
+
+### The toggle's two flavors, distinguished
+- **A deliberate OFF** (the Settings toggle) keeps the AP-isolate-
+  governed posture: tunnel-only tethering, client↔client per the
+  isolation setting.
+- **An intended-ON daemon that DIES** (a crash, a system kill) tightens
+  the confinement instead — the supervisor detects the death and the
+  fail-safe drops client↔client and direct egress until the daemon
+  returns. The distinction rides the signed flag: the supervisor knows
+  the difference between "the user turned it off" and "it broke".
+
+### Pre-release (RC) support in the pipeline
+- Any hyphenated version (`1.2.9-rc1`) is a semver pre-release: the
+  pipeline ships it as a **formal GitHub pre-release** (the badge,
+  `releases/latest` unaffected, the semver precedence below the
+  final), the notes map to the base version's section, and the F-Droid
+  repo **refuses** pre-releases (stable-only). v1.2.9-rc1 was cut
+  through this path.
 
 ### Housekeeping
 - The stale-iface sweep: config-shape changes no longer leave orphaned
@@ -53,9 +80,17 @@ tag (monotonic; v1.2.8 shipped 430).
 - The expected-behavior matrix: `android/v2/docs/FIREWALL_MATRIX.md` —
   the spec the simulator tests and the on-device ladder both assert.
 - The firewall lifecycle is software-tested: an in-memory iptables
-  simulator (SimIpt) drives the guard's apply/re-assert/teardown
-  lifecycle, the AFWall-displacement war, the crash windows, and the
-  full behavior matrix (the packet evaluator) — 34 tests.
+  simulator (SimIpt — moved out of the shipped APK into the test
+  sourceset) drives the guard's apply/re-assert/teardown lifecycle,
+  the AFWall-displacement war, the crash windows, and the full
+  behavior matrix (a packet evaluator — which caught three real bugs
+  during development: a packet-escape past AFWall's reject, the
+  confinement seat's off-by-one, and a content-only placement check) —
+  50 app-side tests + the daemon's suite.
+- The release-notes policy: the repo keeps the full living history;
+  the release artifacts carry ONLY the current release's section.
+- The versionCode at the v1.2.9-rc1 tag: 464 (monotonic; v1.2.8
+  shipped 430).
 
 ### Artifacts
 - `dnswhitelist-v1.2.9-release.apk` — hardware-key-signed (YubiKey
@@ -68,7 +103,7 @@ tag (monotonic; v1.2.8 shipped 430).
   `gpg --verify <file>.asc <file>`
 - `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
 
-## v1.2.8 (pending)
+## v1.2.8
 
 The v1.2.7 → v1.2.8 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.7 shipped 427).
