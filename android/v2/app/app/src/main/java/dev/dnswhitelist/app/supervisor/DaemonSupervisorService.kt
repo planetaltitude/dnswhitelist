@@ -19,17 +19,65 @@ import java.io.File
  * static build) so it lands in nativeLibraryDir — the only exec-allowed
  * location for app-packaged binaries (Spike A W^X finding).
  */
+import dev.dnswhitelist.app.firewall.DnswlFirewall
+import dev.dnswhitelist.app.firewall.ShellIpt
+
 class DaemonSupervisorService : Service() {
 
     private var daemonPid: Int? = null
     private var restarts = 0
     private var monitorThread: Thread? = null
+    private var guardThread: Thread? = null
     @Volatile private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
         initLibsu()
         startForeground(NOTIF_ID, buildNotification("Starting daemon…"))
+        startGuard()
+    }
+
+    /**
+     * The supervisor-owned firewall guard (DNSWL_INPUT/DNSWL_OUTPUT —
+     * the INPUT default-deny + the tunnel exemptions): applied when
+     * root is confirmed, re-asserted every 30s. Independent of the
+     * daemon's lifecycle ON PURPOSE — the INPUT deny is the safe
+     * posture with no AFWall+ in the picture, and it must survive
+     * daemon stops, crashes, and disables. The rules persist in the
+     * kernel (no teardown on service death — the next service start
+     * re-asserts; `DnswlFirewall.teardown` exists for explicit
+     * removal, unwired by design).
+     */
+    private fun startGuard() {
+        guardThread?.interrupt()
+        guardThread = Thread {
+            var lastApplied = false
+            while (true) {
+                try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
+                if (RootState.state != RootState.State.GRANTED) continue
+                val applied = runCatching { DnswlFirewall.isApplied(ShellIpt()) }.getOrDefault(false)
+                if (!applied) {
+                    val ok = runCatching { DnswlFirewall.apply(ShellIpt()) }.isSuccess
+                    if (ok && !lastApplied) {
+                        logToDaemonLog(
+                            "[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied (INPUT default-deny + tunnel exemptions)"
+                        )
+                    }
+                    lastApplied = ok
+                } else {
+                    lastApplied = true
+                }
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
+    /** One-shot guard apply on the spawn path — root is already
+     *  established here, so the deny exists before the daemon's first
+     *  client can send anything. */
+    private fun applyGuard() {
+        runCatching { DnswlFirewall.apply(ShellIpt()) }
+            .onSuccess { logToDaemonLog("[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied") }
+            .onFailure { logToDaemonLog("[!] firewall guard: apply failed — $it") }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -218,7 +266,10 @@ class DaemonSupervisorService : Service() {
             )
         }
         updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
-        if (pid != null) startMonitor(pid)
+        if (pid != null) {
+            startMonitor(pid)
+            applyGuard() // root is live here: the deny exists before the first client packet
+        }
         return true
     }
 
