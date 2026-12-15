@@ -334,7 +334,48 @@ object ExportHelper {
         } catch (_: Exception) {
             f.takeIf { it.exists() }?.readText() ?: ""
         }
-        save(activity, content, "dnswhitelist-daemon-log.txt", MIME_TEXT)
+        save(activity, buildReport(context, content), "dnswhitelist-logs.txt", MIME_TEXT)
+    }
+
+    /**
+     * The full bug-report text: a header (app version + a warning that
+     * the contents are PUBLIC), the daemon log, and — when root is
+     * granted — the LIVE managed-chain dump (iptables-save +
+     * ip6tables-save + the FORWARD/WHITELIST counters). The chain dump
+     * is the artifact that diagnoses ordering disputes (AFWall's
+     * FORWARD DROPs vs the daemon's whitelist jump) and pair-matching
+     * failures — without it those bugs are undiagnosable from logs
+     * alone. Everything here ships to a public GitHub issue unless the
+     * user redacts; the daemon log contains visited domains and
+     * tether-client IPs.
+     */
+    private fun buildReport(context: Context, daemonLog: String): String {
+        val sb = StringBuilder()
+        val ver = try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+        } catch (_: Exception) { "?" }
+        sb.append("dnswhitelist bug-report bundle (app v$ver)\n")
+        sb.append("WARNING: this file is PUBLIC if shared — it contains visited ")
+        sb.append("domains and tether-client IPs. Redact before submitting.\n\n")
+        sb.append("=== daemon.log ===\n")
+        sb.append(daemonLog)
+        sb.append("\n")
+        // root-gated: the live chain state (empty section when su fails —
+        // e.g. the very no-root situation this report may be about)
+        val dump = try {
+            val cmd = buildString {
+                append("echo '=== iptables-save ==='; iptables-save; ")
+                append("echo '=== ip6tables-save ==='; ip6tables-save; ")
+                append("echo '=== counters: FORWARD ==='; iptables -L FORWARD -v -n | head -20; ")
+                append("echo '=== counters: WHITELIST ==='; iptables -L WHITELIST -v -n | head -40")
+            }
+            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", cmd))
+            p.inputStream.bufferedReader().readText().trim()
+        } catch (_: Exception) { "" }
+        sb.append("\n=== live chains (root) ===\n")
+        sb.append(dump.ifEmpty { "(unavailable — root not granted or su failed)" })
+        sb.append("\n")
+        return sb.toString()
     }
 
     /** Launch the system save dialog; the result is written by WriteResult. */

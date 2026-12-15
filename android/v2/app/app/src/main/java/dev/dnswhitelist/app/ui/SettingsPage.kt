@@ -44,6 +44,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
     // read or written anywhere (the config publisher hardcodes it).
     var message by remember { mutableStateOf<String?>(null) }
     var newServer by remember { mutableStateOf("") }
+    var showReportDialog by remember { mutableStateOf(false) }
 
     // listVersion bumps on create/switch so the enumeration refreshes
     // immediately (a created server doesn't change activeServer)
@@ -355,6 +356,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Button(onClick = { ExportHelper.exportLog(context) }) {
                 Text("logs")
             }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { showReportDialog = true }) {
+                Text("report")
+            }
         }
         Spacer(Modifier.height(4.dp))
         Text(
@@ -441,6 +446,61 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Text(it, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary)
+        }
+
+        if (showReportDialog) {
+            // the bundle itself travels via the Export → logs button (the
+            // user redacts first); this dialog only warns + hands off
+            val ver = try {
+                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
+            } catch (_: Exception) { "?" }
+            val issueUrl = "https://github.com/planetaltitude/dnswhitelist/issues/new" +
+                "?title=" + java.net.URLEncoder.encode("Bug report (v$ver)", "UTF-8") +
+                "&body=" + java.net.URLEncoder.encode(
+                    "Steps to reproduce:\n1. \n\nExpected:\n\nActual:\n\n" +
+                        "--- AFTER filling the above, paste the output of the " +
+                        "app's Settings → Export → logs button below (REDACT " +
+                        "client IPs and visited domains first — GitHub issues " +
+                        "are PUBLIC) ---\n\n<paste the dnswhitelist-logs.txt " +
+                        "content here>\n",
+                    "UTF-8",
+                )
+            AlertDialog(
+                onDismissRequest = { showReportDialog = false },
+                title = { Text("Submit bug report") },
+                text = {
+                    Text(
+                        "WARNING: the log bundle is PUBLIC once submitted — " +
+                            "it contains the domains you visit and your " +
+                            "tether-client IPs. Redact before sharing.\n\n" +
+                            "Steps:\n" +
+                            "1. Export → logs — saves the full bundle (daemon " +
+                            "log + live firewall chains) to Downloads.\n" +
+                            "2. Open the file, redact client IPs / domains.\n" +
+                            "3. Open GitHub issue, fill in the steps, paste " +
+                            "the redacted bundle where indicated.\n" +
+                            "No GitHub account? The bundle is self-contained " +
+                            "— paste it anywhere you can reach the maintainer.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showReportDialog = false
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    android.content.Intent.ACTION_VIEW,
+                                    android.net.Uri.parse(issueUrl),
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }.onFailure { message = "no browser available for the issue link" }
+                    }) { Text("Open GitHub issue") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showReportDialog = false }) { Text("cancel") }
+                },
+            )
         }
 
         Spacer(Modifier.height(24.dp))

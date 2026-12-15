@@ -33,6 +33,14 @@ class DaemonSupervisorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // EVERY startForegroundService delivery must reach startForeground
+        // within 5s or Android kills the app (ForegroundServiceDidNotStartIn
+        // TimeException — hit live: disable→re-enable kept the service alive
+        // WITHOUT foreground status (ACTION_DISABLE's stopForeground, no
+        // stopSelf), so the re-enable delivery had no onCreate and the app
+        // crashed at the Gatekeeper callback). Idempotent: re-promoting an
+        // already-foreground service is a no-op.
+        startForeground(NOTIF_ID, buildNotification("Starting daemon…"))
         val keepAlive = true // the only close-policy now
         when (intent?.action) {
             ACTION_STOP -> {
