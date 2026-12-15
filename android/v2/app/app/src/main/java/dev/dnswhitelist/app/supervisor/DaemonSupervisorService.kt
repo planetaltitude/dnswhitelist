@@ -499,6 +499,13 @@ class DaemonSupervisorService : Service() {
             toggleBusy = false
         }
 
+        /** The failsafe read the switch gates on: busy only within the
+         *  15s confirmation window — a crashed service must not brick
+         *  the toggle, and a backwards clock jump must not wedge it
+         *  (a negative elapsed reads as expired). Pure for the unit test. */
+        fun busyNow(busy: Boolean, busyAt: Long, now: Long): Boolean =
+            busy && (now - busyAt in 0 until 15_000)
+
         /**
          * libsu's setDefaultBuilder throws "main shell was already created"
          * when a previous service instance already built the shell — call

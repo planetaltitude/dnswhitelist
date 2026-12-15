@@ -76,8 +76,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             while (true) {
                 kotlinx.coroutines.delay(2000)
                 val svc = dev.dnswhitelist.app.supervisor.DaemonSupervisorService
-                val stale = System.currentTimeMillis() - svc.toggleBusyAt > 15_000
-                toggleBusy = svc.toggleBusy && !stale
+                toggleBusy = svc.busyNow(svc.toggleBusy, svc.toggleBusyAt, System.currentTimeMillis())
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -225,11 +224,12 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 Text("USB tethering", style = MaterialTheme.typography.titleMedium)
                 Text(
                     "Cover USB client interfaces (usb0/rndis0) with the " +
-                        "firewall. Default off — prefer ethernet (or Wi-Fi) " +
-                        "tethering; use USB only if necessary. USB network " +
-                        "drivers have a weaker security record, and a " +
-                        "malicious cable or accessory can present itself " +
-                        "as a tether client.",
+                        "firewall. PARKED for this release — returns in " +
+                        "v1.2.9 with the app managing its own AFWall+ " +
+                        "rules (no custom-script paste, no manual sync). " +
+                        "Devices with the toggle already ON keep their " +
+                        "signed config; the daemon keeps covering " +
+                        "usb0/rndis0.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
@@ -242,6 +242,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 )
             }
             Switch(
+                enabled = false, // parked for v1.2.8 — returns with the app-managed AFWall+ rules
                 checked = usbTether,
                 onCheckedChange = { want ->
                     val act = activity ?: return@Switch

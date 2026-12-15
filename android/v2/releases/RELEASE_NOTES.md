@@ -7,6 +7,95 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
+## v1.2.8 (pending)
+
+The v1.2.7 → v1.2.8 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.7 shipped 427).
+
+### The bug-report path (the headline)
+- **Export → logs now builds the FULL diagnostic bundle by default**:
+  a header (export timestamp + app version + a public-logs warning),
+  `daemon.log`, the app's own logcat (`logcat -d --pid` — non-root),
+  and — when root is granted — the **live firewall chain state**
+  (`iptables-save`, `ip6tables-save`, FORWARD/WHITELIST `-L -v -n`
+  counters). The chain dump is the artifact that diagnoses
+  FORWARD-ordering disputes (AFWall's DROPs vs the daemon's whitelist
+  jump) and pair-matching failures, which `daemon.log` alone cannot
+  answer. Saved as `dnswhitelist-logs-<timestamp>.txt`.
+- **New Submit → Bug report button**: a warning dialog (the bundle is
+  PUBLIC — visited domains + tether-client IPs; redact first), the
+  three-step flow, and a hand-off to a prefilled GitHub issue (title
+  `Bug report <date>`; paste instructions in the body — no logs in the
+  URL). No GitHub account? The bundle is self-contained — paste it
+  anywhere.
+- The daemon log now reads DIRECTLY (app-private file) — the old
+  `su -c cat` added a root prompt for nothing.
+
+### The toggle crash (found in the field, fixed)
+- **Disable→re-enable crashed the app**:
+  `ForegroundServiceDidNotStartInTimeException` — `ACTION_DISABLE`
+  drops foreground status but keeps the service alive; the re-enable's
+  `startForegroundService` delivery then had no `onCreate` (the only
+  `startForeground` call site) and Android's 5-second contract killed
+  the app. `onStartCommand` now re-promotes on EVERY delivery.
+
+### Toggle serialization + the root-state fix
+- **The enable/disable switch gates on a `toggleBusy` flag** (15s
+  failsafe): the signed write + service action runs, and the switch
+  re-enables only when the daemon CONFIRMS the target state (a running
+  pid / a confirmed exit). The two directions can no longer overlap —
+  the field incident: the disable's signed write raced a respawn that
+  read the flag as absent and spawned anyway.
+- **The root-denial path stops the supervisor** (nothing to supervise)
+  and the recovery instruction is now "restart the phone" — the
+  honest one: libsu's root verdict is process-static (it refreshes
+  only at shell construction), so a mere reopen could not see a
+  mid-session Magisk grant. **`RootState.request()` now tears the
+  shell down unconditionally after reading the verdict** — the next
+  invocation reopens a shell and re-execs `su`, so a grant stored in
+  the interim applies at the next app open or respawn attempt; no
+  process-lifetime verdict can go stale (the "red text persists after
+  granting" bug), and no shell is ever opened AS a question.
+- One known residual: the daemon's startup flag-read returned
+  `Absent` while its own mtime-watch verified the same file seconds
+  later — under investigation; the serialization narrows the window.
+
+### The daemon .so is 16KB-page compatible
+- The ELF's LOAD segments were 4K-aligned (`0x1000`) — the NDK
+  linker's 16K default does not apply through rustc's android-target
+  link line — so Android 15+ installers warned `libdnsdaemon.so is
+  not 16kb aligned` (recent Pixels are 16KB-page devices).
+  `build-daemon.sh` now links with `-z max-page-size=16384`; LOAD
+  segments are `0x4000`, `zipalign -P 16` clean. The shipped v1.2.7
+  binary carries the old alignment — this fix ships with v1.2.8.
+
+### USB tethering: toggle parked for this release
+- The Settings toggle is disabled for v1.2.8 (devices with it enabled
+  keep their signed config; the daemon keeps covering usb0/rndis0).
+  It returns in v1.2.9 with the app managing its own AFWall+ rule
+  surface (no custom-script paste, no manual sync).
+
+### Housekeeping
+- The repo's living release-notes doc stays whole; the GitHub release
+  artifacts now carry ONLY the current release's section (v1.2.7's
+  artifacts accidentally shipped the entire historical file).
+- The stray root-level logo duplicate removed (the icon lives in
+  `fdroidrepo/repo-icons/`).
+- The Settings page: the Submit section (Export → Import → Submit),
+  the Setup section folded into Requirements, the setup text matching
+  current behavior (fail-open disable, keep-alive close).
+
+### Artifacts
+- `dnswhitelist-v1.2.8-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.8-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
 ## v1.2.7 (pending)
 
 The v1.2.6 → v1.2.7 delta (30 commits, Dec 13–14). versionCode = the

@@ -284,12 +284,23 @@ cmd_build() {
   fi
   # Release notes: MAIN app only. The version-controlled living doc
   # (android/v2/releases/RELEASE_NOTES.md — rewritten for each release)
-  # is the source of truth; the heredoc below only seeds the stage when
-  # the tracked doc doesn't exist yet (releases without the doc).
+  # is the source of truth; the staged artifact carries ONLY the current
+  # release's section (the repo keeps the full living history; the
+  # GitHub release notes must not resurrect old releases). The heredoc
+  # below only seeds the stage when the tracked doc doesn't exist yet
+  # (releases without the doc).
   if [ "$APP" = main ]; then
     VC_NOTES="$REPO_ROOT/android/v2/releases/RELEASE_NOTES.md"
     if [ -f "$VC_NOTES" ]; then
-      cp "$VC_NOTES" "$STAGE/RELEASE_NOTES.md"
+      # extract from "## v<ver>" to the next "## " header; strip the
+      # " (pending)" marker the living doc carries pre-release
+      awk -v pat="^## v${ver}([[:space:]]|\$)" '
+        $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
+        found && /^## / { exit }
+        found { print }
+      ' "$VC_NOTES" > "$STAGE/RELEASE_NOTES.md"
+      [ -s "$STAGE/RELEASE_NOTES.md" ] \
+        || die "no '## v$ver' section in $VC_NOTES — write the release notes for this version first"
     elif [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
       cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
 ## dnswhitelist v2 $VERSION

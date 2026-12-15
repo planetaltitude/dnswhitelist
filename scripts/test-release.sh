@@ -602,6 +602,41 @@ t_sign_buildtools_discovery() {
   ok "$1"
 }
 
+# ----------------------------------------------------------------------------
+# release notes: the staged artifact carries ONLY the current release's
+# section (the repo's living doc keeps the full history — the v1.2.7
+# GitHub release shipped the whole historical file by mistake). The
+# extraction lives in release.sh's build step (awk over the living doc);
+# tested here against a fixture doc (no gradle — the sandbox build path
+# is covered by --full)
+# ----------------------------------------------------------------------------
+
+t_notes_extraction_unit() {
+  # the SAME awk extraction release.sh runs, against a fixture doc
+  local doc="$1" ver="$2"
+  awk -v pat="^## v${ver}([[:space:]]|\$)" '
+    $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
+    found && /^## / { exit }
+    found { print }
+  ' "$doc"
+}
+
+t_notes_only_current_section() {
+  local doc="$TMP/notes-fixture.md"
+  printf '## v9.9.9-test (pending)\n\nThe NEW release body.\n\n### Artifacts\n- fixture\n\n## v9.9.8-test\n\nThe OLD body — must NOT travel.\n' > "$doc"
+  local out; out=$(t_notes_extraction_unit "$doc" "9.9.9-test")
+  grep -q "The NEW release body" <<<"$out" \
+    && grep -q "### Artifacts" <<<"$out" \
+    && ! grep -q "The OLD body" <<<"$out" \
+    && ! grep -q "(pending)" <<<"$out" \
+    && ! grep -q "9.9.8" <<<"$out" \
+    || { echo "FAIL extraction: $out"; return 1; }
+  # a MISSING section extracts empty (the caller dies)
+  local empty; empty=$(t_notes_extraction_unit "$doc" "1.0.0")
+  [ -z "$empty" ] || { echo "FAIL missing section should extract empty: $empty"; return 1; }
+  ok "$1"
+}
+
 # the DISPATCH must route repo-push (a dispatch gap shipped it as the
 # usage error: the function existed, the tests called it directly
 # through load_lib, the case statement never learned the name)
@@ -705,6 +740,7 @@ main() {
     "t_verify_packaged_daemon_unit verify_packaged_daemon_unit"
     "t_sign_buildtools_discovery sign_buildtools_discovery"
     "t_repo_push_dispatch_routed repo_push_dispatch_routed"
+    "t_notes_only_current_section notes_only_current_section"
     "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
     "t_daemon_cargo_tests daemon_cargo_tests"
     "t_trust_chain_case_insensitive trust_chain_case_insensitive"
