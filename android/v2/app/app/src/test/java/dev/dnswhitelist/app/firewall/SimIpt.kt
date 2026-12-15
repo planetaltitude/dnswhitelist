@@ -85,6 +85,8 @@ class SimIpt : Ipt {
             "-D" -> deleteOp(family, args)
             "-C" -> checkOp(family, args)
             "-S" -> dumpOp(family, args)
+            "save" -> dumpOp(family, listOf("-S"))
+            "restore" -> restoreOp(family, args.getOrNull(1))
             else -> IptResult.fail("unsupported verb (simulator): ${args[0]}")
         }
     }
@@ -139,6 +141,36 @@ class SimIpt : Ipt {
         val spec = args.drop(2).joinToString(" ")
         return if (chain.rules.contains(spec)) IptResult.OK
         else IptResult.fail("rule does not exist")
+    }
+
+    /** The iptables-restore semantics for the guard's stream: the
+     *  `*table` header, the `:CHAIN - [0:0]` declarations (create if
+     *  missing, FLUSH if present), the `-A CHAIN <spec>` appends in
+     *  stream order, and the `COMMIT` terminator. No -D/-I support (a
+     *  restore replaces whole chains — the stream IS the final state). */
+    private fun restoreOp(family: Family, stream: String?): IptResult {
+        if (stream == null) return IptResult.fail("missing restore stream")
+        for (line in stream.split("\n")) {
+            val l = line.trim()
+            when {
+                l.isEmpty() || l == "COMMIT" -> {}
+                l.startsWith("*") -> {}
+                l.startsWith(":") -> {
+                    val name = l.drop(1).substringBefore(" ").trim()
+                    if (name.isEmpty()) return IptResult.fail("bad chain declaration")
+                    chains.getOrPut(family to name) { Chain(builtin = false) }.rules.clear()
+                }
+                l.startsWith("-A ") -> {
+                    val chainName = l.split(" ").getOrNull(1) ?: return IptResult.fail("bad -A line")
+                    val chain = chains[family to chainName]
+                        ?: return IptResult.fail("restore: no such chain $chainName")
+                    val spec = l.removePrefix("-A $chainName ")
+                    chain.rules.add(spec)
+                }
+                else -> return IptResult.fail("unsupported restore line: $l")
+            }
+        }
+        return IptResult.OK
     }
 
     private fun dumpOp(family: Family, args: List<String>): IptResult {

@@ -97,3 +97,52 @@ class SimIptTest {
         assertEquals(emptyList<String>(), ipt.rules(Family.V4, "T"))
     }
 }
+
+    @Test
+    fun restore_creates_flushes_and_appends() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "OLD"))
+        ipt.run(Family.V4, listOf("-A", "OLD", "-j", "STALE"))
+        val stream = """
+            *filter
+            :DNSWL_INPUT - [0:0]
+            :DNSWL_OUTPUT - [0:0]
+            -A DNSWL_INPUT -i lo -j RETURN
+            -A DNSWL_INPUT -m conntrack --ctstate NEW -j DROP
+            -A DNSWL_OUTPUT -o tun+ -p udp --dport 53 -j ACCEPT
+            COMMIT
+        """.trimIndent()
+        assertTrue(ipt.run(Family.V4, listOf("restore", stream)).ok)
+        assertEquals(
+            listOf("-i lo -j RETURN", "-m conntrack --ctstate NEW -j DROP"),
+            ipt.rules(Family.V4, "DNSWL_INPUT"),
+        )
+        assertEquals(listOf("-o tun+ -p udp --dport 53 -j ACCEPT"), ipt.rules(Family.V4, "DNSWL_OUTPUT"))
+        // the OLD chain: untouched (the restore replaces only the DECLARED chains)
+        assertEquals(listOf("-j STALE"), ipt.rules(Family.V4, "OLD"))
+    }
+
+    @Test
+    fun restore_flushes_existing_contents() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "DNSWL_INPUT"))
+        ipt.run(Family.V4, listOf("-A", "DNSWL_INPUT", "-j", "STALE"))
+        ipt.run(Family.V4, listOf("-A", "DNSWL_INPUT", "-j", "STALE2"))
+        val stream = "*filter\n:DNSWL_INPUT - [0:0]\n-A DNSWL_INPUT -j FRESH\nCOMMIT"
+        assertTrue(ipt.run(Family.V4, listOf("restore", stream)).ok)
+        assertEquals(listOf("-j FRESH"), ipt.rules(Family.V4, "DNSWL_INPUT"))
+    }
+
+    @Test
+    fun save_dumps_all_chains() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "DNSWL_INPUT"))
+        ipt.run(Family.V4, listOf("-A", "DNSWL_INPUT", "-j", "DROP"))
+        ipt.run(Family.V4, listOf("-A", "INPUT", "-j", "DNSWL_INPUT"))
+        val r = ipt.run(Family.V4, listOf("save"))
+        assertTrue(r.ok)
+        val joined = r.out.joinToString("\n")
+        assertTrue(joined.contains("-A DNSWL_INPUT -j DROP"))
+        assertTrue(joined.contains("-A INPUT -j DNSWL_INPUT"))
+        assertTrue(joined.contains("-P INPUT ACCEPT"))
+    }
