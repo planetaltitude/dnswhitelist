@@ -56,15 +56,16 @@ class DaemonSupervisorService : Service() {
                 try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
                 if (RootState.state != RootState.State.GRANTED) continue
                 val ifaces = tetherIfaces()
+                val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
                 val running = daemonPid != null
                 val isolate = getSharedPreferences("settings", 0)
                     .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
                 val applied = runCatching {
-                    DnswlFirewall.isApplied(ShellIpt(), ifaces, running, isolate)
+                    DnswlFirewall.isApplied(ShellIpt(), ifaces, flagOn, running, isolate)
                 }.getOrDefault(false)
                 if (!applied) {
                     val ok = runCatching {
-                        DnswlFirewall.apply(ShellIpt(), ifaces, running, isolate)
+                        DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, running, isolate)
                     }.isSuccess
                     if (ok && !lastApplied) {
                         logToDaemonLog(
@@ -98,10 +99,11 @@ class DaemonSupervisorService : Service() {
      *  client can send anything. */
     private fun applyGuard() {
         val ifaces = tetherIfaces()
+        val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
         val running = daemonPid != null
         val isolate = getSharedPreferences("settings", 0)
             .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
-        runCatching { DnswlFirewall.apply(ShellIpt(), ifaces, running, isolate) }
+        runCatching { DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, running, isolate) }
             .onSuccess { logToDaemonLog("[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied") }
             .onFailure { logToDaemonLog("[!] firewall guard: apply failed — $it") }
     }

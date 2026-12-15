@@ -309,7 +309,7 @@ class DnswlFirewallTest {
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-d", "1.2.3.4", "-j", "ACCEPT"))
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
         }
-        DnswlFirewall.apply(ipt, emptyList(), daemonRunning = true, apIsolate = false)
+        DnswlFirewall.apply(ipt, emptyList(), flagOn = true, daemonRunning = true, apIsolate = false)
         return ipt
     }
 
@@ -370,7 +370,7 @@ class DnswlFirewallTest {
      *  the confinement's matching tether↔tether RETURN then lets it
      *  flow. AP-isolate ON: no early-RETURNs — the packets fall to the
      *  tail / the FORWARD-2 guard: isolation is absolute. */
-    private fun c2cSystemIpt(apIsolate: Boolean, daemonRunning: Boolean = true): SimIpt {
+    private fun c2cSystemIpt(apIsolate: Boolean, daemonRunning: Boolean = true, flagOn: Boolean = true): SimIpt {
         val ipt = SimIpt()
         ipt.run(Family.V4, listOf("-N", "WHITELIST"))
         ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
@@ -388,7 +388,7 @@ class DnswlFirewallTest {
         if (apIsolate) {
             ipt.run(Family.V4, listOf("-I", "FORWARD", "2", "-i", "eth0", "-o", "eth0", "-j", "REJECT"))
         }
-        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning, apIsolate)
+        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn, daemonRunning, apIsolate)
         return ipt
     }
 
@@ -453,7 +453,7 @@ class DnswlFirewallTest {
         val ipt = c2cSystemIpt(apIsolate = false, daemonRunning = true)
         // the daemon dies WITHOUT teardown: the whitelist chain persists
         // (the early-RETURNs stay) — the confinement tightens
-        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = false, apIsolate = false)
+        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = false, apIsolate = false)
         // NEW client↔client: the persisting early-RETURN returns it to
         // FORWARD → the tightened confinement → DROP
         assertFalse(
@@ -476,7 +476,7 @@ class DnswlFirewallTest {
             ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "ACCEPT"))      // vpnhotspot
             ipt.run(Family.V4, listOf("-D", "FORWARD", "-j", "WHITELIST"))        // the daemon's re-assert
             ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))   // …re-claims 1
-            DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true, apIsolate = false) // the supervisor's pass
+            DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false) // the supervisor's pass
         }
         val forward = ipt.rules(Family.V4, "FORWARD")
         assertTrue(forward.first().contains("-j WHITELIST"))
@@ -507,6 +507,7 @@ class DnswlFirewallTest {
         daemonRunning: Boolean,
         ifaces: List<String> = listOf("eth0"),
         apIsolate: Boolean = false,
+        flagOn: Boolean = true,
     ): SimIpt {
         val ipt = SimIpt()
         if (daemonRunning) {
@@ -524,7 +525,7 @@ class DnswlFirewallTest {
             ipt.run(Family.V4, listOf("-D", "FORWARD", "-j", "WHITELIST"))
             ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
         }
-        DnswlFirewall.apply(ipt, ifaces, daemonRunning, apIsolate)
+        DnswlFirewall.apply(ipt, ifaces, flagOn, daemonRunning, apIsolate)
         return ipt
     }
 
@@ -547,12 +548,38 @@ class DnswlFirewallTest {
      *  the confinement is identical on/off. */
     @Test
     fun confinement_off_tunOnly() {
-        val ipt = confineIpt(daemonRunning = false)
+        // the DELIBERATE off: the confinement follows the AP-isolate
+        // toggle in the normal state (isolate OFF here → the
+        // tether↔tether RETURNs stay)
+        val ipt = confineIpt(daemonRunning = false, apIsolate = false, flagOn = false)
         assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
-        // P2P: the strict confinement daemon-off (the tether→tether
-        // RETURN is withdrawn)
+        // P2P: flows — strictly the AP-isolate toggle in the normal state
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000)))
+    }
+
+    /** C2b — the DELIBERATE off with AP-isolate ON: the toggle's
+     *  "open" is tunnel-only, and the isolation setting is honored
+     *  even with the daemon down (P2P blocked). */
+    @Test
+    fun confinement_off_isolateOn_p2pBlocked() {
+        val ipt = confineIpt(daemonRunning = false, apIsolate = true, flagOn = false)
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000)))
+    }
+
+    /** C2c — the DELIBERATE off vs the CRASH, the distinction the flag
+     *  makes: the flag ON with the daemon dead = the fail-safe
+     *  tightens (P2P blocked) even with AP-isolate OFF; the flag OFF
+     *  with the daemon "dead" (the deliberate off) = the loose form
+     *  stands. Same iptables shape otherwise. */
+    @Test
+    fun regression_crashVsDeliberateOff() {
+        val crash = confineIpt(daemonRunning = false, apIsolate = false, flagOn = true)
+        assertFalse(verdict(crash, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000)))
+        val deliberate = confineIpt(daemonRunning = false, apIsolate = false, flagOn = false)
+        assertTrue(verdict(deliberate, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000)))
     }
 
     /** C3 — daemon RUNNING: tether→tether RETURNs (P2P delegates to the
@@ -577,14 +604,14 @@ class DnswlFirewallTest {
         // the whitelist jump — simulate it, then the supervisor's pass
         // sees daemonRunning=false
         ipt.run(Family.V4, listOf("-D", "FORWARD", "-j", "WHITELIST"))
-        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = false, apIsolate = false)
+        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = false, apIsolate = false)
         val forward = ipt.rules(Family.V4, "FORWARD")
         // our jumps re-seated at position 1 (the whitelist jump gone)
         assertTrue(forward.first().contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}"))
         // the contents tightened: no tether→tether RETURN
         val contents = ipt.rules(Family.V4, DnswlFirewall.FWD_CONFINE_CHAIN)
         assertFalse(contents.any { it.contains("-o eth0 -j RETURN") })
-        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = false, apIsolate = false))
+        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = false, apIsolate = false))
     }
 
     /** C5 — the daemon revives: the whitelist jump re-claims position 1
@@ -595,13 +622,13 @@ class DnswlFirewallTest {
         val ipt = confineIpt(daemonRunning = false)
         // the daemon revives: its whitelist jump lands at position 1
         ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
-        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true, apIsolate = false)
+        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false)
         val forward = ipt.rules(Family.V4, "FORWARD")
         assertTrue(forward.first().contains("-j WHITELIST"))
         assertTrue(forward[1].contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}"))
         val contents = ipt.rules(Family.V4, DnswlFirewall.FWD_CONFINE_CHAIN)
         assertTrue(contents.any { it.contains("-o eth0 -j RETURN") })
-        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = true, apIsolate = false))
+        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false))
     }
 
     /** C6 — the USB iface set: the confinement jumps for usb0 appear
@@ -612,11 +639,11 @@ class DnswlFirewallTest {
         val forward = ipt.rules(Family.V4, "FORWARD")
         assertTrue(forward.any { it.contains("-i usb0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
         // the toggle flips off: usb0's jump swept, eth0's stays
-        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true, apIsolate = false)
+        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false)
         val after = ipt.rules(Family.V4, "FORWARD")
         assertFalse(after.any { it.contains("-i usb0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
         assertTrue(after.any { it.contains("-i eth0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
-        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), daemonRunning = true, apIsolate = false))
+        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false))
     }
 
     /** C7 — the confinement teardown: the jumps and the chain gone,
