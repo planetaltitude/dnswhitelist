@@ -436,6 +436,7 @@ mod tests {
                 pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
                 udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                reply_marks: Vec::new(),
             })
         };
 

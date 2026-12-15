@@ -380,13 +380,18 @@ object DnswlFirewall {
             if (builtInOutput.firstOrNull()?.contains("-j $OUTPUT_CHAIN") != true) return false
 
             // the FORWARD's confinement seat: below the daemon's
-            // whitelist jump, above VPN Hotspot's accept
+            // whitelist jump, above VPN Hotspot's accept — and EXACTLY
+            // the candidate count: trailing duplicates satisfy the
+            // seat check forever (two writers once both seated their
+            // own set — ten jumps, every check green); the pass must
+            // collapse them
             val builtInForward = dump.lines()
                 .filter { it.startsWith("-A FORWARD ") }
                 .map { it.removePrefix("-A FORWARD ") }
             val wlIdx = builtInForward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
             val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
             val desired = confinementJumps().map { it.joinToString(" ") }
+            if (builtInForward.count { it.contains("-j $FWD_CONFINE_CHAIN") } != desired.size) return false
             if (builtInForward.drop(seatIdx).take(desired.size) != desired) return false
         }
         return true

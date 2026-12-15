@@ -1458,3 +1458,23 @@ fn confinement_seat_err_when_missing_or_duplicated() {
     ]);
     assert!(confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).is_err(), "a duplicate breaks the order");
 }
+
+#[test]
+fn confinement_seat_err_when_excess_jumps() {
+    // the field case (rc4's device walk): two writers both seated
+    // their own set — ten jumps with the first five in perfect order —
+    // and every check stayed green. The seat must demand EXACTLY the
+    // candidate count and plan the collapse (delete-all + the 5
+    // re-seat positions right below the whitelist jump).
+    let mut specs: Vec<&str> = vec!["-j WHITELIST"];
+    for _ in 0..2 {
+        for iface in TETHER_CANDIDATES {
+            specs.push(Box::leak(format!("-i {iface} -j DNSWL_FWD_CONFINE").into_boxed_str()));
+        }
+    }
+    let rules = seat_rules(&specs);
+    let plan = confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).expect_err("excess must re-seat");
+    assert_eq!(plan.len(), TETHER_CANDIDATES.len(), "the collapse plans exactly one insert per candidate");
+    assert_eq!(plan[0], (2, "wlan1".to_string()), "the re-seat starts right below the whitelist jump");
+    assert_eq!(plan[4], (6, "ncm0".to_string()));
+}

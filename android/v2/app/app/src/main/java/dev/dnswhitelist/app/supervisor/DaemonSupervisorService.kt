@@ -56,8 +56,16 @@ class DaemonSupervisorService : Service() {
         guardThread = Thread {
             while (true) {
                 try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
-                if (RootState.state != RootState.State.GRANTED) continue
-                if (daemonPid != null) continue // daemon-owned: hands off
+                if (!guardPassShouldRun(
+                        RootState.state == RootState.State.GRANTED,
+                        daemonPid != null,
+                        toggleBusy,
+                        lastSpawnAt,
+                        System.currentTimeMillis(),
+                    )
+                ) {
+                    continue
+                }
                 val ifaces = dev.dnswhitelist.app.store.DeviceStore
                     .configuredTetherInterfaces(this)
                 val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
@@ -268,6 +276,17 @@ class DaemonSupervisorService : Service() {
      *  adopt/respawn sequence as one critical section. */
     private val spawnLock = Any()
 
+    /**
+     * The last spawn's timestamp (set at the exec, not the pid
+     * capture): the daemon's bring-up continues ~1-2s PAST the pid
+     * capture, and the 30s guard pass landing inside that window races
+     * the bring-up's restore (the rc4 field race: the pass's stale-dump
+     * repairs shoved the daemon's fresh FORWARD jump off position 1).
+     * The pass skips for SETTLE_MS after this. Adoption does NOT set
+     * it (an adopted daemon is already running, bring-up long done).
+     */
+    @Volatile private var lastSpawnAt: Long = 0L
+
     /** The action executor: the single thread every onStartCommand body
      *  runs on — OFF the main thread (the RC2 ANR) and SERIALIZED
      *  (the same discipline as spawnLock, across the dispatch paths). */
@@ -354,6 +373,7 @@ class DaemonSupervisorService : Service() {
         // paths are single-quoted (belt-and-braces; the components are
         // sanitized ids under the framework filesDir).
         val cmd = "setsid '$bin' '$handoff' '$state' >> '${logFile.absolutePath}' 2>&1 &"
+        lastSpawnAt = System.currentTimeMillis() // the settle window starts at the exec
         Shell.cmd(cmd).exec()
         var pid: Int? = null
         val pidDeadline = System.currentTimeMillis() + 2000
@@ -696,6 +716,20 @@ class DaemonSupervisorService : Service() {
          *  (a negative elapsed reads as expired). Pure for the unit test. */
         fun busyNow(busy: Boolean, busyAt: Long, now: Long): Boolean =
             busy && (now - busyAt in 0 until 15_000)
+
+        /** The 30s guard pass's run-decision, pure for the unit test:
+         *  root granted + the daemon down + not mid-toggle + outside
+         *  the post-spawn settle window. The backwards-clock case
+         *  (now < lastSpawnAt) reads as INSIDE the window
+         *  (conservative: a clock jump cannot start a racing pass). */
+        fun guardPassShouldRun(
+            rootGranted: Boolean,
+            daemonRunning: Boolean,
+            toggleBusy: Boolean,
+            lastSpawnAt: Long,
+            now: Long,
+        ): Boolean =
+            rootGranted && !daemonRunning && !toggleBusy && now - lastSpawnAt >= 15_000
 
         /**
          * libsu's setDefaultBuilder throws "main shell was already created"

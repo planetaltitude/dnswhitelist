@@ -154,6 +154,18 @@ pub struct Shared {
     /// bypass the cap.
     pub pair_queue: Arc<Mutex<std::collections::VecDeque<PairOp>>>,
     pub pair_queue_cv: Arc<std::sync::Condvar>,
+    /// The per-network reply fwmarks for the tether clients: (subnet
+    /// address, prefix-len, fwmark) — discovered at bring-up from
+    /// netd's policy tables (listeners::discover_iface_fwmark). The
+    /// resolver's replies MUST carry the client's network's mark or
+    /// they route by the main table (default = the VPN tunnel) and
+    /// die (client-visible: the DNS retry storm, `name not resolved`).
+    /// Kept bounded + disjoint by insert_reply_mark; a failed discovery
+    /// records mark 0 (unmarked, main-table routing) with a loud log —
+    /// never the legacy netId-2 guess (REPLY_FWMARK 0x20000 = "the
+    /// network that happens to be netId 2", the "tethering works
+    /// sometimes" bug).
+    pub reply_marks: Vec<(std::net::Ipv4Addr, u8, u32)>,
     /// GLOBAL concurrent UDP-query-worker count (the adversarial cap):
     /// the per-client rate limiter bounds ONE client, but a tether-
     /// adjacent attacker with a raw socket can SPOOF source IPs (new
@@ -1341,6 +1353,60 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // mtime baseline.
     let poller = bootstrap_poller;
     let pipeline = Pipeline::new(HashSet::new(), cfg.max_entries);
+    // the reply-mark map: the tether (subnet, mark) entries for the
+    // resolver's per-reply fwmark marking. The discovery = netd's
+    // per-network policy tables via ip rule/route; a failed discovery
+    // records mark 0 (UNMARKED — the reply follows the main table,
+    // deterministic per environment) with a loud log — never the
+    // legacy netId-2 guess, which routed replies out whichever network
+    // happened to own netId 2 (the "tethering works sometimes" bug).
+    let mut reply_marks: Vec<(std::net::Ipv4Addr, u8, u32)> = Vec::new();
+    for (iface, subnet) in cfg.tether_interfaces.iter().zip(&cfg.tether_subnets) {
+        let addr_str = subnet.split('/').next().unwrap_or("");
+        let len = subnet
+            .split('/')
+            .nth(1)
+            .and_then(|l| l.parse::<u8>().ok())
+            .unwrap_or(32);
+        let Ok(addr) = addr_str.parse::<std::net::Ipv4Addr>() else {
+            continue;
+        };
+        let (mark, table, rule) = match crate::listeners::discover_iface_fwmark(iface) {
+            Some((m, t, r)) => (m, t, r),
+            None => {
+                (log)(format!(
+                    "[!] no fwmark discovered for {iface} — its DNS replies follow the main table (may vanish into the tunnel)"
+                ));
+                (0, String::new(), String::new())
+            }
+        };
+        if crate::listeners::insert_reply_mark(
+            &mut reply_marks,
+            (addr, len, mark),
+            crate::listeners::REPLY_MARK_MAP_CAP,
+        ) {
+            // netId = mark >> 16 for netd-style marks — ties our line
+            // directly to the system logcat's network{N}
+            let net_id = mark >> 16;
+            let net_part = if net_id > 0 {
+                format!("netId {net_id}, ")
+            } else {
+                String::new()
+            };
+            let provenance = if table.is_empty() {
+                String::new()
+            } else {
+                format!(" ({net_part}table {table}, via \"{rule}\")")
+            };
+            (log)(format!(
+                "[*] reply mark: {iface} {addr}/{len} fwmark {mark:#x}{provenance}"
+            ));
+        } else {
+            (log)(format!(
+                "[!] reply mark for {iface} {addr}/{len} dropped (overlapping subnet or map cap) — its clients follow the earlier mapping"
+            ));
+        }
+    }
     let shared = Arc::new(Shared {
         pipeline: Mutex::new(pipeline),
         rate_limiter_udp: Arc::new(RateLimiter::new(cfg.rate_limit_qps, cfg.rate_limit_burst)),
@@ -1355,6 +1421,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
         udp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         udp_worker_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        reply_marks,
     });
     // the shared stop is separate from the outer run stop? Keep one:
     let _ = &shared;
@@ -1641,7 +1708,10 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
 }
 
 fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
-    let server = match UdpServer::bind(cfg.proxy_listen_port, cfg.reply_fwmark) {
+    // the LISTENER carries no mark: the mark is meaningless on the
+    // receive side, and the reply CLONES get their per-reply mark
+    // below (an inherited mark here would be the stale netId-2 guess)
+    let server = match UdpServer::bind(cfg.proxy_listen_port, 0) {
         Ok(s) => s,
         Err(e) => {
             shared.log(format!("[!] UDP bind failed: {} (another daemon on :{}?)", e, cfg.proxy_listen_port));
@@ -1715,6 +1785,16 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             let log = shared.log.clone();
             let mut sink = RuleInsertSink { shared: shared.clone() };
             if let Some(r) = run_query_split(&shared, &data, &src.ip().to_string(), shared.cfg.upstream_dns, &mut sink) {
+                // the reply's fwmark: the client's tether network's mark
+                // (netd's per-network policy tables — the routes live
+                // there, not in main). The per-query clone makes the
+                // per-reply set race-free. v6 clients / no match =
+                // unmarked (the send-failure logging covers the outcome).
+                if let std::net::IpAddr::V4(client) = src.ip() {
+                    if let Some(mark) = crate::listeners::mark_for_client(&shared.reply_marks, client) {
+                        crate::listeners::set_so_mark(&reply_sock, mark);
+                    }
+                }
                 if let Err(e) = reply_sock.send_to(&r, src) {
                     stats.reply_errors.fetch_add(1, Ordering::Relaxed);
                     // full tuple + errno: distinguishes route (ENETUNREACH/
@@ -1987,7 +2067,9 @@ impl crate::pipeline::PairSink for RuleInsertSink {
 }
 
 fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
-    let server = match TcpServer::bind(cfg.proxy_listen_port, cfg.reply_fwmark) {
+    // the LISTENER carries no mark (see serve_udp_forever): the
+    // accepted streams get their per-connection mark below
+    let server = match TcpServer::bind(cfg.proxy_listen_port, 0) {
         Ok(s) => s,
         Err(e) => {
             shared.log(format!("[!] TCP bind failed: {}", e));
@@ -2003,6 +2085,14 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
     while !shared.stop.is_set() {
         match server.listener.accept() {
             Ok((mut stream, addr)) => {
+                // the reply's fwmark: the client's tether network's mark
+                // (see serve_udp_forever) — the accepted stream inherits
+                // the listener's (none), so set it per connection
+                if let std::net::IpAddr::V4(client) = addr.ip() {
+                    if let Some(mark) = crate::listeners::mark_for_client(&shared.reply_marks, client) {
+                        crate::listeners::set_so_mark(&stream, mark);
+                    }
+                }
                 if !shared.rate_limiter_tcp.allow(&addr.ip().to_string()) {
                     shared.log(format!("[-] Rate limited: {}", addr.ip()));
                     continue;

@@ -105,6 +105,154 @@ impl UdpServer {
 // set_reuseaddr removed (Stage 5): see UdpServer::bind — a second
 // daemon must FAIL to bind, not silently co-own the port.
 
+// ── the per-network reply fwmark ──
+//
+// netd routes each network's traffic through fwmark-scoped policy
+// tables (`ip rule`: fwmark <netId><<16>/<mask> lookup <table>), and
+// the tether network's routes live ONLY in its own table — the main
+// table's default is the VPN tunnel. The resolver's replies to tether
+// clients therefore MUST carry the tether network's fwmark, or they
+// route into the tunnel and die (client-visible: a DNS retry storm,
+// `name not resolved`, no data flows). The mark was previously a
+// fixed netId-2 guess (REPLY_FWMARK 0x20000) — correct only when the
+// tether's network happened to be netId 2, which is exactly why
+// tethering worked "sometimes": when some live network owned netId 2,
+// replies were policy-routed out that network instead (the rc4 walk's
+// eth-vs-usb split: eth was netId 2 that boot, the USB tether was
+// netId 106).
+//
+// ONE listener, per-reply marks: the worker's reply socket is a
+// per-query clone (no shared state, no race), so the correct mark is
+// set on the CLONE just before send_to — the lookup key is the
+// client's address against the discovered tether (subnet, mark) map.
+
+/// The reply-mark map's hard cap. The map's natural size = the
+/// configured tether iface count (≤ the five candidates); the cap
+/// exists so a pathological config can never grow it unbounded.
+pub const REPLY_MARK_MAP_CAP: usize = 8;
+
+/// The routing-table names carrying a route for `iface`, from
+/// `ip route show table all` output. Pure.
+pub fn tables_for_iface(routes_output: &str, iface: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in routes_output.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if let Some(di) = f.iter().position(|w| *w == "dev") {
+            if f.get(di + 1).copied() == Some(iface) {
+                if let Some(ti) = f.iter().position(|w| *w == "table") {
+                    if let Some(t) = f.get(ti + 1) {
+                        out.push(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The first fwmark policy rule (from `ip rule show` output) whose
+/// lookup table is one of `tables` → (the rule's mark VALUE with the
+/// mask stripped, the matched table, the full rule line) — the value
+/// is what SO_MARK must be set to; the table + the rule line are the
+/// log's provenance (a wrong mark traces to its rule at a glance).
+/// Pure.
+pub fn fwmark_for_tables(rules_output: &str, tables: &[String]) -> Option<(u32, String, String)> {
+    for line in rules_output.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let lookup = f
+            .iter()
+            .position(|w| *w == "lookup")
+            .and_then(|i| f.get(i + 1))
+            .map(|s| s.to_string());
+        let mark = f
+            .iter()
+            .position(|w| *w == "fwmark")
+            .and_then(|i| f.get(i + 1))
+            .map(|s| s.to_string());
+        if let (Some(l), Some(m)) = (lookup, mark) {
+            if tables.iter().any(|t| *t == l) {
+                let value = m.split('/').next()?.trim_start_matches("0x");
+                let mark = u32::from_str_radix(value, 16).ok()?;
+                return Some((mark, l, line.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort live discovery for one interface: runs `ip route show
+/// table all` + `ip rule show` (root; the daemon already shells out to
+/// ip/date) and maps iface → tables → (fwmark, matched table, matched
+/// rule line — the log's provenance). None = the caller records an
+/// UNMARKED entry (the reply then follows the main table) and logs
+/// loudly.
+pub fn discover_iface_fwmark(iface: &str) -> Option<(u32, String, String)> {
+    use std::process::Command;
+    let routes = Command::new("ip")
+        .args(["route", "show", "table", "all"])
+        .output()
+        .ok()?;
+    let rules = Command::new("ip").args(["rule", "show"]).output().ok()?;
+    let tables = tables_for_iface(&String::from_utf8_lossy(&routes.stdout), iface);
+    if tables.is_empty() {
+        return None;
+    }
+    fwmark_for_tables(&String::from_utf8_lossy(&rules.stdout), &tables)
+}
+
+/// The reply mark for one client address: the match over the
+/// discovered (subnet, prefix-len, mark) map. The map is kept
+/// DISJOINT by [insert_reply_mark], so at most one entry can match;
+/// None = the client is outside every tracked subnet (its reply then
+/// goes out unmarked and follows the main table). Pure.
+pub fn mark_for_client(
+    marks: &[(std::net::Ipv4Addr, u8, u32)],
+    client: std::net::Ipv4Addr,
+) -> Option<u32> {
+    let c = u32::from(client);
+    for (net, len, mark) in marks {
+        let n = u32::from(*net);
+        let l = (*len).min(32);
+        let mask = if l == 0 { 0 } else { u32::MAX << (32 - l) };
+        if (n & mask) == (c & mask) {
+            return Some(*mark);
+        }
+    }
+    None
+}
+
+/// Insert into the reply-mark map under the tracking policy: BOUNDED
+/// (`cap`) and DISJOINT (two tracked subnets may never overlap — an
+/// overlapping pair would make the client's network ambiguous). On an
+/// overlap the entry is dropped (the already-tracked, earlier-configured
+/// subnet wins; the routing was ambiguous anyway); on the cap the entry
+/// is dropped. Returns false when dropped. Pure.
+pub fn insert_reply_mark(
+    map: &mut Vec<(std::net::Ipv4Addr, u8, u32)>,
+    entry: (std::net::Ipv4Addr, u8, u32),
+    cap: usize,
+) -> bool {
+    let (net, len, mark) = entry;
+    let l = len.min(32);
+    let overlaps = map.iter().any(|(e_net, e_len, _)| {
+        let el = (*e_len).min(32);
+        // the overlap test: the two prefixes share any bits — compare
+        // both addresses under the SMALLER prefix's mask (a /16 and a
+        // /24 of the same /16 overlap even though neither contains the
+        // other's masked form)
+        let min = l.min(el);
+        let m2 = if min == 0 { 0 } else { u32::MAX << (32 - min) };
+        (u32::from(*e_net) & m2) == (u32::from(net) & m2)
+    });
+    if overlaps || map.len() >= cap {
+        return false;
+    }
+    map.push((net, l, mark));
+    true
+}
+
 fn set_ip_recvorigdstaddr(sock: &UdpSocket) {
     use std::os::fd::AsRawFd;
     let one: i32 = 1;
@@ -318,5 +466,68 @@ impl StopFlag {
     }
     pub fn set(&self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod reply_mark_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn tables_for_iface_extracts_only_that_iface() {
+        let routes = "\
+10.198.228.0/24 dev eth0 proto kernel scope link table 1106 \
+10.75.139.0/24 dev ncm0 proto kernel scope link table 1107 \
+default dev tun0 table 1051";
+        let t = tables_for_iface(routes, "eth0");
+        assert_eq!(t, vec!["1106"]);
+        assert!(tables_for_iface(routes, "wlan1").is_empty());
+    }
+
+    #[test]
+    fn fwmark_for_tables_maps_table_to_mark_value() {
+        let rules = "\
+0:	from all lookup local
+10100:	from all fwmark 0x6a0000/0xffff0000 lookup 1106
+10500:	from all fwmark 0x20000/0xffff0000 lookup 1021
+13000:	from all lookup main";
+        let tables = vec!["1106".to_string()];
+        let (mark, table, rule) = fwmark_for_tables(rules, &tables).expect("the matched rule");
+        assert_eq!(mark, 0x6a0000);
+        assert_eq!(table, "1106");
+        assert!(rule.contains("fwmark 0x6a0000/0xffff0000") && rule.contains("lookup 1106"), "{rule}");
+        // a table with no fwmark rule → None
+        assert_eq!(fwmark_for_tables(rules, &["9999".to_string()]), None);
+    }
+
+    #[test]
+    fn mark_for_client_matches_disjoint_subnets() {
+        let marks = vec![
+            (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000),
+            (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000),
+        ];
+        assert_eq!(mark_for_client(&marks, Ipv4Addr::new(10, 198, 228, 186)), Some(0x6a0000));
+        assert_eq!(mark_for_client(&marks, Ipv4Addr::new(10, 75, 139, 4)), Some(0x7b0000));
+        assert_eq!(mark_for_client(&marks, Ipv4Addr::new(192, 168, 1, 1)), None);
+    }
+
+    #[test]
+    fn insert_reply_mark_rejects_overlaps_and_caps() {
+        let mut m: Vec<(Ipv4Addr, u8, u32)> = Vec::new();
+        assert!(insert_reply_mark(&mut m, (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000), 8));
+        // an overlapping subnet (contains or contained) is rejected
+        assert!(!insert_reply_mark(&mut m, (Ipv4Addr::new(10, 198, 228, 0), 16, 0x1), 8));
+        assert!(!insert_reply_mark(&mut m, (Ipv4Addr::new(10, 198, 228, 186), 32, 0x2), 8));
+        // a disjoint subnet is accepted
+        assert!(insert_reply_mark(&mut m, (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000), 8));
+        assert_eq!(m.len(), 2);
+        // the cap bounds the map
+        for i in 0..16u32 {
+            if !insert_reply_mark(&mut m, (Ipv4Addr::new(192, 168, i as u8, 1), 24, i), 8) {
+                break;
+            }
+        }
+        assert!(m.len() <= REPLY_MARK_MAP_CAP);
     }
 }

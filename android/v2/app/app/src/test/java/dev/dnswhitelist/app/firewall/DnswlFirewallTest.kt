@@ -715,6 +715,45 @@ class DnswlFirewallTest {
         assertFalse(verdict(ipt, Family.V4, "FORWARD", p))
     }
 
+    /** C8 — the duplicate-jump collapse (the rc4 field case): two
+     *  writers once both seated their own confinement set and every
+     *  check stayed green with TEN jumps (the daemon's bring-up
+     *  inserts, the supervisor's daemon-down apply re-seats, and the
+     *  seat check was satisfied by the first five). The seat decision
+     *  now demands EXACTLY the candidate count: isApplied flags it
+     *  and the next apply collapses the excess. */
+    @Test
+    fun duplicateConfinementJumps_collapsedByApply() {
+        val ipt = confineIpt(daemonRunning = true)
+        val candidates = dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES
+        // a second writer splices its own set right below the whitelist
+        // jump — the same shape, so the order check alone stays green
+        var insertAt = ipt.rules(Family.V4, "FORWARD")
+            .indexOfFirst { it.contains("-j WHITELIST") } + 2
+        for (iface in candidates) {
+            ipt.run(
+                Family.V4,
+                listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", DnswlFirewall.FWD_CONFINE_CHAIN),
+            )
+            insertAt++
+        }
+        assertEquals(
+            10,
+            ipt.rules(Family.V4, "FORWARD").count { it.contains(DnswlFirewall.FWD_CONFINE_CHAIN) },
+        )
+        // the pre-fix blind spot: the probe must now FLAG the excess
+        assertFalse(
+            DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false),
+        )
+        // and the apply collapses to exactly the candidate set
+        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false)
+        assertEquals(
+            candidates.size,
+            ipt.rules(Family.V4, "FORWARD").count { it.contains(DnswlFirewall.FWD_CONFINE_CHAIN) },
+        )
+        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false))
+    }
+
     /** C7 — the interleaved-apply survival (the rc3 wipe class, made
      *  order-independent): the supervisor's guard apply and the
      *  daemon's own bring-up (--noflush restore: flush + re-add ITS

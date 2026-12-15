@@ -198,7 +198,15 @@ pub fn confinement_seat(
         && (0..candidates.len()).all(|i| {
             rules[seat + i].contains(&format!("-i {} ", candidates[i]))
                 && is_confine(&rules[seat + i])
-        });
+        })
+        // EXACTLY the candidate count: two writers once both seated
+        // their own set (the daemon's bring-up inserts, the
+        // supervisor's daemon-down apply re-seats) and the first five
+        // satisfied the order check forever — ten jumps, every check
+        // green. Excess jumps are benign at packet time (RETURN/DROP
+        // is idempotent) but they are a layout lie: the re-seat
+        // collapses them.
+        && rules.iter().filter(|l| is_confine(l)).count() == candidates.len();
     if seated_ok {
         return Ok(());
     }
