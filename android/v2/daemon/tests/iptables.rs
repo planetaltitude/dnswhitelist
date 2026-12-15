@@ -2,7 +2,8 @@
 //! android/test_daemon_logic.py IptablesCommandTests (+ IpSetTests shapes).
 
 use dns_whitelist_daemon::iptables::*;
-use dns_whitelist_daemon::executor::{forward_jump_owner, prerouting_dns_owner};
+use dns_whitelist_daemon::executor::prerouting_dns_owner;
+use dns_whitelist_daemon::iptables::forward_jump_owner;
 
 fn make_cfg() -> Config {
     use std::str::FromStr;

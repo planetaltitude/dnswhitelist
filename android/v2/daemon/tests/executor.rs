@@ -2,7 +2,7 @@
 //! re-inserts its jump at position 1, leaving WHITELIST displaced with
 //! 0 packets while vpnhotspot_fwd ACCEPTs everything.
 
-use dns_whitelist_daemon::executor::forward_jump_owner;
+use dns_whitelist_daemon::iptables::forward_jump_owner;
 
 #[test]
 fn owned_when_first_rule_is_our_jump() {
