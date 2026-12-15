@@ -70,7 +70,7 @@ fun DomainsPage(state: WhitelistState, serverName: String) {
             Text(
                 "No root granted — the firewall cannot run. Open " +
                     "Magisk, grant DNS Whitelist superuser access, " +
-                    "then reopen the app.",
+                    "then restart your phone.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )

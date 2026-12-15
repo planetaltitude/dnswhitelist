@@ -13,11 +13,22 @@ import com.topjohnwu.superuser.Shell
  * "Daemon running". This object makes the grant state explicit so
  * spawn can refuse and the UI can say WHY.
  *
- * The request itself = `Shell.getShell()` (cached main shell; the su
- * prompt fires exactly once). Called from the supervisor's spawn path
- * — i.e. the first app start (MainActivity.onStart starts the service)
- * — bounded by the builder's 10s timeout, so a never-answered prompt
- * degrades to DENIED instead of hanging.
+ * THE STALE-VERDICT TRAP (fixed here): libsu's root verdict
+ * (`isAppGrantedRoot` — BuilderImpl → setConfirmedRootState, from the
+ * real su-exec outcome at shell construction) is PROCESS-STATIC: it
+ * refreshes only when a NEW shell is built, and `getShell()` returns
+ * the cached shell forever after the first build. So a denial cached a
+ * non-root shell + a false verdict that no mid-session Magisk grant
+ * could ever change — the "red text persists after granting" bug. The
+ * fix is UNCONDITIONAL teardown: every request() reads the verdict
+ * from a shell built for THAT request and closes it before returning,
+ * so the next invocation (any command — the next app open's spawn
+ * path) reopens a shell, re-execs su, and a grant stored in the
+ * interim applies. No process-lifetime verdict can go stale, and no
+ * shell is ever opened AS a question (the ask rides the build that the
+ * next real command triggers anyway). Cost: one `su` exec per
+ * request() — i.e. per app open / respawn attempt; the monitor's
+ * subsequent ticks reuse the shell that their first command rebuilds.
  */
 object RootState {
     enum class State { PENDING, GRANTED, DENIED }
@@ -27,9 +38,10 @@ object RootState {
         private set
 
     /**
-     * Open the main shell (fires the su prompt on first use) and record
-     * the grant. Cheap after the first call (shell is cached). A shell
-     * build failure counts as DENIED — nothing privileged can follow.
+     * Open a FRESH main shell (fires the su prompt / applies the
+     * stored Magisk grant), record the confirmed verdict, then close
+     * the shell — the next invocation reopens one. A shell build
+     * failure counts as DENIED — nothing privileged can follow.
      */
     fun request(): State {
         val ok = runCatching {
@@ -37,6 +49,7 @@ object RootState {
             Shell.isAppGrantedRoot() == true
         }.getOrDefault(false)
         state = if (ok) State.GRANTED else State.DENIED
+        runCatching { Shell.getCachedShell()?.close() }
         return state
     }
 }
