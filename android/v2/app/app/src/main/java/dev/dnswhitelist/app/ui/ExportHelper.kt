@@ -335,7 +335,7 @@ object ExportHelper {
             ?: "(daemon.log not created yet — the daemon has not run)"
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
-        save(activity, buildReport(context, daemonLog, stamp), "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
+        save(activity, buildReport(context, daemonLog), "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
     }
 
     /**
@@ -351,7 +351,7 @@ object ExportHelper {
      * ships to a public GitHub issue unless the user redacts; the logs
      * contain visited domains and tether-client IPs.
      */
-    private fun buildReport(context: Context, daemonLog: String, stamp: String): String {
+    private fun buildReport(context: Context, daemonLog: String): String {
         val sb = StringBuilder()
         val ver = try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
