@@ -49,10 +49,32 @@ object DeviceStore {
     const val AP_ISOLATE_PREF = "ap_isolate"
     val USB_TETHER_INTERFACES = listOf("usb0", "rndis0", "ncm0")
 
+    /**
+     * The CONFINEMENT-JUMP set (row E of the firewall matrix): every
+     * tether-capable iface gets a `DNSWL_FWD_CONFINE` jump REGARDLESS
+     * of the USB toggle — an unconfigured-but-plugged USB iface is
+     * LOCKED DOWN (no passthrough, no DNS), never unruled. The jump
+     * set is a constant; only the CONFINEMENT CONTENTS (the loose
+     * form's per-iface RETURNs) follow the toggle via
+     * [configuredTetherInterfaces].
+     */
+    val CANDIDATE_TETHER_INTERFACES: List<String> =
+        DEFAULT_TETHER_INTERFACES + USB_TETHER_INTERFACES
+
     /** The list the signed config carries: base + USB when opted in. */
     fun effectiveTetherInterfaces(usbTetherEnabled: Boolean): List<String> =
         if (usbTetherEnabled) DEFAULT_TETHER_INTERFACES + USB_TETHER_INTERFACES
         else DEFAULT_TETHER_INTERFACES
+
+    /** The list the signed config carries: base + USB when opted in —
+     *  also the loose confinement's passthrough set. Single source:
+     *  the service's guard, the config writer, and the daemon's
+     *  coverage all read this shape. */
+    fun configuredTetherInterfaces(context: Context): List<String> =
+        effectiveTetherInterfaces(
+            context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .getBoolean(USB_TETHER_PREF, false),
+        )
 
     /** Sanitize a user-entered name to a folder-safe id. */
     fun sanitize(name: String): String =

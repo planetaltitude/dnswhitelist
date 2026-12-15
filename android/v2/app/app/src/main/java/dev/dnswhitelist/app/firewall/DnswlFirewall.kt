@@ -85,33 +85,55 @@ object DnswlFirewall {
      * with all other traffic).
      *
      *   !apIsolate && (daemonRunning || !flagOn) → the loose form
-     *     (tether↔tether RETURNs present — P2P flows, never
-     *     whitelist-gated);
+     *     (tether↔tether RETURNs for the CONFIGURED ifaces — P2P
+     *     flows, never whitelist-gated);
      *   otherwise → the tight form (client↔client dropped): AP-isolate
      *     ON, or the deliberate-off's strict confinement, or the
      *     crash fail-safe (the flag ON with the daemon dead).
+     *
+     * Row E: the passthrough is a CONFIGURED privilege — the
+     * unconfigured USB candidates keep their always-present jump but
+     * get no RETURN, so a plugged-but-unconfigured iface is locked
+     * down (its packets die at the terminal DROP) even in the loose
+     * form.
      */
     fun confinementRules(
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
-        tetherIfaces: List<String>,
+        configuredIfaces: List<String>,
     ): List<String> = buildList {
+        // Row E, total lockdown: an UNCONFIGURED candidate iface's jump
+        // still exists (the set is constant), and its DROP comes FIRST
+        // in the chain — before the tun RETURN — so a plugged-but-
+        // unconfigured usb0/rndis0/ncm0 gets NOTHING (not even
+        // tunnel-bound traffic). The -i scoping keeps the rule inert
+        // for every other iface entering this shared chain.
+        for (iface in dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES) {
+            if (iface !in configuredIfaces) add("-i $iface -j DROP")
+        }
         add("-o tun+ -j RETURN")
         if (!apIsolate && (daemonRunning || !flagOn)) {
-            for (iface in tetherIfaces) add("-o $iface -j RETURN")
+            for (iface in configuredIfaces) add("-o $iface -j RETURN")
         }
-        add("-m conntrack --ctstate NEW -j DROP")
+        // UNCONDITIONAL terminal DROP (not --ctstate NEW): a NEW-only
+        // tail lets pre-existing ESTABLISHED conntrack entries ride
+        // straight through the lockdown (the RC3 field report: a
+        // toggle-off USB client stayed fully open on its old flows).
+        // The RETURNs above already cover everything legitimate.
+        add("-j DROP")
     }
 
     /** The desired guard state for ONE family, as an iptables-restore
      *  stream: the three owned chains declared (create/flush), their
      *  contents in final order, COMMIT. The built-in chains are NOT in
-     *  the stream (the restore appends to them — the jumps are separate
-     *  ops). The contents are IDENTICAL for both families — the same
-     *  stream is restored into filter v4 and v6. */
+     *  the stream (the jumps are separate ops). The contents are
+     *  IDENTICAL for both families — the same stream is restored into
+     *  filter v4 and v6. Restored with `--noflush` semantics: the
+     *  daemon's WHITELIST machinery, AFWall's chains, and netd's are
+     *  never touched (the RC3 field failure was this exact wipe). */
     fun guardStream(
-        tetherIfaces: List<String>,
+        configuredIfaces: List<String>,
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
@@ -122,15 +144,22 @@ object DnswlFirewall {
         }
         for (r in inputRules()) append("-A $INPUT_CHAIN $r\n")
         for (r in outputRules()) append("-A $OUTPUT_CHAIN $r\n")
-        for (r in confinementRules(flagOn, daemonRunning, apIsolate, tetherIfaces)) {
+        for (r in confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)) {
             append("-A $FWD_CONFINE_CHAIN $r\n")
         }
         append("COMMIT\n")
     }
 
-    /** The marked per-iface jumps: `-i <iface> -j DNSWL_FWD_CONFINE`. */
-    fun confinementJumps(tetherIfaces: List<String>): List<List<String>> =
-        tetherIfaces.map { iface -> listOf("-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" ") }
+    /**
+     * The marked per-iface confinement jumps: `-i <iface> -j
+     * DNSWL_FWD_CONFINE` for EVERY tether-capable candidate iface —
+     * CONSTANT, toggle-independent (row E: an unconfigured USB iface
+     * is locked down, never unruled; only the chain's CONTENTS follow
+     * the toggle via the configured-iface RETURNs).
+     */
+    fun confinementJumps(): List<List<String>> =
+        dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES
+            .map { iface -> listOf("-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" ") }
 
     /**
      * The FORWARD confinement: ensure the chain (state-dependent
@@ -152,21 +181,23 @@ object DnswlFirewall {
     private fun jumpSpec(chain: String): List<String> =
         listOf("-j", chain) + MARK.split(" ")
 
-    /** Apply-or-repair: idempotent. Ensures both chains exist with the
-     *  desired contents and both jumps sit at position 1 of their
-     *  built-in chain (delete + re-insert when displaced), plus the
-     *  FORWARD confinement (state-dependent contents + the per-iface
-     *  jumps seated below the daemon's whitelist jump). Safe to run
-     *  every watchdog cycle.
+    /** Apply-or-repair: idempotent. Ensures the three chains exist with
+     *  the desired contents and both built-in jumps sit at position 1
+     *  (delete + re-insert when displaced), plus the FORWARD confinement
+     *  (state-dependent contents + the per-candidate jumps seated below
+     *  the daemon's whitelist jump). Safe to run every watchdog cycle.
      *
-     * `tetherIfaces` = the CONFIGURED tether interface set (the signed
-     * config's candidates, from the app's own knowledge — wlan1/eth0
-     * plus usb0/rndis0 when the USB toggle is on). `daemonRunning` =
-     * the supervisor's live daemon state (drives the confinement's
-     * strictness). */
+     * `configuredIfaces` = the toggle-derived tether set (the signed
+     * config's list — wlan1/eth0 plus usb0/rndis0/ncm0 when the USB
+     * toggle is on); it drives the confinement CONTENTS only — the
+     * jumps are the constant candidate set. `daemonRunning` = the
+     * supervisor's live daemon state (drives the confinement's
+     * strictness). The restore is `--noflush`: only the three declared
+     * chains change; the daemon's machinery and every foreign chain
+     * survive (the RC3 field failure was a whole-table wipe). */
     fun apply(
         ipt: Ipt,
-        tetherIfaces: List<String>,
+        configuredIfaces: List<String>,
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
@@ -174,7 +205,7 @@ object DnswlFirewall {
         var restores = 0
         var restoreFailures = 0
         for (f in Family.entries) {
-            val r = ipt.run(f, listOf("restore", guardStream(tetherIfaces, flagOn, daemonRunning, apIsolate)))
+            val r = ipt.restore(f, guardStream(configuredIfaces, flagOn, daemonRunning, apIsolate))
             restores++
             if (!r.ok) restoreFailures++
         }
@@ -184,7 +215,7 @@ object DnswlFirewall {
             val dump = ipt.run(f, listOf("save")).out.joinToString("\n")
             val input = repairJump(ipt, f, "INPUT", INPUT_CHAIN, dump)
             val output = repairJump(ipt, f, "OUTPUT", OUTPUT_CHAIN, dump)
-            val confine = repairConfinementJumps(ipt, f, tetherIfaces, dump)
+            val confine = repairConfinementJumps(ipt, f, dump)
             jumpRepairs += input.first + output.first + confine.first
             repairFailures += input.second + output.second + confine.second
         }
@@ -200,6 +231,10 @@ object DnswlFirewall {
         val jumpRepairs: Int,
         val repairFailures: Int,
     ) {
+        /** Every failed operation across the pass — the log tag and
+         *  the caller's alarm condition. */
+        val failures: Int get() = restoreFailures + repairFailures
+
         fun describe(): String =
             "restores=$restores (failed $restoreFailures), jump repairs=$jumpRepairs (failed $repairFailures)"
     }
@@ -247,7 +282,6 @@ object DnswlFirewall {
     private fun repairConfinementJumps(
         ipt: Ipt,
         f: Family,
-        tetherIfaces: List<String>,
         dump: String,
     ): Pair<Int, Int> {
         val forward = dump.lines()
@@ -255,7 +289,7 @@ object DnswlFirewall {
             .map { it.removePrefix("-A FORWARD ") }
         val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
         val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
-        val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
+        val desired = confinementJumps().map { it.joinToString(" ") }
         val current = forward.filter { it.contains("-j $FWD_CONFINE_CHAIN") }
         if (current.size == desired.size &&
             forward.drop(seatIdx).take(current.size) == desired
@@ -267,10 +301,9 @@ object DnswlFirewall {
             if (!ipt.run(f, listOf("-D", "FORWARD") + spec.split(" ")).ok) failed++
         }
         var insertAt = seatIdx + 1
-        for (iface in tetherIfaces) {
+        for (jump in confinementJumps()) {
             attempted++
-            val cmd = listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) +
-                MARK.split(" ")
+            val cmd = listOf("-I", "FORWARD", insertAt.toString()) + jump
             if (!ipt.run(f, cmd).ok) failed++
             insertAt++
         }
@@ -298,7 +331,7 @@ object DnswlFirewall {
                 ipt.run(f, listOf("-F", chain))
                 ipt.run(f, listOf("-X", chain))
             }
-            for (iface in setOf("wlan1", "eth0", "usb0", "rndis0")) {
+            for (iface in dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES) {
                 ipt.run(f, listOf("-D", "FORWARD", "-i", iface, "-j", FWD_CONFINE_CHAIN))
                 ipt.run(f, listOf("-D", "FORWARD", "-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" "))
             }
@@ -308,13 +341,11 @@ object DnswlFirewall {
     }
 
     /** Cheap probe for the service's re-assert loop: are both jumps at
-     *  position 1 with the desired contents? */
-    /** Cheap probe for the service's re-assert loop: are both jumps at
      *  position 1, the contents exact, AND the confinement seated
-     *  (state-dependent contents + the per-iface jumps)? */
+     *  (state-dependent contents + the per-candidate jumps)? */
     fun isApplied(
         ipt: Ipt,
-        tetherIfaces: List<String>,
+        configuredIfaces: List<String>,
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
@@ -335,7 +366,7 @@ object DnswlFirewall {
             if (ownedRules(INPUT_CHAIN) != inputRules()) return false
             if (ownedRules(OUTPUT_CHAIN) != outputRules()) return false
             if (ownedRules(FWD_CONFINE_CHAIN) !=
-                confinementRules(flagOn, daemonRunning, apIsolate, tetherIfaces)
+                confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)
             ) return false
 
             // the built-in INPUT/OUTPUT: our jump must be the FIRST rule
@@ -355,7 +386,7 @@ object DnswlFirewall {
                 .map { it.removePrefix("-A FORWARD ") }
             val wlIdx = builtInForward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
             val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
-            val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
+            val desired = confinementJumps().map { it.joinToString(" ") }
             if (builtInForward.drop(seatIdx).take(desired.size) != desired) return false
         }
         return true
@@ -364,7 +395,6 @@ object DnswlFirewall {
     /** The no-confinement overload for the legacy tests/paths. */
     fun isApplied(ipt: Ipt): Boolean =
         isApplied(ipt, emptyList(), flagOn = true, daemonRunning = true, apIsolate = false)
-
 
 
     private fun removeJump(ipt: Ipt, f: Family, builtin: String, chain: String) {

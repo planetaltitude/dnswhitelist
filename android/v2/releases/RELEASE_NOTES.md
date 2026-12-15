@@ -37,7 +37,12 @@ tag (monotonic; v1.2.8 shipped 430).
   hardening.
 - **The USB tethering toggle returns** (parked in v1.2.8): pure signed
   config — the confinement and the daemon's coverage follow the iface
-  set, no AFWall chore.
+  set, no AFWall chore. The candidate set gains `ncm0` (the modern NCM
+  gadget name — the RC1 device's actual iface, which the usb0/rndis0
+  rules never matched). **Unconfigured USB is a total lockdown** (rc4):
+  the confinement jump exists for every candidate iface regardless of
+  the toggle, and an unconfigured iface's DROP sits first in the chain —
+  nothing flows (not even tunnel-bound), in both conntrack states.
 
 ### P2P strictly follows the AP-isolate toggle
 - **Client-to-client is governed by the AP-isolate toggle alone** —
@@ -66,6 +71,55 @@ tag (monotonic; v1.2.8 shipped 430).
   returns. The distinction rides the signed flag: the supervisor knows
   the difference between "the user turned it off" and "it broke".
 
+### The rc2→rc4 field fixes (the device walk's findings)
+- **The supervisor's guard restore never actually ran** (rc4 root
+  cause): the "restore" verb was joined into a shell pseudo-command
+  (`iptables restore <multiline-stream>`) that no iptables binary
+  understands — the guard's applies logged success while the DNSWL
+  chains never existed on-device. It is now a real
+  `iptables-restore --noflush -w 5` fed on stdin by a quoted heredoc
+  (the stream inline in the command — no temp files), and `--noflush`
+  is the contract: only the three declared chains change; the daemon's
+  WHITELIST machinery, AFWall's chains, and netd's survive every apply
+  (the rc3 walk's whole-table wipes came from the old shape).
+- **Single-writer split**: while the daemon runs, its own bring-up
+  restore carries the guard chains (it knows the flag, AP-isolate, and
+  the tether set) — the supervisor applies only in the daemon-down
+  moments (pre-spawn, the death-hook, the disable stand-down, stop).
+  The two processes can no longer restore over each other; the
+  daemon's watchdog re-asserts the guard's jump layout (INPUT 1 /
+  OUTPUT 1 / the confinement seat below the whitelist jump) like it
+  re-asserts its own.
+- **The tether confinement's terminal rule drops ESTABLISHED too** —
+  a `--ctstate NEW`-only tail let pre-existing conntrack entries ride
+  through a lockdown (the rc3 report: a USB client fully open on its
+  old flows).
+- **The rc2-era ANR class is closed out** by the honest guard-pass
+  logging: every apply logs its full ApplySummary (restores, jump
+  repairs, failures) — a transition-only log had hidden the entire
+  rc3 failure spiral.
+- **The handoff lock** (fcntl, both sides): the app's signed write
+  batches and the daemon's bootstrap reads serialize on
+  `servers/<id>/.handoff.lock` — a config+sig pair spans two renames,
+  and a read landing between them fail-closed to embedded defaults.
+  A held lock fails hard (the bring-up exits and the supervisor's
+  ladder retries; the app surfaces a retryable error) — no unlocked
+  mode, no indefinite wedge.
+- **The daemon.log is app-owned now** — the app pre-creates it before
+  the daemon spawns, so root's `>>` redirect appends to *our* file
+  instead of creating a root-owned one: every log write on both sides
+  is plain file IO (no shell, no quoting surface — the old
+  `echo '<line>' >> file` broke on any apostrophe in an error
+  message), and rotation is plain renames. The app's sandbox was
+  always the security boundary; root ownership only ever blocked the
+  app's own writes. One-time migration: a pre-rc4 root-owned
+  `daemon.log` is replaced at the next spawn.
+- **No shell substitutions in the supervisor's commands**: the spawn
+  no longer reports its pid via `echo $!` — the pid is derived with
+  the same pgrep + `/proc/<pid>/exe` verification the adoption path
+  uses, and every emitted command is fixed tokens plus explicit
+  values (the daemon was already pure argv).
+
 ### Pre-release (RC) support in the pipeline
 - Any hyphenated version (`1.2.9-rc1`) is a semver pre-release: the
   pipeline ships it as a **formal GitHub pre-release** (the badge,
@@ -86,7 +140,16 @@ tag (monotonic; v1.2.8 shipped 430).
   behavior matrix (a packet evaluator — which caught three real bugs
   during development: a packet-escape past AFWall's reject, the
   confinement seat's off-by-one, and a content-only placement check) —
-  50 app-side tests + the daemon's suite.
+  ~200 app-side tests + the daemon's suite.
+- The concurrency-thrash regression suite: an order-faithful,
+  family-faithful fake iptables drives the real Supervisor watchdog
+  end-to-end, and the tests assert the re-assert cycles are **war-free**
+  (the rule state byte-stable across cycles), that displacements
+  recover in one cycle, that the confinement seat's decisions are
+  pure and covered, that the handoff lock fails hard cross-process
+  within its budget (via a `--dev-hold-handoff-lock` CLI test seam),
+  and that the guard's apply and the daemon's restore never wipe each
+  other's rules in either order.
 - The release-notes policy: the repo keeps the full living history;
   the release artifacts carry ONLY the current release's section.
 - The versionCode at the v1.2.9-rc1 tag: 464 (monotonic; v1.2.8

@@ -48,4 +48,25 @@ class ShellIptParseTest {
         val r = ShellIpt.parseOutput(listOf("-A INPUT -j X", "", "0"))
         assertEquals(listOf("-A INPUT -j X"), r.out)
     }
+
+    @Test
+    fun restoreCommand_heredocNoflushLockWaitAndSentinel() {
+        // the pre-rc4 "restore" verb was a shell-joined pseudo-command
+        // that never ran a real iptables-restore — the command shape is
+        // now a tested contract: the stream on stdin via a QUOTED
+        // heredoc (inline, no temp files, no expansion of the body)
+        val stream = "*filter\n:DNSWL_INPUT - [0:0]\n-A DNSWL_INPUT -j DROP\nCOMMIT"
+        val cmd = ShellIpt.restoreCommand("iptables-restore", stream)
+        assertTrue(cmd.startsWith("iptables-restore --noflush -w 5 <<'DNSWL_EOF'\n*filter\n"))
+        // the body verbatim, the delimiter, then the sentinel capturing
+        // the RESTORE's exit status
+        assertTrue(cmd.contains("\n-A DNSWL_INPUT -j DROP\nCOMMIT\nDNSWL_EOF\nec=\$?; echo \$ec"))
+    }
+
+    @Test
+    fun restoreCommand_v6binary() {
+        val cmd = ShellIpt.restoreCommand("ip6tables-restore", "*filter\nCOMMIT")
+        assertTrue(cmd.startsWith("ip6tables-restore --noflush -w 5 <<'DNSWL_EOF'"))
+        assertTrue(cmd.endsWith("COMMIT\nDNSWL_EOF\nec=\$?; echo \$ec"))
+    }
 }

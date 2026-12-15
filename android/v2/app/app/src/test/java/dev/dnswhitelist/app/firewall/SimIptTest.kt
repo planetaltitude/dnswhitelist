@@ -133,6 +133,35 @@ class SimIptTest {
     }
 
     @Test
+    fun restore_guardApply_neverWipesTheDaemon() {
+        // THE rc3 field-failure regression: the supervisor's guard apply
+        // must not touch a single rule outside its three declared
+        // chains — the daemon's whitelist machinery, a foreign chain,
+        // and built-in jumps all survive the restore
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
+        ipt.run(Family.V4, listOf("-N", "AFWALL"))
+        ipt.run(Family.V4, listOf("-I", "OUTPUT", "1", "-j", "AFWALL"))
+        val stream = """
+            *filter
+            :DNSWL_INPUT - [0:0]
+            :DNSWL_OUTPUT - [0:0]
+            :DNSWL_FWD_CONFINE - [0:0]
+            -A DNSWL_INPUT -j DROP
+            -A DNSWL_OUTPUT -o tun+ -p tcp --dport 853 -j ACCEPT
+            -A DNSWL_FWD_CONFINE -o tun+ -j RETURN
+            -A DNSWL_FWD_CONFINE -j DROP
+            COMMIT
+        """.trimIndent()
+        assertTrue(ipt.restore(Family.V4, stream).ok)
+        assertEquals(listOf("-j WHITELIST"), ipt.rules(Family.V4, "FORWARD"))
+        assertEquals(listOf("-j REJECT"), ipt.rules(Family.V4, "WHITELIST"))
+        assertEquals(listOf("-j AFWALL"), ipt.rules(Family.V4, "OUTPUT"))
+    }
+
+    @Test
     fun save_dumps_all_chains() {
         val ipt = SimIpt()
         ipt.run(Family.V4, listOf("-N", "DNSWL_INPUT"))

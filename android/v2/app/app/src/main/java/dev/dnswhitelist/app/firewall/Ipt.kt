@@ -25,4 +25,16 @@ data class IptResult(val ok: Boolean, val out: List<String>) {
  */
 interface Ipt {
     fun run(family: Family, args: List<String>): IptResult
+
+    /**
+     * A real `iptables-restore --noflush`: the stream atomically
+     * replaces the chains it DECLARES (`:CHAIN - [0:0]` — create if
+     * missing, flush to the stream's contents) and leaves every other
+     * chain in the table untouched. The no-preservation alternative (a
+     * plain restore) discards the WHOLE table — the daemon's WHITELIST
+     * machinery, AFWall's chains, netd's — which is exactly the RC3
+     * field failure class (the guard's apply erased the daemon's
+     * FORWARD jump mid-bring-up, silently, every 30s pass).
+     */
+    fun restore(family: Family, stream: String): IptResult
 }

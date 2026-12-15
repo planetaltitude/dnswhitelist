@@ -467,6 +467,16 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // setup stream cannot -N it (restore streams cannot create chains —
     // live failure: "iptables-restore: line 14 failed").
     ipt.run_gated(&("v4", vec!["-N".into(), crate::iptables::CONNMARK_OK_CHAIN.into()]));
+    // The supervisor's guard chains: the daemon's restore stream now
+    // CARRIES them (single-writer split), so they need the same -N
+    // precondition — in BOTH families (the guard is family-identical).
+    // The -N fails harmlessly when a previous run (or the supervisor's
+    // daemon-down apply) already created them; the stream's -F ops
+    // then flush to fresh contents.
+    for c in crate::iptables::GUARD_CHAINS {
+        ipt.run_gated(&("v4", vec!["-N".into(), c.into()]));
+        ipt.run_gated(&("v6", vec!["-N".into(), c.into()]));
+    }
     for (table, c) in [("filter", in_chain), ("nat", nat_chain), ("raw", raw_chain)] {
         let args: Vec<String> = if table == "filter" {
             vec!["-N".into(), c.into()]
@@ -502,6 +512,12 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
         {
             ipt.run_gated(&(family, cmd));
         }
+        // the guard rides the fallback too (per-call -N/-F/-A/-I)
+        for (family, cmd) in crate::iptables::build_guard_commands(cfg) {
+            if family == "v4" {
+                ipt.run_gated(&(family, cmd));
+            }
+        }
     }
     // v6 baseline + REJECTs ride their own restore pass (the v4 stream
     // drops (v6, ...) builders; missing v6 INPUT DROPs stalled the
@@ -512,6 +528,11 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     } else {
         (ipt.log)("[!] v6 restore failed; falling back to per-call v6".to_string());
         for (family, cmd) in crate::iptables::build_iptables_commands(cfg) {
+            if family == "v6" {
+                ipt.run_gated(&(family, cmd));
+            }
+        }
+        for (family, cmd) in crate::iptables::build_guard_commands(cfg) {
             if family == "v6" {
                 ipt.run_gated(&(family, cmd));
             }
@@ -1020,6 +1041,94 @@ pub fn acquire_startup_lock(state_dir: &str, log: &dyn Fn(String)) -> Result<(),
     Ok(())
 }
 
+// The handoff lock: an exclusive FCNTL record lock (F_SETLKW) on
+// <handoff_dir>/.handoff.lock, held across the bring-up's signed-file
+// reads. FCNTL — not flock — because the OTHER side is the app, whose
+// java.nio FileLock is fcntl-based; the two mechanisms do not
+// interoperate. The lock makes the app's signed write-batches atomic
+// to our reads: each file is written via temp+rename (individually
+// atomic), but a config+config.sig PAIR spans two renames — a read
+// between them verifies a mismatched pair and fail-closes to embedded
+// defaults (the daemon comes up blind for no good reason).
+//
+// Deadlock discipline: held ONLY across the bootstrap reads (no
+// iptables work, no subprocess spawns inside); the app holds it only
+// across its own write batches (version count + hardware sign + two
+// renames — milliseconds, no user interaction inside the window); the
+// daemon's startup flock nests ABOVE it (startup → handoff) and the
+// app never takes the startup lock — no cycle. fcntl locks die with
+// the owning process, so a killed app cannot wedge a bring-up.
+//
+// Adversary note: the lock file lives inside the app's sandbox (other
+// apps cannot touch it); root can delete or hold it, but root is
+// already the trust boundary. Semantics stay simple by decision: the
+// acquisition is a bounded non-blocking wait and a HELD lock FAILS the
+// bring-up loudly (the supervisor's ladder retries) — no degraded
+// unlocked mode, because an unlocked read would reintroduce the exact
+// config/sig pair race the lock exists to close. And nothing in this
+// codebase deletes the lock file — deleting it while held swaps the
+// inode and silently breaks mutual exclusion (a directory-wide cleanup
+// must always exclude `.handoff.lock`).
+const F_SETLK: i32 = 6;
+const F_WRLCK: i16 = 1;
+const SEEK_SET: i16 = 0;
+
+#[repr(C)]
+struct FlockArg {
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+}
+
+unsafe extern "C" {
+    fn fcntl(fd: i32, cmd: i32, arg: *mut FlockArg) -> i32;
+}
+
+/// Acquire the handoff lock with a bounded non-blocking wait: try
+/// `F_SETLK` for up to 2s (the app's write window is milliseconds);
+/// a HELD lock is a hard bring-up failure — the caller logs the Err
+/// and exits, and the supervisor's ladder retries (the startup lock's
+/// exact contract). No degraded unlocked mode: an unlocked read would
+/// reintroduce the config/sig pair race the lock exists to close.
+/// Ok(file) = held (drop the File to release); Err = timed out or the
+/// lock file was unopenable / the fcntl failed. Pub for the
+/// lock-contention test (tests/handoff_lock.rs) and the CLI's
+/// --dev-hold-handoff-lock seam.
+pub fn acquire_handoff_lock(handoff_dir: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::io::AsRawFd;
+    use std::time::{Duration, Instant};
+    let path = handoff_dir.join(".handoff.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("the handoff lock file unopenable ({}): {e}", path.display()))?;
+    let mut fl = FlockArg {
+        l_type: F_WRLCK,
+        l_whence: SEEK_SET,
+        l_start: 0,
+        l_len: 0, // 0 = to end-of-file (whole file)
+        l_pid: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_SETLK, &mut fl) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "another process holds the handoff lock — bring-up refused; the supervisor's ladder will retry"
+                    .to_string(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + Sync>) {
     // timestamp support: capture the timezone offset before anything
     // logs, and wrap the sink so every line carries "Mon DD HH:MM:SS
@@ -1051,6 +1160,15 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     let handoff = PathBuf::from(handoff_dir);
     let state = PathBuf::from(state_dir);
     let bootstrap_poller = Arc::new(Poller::new(handoff.clone(), state.clone(), log.clone()));
+    // the handoff lock: across BOTH bootstrap reads (the config pair
+    // and the flag pair) — released when the flag's value is decided
+    let handoff_lock = match acquire_handoff_lock(&handoff) {
+        Ok(f) => f,
+        Err(e) => {
+            (log)(format!("[!] {e}"));
+            return;
+        }
+    };
     let mut config_state: Option<SignedFileState> = None;
     let mut cfg: Config = {
         let mut verified: Option<Config> = None;
@@ -1133,6 +1251,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
             }
         }
     };
+    drop(handoff_lock); // the bootstrap reads are done; writes may proceed
     if !daemon_enabled {
         (log)("[*] daemon disabled by signed config — running the fail_open teardown and exiting".to_string());
         let mut off_cfg = cfg.clone();

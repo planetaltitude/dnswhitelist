@@ -8,17 +8,44 @@ use std::process::ExitCode;
 fn usage() -> ExitCode {
     eprintln!("usage: dns_whitelist_daemon <handoff_dir> <state_dir>");
     eprintln!("       dns_whitelist_daemon --check <config.json>");
+    eprintln!("       dns_whitelist_daemon --dev-hold-handoff-lock <dir> <seconds>  (test seam)");
     ExitCode::FAILURE
 }
 
 pub fn run(args: &[String]) -> Result<(), ExitCode> {
     let mut check = false;
+    let mut hold_lock: Option<(String, u64)> = None;
     let mut rest: Vec<&str> = Vec::new();
-    for a in args.iter().skip(1) {
+    let mut it = args.iter().skip(1);
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--check" => check = true,
+            "--dev-hold-handoff-lock" => {
+                // the lock-contention test's seam (NOT a production
+                // surface): acquire the handoff lock in <dir>, touch
+                // <dir>/.held as the readiness signal, hold for <secs>,
+                // exit — fcntl locks release with the process.
+                let dir = it.next().cloned();
+                let secs = it.next().and_then(|s| s.parse::<u64>().ok());
+                match (dir, secs) {
+                    (Some(d), Some(s)) => hold_lock = Some((d, s)),
+                    _ => return Err(usage()),
+                }
+            }
             _ => rest.push(a),
         }
+    }
+    if let Some((dir, secs)) = hold_lock {
+        let path = std::path::Path::new(&dir);
+        let _file = dns_whitelist_daemon::daemon_loop::acquire_handoff_lock(path).map_err(|e| {
+            eprintln!("dev-hold-handoff-lock: acquire failed: {e}");
+            ExitCode::FAILURE
+        })?;
+        std::fs::write(path.join(".held"), "1")
+            .map_err(|e| { eprintln!("dev-hold-handoff-lock: marker failed: {e}"); ExitCode::FAILURE })?;
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        drop(_file); // release (also implicit on exit)
+        return Ok(());
     }
     if !check {
         // full daemon mode (FLOWS F1): the runtime config is the SIGNED

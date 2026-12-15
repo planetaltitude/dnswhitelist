@@ -79,6 +79,218 @@ pub fn afwall_return_line(cfg: &Config, chain: &str) -> String {
     }
 }
 
+// ── the supervisor's guard chains, carried by the daemon's restore ──
+//
+// Single-writer split (the rc4 fix): while the daemon runs, ITS
+// bring-up restore carries the supervisor's guard (DNSWL_INPUT /
+// DNSWL_OUTPUT / DNSWL_FWD_CONFINE + their built-in jumps) — the
+// supervisor applies only in the daemon-down moments (pre-spawn,
+// death-hook, teardown), so the two processes never restore over each
+// other. The rc3 field failure was exactly that overlap: the
+// supervisor's plain-table restore wiped the daemon's FORWARD jump
+// mid-bring-up, every 30s pass, silently. Names mirror the app's
+// `DnswlFirewall` (dev.dnswhitelist.app.firewall) — keep in lockstep.
+
+pub const GUARD_INPUT_CHAIN: &str = "DNSWL_INPUT";
+pub const GUARD_OUTPUT_CHAIN: &str = "DNSWL_OUTPUT";
+pub const GUARD_FWD_CONFINE_CHAIN: &str = "DNSWL_FWD_CONFINE";
+
+/// The chains the fail_open sweep must NEVER delete even though they
+/// carry our marker: the guard is the supervisor's surface — the
+/// daemon's teardown leaves it standing (the supervisor reshapes it
+/// for the daemon-down posture).
+pub const GUARD_CHAINS: [&str; 3] =
+    [GUARD_INPUT_CHAIN, GUARD_OUTPUT_CHAIN, GUARD_FWD_CONFINE_CHAIN];
+
+/// The confinement-jump iface set: EVERY tether-capable candidate,
+/// toggle-independent (row E of the firewall matrix — an
+/// unconfigured-but-plugged USB iface is LOCKED DOWN, never unruled;
+/// only the chain's CONTENTS follow the toggle via the configured
+/// RETURNs). Mirrors the app's `DeviceStore.CANDIDATE_TETHER_
+/// INTERFACES` (base + USB) — keep in lockstep.
+pub const TETHER_CANDIDATES: [&str; 5] = ["wlan1", "eth0", "usb0", "rndis0", "ncm0"];
+
+/// DNSWL_INPUT's contents (one family) — the phone-wide INPUT
+/// baseline: lo/established/DHCP RETURNs, the daemon resolver's port,
+/// then the default-deny DROP. Iface-agnostic on purpose (zero drift
+/// when ifaces appear or renumber). Mirror of `DnswlFirewall.inputRules`.
+pub fn guard_input_rules() -> Vec<Vec<String>> {
+    vec![
+        v(&["-i", "lo", "-j", "RETURN"]),
+        v(&["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]),
+        v(&["-p", "udp", "--sport", "67", "--dport", "68", "-j", "RETURN"]),
+        v(&["-p", "udp", "--sport", "68", "--dport", "67", "-j", "RETURN"]),
+        v(&["-p", "udp", "--sport", "546", "--dport", "547", "-j", "RETURN"]),
+        v(&["-p", "udp", "--sport", "547", "--dport", "546", "-j", "RETURN"]),
+        v(&["-p", "udp", "--dport", "5353", "-j", "RETURN"]),
+        v(&["-p", "tcp", "--dport", "5353", "-j", "RETURN"]),
+        v(&["-j", "DROP"]),
+    ]
+}
+
+/// DNSWL_OUTPUT's contents — the tunnel exemptions: tunnel-bound
+/// 53/853/443 terminal-ACCEPT above AFWall's jump (the daemon's own
+/// DoT egress survives AFWall's default-deny); everything else falls
+/// through to AFWall's per-app policy. No uid-0 exemption. Mirror of
+/// `DnswlFirewall.outputRules`.
+pub fn guard_output_rules() -> Vec<Vec<String>> {
+    vec![
+        v(&["-o", "tun+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
+        v(&["-o", "tun+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]),
+        v(&["-o", "tun+", "-p", "tcp", "--dport", "853", "-j", "ACCEPT"]),
+        v(&["-o", "tun+", "-p", "tcp", "--dport", "443", "-j", "ACCEPT"]),
+    ]
+}
+
+/// DNSWL_FWD_CONFINE's contents: the tethered clients may only egress
+/// via the VPN interface. The loose form (tether↔tether RETURNs for
+/// the CONFIGURED ifaces) is the `!ap_isolate` branch — the daemon is
+/// running by definition inside its own restore, so the
+/// `(daemonRunning || !flagOn)` half of the supervisor's condition is
+/// always true here. Terminal rule: UNCONDITIONAL DROP — a
+/// `--ctstate NEW` tail lets pre-existing ESTABLISHED conntrack
+/// entries ride straight through a toggle-off lockdown (the rc3
+/// field report's fully-open USB client). Mirror of
+/// `DnswlFirewall.confinementRules` in its daemon-running form.
+pub fn guard_confine_rules(cfg: &Config) -> Vec<Vec<String>> {
+    let mut rules: Vec<Vec<String>> = Vec::new();
+    // Row E, total lockdown: an UNCONFIGURED candidate iface's DROP
+    // comes FIRST — before the tun RETURN — so a plugged-but-
+    // unconfigured usb0/rndis0/ncm0 gets NOTHING (not even
+    // tunnel-bound traffic). The -i scoping keeps the rule inert for
+    // every other iface entering this shared chain.
+    for iface in TETHER_CANDIDATES {
+        if !cfg.all_tether_interfaces.iter().any(|c| c == iface) {
+            rules.push(v(&["-i", iface, "-j", "DROP"]));
+        }
+    }
+    rules.push(v(&["-o", "tun+", "-j", "RETURN"]));
+    if !cfg.ap_isolate {
+        for iface in &cfg.all_tether_interfaces {
+            rules.push(v(&["-o", iface, "-j", "RETURN"]));
+        }
+    }
+    rules.push(v(&["-j", "DROP"]));
+    rules
+}
+
+/// The confinement jumps' seat decision (pure, order-faithful): given
+/// the FORWARD `-A` lines in kernel order, the whitelist jump's chain
+/// name and the candidate ifaces — Ok(()) when every candidate's jump
+/// sits directly below the whitelist jump (or at the top of FORWARD
+/// when the jump is absent: the confinement must stay real above VPN
+/// Hotspot's accept-all when the daemon is down). Err(inserts) = the
+/// delete-all + re-seat plan: the 1-based insert position per
+/// candidate, in candidate order. The runtime half (the delete/insert
+/// execution against the live table) lives in
+/// executor::reassert_confinement_jumps.
+pub fn confinement_seat(
+    rules: &[String],
+    whitelist_chain: &str,
+    candidates: &[&str],
+) -> Result<(), Vec<(usize, String)>> {
+    let is_confine = |l: &str| l.contains(&format!("-j {GUARD_FWD_CONFINE_CHAIN}"));
+    let wl = rules
+        .iter()
+        .position(|l| l.contains(&format!("-j {whitelist_chain}")));
+    let seat = wl.map(|i| i + 1).unwrap_or(0);
+    let seated_ok = rules.len() >= seat + candidates.len()
+        && (0..candidates.len()).all(|i| {
+            rules[seat + i].contains(&format!("-i {} ", candidates[i]))
+                && is_confine(&rules[seat + i])
+        });
+    if seated_ok {
+        return Ok(());
+    }
+    Err((0..candidates.len())
+        .map(|i| (seat + i + 1, candidates[i].to_string()))
+        .collect())
+}
+
+/// The guard section of ONE filter restore stream: the three chain
+/// flushes (fresh contents per bring-up), the contents, and the jumps.
+/// Emitted LAST in the stream: the later `-I INPUT 1` lands ABOVE the
+/// daemon's own WHITELIST_IN jump (DNSWL_INPUT owns INPUT 1,
+/// WHITELIST_IN rides at 2), and the confinement jumps' explicit
+/// `2..` positions seat them directly below the whitelist jump (whose
+/// own `-I FORWARD 1` ran earlier in the stream). `is_v6` only picks
+/// the jump-line renderer — the contents are family-identical.
+pub fn build_guard_stream_ops(cfg: &Config, is_v6: bool) -> Vec<String> {
+    let mut ops: Vec<String> = Vec::new();
+    for c in GUARD_CHAINS {
+        ops.push(format!("-F {}", c));
+    }
+    let mut push_rules = |chain: &str, rules: &Vec<Vec<String>>| {
+        for r in rules {
+            let mut a: Vec<String> = vec!["-A".into(), chain.into()];
+            a.extend(r.iter().cloned());
+            ops.push(a.join(" "));
+        }
+    };
+    push_rules(GUARD_INPUT_CHAIN, &guard_input_rules());
+    push_rules(GUARD_OUTPUT_CHAIN, &guard_output_rules());
+    push_rules(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
+    // the built-in jumps: INPUT/OUTPUT at position 1 (emitted after the
+    // daemon's own INPUT jump above — the later -I 1 wins position 1)
+    if is_v6 {
+        ops.push(jump_line_v6(cfg, "INPUT", GUARD_INPUT_CHAIN));
+        ops.push(jump_line_v6(cfg, "OUTPUT", GUARD_OUTPUT_CHAIN));
+    } else {
+        ops.push(jump_line(cfg, "INPUT", GUARD_INPUT_CHAIN));
+        ops.push(jump_line(cfg, "OUTPUT", GUARD_OUTPUT_CHAIN));
+    }
+    // the confinement jumps: directly below the whitelist jump
+    for (i, iface) in TETHER_CANDIDATES.iter().enumerate() {
+        let mut a: Vec<String> = vec![
+            "-I".into(), cfg.main_chain.clone(), (i as u32 + 2).to_string(),
+            "-i".into(), iface.to_string(), "-j".into(), GUARD_FWD_CONFINE_CHAIN.into(),
+        ];
+        a.extend(comment_args(cfg));
+        ops.push(a.join(" "));
+    }
+    ops
+}
+
+/// The guard as per-call argv (the restore-failure fallback path and
+/// the -N preconditions). v4+v6 pairs; the shapes are the same ones
+/// the stream renders.
+pub fn build_guard_commands(cfg: &Config) -> Vec<FamilyArgv> {
+    let mut out: Vec<FamilyArgv> = Vec::new();
+    for family in ["v4", "v6"] {
+        for c in GUARD_CHAINS {
+            out.push((family, vec!["-N".into(), c.into()]));
+            out.push((family, vec!["-F".into(), c.into()]));
+        }
+        let mut push = |chain: &str, rules: &Vec<Vec<String>>| {
+            for r in rules {
+                let mut a: Vec<String> = vec!["-A".into(), chain.into()];
+                a.extend(r.iter().cloned());
+                out.push((family, a));
+            }
+        };
+        push(GUARD_INPUT_CHAIN, &guard_input_rules());
+        push(GUARD_OUTPUT_CHAIN, &guard_output_rules());
+        push(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
+        // the built-in jumps, marked like every shared-chain rule (the
+        // jump_line semantics — v4 and v6 render identically)
+        for (from, to) in [("INPUT", GUARD_INPUT_CHAIN), ("OUTPUT", GUARD_OUTPUT_CHAIN)] {
+            let mut j: Vec<String> = vec!["-I".into(), from.into(), "1".into()];
+            j.extend(comment_args(cfg));
+            j.extend(vec!["-j".into(), to.into()]);
+            out.push((family, j));
+        }
+        for (i, iface) in TETHER_CANDIDATES.iter().enumerate() {
+            let mut a: Vec<String> = vec![
+                "-I".into(), cfg.main_chain.clone(), (i as u32 + 2).to_string(),
+                "-i".into(), iface.to_string(), "-j".into(), GUARD_FWD_CONFINE_CHAIN.into(),
+            ];
+            a.extend(comment_args(cfg));
+            out.push((family, a));
+        }
+    }
+    out
+}
+
 /// IPv6 is not supported for tethered clients: REJECT DNS/DoT egress
 /// (kills hardcoded-v6 resolvers fast) and REJECT all forwarded v6 from
 /// tether interfaces. Parity: build_ipv6_block_commands.
@@ -535,6 +747,10 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
             filter_ops.push(a.join(" "));
         }
     }
+    // the supervisor's guard chains ride the v6 stream too (the same
+    // family-identical contents; the candidates are v4-named ifaces
+    // that exist in v6 as well)
+    filter_ops.extend(build_guard_stream_ops(cfg, true));
     restore_block("filter", &filter_ops)
 }
 
@@ -735,6 +951,12 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
         a.extend(rule);
         filter_ops.push(restore_op_line(&a).unwrap());
     }
+
+    // ── the supervisor's guard chains (carried while we run) ──
+    // LAST in the stream: the later -I 1 ops land above the daemon's
+    // own INPUT jump, and the confinement jumps' explicit 2.. positions
+    // seat below the whitelist jump emitted earlier in this stream.
+    filter_ops.extend(build_guard_stream_ops(cfg, false));
 
     let mut out = String::new();
     out.push_str(&restore_block("raw", &raw_ops));
@@ -2039,6 +2261,14 @@ pub fn build_fail_open_sweep(
             if !(line.starts_with("-A ") || line.starts_with("-I ")) {
                 continue;
             }
+            // The supervisor's guard jumps carry our marker (shared
+            // ownership marker) but are NOT ours to remove: the
+            // daemon-down posture (the INPUT baseline + the
+            // confinement) must survive our teardown — the supervisor
+            // reshapes the guard itself.
+            if line_jumps_to_guard(line) {
+                continue;
+            }
             if line_is_marked(line) {
                 let argv = sweep_delete_argv(line);
                 out.push((chain_ref.clone(), argv));
@@ -2060,6 +2290,18 @@ fn sweep_delete_argv(line: &str) -> Vec<String> {
     let mut argv: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
     argv[0] = "-D".to_string();
     argv
+}
+
+/// True when the -S line's `-j` target is one of the supervisor's
+/// guard chains (see GUARD_CHAINS).
+fn line_jumps_to_guard(line: &str) -> bool {
+    let toks: Vec<&str> = line.split_whitespace().collect();
+    for w in toks.windows(2) {
+        if w[0] == "-j" && GUARD_CHAINS.contains(&w[1]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Flush-repair sweep: delete EVERY learned-pair rule in the WHITELIST

@@ -377,6 +377,8 @@ impl<'a> Supervisor<'a> {
         };
         self.reassert_prerouting_position();
         self.reassert_forward_jump();
+        self.reassert_guard_builtin_jumps();
+        self.reassert_confinement_jumps();
         self.reassert_conntrack_fastpath();
         self.reassert_ap_isolate_guard();
         // selective-flush detector: one -S capture on the pair chain;
@@ -394,15 +396,19 @@ impl<'a> Supervisor<'a> {
         self.firewall_ready()
     }
 
-    /// AP-isolate guard position re-assert: each guard REJECT must sit
-    /// DIRECTLY below our WHITELIST jump (position 2) — the bring-up
-    /// restore stream appends the guards at the chain TAIL (observed
-    /// live: guard at FORWARD 42, below vpnhotspot's per-iface DROPs
-    /// at 2-6, so every inter-client packet died at the foreign DROP
-    /// before our guard could REJECT it with a visible ICMP). Delete
-    /// every guard copy and re-insert at 2 whenever one is not at
-    /// position 2. Skipped when ap_isolate is off (the rules shouldn't
-    /// exist at all; the teardown sweep owns their removal).
+    /// AP-isolate guard position re-assert: each guard REJECT sits
+    /// below our WHITELIST jump AND below the supervisor's confinement
+    /// jumps (the constant candidate set — the confinement judges
+    /// first, the guard's visible ICMP REJECT backs the fastpath
+    /// RETURN behind it). Expected first-guard position = 2 + the
+    /// candidate count. The bring-up restore appends the guards at the
+    /// chain TAIL (observed live: guard at FORWARD 42, below
+    /// vpnhotspot's per-iface DROPs at 2-6, so every inter-client
+    /// packet died at the foreign DROP before our guard could REJECT
+    /// it with a visible ICMP). Delete every guard copy and re-insert
+    /// at the seat whenever one is not there. Skipped when ap_isolate
+    /// is off (the rules shouldn't exist at all; the teardown sweep
+    /// owns their removal).
     fn reassert_ap_isolate_guard(&mut self) {
         if !self.cfg.ap_isolate || self.cfg.tether_interfaces.is_empty() {
             return;
@@ -421,20 +427,27 @@ impl<'a> Supervisor<'a> {
                 && l.contains("conntrack") == false
                 && self.cfg.tether_interfaces.iter().any(|i| l.contains(&format!("-i {} ", i)) && l.contains(&format!("-o {} ", i)))
         };
-        // expected: position 1 = our jump, position 2 = first guard
+        // expected: 1 = our jump, 2..=the confinement jumps, then the
+        // guards (the confinement re-assert ran earlier this cycle, so
+        // the seat is deterministic)
+        let confine_n = crate::iptables::TETHER_CANDIDATES.len();
+        let guard_pos = 2 + confine_n; // 1-based position of the first guard
         let jump_at_1 = rules
             .first()
             .map(|l| l.contains(&format!("-j {}", self.cfg.whitelist_chain)))
             .unwrap_or(false);
         let guard_ok = rules
-            .get(1)
+            .get(guard_pos - 1)
             .map(|l| is_guard(l))
             .unwrap_or(false);
         if jump_at_1 && guard_ok {
             return; // positioned correctly
         }
         if rules.iter().any(|l| is_guard(l)) {
-            (self.ipt.log)("[*] Re-asserting AP-isolate guard (FORWARD 2)".to_string());
+            (self.ipt.log)(format!(
+                "[*] Re-asserting AP-isolate guard (FORWARD {})",
+                guard_pos
+            ));
             // delete every guard copy (exact -S inverse, marker-tolerant)
             for l in &rules {
                 if !is_guard(l) {
@@ -447,13 +460,14 @@ impl<'a> Supervisor<'a> {
                     self.ipt.run_gated(&("v4", d));
                 }
             }
-            // re-insert at 2 (below the jump) — only when the jump owns 1
+            // re-insert at the seat (below the jump AND the confinement
+            // jumps) — only when the jump owns 1
             if jump_at_1 {
                 for iface in &self.cfg.tether_interfaces {
                     let mut i = vec![
                         "-I".into(),
                         self.cfg.main_chain.clone(),
-                        "2".into(),
+                        guard_pos.to_string(),
                         "-i".into(),
                         iface.clone(),
                         "-o".into(),
@@ -570,6 +584,130 @@ impl<'a> Supervisor<'a> {
         self.whitelist_count_seen = Some(rule_count);
     }
 
+    /// The INPUT/OUTPUT guard layout re-assert: the supervisor's guard
+    /// jump owns position 1 of INPUT and our WHITELIST_IN jump rides at
+    /// 2 (the phone-wide INPUT baseline judges before everything of
+    /// ours); OUTPUT carries only the guard's jump. Two independent
+    /// position-1 claimants would war — the layout is ONE fact, rebuilt
+    /// together when either half is displaced. v4 (the incumbent
+    /// re-asserts are v4; the v6 jumps ride the bring-up restore).
+    fn reassert_guard_builtin_jumps(&mut self) {
+        let (in_chain, _, _) = crate::iptables::chain_names();
+        let layouts: Vec<(&str, &str, Option<&str>)> = vec![
+            ("INPUT", crate::iptables::GUARD_INPUT_CHAIN, Some(in_chain)),
+            ("OUTPUT", crate::iptables::GUARD_OUTPUT_CHAIN, None),
+        ];
+        for (builtin, guard_chain, below) in layouts {
+            let out = self.ipt.run_capture(&("v4", vec!["-S".into(), builtin.into()]));
+            if out.is_empty() {
+                continue; // capture failed: skip this chain this cycle
+            }
+            let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+            let guard_at_1 = rules
+                .first()
+                .map(|l| l.contains(&format!("-j {}", guard_chain)))
+                .unwrap_or(false);
+            let below_ok = match below {
+                None => true,
+                Some(chain) => rules
+                    .get(1)
+                    .map(|l| l.contains(&format!("-j {}", chain)))
+                    .unwrap_or(false),
+            };
+            if guard_at_1 && below_ok {
+                continue; // the layout holds
+            }
+            (self.ipt.log)(format!(
+                "[*] Re-asserting guard layout ({}: {} at 1{})",
+                builtin,
+                guard_chain,
+                below.map(|c| format!(", {} at 2", c)).unwrap_or_default(),
+            ));
+            // delete every variant of BOTH jumps (marked first, then the
+            // bare legacy shape — reassert_forward_jump's parity), then
+            // rebuild the layout top-down
+            let mut targets: Vec<&str> = vec![guard_chain];
+            if let Some(chain) = below {
+                targets.push(chain);
+            }
+            for t in &targets {
+                for variant in 0..2 {
+                    for _ in 0..4 {
+                        let mut d: Vec<String> =
+                            vec!["-D".into(), builtin.into(), "-j".into(), t.to_string()];
+                        if variant == 0 {
+                            d.extend(crate::iptables::comment_args(self.cfg));
+                        }
+                        if !self.ipt.run_gated(&("v4", d)) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let insert_at = |self_: &mut Self, pos: u32, target: &str| {
+                let mut i: Vec<String> =
+                    vec!["-I".into(), builtin.into(), pos.to_string(), "-j".into(), target.into()];
+                i.extend(crate::iptables::comment_args(self_.cfg));
+                self_.ipt.run_gated(&("v4", i));
+            };
+            insert_at(self, 1, guard_chain);
+            if let Some(chain) = below {
+                insert_at(self, 2, chain);
+            }
+        }
+    }
+
+    /// The FORWARD confinement seat: the supervisor's per-candidate
+    /// jumps (`-i <iface> -j DNSWL_FWD_CONFINE`, the CONSTANT candidate
+    /// set) sit directly below our whitelist jump — the whitelist judges
+    /// first, and the confinement is real when we are down (above VPN
+    /// Hotspot's accept-all). Port of the supervisor's
+    /// repairConfinementJumps: the daemon carries the chain's CONTENTS
+    /// in its restore; the SEAT is re-asserted here like every other
+    /// jump ownership.
+    fn reassert_confinement_jumps(&mut self) {
+        let out = self.ipt.run_capture(&("v4", vec!["-S".into(), self.cfg.main_chain.clone()]));
+        if out.is_empty() {
+            return; // capture failed: skip this cycle
+        }
+        let rules: Vec<String> = out.lines().filter(|l| l.starts_with("-A ")).map(String::from).collect();
+        // the seat decision is PURE (unit-tested): the runtime half is
+        // delete-all + re-seat at the planned positions
+        let plan = match crate::iptables::confinement_seat(
+            &rules,
+            &self.cfg.whitelist_chain,
+            &crate::iptables::TETHER_CANDIDATES,
+        ) {
+            Ok(()) => return, // the seat holds
+            Err(plan) => plan,
+        };
+        (self.ipt.log)("[*] Re-asserting tether confinement jumps (FORWARD)".to_string());
+        for l in &rules {
+            if !l.contains(&format!("-j {}", crate::iptables::GUARD_FWD_CONFINE_CHAIN)) {
+                continue;
+            }
+            let tokens: Vec<&str> = l.split_whitespace().collect();
+            if tokens.len() >= 2 {
+                let mut d: Vec<String> = vec!["-D".into(), tokens[1].into()];
+                d.extend(tokens[2..].iter().map(|s| s.to_string()));
+                self.ipt.run_gated(&("v4", d));
+            }
+        }
+        for (pos, iface) in plan {
+            let mut a: Vec<String> = vec![
+                "-I".into(),
+                self.cfg.main_chain.clone(),
+                pos.to_string(),
+                "-i".into(),
+                iface,
+                "-j".into(),
+                crate::iptables::GUARD_FWD_CONFINE_CHAIN.into(),
+            ];
+            a.extend(crate::iptables::comment_args(self.cfg));
+            self.ipt.run_gated(&("v4", a));
+        }
+    }
+
     /// FORWARD jump reassert: vpnhotspot re-inserts its own jump at
     /// position 1 (observed live: WHITELIST sat at 4-6 with 0 packets
     /// while vpnhotspot_fwd ACCEPTed everything at 1). Pattern parity:
@@ -580,12 +718,13 @@ impl<'a> Supervisor<'a> {
         // table's entry chain; vpnhotspot can displace any of them.
         // NAT/RAW jumps are only meaningful when the tether is up —
         // re-adding them with the chains gone yields "Couldn't find
-        // target" noise (Stage 5).
-        let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
+        // target" noise (Stage 5). The INPUT jump is re-asserted by
+        // reassert_guard_builtin_jumps now (the guard layout owns
+        // INPUT 1; ours rides at 2 — one fact, one re-assert).
+        let (_, nat_chain, raw_chain) = crate::iptables::chain_names();
         let tether_up = !self.cfg.tether_interfaces.is_empty();
-        let targets: [(String, &str, &str, bool); 4] = [
+        let targets: [(String, &str, &str, bool); 3] = [
             (self.cfg.main_chain.clone(), "filter", &self.cfg.whitelist_chain.clone(), true),
-            ("INPUT".into(), "filter", in_chain, true),
             ("PREROUTING".into(), "nat", nat_chain, tether_up),
             ("PREROUTING".into(), "raw", raw_chain, tether_up),
         ];

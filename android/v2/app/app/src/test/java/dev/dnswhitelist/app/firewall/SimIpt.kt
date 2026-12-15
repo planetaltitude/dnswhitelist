@@ -143,11 +143,20 @@ class SimIpt : Ipt {
         else IptResult.fail("rule does not exist")
     }
 
+    /** The [Ipt.restore] seam: same semantics as the "restore" verb —
+     *  `--noflush` fidelity (only the DECLARED chains are touched;
+     *  every other chain in the table survives — the regression test
+     *  for the RC3 wipe class lives on this property). */
+    override fun restore(family: Family, stream: String): IptResult =
+        restoreOp(family, stream)
+
     /** The iptables-restore semantics for the guard's stream: the
      *  `*table` header, the `:CHAIN - [0:0]` declarations (create if
      *  missing, FLUSH if present), the `-A CHAIN <spec>` appends in
      *  stream order, and the `COMMIT` terminator. No -D/-I support (a
-     *  restore replaces whole chains — the stream IS the final state). */
+     *  restore replaces whole chains — the stream IS the final state).
+     *  Chains the stream does not declare are UNTOUCHED — the
+     *  `--noflush` contract the production ShellIpt now honors. */
     private fun restoreOp(family: Family, stream: String?): IptResult {
         if (stream == null) return IptResult.fail("missing restore stream")
         for (line in stream.split("\n")) {

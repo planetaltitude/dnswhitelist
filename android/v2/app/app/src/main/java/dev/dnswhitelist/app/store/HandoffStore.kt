@@ -166,6 +166,61 @@ class HandoffStore(private val context: Context, private val serverName: String)
     }
 
     /**
+     * The cross-process handoff lock: an fcntl record lock (java.nio
+     * FileLock) on `<serverDir>/.handoff.lock`, held across every write
+     * batch. The daemon takes the SAME fcntl lock (bounded F_SETLK) across
+     * its bring-up reads — flock and fcntl do not interoperate, so both
+     * sides use fcntl deliberately. Each file is atomic (temp+rename),
+     * but a signed PAIR (config + config.sig) spans two renames —
+     * without the lock the daemon's read can land between them,
+     * verify a mismatched pair, and fail-close to embedded defaults on
+     * a perfectly good publish.
+     *
+     * Deadlock discipline: the lock is held ONLY across fast local
+     * work (the version count, the hardware sign, the renames —
+     * milliseconds; never a user prompt, a shell round-trip, or the
+     * network — the Gatekeeper prompt always completes BEFORE the
+     * onSuccess callback reaches the store). The daemon holds it only
+     * across its bootstrap reads. fcntl locks die with the owning
+     * process, so a killed app cannot wedge the daemon's bring-up.
+     *
+     * Adversary note: the lock file lives inside the app's sandbox
+     * (other apps cannot touch it); root can delete or hold it, but
+     * root is already the trust boundary. Semantics stay simple by
+     * decision: a bounded tryLock wait, then a HELD lock FAILS the
+     * write loudly (the Gatekeeper error path surfaces it as a
+     * retryable failure) — no unlocked mode, because an unlocked
+     * write would reintroduce the exact config/sig pair race the
+     * lock exists to close. Nothing in this codebase deletes the
+     * lock file — deleting it while held swaps the inode and
+     * silently breaks mutual exclusion (any directory-wide cleanup
+     * must exclude `.handoff.lock`).
+     */
+    private fun <T> withHandoffLock(block: () -> T): T {
+        val lockFile = File(dir, ".handoff.lock")
+        java.io.RandomAccessFile(lockFile, "rw").use { raf ->
+            var l: java.nio.channels.FileLock? = null
+            val deadline = System.currentTimeMillis() + 2000
+            while (l == null && System.currentTimeMillis() < deadline) {
+                l = raf.channel.tryLock()
+                if (l == null) Thread.sleep(50)
+            }
+            if (l == null) {
+                // FAIL HARD: an unlocked write would reintroduce the exact
+                // config/sig pair race the lock exists to close. The signed
+                // write's callers run inside the Gatekeeper error handling,
+                // so the user sees a retryable failure.
+                throw java.io.IOException("the handoff lock is held — write refused (retry)")
+            }
+            try {
+                return block()
+            } finally {
+                runCatching { l.release() }
+            }
+        }
+    }
+
+    /**
      * Write one signed file atomically: message = version_le64 || content.
      * Called ONLY from a BiometricPrompt-onSuccess path (the signature
      * operation enforces the gate in hardware).
@@ -175,22 +230,23 @@ class HandoffStore(private val context: Context, private val serverName: String)
      * padded. (Stage 5: raw DER was written; the daemon rejected every
      * push with ".sig not base64".)
      */
-    fun writeSigned(base: String, content: String, signFn: (Long, ByteArray) -> ByteArray): Entry {
-        val version = currentVersion() + 1
-        val bytes = content.toByteArray(Charsets.ISO_8859_1)
-        val sig = signFn(version, bytes)
-        // content file: version_le64 || content (the daemon parses [0..8) as
-        // version and the rest as the canonical body)
-        atomicWrite(base) { ByteArray(8).also { msg ->
-            var v = version
-            for (i in 0 until 8) {
-                msg[i] = (v and 0xFF).toByte()
-                v = v ushr 8
-            }
-        } + bytes }
-        atomicWrite("$base.sig") { WireFormat.b64(sig) }
-        return Entry(base, content, version, sig)
-    }
+    fun writeSigned(base: String, content: String, signFn: (Long, ByteArray) -> ByteArray): Entry =
+        withHandoffLock {
+            val version = currentVersion() + 1
+            val bytes = content.toByteArray(Charsets.ISO_8859_1)
+            val sig = signFn(version, bytes)
+            // content file: version_le64 || content (the daemon parses [0..8) as
+            // version and the rest as the canonical body)
+            atomicWrite(base) { ByteArray(8).also { msg ->
+                var v = version
+                for (i in 0 until 8) {
+                    msg[i] = (v and 0xFF).toByte()
+                    v = v ushr 8
+                }
+            } + bytes }
+            atomicWrite("$base.sig") { WireFormat.b64(sig) }
+            Entry(base, content, version, sig)
+        }
 
     /**
      * Re-present the CURRENT signed state after a daemon restart (F1):
@@ -198,13 +254,14 @@ class HandoffStore(private val context: Context, private val serverName: String)
      * rewrite them verbatim so the daemon's mtime poll sees fresh files.
      * Returns false when nothing was signed yet (unpaired startup).
      */
-    fun republishCurrent(base: String): Boolean {
-        val msg = peekFile(base) ?: return false
-        val sig = peekFile("$base.sig") ?: return false
-        atomicWrite(base) { msg }
-        atomicWrite("$base.sig") { sig }
-        return true
-    }
+    fun republishCurrent(base: String): Boolean =
+        withHandoffLock {
+            val msg = peekFile(base) ?: return@withHandoffLock false
+            val sig = peekFile("$base.sig") ?: return@withHandoffLock false
+            atomicWrite(base) { msg }
+            atomicWrite("$base.sig") { sig }
+            true
+        }
 
     fun republishAll(): Boolean {
         var any = false
@@ -216,10 +273,12 @@ class HandoffStore(private val context: Context, private val serverName: String)
     }
 
     fun writePubkey() {
-        val keyBytes = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
-            ?: error("signing key missing")
-        atomicWrite("pubkey") { WireFormat.pubkeyFileV2(
-            dev.dnswhitelist.app.security.SigningKey.activeAlgo().tag, keyBytes) }
+        withHandoffLock {
+            val keyBytes = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
+                ?: error("signing key missing")
+            atomicWrite("pubkey") { WireFormat.pubkeyFileV2(
+                dev.dnswhitelist.app.security.SigningKey.activeAlgo().tag, keyBytes) }
+        }
     }
 
     fun pubkeyBytes(): ByteArray {

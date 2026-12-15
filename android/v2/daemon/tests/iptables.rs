@@ -1298,3 +1298,163 @@ fn test_restart_window_shapes_marked_inline() {
         assert!(marker < target, "comment before target (exact -D): {}", j);
     }
 }
+
+// ── the supervisor's guard chains, carried by the daemon's restore ──
+
+#[test]
+fn guard_chains_ride_the_setup_stream() {
+    let mut cfg = make_cfg();
+    cfg.ap_isolate = false; // the loose form: configured-iface RETURNs
+    let s = build_setup_stream(&cfg);
+    // the three chains flushed + filled with the family-identical shapes
+    assert!(s.contains("-F DNSWL_INPUT"), "{}", s);
+    assert!(s.contains("-A DNSWL_INPUT -i lo -j RETURN"));
+    assert!(s.contains("-A DNSWL_INPUT -j DROP"));
+    assert!(s.contains("-A DNSWL_OUTPUT -o tun+ -p tcp --dport 853 -j ACCEPT"));
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -o tun+ -j RETURN"));
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -o wlan1 -j RETURN"));
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -o eth0 -j RETURN"));
+    // the unconfigured USB candidates: TOTAL lockdown, the iface-scoped
+    // DROP before the tun RETURN (row E — nothing flows, not even
+    // tunnel-bound traffic)
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -i usb0 -j DROP"));
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -i rndis0 -j DROP"));
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -i ncm0 -j DROP"));
+    // the terminal DROP is UNCONDITIONAL (the ESTABLISHED escape is closed)
+    assert!(s.contains("-A DNSWL_FWD_CONFINE -j DROP"));
+    assert!(!s.contains("-A DNSWL_FWD_CONFINE -m conntrack"));
+}
+
+#[test]
+fn guard_input_jump_emitted_after_whitelist_in() {
+    // the later `-I INPUT 1` wins position 1: the guard's jump must be
+    // emitted AFTER the daemon's own INPUT jump (DNSWL_INPUT at INPUT 1,
+    // WHITELIST_IN riding at 2)
+    let cfg = make_cfg();
+    let s = build_setup_stream(&cfg);
+    let guard_jump = s.find("-j DNSWL_INPUT").expect("guard INPUT jump present");
+    let wl_in = s.find("-j WHITELIST_IN").expect("WHITELIST_IN jump present");
+    assert!(guard_jump > wl_in, "guard jump must follow the WHITELIST_IN jump in stream order");
+}
+
+#[test]
+fn guard_confinement_jumps_are_constant_candidates() {
+    // the USB toggle is OFF (usb* absent from the config) — the jumps
+    // exist anyway: an unconfigured-but-plugged iface is locked down,
+    // never unruled (row E)
+    let cfg = make_cfg();
+    let s = build_setup_stream(&cfg);
+    for (i, iface) in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"].iter().enumerate() {
+        let expect = format!("-I FORWARD {} -i {} -j DNSWL_FWD_CONFINE", i + 2, iface);
+        assert!(s.contains(&expect), "missing confinement jump: {}", expect);
+    }
+}
+
+#[test]
+fn guard_confine_tight_when_isolate_on() {
+    let cfg = make_cfg(); // ap_isolate: true → the tight form
+    let s = build_setup_stream(&cfg);
+    assert!(!s.contains("-A DNSWL_FWD_CONFINE -o wlan1 -j RETURN"));
+    // the tether iface itself is still jumped (locked down, not unruled)
+    assert!(s.contains("-I FORWARD 2 -i wlan1 -j DNSWL_FWD_CONFINE"));
+}
+
+#[test]
+fn guard_rides_the_v6_stream() {
+    let cfg = make_cfg();
+    let s = build_setup_stream_v6(&cfg);
+    assert!(s.contains("-A DNSWL_INPUT -i lo -j RETURN"));
+    assert!(s.contains("-A DNSWL_OUTPUT -o tun+ -p udp --dport 53 -j ACCEPT"));
+    assert!(s.contains("-j DNSWL_INPUT"));
+    assert!(s.contains("-I FORWARD 2 -i wlan1 -j DNSWL_FWD_CONFINE"));
+}
+
+#[test]
+fn fail_open_sweep_spares_the_guard_jumps() {
+    // the guard's jumps carry OUR marker but are the supervisor's
+    // surface: the daemon-down posture (INPUT baseline + confinement)
+    // must survive the daemon's own teardown
+    let snapshots = vec![(
+        "filter:INPUT".to_string(),
+        "-P INPUT ACCEPT\n\
+         -A INPUT -j DNSWL_INPUT -m comment --comment dnswhitelist\n\
+         -A INPUT -p udp --dport 5353 -j ACCEPT -m comment --comment dnswhitelist\n"
+            .to_string(),
+    )];
+    let out = build_fail_open_sweep(&snapshots, "5353", &["eth0".to_string()]);
+    assert_eq!(out.len(), 1, "only the daemon's own rule is swept");
+    assert!(out[0].1.join(" ").contains("--dport 5353"));
+    assert!(!out[0].1.join(" ").contains("DNSWL_INPUT"));
+}
+
+// ── the confinement seat's pure decision (the re-assert's brain) ──
+
+fn seat_rules(specs: &[&str]) -> Vec<String> {
+    specs.iter().map(|s| format!("-A FORWARD {s}")).collect()
+}
+
+#[test]
+fn confinement_seat_ok_when_below_the_whitelist_jump() {
+    let rules = seat_rules(&[
+        "-j WHITELIST",
+        "-i wlan1 -j DNSWL_FWD_CONFINE",
+        "-i eth0 -j DNSWL_FWD_CONFINE",
+        "-i usb0 -j DNSWL_FWD_CONFINE",
+        "-i rndis0 -j DNSWL_FWD_CONFINE",
+        "-i ncm0 -j DNSWL_FWD_CONFINE",
+    ]);
+    assert!(confinement_seat(&rules, "WHITELIST", TETHER_CANDIDATES.iter().copied().collect::<Vec<_>>().as_slice()).is_ok());
+}
+
+#[test]
+fn confinement_seat_ok_when_the_whitelist_jump_is_absent() {
+    // the daemon-down case: the jumps seat at the TOP of FORWARD (above
+    // vpnhotspot's accept-all — the confinement must stay real)
+    let rules = seat_rules(&[
+        "-i wlan1 -j DNSWL_FWD_CONFINE",
+        "-i eth0 -j DNSWL_FWD_CONFINE",
+        "-i usb0 -j DNSWL_FWD_CONFINE",
+        "-i rndis0 -j DNSWL_FWD_CONFINE",
+        "-i ncm0 -j DNSWL_FWD_CONFINE",
+    ]);
+    assert!(confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).is_ok());
+}
+
+#[test]
+fn confinement_seat_err_plans_reseat_when_displaced() {
+    // a foreign jump landed between the whitelist jump and the first
+    // confinement jump (the vpnhotspot churn)
+    let rules = seat_rules(&[
+        "-j WHITELIST",
+        "-j ACCEPT",
+        "-i wlan1 -j DNSWL_FWD_CONFINE",
+        "-i eth0 -j DNSWL_FWD_CONFINE",
+        "-i usb0 -j DNSWL_FWD_CONFINE",
+        "-i rndis0 -j DNSWL_FWD_CONFINE",
+        "-i ncm0 -j DNSWL_FWD_CONFINE",
+    ]);
+    let plan = confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).expect_err("displaced");
+    assert_eq!(
+        vec![(2, "wlan1".to_string()), (3, "eth0".into()), (4, "usb0".into()), (5, "rndis0".into()), (6, "ncm0".into())],
+        plan,
+        "the re-seat plan: 1-based positions right below the whitelist jump",
+    );
+}
+
+#[test]
+fn confinement_seat_err_when_missing_or_duplicated() {
+    // nothing seated yet: the plan starts at position 1 (the whitelist
+    // jump is absent too)
+    let plan = confinement_seat(&[], "WHITELIST", &TETHER_CANDIDATES).expect_err("missing");
+    assert_eq!(plan[0], (1, "wlan1".to_string()));
+    // a DUPLICATE breaks the exact candidate order at the seat → re-seat
+    let rules = seat_rules(&[
+        "-j WHITELIST",
+        "-i wlan1 -j DNSWL_FWD_CONFINE",
+        "-i wlan1 -j DNSWL_FWD_CONFINE",
+        "-i eth0 -j DNSWL_FWD_CONFINE",
+        "-i usb0 -j DNSWL_FWD_CONFINE",
+        "-i rndis0 -j DNSWL_FWD_CONFINE",
+    ]);
+    assert!(confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).is_err(), "a duplicate breaks the order");
+}

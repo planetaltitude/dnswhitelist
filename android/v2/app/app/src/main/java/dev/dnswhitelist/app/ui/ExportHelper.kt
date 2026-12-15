@@ -324,7 +324,7 @@ object ExportHelper {
         PendingWrite.content = null
     }
 
-    /** Log export: the device head's daemon.log (root-owned; read via su). */
+    /** Log export: the device head's daemon.log (app-owned; plain read). */
     fun exportLog(context: Context) {
         val activity = context as? android.app.Activity ?: return
         val f: File = DeviceStore.logFile(context)

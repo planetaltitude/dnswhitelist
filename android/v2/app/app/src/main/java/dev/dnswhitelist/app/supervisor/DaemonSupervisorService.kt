@@ -38,80 +38,80 @@ class DaemonSupervisorService : Service() {
     }
 
     /**
-     * The supervisor-owned firewall guard (DNSWL_INPUT/DNSWL_OUTPUT —
-     * the INPUT default-deny + the tunnel exemptions): applied when
-     * root is confirmed, re-asserted every 30s. Independent of the
-     * daemon's lifecycle ON PURPOSE — the INPUT deny is the safe
-     * posture with no AFWall+ in the picture, and it must survive
-     * daemon stops, crashes, and disables. The rules persist in the
-     * kernel (no teardown on service death — the next service start
-     * re-asserts; `DnswlFirewall.teardown` exists for explicit
-     * removal, unwired by design).
+     * The supervisor-owned firewall guard. Ownership split (the rc4
+     * single-writer fix): while the DAEMON runs, the daemon's own
+     * bring-up restore carries the DNSWL_* chains (it knows the flag,
+     * AP-isolate, and the tether set) — the supervisor must NOT touch
+     * iptables then (its old plain-table restore was the RC3 field
+     * failure: it wiped the daemon's FORWARD jump mid-bring-up, every
+     * 30s pass, silently). The supervisor applies only in the
+     * daemon-DOWN moments — the death-hook before a respawn, the
+     * give-up ladder's end, the signed-disable stand-down, and
+     * ACTION_STOP — and the 30s pass below exists solely to re-assert
+     * the daemon-OFF posture against AFWall churn while nothing else
+     * owns the surface.
      */
     private fun startGuard() {
         guardThread?.interrupt()
         guardThread = Thread {
-            var lastApplied = false
             while (true) {
                 try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
                 if (RootState.state != RootState.State.GRANTED) continue
-                val ifaces = tetherIfaces()
+                if (daemonPid != null) continue // daemon-owned: hands off
+                val ifaces = dev.dnswhitelist.app.store.DeviceStore
+                    .configuredTetherInterfaces(this)
                 val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
-                val running = daemonPid != null
                 val isolate = getSharedPreferences("settings", 0)
                     .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
                 val applied = runCatching {
-                    DnswlFirewall.isApplied(ShellIpt(), ifaces, flagOn, running, isolate)
+                    DnswlFirewall.isApplied(ShellIpt(), ifaces, flagOn, false, isolate)
                 }.getOrDefault(false)
-                if (!applied) {
-                    val ok = runCatching {
-                        DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, running, isolate)
-                    }.isSuccess
-                    if (ok && !lastApplied) {
-                        logToDaemonLog(
-                            "[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied (INPUT default-deny + tunnel exemptions)"
-                        )
-                    }
-                    lastApplied = ok
-                } else {
-                    lastApplied = true
+                if (applied) continue
+                // EVERY apply logs its summary — the rc3 lesson: a
+                // transition-only log (lastApplied) hid the entire
+                // failure spiral (apply "succeeds" as a runCatching
+                // non-throw while every command inside failed).
+                val summary = runCatching {
+                    DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, false, isolate)
+                }.getOrNull()
+                val line = when {
+                    summary == null -> "[!] firewall guard pass (daemon down): apply threw"
+                    summary.failures > 0 ->
+                        "[!] firewall guard pass (daemon down): ${summary.describe()}"
+                    else -> "[*] firewall guard pass (daemon down): ${summary.describe()}"
                 }
+                logToDaemonLog(line)
             }
         }.apply { isDaemon = true; start() }
     }
 
-    /** The CONFIGURED tether interface set (the confinement + the
-     *  daemon's coverage candidates): the base ethernet/wifi tethers
-     *  plus usb0/rndis0 when the USB toggle is on. */
-    private fun tetherIfaces(): List<String> = buildList {
-        add("wlan1")
-        add("eth0")
-        if (getSharedPreferences("settings", 0)
-                .getBoolean(dev.dnswhitelist.app.store.DeviceStore.USB_TETHER_PREF, false)
-        ) {
-            // the three OEM USB-gadget names: usb0 (most devices),
-            // rndis0 (Samsung/Qualcomm legacy RNDIS), ncm0 (the modern
-            // NCM class — the name the RC1 device actually presented;
-            // the RC1 logs' usb0/rndis0 rules never matched it)
-            add("usb0")
-            add("rndis0")
-            add("ncm0")
-        }
-    }
+    /** The CONFIGURED tether interface set (the confinement's loose-
+     *  form passthrough + the signed config's coverage list): the
+     *  base ethernet/wifi tethers plus the USB gadget names when the
+     *  toggle is on. Single source: [DeviceStore] — the confinement
+     *  JUMPS are the constant candidate set, independent of this. */
+    private fun tetherIfaces(): List<String> =
+        dev.dnswhitelist.app.store.DeviceStore.configuredTetherInterfaces(this)
 
-    /** One-shot guard apply on the spawn path — root is already
-     *  established here, so the deny exists before the daemon's first
-     *  client can send anything. */
+    /** One-shot guard apply for the DAEMON-DOWN moments: the death-
+     *  hook before a respawn, the give-up ladder's end, the signed-
+     *  disable stand-down, and ACTION_STOP. The caller must have
+     *  cleared `daemonPid` (the apply must see running=false to shape
+     *  the tight/daemon-off posture). */
     private fun applyGuard() {
         val ifaces = tetherIfaces()
         val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
-        val running = daemonPid != null
         val isolate = getSharedPreferences("settings", 0)
             .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
         val summary = runCatching {
-            DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, running, isolate).describe()
-        }.getOrElse { "apply failed: ${it.message}" }
-        logToDaemonLog("[*] firewall guard: $summary")
+            DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, daemonPid == null, isolate)
+        }.getOrNull()
+        val line = when {
+            summary == null -> "[!] firewall guard (daemon down): apply threw"
+            summary.failures > 0 -> "[!] firewall guard (daemon down): ${summary.describe()}"
+            else -> "[*] firewall guard (daemon down): ${summary.describe()}"
+        }
+        logToDaemonLog(line)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -152,6 +152,10 @@ class DaemonSupervisorService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopDaemon()
+                // the daemon-down posture must outlive the service (the
+                // INPUT baseline + the confinement are the safe resting
+                // state with nothing running)
+                applyGuard()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -212,7 +216,9 @@ class DaemonSupervisorService : Service() {
 
     /** Rotate the device log at MAX_LOG_BYTES: daemon.log → daemon-<n>.log,
      *  keep 3 generations. Called on graceful stop (single live file,
-     *  bounded history). Root-owned dir (client IPs + visited domains). */
+     *  bounded history). PLAIN java renames — the files are app-owned
+     *  (the spawn pre-creates daemon.log; renames inside our own
+     *  directory need no shell and no root). */
     private fun rotateLog() {
         val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
         if (!logFile.exists() || logFile.length() < MAX_LOG_BYTES) return
@@ -220,9 +226,12 @@ class DaemonSupervisorService : Service() {
         for (i in 2 downTo 1) {
             val from = File(dir, "daemon-$i.log")
             val to = File(dir, "daemon-${i + 1}.log")
-            if (from.exists()) Shell.cmd("mv ${from.absolutePath} ${to.absolutePath}").exec()
+            if (from.exists()) {
+                to.delete()
+                from.renameTo(to)
+            }
         }
-        Shell.cmd("mv ${logFile.absolutePath} ${dir.absolutePath}/daemon-1.log").exec()
+        logFile.renameTo(File(dir, "daemon-1.log"))
     }
 
 
@@ -274,6 +283,11 @@ class DaemonSupervisorService : Service() {
         if (!daemonEnabledByFlag()) {
             logToDaemonLog("[*] daemon disabled by signed config; not starting")
             updateNotif("Daemon disabled (enable in Settings)")
+            // NO apply here: this path precedes the root request (an su
+            // prompt for a disabled daemon is hostile), and with no root
+            // granted no apply could succeed anyway. The 30s guard pass
+            // owns the daemon-down posture once root is available; the
+            // kernel-resident rules from the previous session persist.
             return true
         }
         if (daemonPid != null) return true
@@ -298,6 +312,13 @@ class DaemonSupervisorService : Service() {
         killStaleDaemons()
         val logFile = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
         logFile.parentFile?.mkdirs()
+        // PRE-CREATE APP-OWNED: the daemon's `>>` redirect then appends
+        // to OUR file instead of creating a root-owned one — after this
+        // every log write on both sides is plain file IO (no shell, no
+        // quoting surface). A pre-rc4 root-owned leftover is replaced
+        // once, here, while no daemon holds its inode open.
+        if (logFile.exists() && !logFile.canWrite()) logFile.delete()
+        if (!logFile.exists()) logFile.createNewFile()
         val bin = File(applicationInfo.nativeLibraryDir, "libdnsdaemon.so")
         // Spawn contract (signed config): the CLI takes the two dirs only —
         // the runtime config is the SIGNED handoff file (`config` +
@@ -326,47 +347,72 @@ class DaemonSupervisorService : Service() {
             }
             try { Thread.sleep(500) } catch (_: InterruptedException) { return false }
         }
-        val cmd = "setsid $bin $handoff $state >> ${logFile.absolutePath} 2>&1 & echo \$!"
-        val result = Shell.cmd(cmd).exec()
-        val pid = result.out.lastOrNull()?.trim()?.toIntOrNull()
+        // The spawn emits NO shell substitutions (no `echo $!`): the
+        // pid is DERIVED afterwards with the same pgrep +
+        // /proc/<pid>/exe verification the adoption path uses — an
+        // explicitly identified daemon, not a shell-asserted one. The
+        // paths are single-quoted (belt-and-braces; the components are
+        // sanitized ids under the framework filesDir).
+        val cmd = "setsid '$bin' '$handoff' '$state' >> '${logFile.absolutePath}' 2>&1 &"
+        Shell.cmd(cmd).exec()
+        var pid: Int? = null
+        val pidDeadline = System.currentTimeMillis() + 2000
+        while (System.currentTimeMillis() < pidDeadline) {
+            Thread.sleep(100)
+            pid = verifiedDaemonPids().firstOrNull()
+            if (pid != null) break
+        }
         daemonPid = pid
         if (pid != null) confirmToggle() // the enable/disable is confirmed: the daemon is running
         if (pid == null) {
             // root already verified above — this is a spawn failure, not
             // a grant problem (say so in the log; the generic notif stays)
-            logToDaemonLog(
-                "[!] daemon spawn failed (supervisor; root granted, " +
-                    "pid unparsable: '${result.out.lastOrNull()?.trim()?.take(40)}')"
-            )
+            logToDaemonLog("[!] daemon spawn failed (supervisor; root granted, no verified pid within 2s)")
         }
         updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
-        if (pid != null) {
-            startMonitor(pid)
-            applyGuard() // root is live here: the deny exists before the first client packet
-        }
+        if (pid != null) startMonitor(pid)
+        // NO supervisor guard apply here anymore: the daemon's own
+        // bring-up restore now carries the DNSWL_* chains (it knows
+        // the flag, AP-isolate, and the tether set) — the supervisor
+        // racing it with a second restore was the rc3 wipe class.
+        // The single-writer split: daemon-running = daemon-owned.
         return true
     }
 
-    /** Append a supervisor line to the root-owned daemon.log (the Logs
-     *  page reads that file; supervisor-side failures must be visible
-     *  there too, not just in the notification). */
+    /** Append a supervisor line to daemon.log (the Logs page reads
+     *  that file; supervisor-side failures must be visible there too,
+     *  not just in the notification).
+     *
+     *  PLAIN FILE IO — no shell: the app PRE-CREATES daemon.log before
+     *  the daemon spawns (spawnDaemonLocked), so the daemon's `>>`
+     *  redirect appends to an app-owned file instead of creating a
+     *  root-owned one; after that every write on both sides is plain
+     *  file IO and the old `echo '<line>' >> file` shell write (an
+     *  injection surface: a single quote or newline in the line broke
+     *  the command) is gone. The app's sandbox is the security
+     *  boundary — root ownership of a file inside it added nothing
+     *  but blocked our own writes. */
     private fun logToDaemonLog(line: String) {
         // timestamp prefix matching the daemon's format (local wall
         // time + ±HHMM offset) so supervisor lines blend into the tail
         val ts = java.text.SimpleDateFormat("MMM dd HH:mm:ss Z", java.util.Locale.US)
             .format(java.util.Date())
         val f = dev.dnswhitelist.app.store.DeviceStore.logFile(this)
-        val res = Shell.cmd("echo '${ts} $line' >> ${f.absolutePath}").exec()
-        if (!res.isSuccess) {
-            // No-root fallback: the shell write fails (unprivileged echo
-            // into a root-owned file), which used to swallow supervisor
-            // lines silently. The log lives in the app's private
-            // filesDir — write it directly (works whenever the daemon
-            // never ran as root; its root-owned dirs still need root).
-            runCatching {
-                f.parentFile?.mkdirs()
-                f.appendText("$ts $line\n")
+        try {
+            if (f.exists() && !f.canWrite()) {
+                // a pre-rc4 root-owned leftover: replaceable (we own the
+                // directory) — but only while no daemon holds the inode
+                // open (deleting it under a running daemon orphans its
+                // writes until restart); the next spawn pre-creates
+                if (daemonPid == null) f.delete() else return
             }
+            f.parentFile?.mkdirs()
+            f.appendText("$ts $line\n")
+        } catch (e: Exception) {
+            // last resort: the logcat buffer — the bug-report export
+            // carries it (the export's own daemon.log section notes the
+            // gap); never log about failing to log via the log
+            android.util.Log.w("DnswlSupervisor", "daemon.log append failed: $e", e)
         }
     }
 
@@ -389,12 +435,7 @@ class DaemonSupervisorService : Service() {
      * the monitor takes over liveness exactly as after a spawn.
      */
     private fun adoptHealthyDaemon(): Boolean {
-        val marker = "libdnsdaemon.so"
-        val pgrep = Shell.cmd("pgrep -f $marker").exec().out
-        val candidates = StaleDaemonPlan.victims(pgrep, exeFor = { pid ->
-            Shell.cmd("readlink /proc/$pid/exe").exec().out.firstOrNull()?.trim() ?: ""
-        }, marker = marker, keepAlive = null)
-        val adopt = StaleDaemonPlan.adoptable(candidates)
+        val adopt = StaleDaemonPlan.adoptable(verifiedDaemonPids())
         if (adopt == null) return false
         daemonPid = adopt
         startMonitor(adopt)
@@ -402,6 +443,21 @@ class DaemonSupervisorService : Service() {
         logToDaemonLog("[*] adopted running daemon $adopt (no respawn)")
         updateNotif("Daemon running (pid $adopt)")
         return true
+    }
+
+    /**
+     * Every live, exe-verified daemon pid: pgrep candidates verified
+     * against /proc/<pid>/exe (a shell self-match can't pass the exe
+     * check). The one daemon-identification primitive — adoption, the
+     * stale sweep's input, and the post-spawn pid capture all read it;
+     * no shell substitution ever reports a pid.
+     */
+    private fun verifiedDaemonPids(): List<Int> {
+        val marker = "libdnsdaemon.so"
+        val pgrep = Shell.cmd("pgrep -f $marker").exec().out
+        return StaleDaemonPlan.victims(pgrep, exeFor = { pid ->
+            Shell.cmd("readlink /proc/$pid/exe").exec().out.firstOrNull()?.trim() ?: ""
+        }, marker = marker, keepAlive = null)
     }
 
     /**
@@ -479,6 +535,11 @@ class DaemonSupervisorService : Service() {
                 attempt += 1
                 if (attempt > 2) {
                     confirmToggle() // gave up: the failsafe window ends now
+                    // the daemon stays dead: land the tight death posture
+                    // (the flag stays on; the whitelist machinery from the
+                    // crashed daemon keeps judging via the fail-closed tail)
+                    daemonPid = null
+                    applyGuard()
                     if (keepAliveMode()) {
                         // keep_alive reopen ladder: high-priority
                         // notification with full-screen intent (auto-
@@ -500,10 +561,15 @@ class DaemonSupervisorService : Service() {
                     // the daemon exited and the signed flag says off: the
                     // disable is CONFIRMED (fully torn down + exited)
                     confirmToggle()
+                    // the daemon-down posture takes over from the daemon's
+                    // own surface (which its fail_open teardown just stripped)
+                    daemonPid = null
+                    applyGuard()
                     logToDaemonLog("[*] daemon disabled by signed config; monitor standing down")
                     return@Thread
                 }
                 daemonPid = null
+                applyGuard() // the death-hook: the tight posture holds through the respawn gap
                 spawnDaemon()
                 val newPid = daemonPid
                 if (newPid == null || newPid == watchPid) {

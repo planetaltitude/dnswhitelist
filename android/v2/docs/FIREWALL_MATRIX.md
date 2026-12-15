@@ -12,7 +12,8 @@ one of them is a bug — fix both.
 | layer | owns | survives |
 |---|---|---|
 | AFWall+ (optional) | per-app OUTPUT policy for the phone's traffic (its UI, no custom script) | its own apply cycle |
-| the supervisor (app, root) | `DNSWL_INPUT` (the phone-wide INPUT default-deny), `DNSWL_OUTPUT` (the tunnel exemptions), `DNSWL_FWD_CONFINE` (the tether confinement) | daemon on/off, app close, AFWall churn |
+| the supervisor (app, root) | the DAEMON-DOWN guard posture: `DNSWL_INPUT` (the phone-wide INPUT default-deny), `DNSWL_OUTPUT` (the tunnel exemptions), `DNSWL_FWD_CONFINE` (the tether confinement) — applied pre-spawn, on the death-hook, and at teardown; the 30s pass re-asserts it only while the daemon is down | daemon off, app close, AFWall churn |
+| the daemon (root) | the whitelist FORWARD machinery: the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring — **and, while it runs, the guard chains themselves**: its `--noflush` restore carries `DNSWL_*` + their jumps (single writer — the rc3 field failure was the two processes restoring over the same table) | its own lifecycle (signed config = ground truth) |
 | the daemon | the whitelist FORWARD machinery: the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring | its own lifecycle (signed config = ground truth) |
 
 ## A. The tethered clients (FORWARD)
@@ -69,7 +70,7 @@ and the monitor's death-hook keep the surface exact.
 | USB toggle | usb0/rndis0 |
 |---|---|
 | ON (configured) | identical to eth0/wlan1: the confinement jumps, the daemon's coverage |
-| OFF (not configured) | INPUT new → DROP (the baseline); FORWARD → **destination-governed by the whitelist** (the jump matches every source — a usb0 client CAN use whitelisted destinations; the coverage gap is DNS/bootstrap, since the REDIRECTs are config-scoped the daemon never learns its queries). The confinement jumps exist for the CANDIDATE ifaces regardless, so tunnel-bound usb0 traffic still confines to the tunnel; the daemon never serves usb0's DNS, so nothing bootstraps |
+| OFF (not configured) | **TOTAL lockdown** (decided 12-15): the confinement jump exists for every candidate iface regardless of the toggle, and an unconfigured iface's DROP sits FIRST in the chain — before the tunnel RETURN — so nothing flows: no DNS (the REDIRECTs are config-scoped anyway), no tunnel-bound traffic, no P2P, no direct egress, in both conntrack states (the terminal DROP is unconditional — pre-existing flows die with new ones). The INPUT baseline drops its new packets too |
 | toggle OFF→ON | pure signed config: the iface set joins the daemon's coverage; no AFWall chore |
 
 ## F. The lifecycle invariants (cutting across every row)
@@ -77,8 +78,20 @@ and the monitor's death-hook keep the surface exact.
 - The toggle serialization: one enable/disable transition at a time
   (`toggleBusy` + the 15s failsafe); the signed files stay the
   daemon's only ground truth.
-- The guard pass (30s, root-gated) + the monitor's death-hook: the
-  surface re-asserted within one cycle of any churn.
+- The single-writer split: the daemon carries the guard chains in its
+  own restore while it runs; the supervisor touches iptables only in
+  the daemon-down moments. The supervisor's restore is a real
+  `iptables-restore --noflush` (the pre-rc4 "restore" verb never ran a
+  real restore — the shell-joined pseudo-command is why the rc3 walk
+  found no DNSWL chains at all).
+- The handoff lock (fcntl, both sides): the app's signed write batches
+  and the daemon's bootstrap reads serialize on
+  `servers/<id>/.handoff.lock` — a config+sig pair spans two renames,
+  and a read between them used to fail-close to embedded defaults.
+- The guard pass (30s, root-gated, daemon-down-only) + the monitor's
+  death-hook: the surface re-asserted within one cycle of any churn;
+  every apply logs its ApplySummary (a transition-only log hid the
+  entire rc3 failure spiral).
 - The stale-iface sweep: config-shape changes leave no orphaned
   per-iface rules behind.
 - The 16KB-aligned daemon .so (the installer requirement).

@@ -26,26 +26,76 @@ mod fake {
     use std::sync::{Arc, Mutex};
 
     /// The fake iptables/iptables-restore: POSIX sh, rule state in
-    /// $FAKE_STATE (lines: "<table> CHAIN <chain>" / "<table> RULE
-    /// <chain>|<args>"). v4/v6 share one state file — the gate logic under
-    /// test is family-agnostic.
+    /// $FAKE_STATE (lines: "<table> RULE <chain>" / "<table> RULE
+    /// <chain> <seq> <tokens>"). v4/v6 share one state file — the gate
+    /// logic under test is family-agnostic.
+    ///
+    /// The SEQ column makes each chain's rule list ORDER-FAITHFUL:
+    /// `-I CHAIN <pos>` splices at that position (no position = 1, the
+    /// real default) and the chain renumbers, so `-S` output preserves
+    /// intra-chain order — the position-based re-asserts (the
+    /// confinement seat, the INPUT guard layout) are testable
+    /// end-to-end, and a re-assert WAR shows up as rules churning
+    /// between cycles. Tokens stored PRE-SORTED so -C is a structural
+    /// match while tolerating the kernel's module-order normalization
+    /// (an exact-argv compare misses marked rules whose -C argv order
+    /// differs from the insert order). -D removes exactly ONE copy per
+    /// invocation (real semantics: the grep -Fvx form once removed ALL
+    /// identical copies and broke the dedup sweeps).
     pub const FAKE_IPTABLES: &str = r#"#!/bin/sh
-# fake iptables: stateful emulation for the firewall-gate tests.
-#
-# State lines (one per rule): "<table> RULE <chain> <sorted tokens>" —
-# tokens stored PRE-SORTED so -C is a single grep -Fxq while still
-# matching structurally (the real kernel normalizes module order; an
-# exact-argv compare misses marked rules whose -C argv order differs
-# from the insert order). -S reconstructs the "-A CHAIN ..." listing
-# from the same lines; no consumer depends on intra-chain order (the
-# jump position checks identify the jump by its target chain name).
 STATE="${FAKE_STATE:?}"
 shift 2  # drop -w 5 (the lock-wait the real binary gets)
+# family-faithful: the binary's own name picks the family's state
+# namespace — a "6" PREFIX on the table key (iptables → "filter"/"nat"/
+# "raw", ip6tables → "6filter"/"6nat"/"6raw") — v4 and v6 rule sets
+# stay separate in the shared state file, like the kernel's
+fam=""
+[ "$(basename "$0")" = "ip6tables" ] && fam="6"
 table=filter
 if [ "$1" = "-t" ]; then table=$2; shift 2; fi
+table="$fam$table"
 op=$1; shift
 chain=$1; shift
-sorted=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+
+# add_rule <pos|"": append (empty) or splice at pos (1-based), then
+# renumber the chain's seq column. The chain's lines are rewritten at
+# the file's end with their relative order preserved — the per-chain
+# seq makes file position irrelevant.
+add_rule() {
+  pos="$1"; shift
+  tokens=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+  tokens=${tokens% }
+  seq=$(awk -v t="$table" -v c="$chain" \
+    '$1==t && $2=="RULE" && $3==c && $4+0>m {m=$4+0} END{print m+1}' \
+    "$STATE" 2>/dev/null)
+  newline="$table RULE $chain $seq $tokens"
+  count=$(awk -v t="$table" -v c="$chain" \
+    '$1==t && $2=="RULE" && $3==c {n++} END{print n+0}' "$STATE" 2>/dev/null)
+  if [ -n "$pos" ] && [ "$count" -gt 0 ]; then
+    tmp="$STATE.tmp"
+    awk -v t="$table" -v c="$chain" '$1==t && $2=="RULE" && $3==c {next} {print}' \
+      "$STATE" 2>/dev/null > "$tmp"
+    awk -v t="$table" -v c="$chain" '$1==t && $2=="RULE" && $3==c' "$STATE" 2>/dev/null | \
+      awk -v pos="$pos" -v new="$newline" \
+        'NR==pos {print new} {print} END { if (pos > NR) print new }' | \
+      awk '{$4=NR; print}' >> "$tmp"
+    mv "$tmp" "$STATE"
+  else
+    echo "$newline" >> "$STATE"
+  fi
+}
+
+# held_by_chain: exit 0 iff some rule of this chain's token tail
+# equals <tokens> (the canonical sorted form).
+held_by_chain() {
+  tokens="$1"
+  awk -v t="$table" -v c="$chain" -v toks="$tokens" 'BEGIN{f=0}
+    $1==t && $2=="RULE" && $3==c {
+      tail = substr($0, length($0) - length(toks) + 1)
+      if (tail == toks) f=1
+    } END{exit f?0:1}' "$STATE" 2>/dev/null
+}
+
 case "$op" in
   -N)
     grep -Fxq "$table CHAIN $chain" "$STATE" 2>/dev/null \
@@ -56,41 +106,54 @@ case "$op" in
       && mv "$STATE.tmp" "$STATE"
     exit 0 ;;
   -A|-I)
-    # strip the optional position number (-I CHAIN 1 ...): the kernel
-    # does not list it in -S output and it must not enter the KEY
-    case "$1" in ''|*[!0-9]*) ;; *) shift ;; esac
-    sorted=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
-    echo "$table RULE $chain $sorted" >> "$STATE"
+    pos=""
+    if [ "$op" = "-I" ]; then
+      case "${1:-}" in ''|*[!0-9]*) pos=1 ;; *) pos=$1; shift ;; esac
+    fi
+    add_rule "$pos" "$@"
     exit 0 ;;
   -C)
-    grep -Fxq "$table RULE $chain $sorted" "$STATE" && exit 0
+    tokens=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+    tokens=${tokens% }
+    if held_by_chain "$tokens"; then exit 0; fi
     echo "iptables: Bad rule (does a matching rule exist in that chain?)." >&2
     exit 1 ;;
   -D)
-    line="$table RULE $chain $sorted"
-    if grep -Fxq "$line" "$STATE"; then
-      # delete exactly ONE copy per -D (real iptables semantics): the
-      # grep -Fvx form removed ALL identical copies at once, which
-      # over-deleted during dedup sweeps (count-1 deletes of identical
-      # rules) and made the post-re-init jump check fail spuriously
-      awk -v line="$line" 'BEGIN{done=0} $0==line && !done {done=1; next} {print}' \
-        "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
-      exit 0
+    tokens=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+    tokens=${tokens% }
+    if ! held_by_chain "$tokens"; then
+      echo "iptables: No chain/target/match by that name." >&2
+      exit 1
     fi
-    echo "iptables: No chain/target/match by that name." >&2
-    exit 1 ;;
+    awk -v t="$table" -v c="$chain" -v toks="$tokens" 'BEGIN{done=0}
+      $1==t && $2=="RULE" && $3==c && !done {
+        tail = substr($0, length($0) - length(toks) + 1)
+        if (tail == toks) { done=1; next }
+      }
+      { print }' "$STATE" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+    exit 0 ;;
   -S)
-    grep "^$table RULE $chain " "$STATE" 2>/dev/null \
-      | sed "s/^$table RULE $chain /-A $chain /" | sed 's/ $//'
+    awk -v t="$table" -v c="$chain" '$1==t && $2=="RULE" && $3==c' "$STATE" 2>/dev/null \
+      | sort -k4,4n \
+      | sed "s/^$table RULE $chain [0-9]* /-A $chain /" | sed 's/ $//'
     exit 0 ;;
   *)
     exit 0 ;;
 esac
 "#;
 
+    /// The fake iptables-restore: a thin stream→argv translator that
+    /// feeds each op to the family-matching sibling fake iptables —
+    /// ONE implementation of the rule semantics, order-faithful
+    /// end-to-end (the daemon's streams carry -N/-F/-A/-I only;
+    /// unknown stream ops are skipped).
     pub const FAKE_RESTORE: &str = r#"#!/bin/sh
-# fake iptables-restore --noflush: ops come from stdin
-STATE="${FAKE_STATE:?}"
+dir=$(dirname "$0")
+self=$(basename "$0")
+case "$self" in
+  ip6tables*) sibling="ip6tables" ;;
+  *) sibling="iptables" ;;
+esac
 table=filter
 while IFS= read -r line; do
   case "$line" in
@@ -100,20 +163,8 @@ while IFS= read -r line; do
       op=${line%% *}
       rest=${line#* }
       case "$op" in
-        -A)
-          chain=${rest%% *}; args=${rest#* }
-          sorted=$(printf '%s\n' $(printf '%s\n' "$args" | tr ' ' '\n') | sort | tr '\n' ' ')
-          echo "$table RULE $chain $sorted" >> "$STATE" ;;
-        -I)
-          chain=${rest%% *}; rest=${rest#* }
-          # strip the optional position number (a leading "<n> ")
-          case "$rest" in
-            [0-9]*' '*) rest=${rest#* } ;;
-          esac
-          sorted=$(printf '%s\n' $(printf '%s\n' "$rest" | tr ' ' '\n') | sort | tr '\n' ' ')
-          echo "$table RULE $chain $sorted" >> "$STATE" ;;
-        -N)
-          echo "$table CHAIN $rest" >> "$STATE" ;;
+        -N|-F|-A|-I) "$dir/$sibling" -w 5 -t "$table" "$op" $rest ;;
+        *) ;;
       esac ;;
   esac
 done
@@ -749,3 +800,187 @@ mod midrun_recovery {
         let _ = &sup;
     }
 }
+
+// ── the re-assert war detector (the anti-thrash regression tests) ──
+//
+// The fake's seq column makes the -S listings order-faithful, so the
+// position-based re-asserts (the guard's INPUT layout, the FORWARD
+// confinement seat, the AP-isolate seat) run against REAL positions —
+// and a re-assert war shows up as the rule state churning between
+// watchdog cycles. These tests pin: the bring-up layout satisfies the
+// position contracts, one cycle recovers any displacement, and every
+// subsequent cycle is a byte-stable NO-OP.
+
+#[cfg(unix)]
+mod war {
+    use super::fake::{log_sink, make_cfg, FakeEnv};
+    use dns_whitelist_daemon::executor::{Iptables, Supervisor};
+    use dns_whitelist_daemon::iptables::Ipsets;
+    use std::sync::{Arc, Mutex};
+
+    fn empty_ipsets() -> Arc<Mutex<Ipsets>> {
+        Arc::new(Mutex::new(Ipsets::empty()))
+    }
+
+    /// Mirror the real startup: the atomic bring-up path.
+    fn bring_up(env: &FakeEnv) {
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log, &env.root);
+        dns_whitelist_daemon::daemon_loop::init_firewall(&ipt, &cfg, &Ipsets::empty());
+    }
+
+    /// The state file's rules as (table, chain, canonical-tokens) —
+    /// the fake stores tokens pre-sorted, so this is the exact -C/-D
+    /// key; the table carries the family ("filter" v4, "filter6" v6).
+    fn state_rules(env: &FakeEnv) -> Vec<(String, String, String)> {
+        env.state()
+            .lines()
+            .filter(|l| l.contains(" RULE "))
+            .map(|l| {
+                let mut it = l.splitn(5, ' ');
+                let table = it.next().unwrap().to_string();
+                let _kind = it.next().unwrap();
+                let chain = it.next().unwrap().to_string();
+                let _seq = it.next().unwrap().to_string();
+                let tokens = it.next().unwrap_or("").to_string();
+                (table, chain, tokens)
+            })
+            .collect()
+    }
+
+    fn sorted_tokens(toks: &[&str]) -> String {
+        let mut v: Vec<&str> = toks.to_vec();
+        v.sort_unstable();
+        v.join(" ")
+    }
+
+    /// Every jump the single-writer layout requires in V4, with its
+    /// expected multiplicity (exactly one each — duplicates are the
+    /// accumulation-bug class).
+    fn assert_v4_layout(env: &FakeEnv) {
+        let rules = state_rules(env);
+        let count = |chain: &str, toks: &str| -> usize {
+            rules
+                .iter()
+                .filter(|(t, c, tok)| t == "filter" && c == chain && tok == toks)
+                .count()
+        };
+        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "DNSWL_INPUT"])), "v4 guard INPUT jump");
+        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "WHITELIST_IN"])), "v4 WHITELIST_IN jump");
+        assert_eq!(1, count("OUTPUT", &sorted_tokens(&["-j", "DNSWL_OUTPUT"])), "v4 guard OUTPUT jump");
+        assert_eq!(1, count("FORWARD", &sorted_tokens(&["-j", "WHITELIST"])), "v4 whitelist FORWARD jump");
+        for iface in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"] {
+            assert_eq!(
+                1,
+                count("FORWARD", &sorted_tokens(&["-i", iface, "-j", "DNSWL_FWD_CONFINE"])),
+                "v4 confinement jump for {iface}",
+            );
+        }
+    }
+
+    /// The V6 bring-up layout: family-identical guard shapes. The v6
+    /// FORWARD has NO whitelist jump by design (v6 judging is the
+    /// inline fail-closed REJECTs), and the built-in-flush recovery is
+    /// v4-scoped — the v6 jumps return via the flush-detected bring-up
+    /// re-run — so this is asserted only straight after bring-up.
+    fn assert_v6_bringup_layout(env: &FakeEnv) {
+        let rules = state_rules(env);
+        let count = |chain: &str, toks: &str| -> usize {
+            rules
+                .iter()
+                .filter(|(t, c, tok)| t == "6filter" && c == chain && tok == toks)
+                .count()
+        };
+        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "DNSWL_INPUT"])), "v6 guard INPUT jump");
+        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "WHITELIST_IN"])), "v6 WHITELIST_IN jump");
+        assert_eq!(1, count("OUTPUT", &sorted_tokens(&["-j", "DNSWL_OUTPUT"])), "v6 guard OUTPUT jump");
+        for iface in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"] {
+            assert_eq!(
+                1,
+                count("FORWARD", &sorted_tokens(&["-i", iface, "-j", "DNSWL_FWD_CONFINE"])),
+                "v6 confinement jump for {iface}",
+            );
+        }
+    }
+
+    #[test]
+    fn bring_up_layout_then_watchdog_cycles_are_war_free() {
+        let env = FakeEnv::new();
+        bring_up(&env);
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log, &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
+        assert!(sup.watchdog_cycle(), "ready straight after bring-up");
+
+        // the position contracts, read from the order-faithful state:
+        // the guard's INPUT jump sits ABOVE the WHITELIST_IN jump
+        let rules = state_rules(&env);
+        let input_order: Vec<String> = rules
+            .iter()
+            .filter(|(t, c, _)| t == "filter" && c == "INPUT")
+            .map(|(_, _, tok)| tok.clone())
+            .collect();
+        let guard = input_order
+            .iter()
+            .position(|t| *t == sorted_tokens(&["-j", "DNSWL_INPUT"]))
+            .expect("guard INPUT jump present");
+        let wl_in = input_order
+            .iter()
+            .position(|t| *t == sorted_tokens(&["-j", "WHITELIST_IN"]))
+            .expect("WHITELIST_IN jump present");
+        assert!(guard < wl_in, "the guard's INPUT jump must sit above WHITELIST_IN");
+        assert_v4_layout(&env);
+        assert_v6_bringup_layout(&env);
+
+        // WAR DETECTION: further cycles must not move a single rule
+        let settled = env.state();
+        assert!(sup.watchdog_cycle());
+        assert_eq!(settled, env.state(), "watchdog cycle 2 changed the rules — a re-assert war");
+        assert!(sup.watchdog_cycle());
+        assert_eq!(settled, env.state(), "watchdog cycle 3 changed the rules — a re-assert war");
+    }
+
+    #[test]
+    fn displaced_guard_layout_recovered_then_war_free() {
+        let env = FakeEnv::new();
+        bring_up(&env);
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log, &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
+        assert!(sup.watchdog_cycle());
+
+        // the churn: a built-in flush (AFWall's startup) plus a foreign
+        // jump at INPUT 1 (vpnhotspot's insert)
+        env.flush_builtin_chains();
+        ipt.run_gated(&(
+            "v4",
+            vec!["-I".into(), "INPUT".into(), "1".into(), "-j".into(), "ACCEPT".into()],
+        ));
+
+        assert!(sup.watchdog_cycle(), "one cycle must recover the layout");
+        assert_v4_layout(&env);
+        // the foreign rule survived (never ours to delete)
+        let rules = state_rules(&env);
+        assert_eq!(
+            1,
+            rules
+                .iter()
+                .filter(|(t, c, tok)| t == "filter" && c == "INPUT" && tok == &sorted_tokens(&["-j", "ACCEPT"]))
+                .count(),
+            "the foreign INPUT rule must survive the recovery",
+        );
+
+        // and the recovery must not start a war
+        let settled = env.state();
+        assert!(sup.watchdog_cycle());
+        assert_eq!(
+            settled,
+            env.state(),
+            "the recovery cycle changed the rules on the next pass — a re-assert war"
+        );
+    }
+}
+

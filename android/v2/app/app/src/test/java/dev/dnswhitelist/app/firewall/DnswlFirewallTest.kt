@@ -75,19 +75,38 @@ class DnswlFirewallTest {
         assertTrue(DnswlFirewall.isApplied(ipt))
     }
 
-    /** 4. interface-set churn: the guard is iface-agnostic — usb0
-     *  entering/leaving the tether set changes NOTHING in DNSWL_*. */
+    /** 4. interface-set churn: the guard's JUMPS are the constant
+     *  candidate set (row E — usb0 is jumped whether or not the toggle
+     *  covers it); a foreign FRONT insert disturbs the seat, the probe
+     *  reports it, and the next apply re-seats without destroying the
+     *  foreign rule. */
     @Test
     fun ifaceChurn_guardInvariant() {
         val ipt = ipt()
         DnswlFirewall.apply(ipt)
         val before = ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN)
+        // the candidate jumps exist with NO configured ifaces at all
+        val forward = ipt.rules(Family.V4, "FORWARD")
+        for (iface in dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES) {
+            assertTrue(
+                "candidate jump missing: $iface",
+                forward.any { it.contains("-i $iface ") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") },
+            )
+        }
         // usb0 appears in the tether set: the daemon's own rules change;
         // the guard does not
         ipt.run(Family.V4, listOf("-N", "VPNHOTSPOT_FWD"))
         ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-i", "usb0", "-j", "ACCEPT"))
         assertEquals(before, ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        // a foreign FRONT insert disturbs the confinement seat: the
+        // probe must say so (the daemon re-asserts its own jump in the
+        // same situation on-device), and the re-apply re-seats ours
+        // ABOVE the foreign accept (the confinement must stay real when
+        // the daemon is down) without deleting the foreign rule
+        assertFalse(DnswlFirewall.isApplied(ipt))
+        DnswlFirewall.apply(ipt)
         assertTrue(DnswlFirewall.isApplied(ipt))
+        assertTrue(ipt.rules(Family.V4, "FORWARD").any { it.contains("-j ACCEPT") && it.contains("-i usb0") })
     }
 
     /** 5. full teardown: jumps gone, chains gone, zero DNSWL_ rules in
@@ -309,7 +328,14 @@ class DnswlFirewallTest {
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-d", "1.2.3.4", "-j", "ACCEPT"))
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
         }
-        DnswlFirewall.apply(ipt, emptyList(), flagOn = true, daemonRunning = true, apIsolate = false)
+        // the configured set = the base tethers (the USB toggle off in
+        // this fixture): the unconfigured-candidate DROPs must NOT
+        // swallow wlan1/eth0 — they are configured by definition
+        DnswlFirewall.apply(
+            ipt,
+            dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES,
+            flagOn = true, daemonRunning = true, apIsolate = false,
+        )
         return ipt
     }
 
@@ -480,9 +506,17 @@ class DnswlFirewallTest {
         }
         val forward = ipt.rules(Family.V4, "FORWARD")
         assertTrue(forward.first().contains("-j WHITELIST"))
-        assertTrue(forward[1].contains(DnswlFirewall.FWD_CONFINE_CHAIN))
-        assertTrue(forward[2].contains("-j ACCEPT"))
-        assertEquals(1, forward.count { it.contains(DnswlFirewall.FWD_CONFINE_CHAIN) })
+        // the constant candidate set: one jump per tether-capable iface
+        val candidates = dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES
+        for ((i, iface) in candidates.withIndex()) {
+            val rule = forward[1 + i]
+            assertTrue("seat $i: $rule", rule.contains("-i $iface ") && rule.contains(DnswlFirewall.FWD_CONFINE_CHAIN))
+        }
+        assertTrue(forward[1 + candidates.size].contains("-j ACCEPT"))
+        assertEquals(
+            candidates.size,
+            forward.count { it.contains(DnswlFirewall.FWD_CONFINE_CHAIN) },
+        )
         // the posture survived the war
         assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
@@ -495,7 +529,13 @@ class DnswlFirewallTest {
     fun posture_crashWindow_failClosed() {
         val ipt = systemIpt(daemonOn = true, afwall = false)
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9")))
-        assertTrue(DnswlFirewall.isApplied(ipt))
+        assertTrue(
+            DnswlFirewall.isApplied(
+                ipt,
+                dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES,
+                flagOn = true, daemonRunning = true, apIsolate = false,
+            ),
+        )
     }
 
     // ---- the FORWARD confinement (the tether egress invariant): the
@@ -631,19 +671,96 @@ class DnswlFirewallTest {
         assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false))
     }
 
-    /** C6 — the USB iface set: the confinement jumps for usb0 appear
-     *  with the toggle and are swept when it leaves. */
+    /** C6 — row E, the USB candidate lockdown: the usb0 jump is
+     *  TOGGLE-INDEPENDENT (an unconfigured-but-plugged iface stays
+     *  ruled); the CONTENTS follow the toggle — the loose form's
+     *  `-o usb0 RETURN` is a configured privilege. Toggle off → the
+     *  usb0 client loses P2P and direct egress but keeps the tunnel. */
     @Test
-    fun confinement_usbIfaceSet_churn() {
-        val ipt = confineIpt(daemonRunning = true, ifaces = listOf("eth0", "usb0"))
-        val forward = ipt.rules(Family.V4, "FORWARD")
-        assertTrue(forward.any { it.contains("-i usb0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
-        // the toggle flips off: usb0's jump swept, eth0's stays
-        DnswlFirewall.apply(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false)
-        val after = ipt.rules(Family.V4, "FORWARD")
-        assertFalse(after.any { it.contains("-i usb0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
-        assertTrue(after.any { it.contains("-i eth0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
-        assertTrue(DnswlFirewall.isApplied(ipt, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false))
+    fun confinement_usbCandidates_toggleGovernsContents() {
+        // configured: eth0 + usb0 (the toggle on) → the loose form's
+        // RETURNs cover both
+        val on = confineIpt(daemonRunning = true, ifaces = listOf("eth0", "usb0"))
+        val onContents = on.rules(Family.V4, DnswlFirewall.FWD_CONFINE_CHAIN)
+        assertTrue(onContents.any { it.contains("-o usb0 -j RETURN") })
+        assertTrue(
+            on.rules(Family.V4, "FORWARD")
+                .any { it.contains("-i usb0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") },
+        )
+        // the toggle flips off: usb0's jump STAYS (the constant set),
+        // its RETURN is withdrawn — locked down
+        DnswlFirewall.apply(on, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false)
+        val after = on.rules(Family.V4, "FORWARD")
+        assertTrue(after.any { it.contains("-i usb0") && it.contains("-j ${DnswlFirewall.FWD_CONFINE_CHAIN}") })
+        val offContents = on.rules(Family.V4, DnswlFirewall.FWD_CONFINE_CHAIN)
+        assertFalse(offContents.any { it.contains("-o usb0 -j RETURN") })
+        assertTrue(offContents.any { it.contains("-o eth0 -j RETURN") })
+        assertTrue(DnswlFirewall.isApplied(on, listOf("eth0"), flagOn = true, daemonRunning = true, apIsolate = false))
+        // the locked-down posture is TOTAL (row E, the user's rule):
+        // tunnel flows die too — the unconfigured iface gets nothing
+        assertFalse(verdict(on, Family.V4, "FORWARD", Packet(inIf = "usb0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
+        assertFalse(verdict(on, Family.V4, "FORWARD", Packet(inIf = "usb0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
+        assertFalse(verdict(on, Family.V4, "FORWARD", Packet(inIf = "usb0", outIf = "usb0", proto = "tcp", dport = 443, sport = 40000)))
+    }
+
+    /** C6b — the ESTABLISHED escape: the terminal DROP is
+     *  unconditional, so a pre-existing conntrack entry (a flow that
+     *  was open before the lockdown) dies with the new ones. The rc3
+     *  field report's "fully open USB client" was this hole. */
+    @Test
+    fun confinement_usbLockdown_catchesEstablished() {
+        val ipt = confineIpt(daemonRunning = true, ifaces = listOf("eth0"))
+        // an ESTABLISHED direct-egress flow from the pre-lockdown window
+        val p = Packet(inIf = "usb0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000, ctstate = "ESTABLISHED")
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", p))
+    }
+
+    /** C7 — the interleaved-apply survival (the rc3 wipe class, made
+     *  order-independent): the supervisor's guard apply and the
+     *  daemon's own bring-up (--noflush restore: flush + re-add ITS
+     *  chains) must leave each other's rules untouched in BOTH
+     *  orders, twice each. Any disappearance = the whole-table wipe
+     *  regression. */
+    @Test
+    fun interleaved_applies_neverWipeEachOther() {
+        val ipt = ipt()
+        // the daemon's v4+v6 machinery (its own bring-up shape: the
+        // whitelist jump, the INPUT delivery jump, the fail-closed tail)
+        for (f in listOf(Family.V4, Family.V6)) {
+            ipt.run(f, listOf("-N", "WHITELIST"))
+            ipt.run(f, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+            ipt.run(f, listOf("-A", "WHITELIST", "-j", "REJECT"))
+            ipt.run(f, listOf("-I", "INPUT", "1", "-j", "WHITELIST_IN"))
+        }
+        val whitelistV4 = ipt.rules(Family.V4, "WHITELIST")
+
+        // 1. the guard's apply → the daemon's machinery survives
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false)
+        assertEquals(whitelistV4, ipt.rules(Family.V4, "WHITELIST"))
+        assertTrue(ipt.rules(Family.V4, "FORWARD").first().contains("-j WHITELIST"))
+        assertTrue(ipt.rules(Family.V6, "FORWARD").first().contains("-j WHITELIST"))
+
+        // 2. the daemon's re-bring-up (its --noflush restore rebuilds
+        //    only ITS chains; the dedup sweep deletes its stale jump
+        //    before re-inserting) → the guard's surface survives
+        for (f in listOf(Family.V4, Family.V6)) {
+            ipt.run(f, listOf("-F", "WHITELIST"))
+            ipt.run(f, listOf("-A", "WHITELIST", "-j", "REJECT"))
+            ipt.run(f, listOf("-D", "FORWARD", "-j", "WHITELIST"))
+            ipt.run(f, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+        }
+        assertTrue(
+            "the guard's chains + jumps must survive the daemon's re-bring-up",
+            DnswlFirewall.isApplied(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false),
+        )
+
+        // 3. once more, both directions — the idempotence that makes the
+        //    30s pass and the subnet-churn restarts safe
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false)
+        assertEquals(whitelistV4, ipt.rules(Family.V4, "WHITELIST"))
+        assertTrue(
+            DnswlFirewall.isApplied(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false),
+        )
     }
 
     /** C7 — the confinement teardown: the jumps and the chain gone,
