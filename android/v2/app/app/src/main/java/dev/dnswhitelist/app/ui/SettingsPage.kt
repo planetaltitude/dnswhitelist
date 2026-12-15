@@ -364,13 +364,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
 
         Spacer(Modifier.height(16.dp))
-        // --- Submit ---
-        Text("Submit", style = MaterialTheme.typography.titleMedium)
-        Button(onClick = { showReportDialog = true }) {
-            Text("Bug report")
-        }
-
-        Spacer(Modifier.height(16.dp))
         // --- Import (empty config set only) ---
         Text("Import", style = MaterialTheme.typography.titleMedium)
         // computed FRESH per recomposition (a cheap walk): a storage wipe
@@ -443,6 +436,13 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.error,
             )
+        }
+
+        Spacer(Modifier.height(16.dp))
+        // --- Submit ---
+        Text("Submit", style = MaterialTheme.typography.titleMedium)
+        Button(onClick = { showReportDialog = true }) {
+            Text("Bug report")
         }
 
         message?.let {
