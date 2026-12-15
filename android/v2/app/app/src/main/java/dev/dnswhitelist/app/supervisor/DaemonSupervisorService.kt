@@ -55,9 +55,15 @@ class DaemonSupervisorService : Service() {
             while (true) {
                 try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
                 if (RootState.state != RootState.State.GRANTED) continue
-                val applied = runCatching { DnswlFirewall.isApplied(ShellIpt()) }.getOrDefault(false)
+                val ifaces = tetherIfaces()
+                val running = daemonPid != null
+                val applied = runCatching {
+                    DnswlFirewall.isApplied(ShellIpt(), ifaces, running)
+                }.getOrDefault(false)
                 if (!applied) {
-                    val ok = runCatching { DnswlFirewall.apply(ShellIpt()) }.isSuccess
+                    val ok = runCatching {
+                        DnswlFirewall.apply(ShellIpt(), ifaces, running)
+                    }.isSuccess
                     if (ok && !lastApplied) {
                         logToDaemonLog(
                             "[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied (INPUT default-deny + tunnel exemptions)"
@@ -71,11 +77,27 @@ class DaemonSupervisorService : Service() {
         }.apply { isDaemon = true; start() }
     }
 
+    /** The CONFIGURED tether interface set (the confinement + the
+     *  daemon's coverage candidates): the base ethernet/wifi tethers
+     *  plus usb0/rndis0 when the USB toggle is on. */
+    private fun tetherIfaces(): List<String> = buildList {
+        add("wlan1")
+        add("eth0")
+        if (getSharedPreferences("settings", 0)
+                .getBoolean(dev.dnswhitelist.app.store.DeviceStore.USB_TETHER_PREF, false)
+        ) {
+            add("usb0")
+            add("rndis0")
+        }
+    }
+
     /** One-shot guard apply on the spawn path — root is already
      *  established here, so the deny exists before the daemon's first
      *  client can send anything. */
     private fun applyGuard() {
-        runCatching { DnswlFirewall.apply(ShellIpt()) }
+        val ifaces = tetherIfaces()
+        val running = daemonPid != null
+        runCatching { DnswlFirewall.apply(ShellIpt(), ifaces, running) }
             .onSuccess { logToDaemonLog("[*] firewall guard: DNSWL_INPUT/DNSWL_OUTPUT applied") }
             .onFailure { logToDaemonLog("[!] firewall guard: apply failed — $it") }
     }

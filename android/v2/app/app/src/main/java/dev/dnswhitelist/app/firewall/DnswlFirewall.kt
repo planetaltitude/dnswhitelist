@@ -69,14 +69,95 @@ object DnswlFirewall {
         "-o tun+ -p tcp --dport 443 -j ACCEPT",
     )
 
+    const val FWD_CONFINE_CHAIN = "DNSWL_FWD_CONFINE"
+    /** The daemon's whitelist jump (the Rust builders' default chain
+     *  name — the confinement seats itself directly below it). */
+    const val WHITELIST_JUMP_CHAIN = "WHITELIST"
+
+    /**
+     * The tether confinement contents, STATE-DEPENDENT: the tethered
+     * clients may only egress via the VPN interface — in BOTH switch
+     * states. Daemon RUNNING: tether→tether also RETURNs (P2P is
+     * delegated to the daemon's AP-isolate guard + the whitelist's
+     * holepunch gate). Daemon OFF: the tether→tether RETURNs are
+     * withdrawn (the strict confinement — the whitelist that would
+     * holepunch is down, and DNS is dead anyway). Tunnel-bound traffic
+     * RETURNs in both states (the toggle's "open" = unfiltered inside
+     * the tunnel; Mullvad's egress policy governs at the exit).
+     */
+    fun confinementRules(daemonRunning: Boolean, tetherIfaces: List<String>): List<String> =
+        buildList {
+            add("-o tun+ -j RETURN")
+            if (daemonRunning) for (iface in tetherIfaces) add("-o $iface -j RETURN")
+            add("-m conntrack --ctstate NEW -j DROP")
+        }
+
+    /** The marked per-iface jumps: `-i <iface> -j DNSWL_FWD_CONFINE`. */
+    fun confinementJumps(tetherIfaces: List<String>): List<List<String>> =
+        tetherIfaces.map { iface -> listOf("-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" ") }
+
+    /**
+     * The FORWARD confinement: ensure the chain (state-dependent
+     * contents) and the per-iface jumps, seated directly BELOW the
+     * daemon's whitelist jump (so the whitelist judges first) and above
+     * VPN Hotspot's accept-all (so the confinement is real when the
+     * daemon is down). When the whitelist jump is absent (daemon down,
+     * rules torn down), the jumps seat at position 1. The daemon's
+     * AP-isolate guard churns around position 2 — presence-checked by
+     * the daemon, so no war.
+     */
+    fun applyConfine(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean) {
+        for (f in Family.entries) {
+            ensureChain(ipt, f, FWD_CONFINE_CHAIN)
+            ensureContents(ipt, f, FWD_CONFINE_CHAIN, confinementRules(daemonRunning, tetherIfaces))
+            ensureConfinementJumps(ipt, f, tetherIfaces)
+        }
+    }
+
+    private fun ensureConfinementJumps(ipt: Ipt, f: Family, tetherIfaces: List<String>) {
+        val forward = dumpRules(ipt, f, "FORWARD")
+        // the daemon's whitelist jump position: dumpRules is 0-based,
+        // iptables -I positions are 1-based — seating BELOW the jump
+        // means inserting at (index + 2) as the -I position; absent → 1
+        val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
+        val seatAt = if (wlIdx >= 0) wlIdx + 2 else 1
+        val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
+        val current = forward.filter { it.contains("-j $FWD_CONFINE_CHAIN") }
+        if (current == desired) return
+        for (spec in current) {
+            val tokens = spec.split(" ")
+            // marked delete first, then the bare variant
+            ipt.run(f, listOf("-D", "FORWARD") + tokens)
+            ipt.run(f, listOf("-D", "FORWARD", "-i", tetherIfaceOf(tokens), "-j", FWD_CONFINE_CHAIN))
+        }
+        var insertAt = seatAt
+        for (iface in tetherIfaces) {
+            ipt.run(f, listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" "))
+            insertAt++
+        }
+    }
+
+    private fun tetherIfaceOf(tokens: List<String>): String {
+        val i = tokens.indexOf("-i")
+        return if (i >= 0 && i + 1 < tokens.size) tokens[i + 1] else "?"
+    }
+
     private fun jumpSpec(chain: String): List<String> =
         listOf("-j", chain) + MARK.split(" ")
 
     /** Apply-or-repair: idempotent. Ensures both chains exist with the
      *  desired contents and both jumps sit at position 1 of their
-     *  built-in chain (delete + re-insert when displaced). Safe to run
-     *  every watchdog cycle. */
-    fun apply(ipt: Ipt) {
+     *  built-in chain (delete + re-insert when displaced), plus the
+     *  FORWARD confinement (state-dependent contents + the per-iface
+     *  jumps seated below the daemon's whitelist jump). Safe to run
+     *  every watchdog cycle.
+     *
+     * `tetherIfaces` = the CONFIGURED tether interface set (the signed
+     * config's candidates, from the app's own knowledge — wlan1/eth0
+     * plus usb0/rndis0 when the USB toggle is on). `daemonRunning` =
+     * the supervisor's live daemon state (drives the confinement's
+     * strictness). */
+    fun apply(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean) {
         for (f in Family.entries) {
             ensureChain(ipt, f, INPUT_CHAIN)
             ensureContents(ipt, f, INPUT_CHAIN, inputRules())
@@ -85,16 +166,22 @@ object DnswlFirewall {
             ensureContents(ipt, f, OUTPUT_CHAIN, outputRules())
             ensureJump(ipt, f, "OUTPUT", OUTPUT_CHAIN)
         }
+        applyConfine(ipt, tetherIfaces, daemonRunning)
     }
+
+    /** The shape-test convenience: the base rules without the
+     *  confinement (no tether ifaces, daemon treated as running). */
+    fun apply(ipt: Ipt) = apply(ipt, emptyList(), daemonRunning = true)
 
     /** The chain state exactly as `apply` would leave it — the tests'
      *  oracle. */
     fun expectedInputRules(): List<String> = inputRules()
     fun expectedOutputRules(): List<String> = outputRules()
 
-    /** Full removal: delete both jumps (marked, then the bare legacy
-     *  variant), flush, delete the chains. After this, `-S` shows no
-     *  DNSWL_ rule anywhere. */
+    /** Full removal: delete all jumps (marked, then the bare legacy
+     *  variant), flush, delete the chains — the built-in INPUT/OUTPUT
+     *  jumps and the FORWARD confinement jumps. After this, `-S` shows
+     *  no DNSWL_ rule anywhere. */
     fun teardown(ipt: Ipt) {
         for (f in Family.entries) {
             for ((builtin, chain) in listOf("INPUT" to INPUT_CHAIN, "OUTPUT" to OUTPUT_CHAIN)) {
@@ -102,12 +189,21 @@ object DnswlFirewall {
                 ipt.run(f, listOf("-F", chain))
                 ipt.run(f, listOf("-X", chain))
             }
+            for (iface in setOf("wlan1", "eth0", "usb0", "rndis0")) {
+                ipt.run(f, listOf("-D", "FORWARD", "-i", iface, "-j", FWD_CONFINE_CHAIN))
+                ipt.run(f, listOf("-D", "FORWARD", "-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" "))
+            }
+            ipt.run(f, listOf("-F", FWD_CONFINE_CHAIN))
+            ipt.run(f, listOf("-X", FWD_CONFINE_CHAIN))
         }
     }
 
     /** Cheap probe for the service's re-assert loop: are both jumps at
      *  position 1 with the desired contents? */
-    fun isApplied(ipt: Ipt): Boolean {
+    /** Cheap probe for the service's re-assert loop: are both jumps at
+     *  position 1, the contents exact, AND the confinement seated
+     *  (state-dependent contents + the per-iface jumps)? */
+    fun isApplied(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean): Boolean {
         for (f in Family.entries) {
             val inRules = dumpRules(ipt, f, "INPUT")
             if (inRules.firstOrNull()?.contains("-j $INPUT_CHAIN") != true) return false
@@ -115,9 +211,20 @@ object DnswlFirewall {
             if (outRules.firstOrNull()?.contains("-j $OUTPUT_CHAIN") != true) return false
             if (dumpRules(ipt, f, INPUT_CHAIN) != inputRules()) return false
             if (dumpRules(ipt, f, OUTPUT_CHAIN) != outputRules()) return false
+            if (dumpRules(ipt, f, FWD_CONFINE_CHAIN) != confinementRules(daemonRunning, tetherIfaces)) {
+                return false
+            }
+            val forward = dumpRules(ipt, f, "FORWARD")
+            val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
+            val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
+            val expectedJumps = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
+            if (forward.drop(seatIdx).take(expectedJumps.size) != expectedJumps) return false
         }
         return true
     }
+
+    /** The no-confinement overload for the legacy tests/paths. */
+    fun isApplied(ipt: Ipt): Boolean = isApplied(ipt, emptyList(), daemonRunning = true)
 
     private fun ensureChain(ipt: Ipt, f: Family, chain: String) {
         // probe via -S: a missing chain fails the dump

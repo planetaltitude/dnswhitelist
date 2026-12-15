@@ -40,8 +40,7 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   re-detected by the watchdog when vpnhotspot renumbers — never configured
   statically (a drifted static subnet blackholes that interface's DNS).
   USB tethering (`usb0`/`rndis0`) is OFF by default — a Settings toggle
-  (signed config change, daemon restarts) plus uncommenting the matching
-  lines in `afwall_custom.sh`. Prefer ethernet tethering when you have
+  (signed config change, daemon restarts). Prefer ethernet tethering when you have
   the choice: USB network drivers have a weaker security record, and a
   malicious cable/accessory can present itself as a tether client.
 - Android 10+ with biometric hardware or a screen-lock PIN (the signing
@@ -49,10 +48,15 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - An upstream DNS resolver on the LAN the daemon forwards whitelisted
   queries to (`UPSTREAM_DNS`, default `10.64.0.1` — a SIGNED config
   change, i.e. one screenlock confirmation, if your network differs).
-- AFWall+ as the phone-wide default-deny firewall. On new installs, paste
-  the contents of [`afwall_custom.sh`](afwall_custom.sh) verbatim into
-  AFWall+ → Preferences → "Custom script" (see that file's header for
-  what each block does and what to keep in sync).
+- AFWall+ is OPTIONAL: per-app OUTPUT policy for the phone's own
+  traffic, configured entirely in its UI — no custom script. The app
+  manages its own firewall surface directly (the `DNSWL_INPUT` INPUT
+  default-deny + the `DNSWL_OUTPUT` tunnel exemptions, applied and
+  re-asserted by the supervisor above AFWall's chains), with or
+  without AFWall+ present. [`afwall_custom.sh`](afwall_custom.sh) is
+  optional-legacy: extra daemon-down hardening for installs that want
+  it (its per-iface FORWARD drops sit below VPN Hotspot's accept-all
+  and only matter while the daemon is off).
 
 ## Install
 
