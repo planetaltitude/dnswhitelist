@@ -75,20 +75,26 @@ object DnswlFirewall {
     const val WHITELIST_JUMP_CHAIN = "WHITELIST"
 
     /**
-     * The tether confinement contents, STATE-DEPENDENT: the tethered
-     * clients may only egress via the VPN interface — in BOTH switch
-     * states. Daemon RUNNING: tether→tether also RETURNs (P2P is
-     * delegated to the daemon's AP-isolate guard + the whitelist's
-     * holepunch gate). Daemon OFF: the tether→tether RETURNs are
-     * withdrawn (the strict confinement — the whitelist that would
-     * holepunch is down, and DNS is dead anyway). Tunnel-bound traffic
-     * RETURNs in both states (the toggle's "open" = unfiltered inside
-     * the tunnel; Mullvad's egress policy governs at the exit).
+     * The tether confinement contents: the tethered clients may only
+     * egress via the VPN interface — in BOTH switch states. The
+     * client↔client posture STRICTLY follows the AP-isolate toggle,
+     * with ONE exception: an intended-on daemon that DIED tightens the
+     * confinement regardless of the toggle (the fail-safe — the
+     * persisting whitelist early-RETURNs hand client↔client packets
+     * back to FORWARD, where the tightened confinement drops them, as
+     * with all other traffic).
+     *
+     *   daemonRunning && !apIsolate → the loose form (tether↔tether
+     *     RETURNs present — P2P flows, never whitelist-gated);
+     *   otherwise (isolate ON, or the daemon dead) → the tight form
+     *     (client↔client dropped).
      */
-    fun confinementRules(daemonRunning: Boolean, tetherIfaces: List<String>): List<String> =
+    fun confinementRules(daemonRunning: Boolean, apIsolate: Boolean, tetherIfaces: List<String>): List<String> =
         buildList {
             add("-o tun+ -j RETURN")
-            if (daemonRunning) for (iface in tetherIfaces) add("-o $iface -j RETURN")
+            if (daemonRunning && !apIsolate) {
+                for (iface in tetherIfaces) add("-o $iface -j RETURN")
+            }
             add("-m conntrack --ctstate NEW -j DROP")
         }
 
@@ -106,10 +112,13 @@ object DnswlFirewall {
      * AP-isolate guard churns around position 2 — presence-checked by
      * the daemon, so no war.
      */
-    fun applyConfine(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean) {
+    fun applyConfine(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean, apIsolate: Boolean) {
         for (f in Family.entries) {
             ensureChain(ipt, f, FWD_CONFINE_CHAIN)
-            ensureContents(ipt, f, FWD_CONFINE_CHAIN, confinementRules(daemonRunning, tetherIfaces))
+            ensureContents(
+                ipt, f, FWD_CONFINE_CHAIN,
+                confinementRules(daemonRunning, apIsolate, tetherIfaces),
+            )
             ensureConfinementJumps(ipt, f, tetherIfaces)
         }
     }
@@ -162,7 +171,7 @@ object DnswlFirewall {
      * plus usb0/rndis0 when the USB toggle is on). `daemonRunning` =
      * the supervisor's live daemon state (drives the confinement's
      * strictness). */
-    fun apply(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean) {
+    fun apply(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean, apIsolate: Boolean) {
         for (f in Family.entries) {
             ensureChain(ipt, f, INPUT_CHAIN)
             ensureContents(ipt, f, INPUT_CHAIN, inputRules())
@@ -171,12 +180,12 @@ object DnswlFirewall {
             ensureContents(ipt, f, OUTPUT_CHAIN, outputRules())
             ensureJump(ipt, f, "OUTPUT", OUTPUT_CHAIN)
         }
-        applyConfine(ipt, tetherIfaces, daemonRunning)
+        applyConfine(ipt, tetherIfaces, daemonRunning, apIsolate)
     }
 
     /** The shape-test convenience: the base rules without the
-     *  confinement (no tether ifaces, daemon treated as running). */
-    fun apply(ipt: Ipt) = apply(ipt, emptyList(), daemonRunning = true)
+     *  confinement (no tether ifaces, daemon running, isolate off). */
+    fun apply(ipt: Ipt) = apply(ipt, emptyList(), daemonRunning = true, apIsolate = false)
 
     /** The chain state exactly as `apply` would leave it — the tests'
      *  oracle. */
@@ -208,7 +217,7 @@ object DnswlFirewall {
     /** Cheap probe for the service's re-assert loop: are both jumps at
      *  position 1, the contents exact, AND the confinement seated
      *  (state-dependent contents + the per-iface jumps)? */
-    fun isApplied(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean): Boolean {
+    fun isApplied(ipt: Ipt, tetherIfaces: List<String>, daemonRunning: Boolean, apIsolate: Boolean): Boolean {
         for (f in Family.entries) {
             val inRules = dumpRules(ipt, f, "INPUT")
             if (inRules.firstOrNull()?.contains("-j $INPUT_CHAIN") != true) return false
@@ -216,7 +225,7 @@ object DnswlFirewall {
             if (outRules.firstOrNull()?.contains("-j $OUTPUT_CHAIN") != true) return false
             if (dumpRules(ipt, f, INPUT_CHAIN) != inputRules()) return false
             if (dumpRules(ipt, f, OUTPUT_CHAIN) != outputRules()) return false
-            if (dumpRules(ipt, f, FWD_CONFINE_CHAIN) != confinementRules(daemonRunning, tetherIfaces)) {
+            if (dumpRules(ipt, f, FWD_CONFINE_CHAIN) != confinementRules(daemonRunning, apIsolate, tetherIfaces)) {
                 return false
             }
             val forward = dumpRules(ipt, f, "FORWARD")
@@ -229,7 +238,8 @@ object DnswlFirewall {
     }
 
     /** The no-confinement overload for the legacy tests/paths. */
-    fun isApplied(ipt: Ipt): Boolean = isApplied(ipt, emptyList(), daemonRunning = true)
+    fun isApplied(ipt: Ipt): Boolean =
+        isApplied(ipt, emptyList(), daemonRunning = true, apIsolate = false)
 
     private fun ensureChain(ipt: Ipt, f: Family, chain: String) {
         // probe via -S: a missing chain fails the dump

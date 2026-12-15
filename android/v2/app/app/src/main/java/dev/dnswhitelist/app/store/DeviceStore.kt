@@ -44,6 +44,7 @@ object DeviceStore {
      * the unused names (no IPv4 → no rules) — they are inert.
      */
     const val USB_TETHER_PREF = "usb_tether"
+    const val AP_ISOLATE_PREF = "ap_isolate"
     val USB_TETHER_INTERFACES = listOf("usb0", "rndis0")
 
     /** The list the signed config carries: base + USB when opted in. */
