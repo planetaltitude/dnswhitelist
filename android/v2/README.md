@@ -199,6 +199,14 @@ versionCode/versionName are gradle-derived from git (rev-list count /
 fallback constants (the static values no-git builds and F-Droid's
 index machinery read) and cuts the tag before compiling.
 
+**Release candidates**: any hyphenated version (`1.2.9-rc1` — anything
+after the first hyphen is a semver pre-release) ships as a FORMAL
+GitHub pre-release (`--prerelease`: the badge, `releases/latest`
+unaffected, the semver precedence below the final) and is NEVER pushed
+to the F-Droid repo (the repo commands refuse pre-releases — stable
+only). Same pipeline otherwise: `build 1.2.9-rc1` → sign → restage →
+gpg → verify → `publish 1.2.9-rc1 0.1.3` → **skip the repo steps**.
+
 The build now compiles the daemon from source automatically: `preBuild`
 runs `daemon/build-daemon.sh`, which is platform-aware — on a desktop
 with cargo + the Android NDK it cross-compiles (`rustup target add
