@@ -548,19 +548,19 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
             ipt.run_gated(&(family, del));
         }
     }
-    let jump_ok = {
-        let mut jump_check = vec![
-            "-C".to_string(),
-            cfg.main_chain.clone(),
-            "-j".to_string(),
-            cfg.whitelist_chain.clone(),
-        ];
-        // marked: the setup stream inserts the jump MARKED, and -C
-        // requires an exact match (bare -C fails against a marked rule
-        // → spurious "FORWARD jump missing" + endless ready-gate stall)
-        jump_check.extend(crate::iptables::comment_args(cfg));
-        ipt.run_gated(&("v4", jump_check))
-    };
+    // The jump check: -S + the normalized first-rule match — NOT raw -C:
+    // iptables -C is ORDER-SENSITIVE for the match/target tokens, and the
+    // atomic restore stores the jump in the CANONICAL shape (the comment
+    // match first, the target last) while this check's spec was
+    // target-first — the -C misreported the present, working jump as
+    // missing → the endless 3-second bring-up loop (each cycle
+    // re-inserting and bumping the connmark generation; the RC2 field
+    // incident). forward_jump_owner = the same normalized match the
+    // watchdog's re-assert uses.
+    let dump = ipt.run_capture(&("v4", vec!["-S".to_string(), cfg.main_chain.clone()]));
+    let rules: Vec<&str> = dump.lines().filter(|l| l.starts_with("-A ")).collect();
+    let jump_ok =
+        crate::iptables::forward_jump_owner(&rules, &cfg.whitelist_chain);
     if !jump_ok {
         (ipt.log)(
             "[!] FORWARD jump missing after setup; packet-level filtering and raw-block logging are OFF"

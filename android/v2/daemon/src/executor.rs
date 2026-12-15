@@ -246,21 +246,6 @@ pub fn prerouting_dns_owner(list_rules: &[&str], ifaces: &[&str], proxy_port: &s
     true
 }
 
-/// True when the FIRST rule of the main chain (FORWARD) is our
-/// whitelist jump — anything accepted before it bypasses filtering
-/// entirely (vpnhotspot_fwd ACCEPTs all tether traffic, observed live:
-/// WHITELIST counters stayed at 0 with the jump at position 4).
-/// Input lines are `-S FORWARD` output filtered to `-A ` rules.
-pub fn forward_jump_owner(rules: &[&str], whitelist_chain: &str) -> bool {
-    match rules.first() {
-        // `-A FORWARD -j WHITELIST` (suffix may carry counters in -L form;
-        // -S form ends with the chain name)
-        Some(first) => first.contains(&format!("-j {} ", whitelist_chain))
-            || first.ends_with(&format!("-j {}", whitelist_chain)),
-        None => true, // empty chain: nothing to displace (setup will add)
-    }
-}
-
 /// Watchdog pass: re-assert managed rules (only missing ones get added via
 /// the -C gating), detect baseline loss, re-assert REDIRECT position, and
 /// report firewall readiness. Returns (baseline_repaired_transition,
@@ -618,7 +603,7 @@ impl<'a> Supervisor<'a> {
                 continue; // capture failed: skip this chain this cycle
             }
             let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
-            if forward_jump_owner(&rules, to_chain) {
+            if crate::iptables::forward_jump_owner(&rules, to_chain) {
                 continue; // we own position 1
             }
             (self.ipt.log)(format!(
@@ -680,7 +665,7 @@ impl<'a> Supervisor<'a> {
         // "Re-asserting DNS redirect above vpnhotspot DNAT" every cycle
         // while the path was already owned. Same pure decision as
         // forward_jump_owner.
-        if forward_jump_owner(&rules, &crate::iptables::chain_names().1) {
+        if crate::iptables::forward_jump_owner(&rules, &crate::iptables::chain_names().1) {
             return; // we own nat position 1: the path is ours
         }
         let iface_refs: Vec<&str> = self.cfg.tether_interfaces.iter().map(|s| s.as_str()).collect();

@@ -977,6 +977,21 @@ pub fn client_to_client_returns(cfg: &Config) -> Vec<Vec<String>> {
     out
 }
 
+/// True when the FIRST rule of the main chain (FORWARD) is our
+/// whitelist jump — anything accepted before it bypasses filtering
+/// entirely (vpnhotspot_fwd ACCEPTs all tether traffic, observed live:
+/// WHITELIST counters stayed at 0 with the jump at position 4).
+/// Input lines are `-S FORWARD` output filtered to `-A ` rules.
+pub fn forward_jump_owner(rules: &[&str], whitelist_chain: &str) -> bool {
+    match rules.first() {
+        // `-A FORWARD -j WHITELIST` (suffix may carry counters in -L form;
+        // -S form ends with the chain name)
+        Some(first) => first.contains(&format!("-j {} ", whitelist_chain))
+            || first.ends_with(&format!("-j {}", whitelist_chain)),
+        None => true, // empty chain: nothing to displace (setup will add)
+    }
+}
+
 /// The stale-iface sweep, PURE: given ONE chain's `-S` dump lines, the
 /// current tether iface set — the MARKED rules iface-scoped to an
 /// interface that has LEFT the config (the keep_alive teardown never
