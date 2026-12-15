@@ -122,13 +122,37 @@ class DaemonSupervisorService : Service() {
         // crashed at the Gatekeeper callback). Idempotent: re-promoting an
         // already-foreground service is a no-op.
         startForeground(NOTIF_ID, buildNotification("Starting daemon…"))
-        val keepAlive = true // the only close-policy now
+        // THE ACTION DISPATCH RUNS OFF THE MAIN THREAD: the actions'
+        // bodies block on root-shell round-trips (the root request, the
+        // port-clear wait, the guard's apply, and stopDaemon's kill-and-
+        // wait grace) — on the main thread those are the ANR class (the
+        // RC2 field ANR: the toggle's ACTION_RESTART blocked the main
+        // thread in the guard's apply → the app killed mid-transition →
+        // "hit the timeout rather than turning operational"). The
+        // single-threaded executor also SERIALIZES the actions (the
+        // same discipline as spawnLock, across the dispatch paths).
+        actionExecutor.execute {
+            try {
+                handleAction(intent)
+            } catch (e: Exception) {
+                logToDaemonLog("[!] action dispatch failed — ${e.message}")
+            }
+        }
+        // keep_alive: STICKY — a system kill revives the supervisor (and
+        // thus the daemon): the whitelist keeps being enforced even when
+        // the app dies. The deliberate stop (ACTION_STOP, which
+        // stopSelf()'d on the executor thread) = NOT_STICKY.
+        return if (intent?.action == ACTION_STOP) START_NOT_STICKY else START_STICKY
+    }
+
+    /** The action bodies, extracted from onStartCommand — executed on
+     *  the action executor's thread, never the main thread. */
+    private fun handleAction(intent: Intent?) {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopDaemon()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
-                return START_NOT_STICKY
             }
             ACTION_RESTART -> {
                 // Server switch: the daemon MUST die and respawn — the
@@ -161,15 +185,11 @@ class DaemonSupervisorService : Service() {
                     // later close/restart rebuilds everything fresh)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
-                    return START_NOT_STICKY
                 }
             }
         }
-        // keep_alive: STICKY — a system kill revives the supervisor (and
-        // thus the daemon): the whitelist keeps being enforced even when
-        // the app dies. All other modes: NOT_STICKY (a crashed app must
-        // not come back as a headless supervisor — Stage 5 finding).
-        return if (keepAlive) START_STICKY else START_NOT_STICKY
+        // (the stickiness is decided in onStartCommand — the action
+        // bodies run on the action executor's thread)
     }
 
     /**
@@ -237,6 +257,13 @@ class DaemonSupervisorService : Service() {
      *  half. The lock object guards the spawn decision + the kill/
      *  adopt/respawn sequence as one critical section. */
     private val spawnLock = Any()
+
+    /** The action executor: the single thread every onStartCommand body
+     *  runs on — OFF the main thread (the RC2 ANR) and SERIALIZED
+     *  (the same discipline as spawnLock, across the dispatch paths). */
+    private val actionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "dnswhitelist-actions").apply { isDaemon = true }
+    }
 
     private fun spawnDaemon(): Boolean {
         synchronized(spawnLock) { return spawnDaemonLocked() }
