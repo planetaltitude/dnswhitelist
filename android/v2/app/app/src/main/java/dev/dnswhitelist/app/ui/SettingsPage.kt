@@ -512,7 +512,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         // --- Requirements ---
         Text("Requirements", style = MaterialTheme.typography.titleMedium)
         Text(
-            "• Rooted device (Magisk) — grant the root prompt on first run.",
+            "• Rooted device (Magisk) — grant the root prompt on first " +
+                "run. If you denied or missed it: grant DNS Whitelist in " +
+                "Magisk, then restart the phone.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -575,8 +577,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "5. Restart the phone to disable the whitelist firewall. " +
-                "Disabling blocks ALL tethering traffic (fail-closed).",
+            "5. Turn the firewall off with the Settings toggle " +
+                "(biometric-gated): the daemon tears down and tethering " +
+                "flows unfiltered (fail-open). Closing the app while the " +
+                "toggle is ON changes nothing — keep-alive keeps the " +
+                "supervisor (and the whitelist) enforcing.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(10.dp))
