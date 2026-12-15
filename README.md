@@ -37,8 +37,10 @@ change requires biometric/PIN confirmation.
 - `android/README.md` — the end-to-end device guide (rooted phone, install,
   development)
 - `android/v2/README.md` — app architecture, security model, troubleshooting
-- `android/v2/docs/` — APK scope, flows, test plan
-- Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish → F-Droid repo)
+- `android/v2/docs/` — APK scope, flows, test plan, the firewall
+  behavior matrix (`FIREWALL_MATRIX.md`), the release-candidate runbook
+  (`RELEASE_CANDIDATES.md`)
+- Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish → F-Droid repo; pre-releases = any hyphenated version, GitHub pre-release only, never the F-Droid repo — see the runbook)
 
 ### Getting started
 
