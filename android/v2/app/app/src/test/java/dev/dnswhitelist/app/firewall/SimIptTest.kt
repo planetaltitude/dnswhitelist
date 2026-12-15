@@ -1,0 +1,99 @@
+package dev.dnswhitelist.app.firewall
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** The simulator's verb semantics — the contract the guard's lifecycle
+ *  code is written against. If these break, the lifecycle tests lie. */
+class SimIptTest {
+    @Test
+    fun insertPositions() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "A"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "B"))
+        ipt.run(Family.V4, listOf("-I", "T", "-j", "C")) // default position 1
+        ipt.run(Family.V4, listOf("-I", "T", "2", "-j", "D")) // explicit 2
+        assertEquals(listOf("-j C", "-j D", "-j A", "-j B"), ipt.rules(Family.V4, "T"))
+    }
+
+    @Test
+    fun insertPastEndClampsToAppend() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V4, listOf("-I", "T", "50", "-j", "X"))
+        assertEquals(listOf("-j X"), ipt.rules(Family.V4, "T"))
+    }
+
+    @Test
+    fun deleteBySpecRemovesFirstMatch() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "R"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "R"))
+        assertTrue(ipt.run(Family.V4, listOf("-D", "T", "-j", "R")).ok)
+        assertEquals(listOf("-j R"), ipt.rules(Family.V4, "T"))
+    }
+
+    @Test
+    fun deleteMissingRuleFails() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        assertFalse(ipt.run(Family.V4, listOf("-D", "T", "-j", "NOPE")).ok)
+        assertFalse(ipt.run(Family.V4, listOf("-D", "NOPE", "-j", "T")).ok)
+    }
+
+    @Test
+    fun checkMatchesExactSpec() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "X", "-m", "comment", "--comment", "m"))
+        assertTrue(ipt.run(Family.V4, listOf("-C", "T", "-j", "X", "-m", "comment", "--comment", "m")).ok)
+        assertFalse(ipt.run(Family.V4, listOf("-C", "T", "-j", "X")).ok)
+    }
+
+    @Test
+    fun dumpFormatAndPolicies() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "X"))
+        val r = ipt.run(Family.V4, listOf("-S", "INPUT"))
+        assertTrue(r.ok)
+        assertEquals(listOf("-P INPUT ACCEPT"), r.out)
+        val t = ipt.run(Family.V4, listOf("-S", "T"))
+        assertEquals(listOf("-A T -j X"), t.out)
+    }
+
+    @Test
+    fun builtinsExistAndSurviveFlush() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-A", "INPUT", "-j", "DROP"))
+        ipt.run(Family.V4, listOf("-F", "INPUT"))
+        assertEquals(emptyList<String>(), ipt.rules(Family.V4, "INPUT"))
+        assertFalse(ipt.run(Family.V4, listOf("-X", "INPUT")).ok)
+    }
+
+    @Test
+    fun chainDeleteRequiresEmpty() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V4, listOf("-A", "T", "-j", "X"))
+        assertFalse(ipt.run(Family.V4, listOf("-X", "T")).ok)
+        ipt.run(Family.V4, listOf("-F", "T"))
+        assertTrue(ipt.run(Family.V4, listOf("-X", "T")).ok)
+        assertFalse(ipt.chainExists(Family.V4, "T"))
+    }
+
+    @Test
+    fun familiesAreIndependent() {
+        val ipt = SimIpt()
+        ipt.run(Family.V4, listOf("-N", "T"))
+        ipt.run(Family.V6, listOf("-N", "T"))
+        ipt.run(Family.V6, listOf("-A", "T", "-j", "V6"))
+        assertEquals(listOf("-j V6"), ipt.rules(Family.V6, "T"))
+        // same name, other family: a separate chain, still empty
+        assertEquals(emptyList<String>(), ipt.rules(Family.V4, "T"))
+    }
+}
