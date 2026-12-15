@@ -94,10 +94,17 @@ fi
 # is a property of the desktop NDK distribution path.) Incremental
 # compilation artifacts are nondeterministic — off in release, forced
 # off here regardless. Cargo.lock pins dependency versions.
+#
+# -z max-page-size=16384: 16KB-page devices (Android 15+; every recent
+# Pixel) require ELF LOAD segments aligned to the 16K page — the NDK
+# linker's 4K default makes the installer WARN ("not 16kb aligned") and
+# future Android blocks the install. Explicit here because the default
+# did not apply through rustc's android-target link line.
 export CARGO_INCREMENTAL=0
 export RUSTFLAGS="\
  --remap-path-prefix $PWD=/daemon \
- --remap-path-prefix ${CARGO_HOME:-$HOME/.cargo}/registry/src=/.cargo-registry"
+ --remap-path-prefix ${CARGO_HOME:-$HOME/.cargo}/registry/src=/.cargo-registry \
+ -C link-arg=-Wl,-z,max-page-size=16384"
 
 cargo build --release --target "$TARGET"
 [ -f "$BIN" ] || { echo "build-daemon: cargo reported success but $BIN is missing" >&2; exit 1; }
