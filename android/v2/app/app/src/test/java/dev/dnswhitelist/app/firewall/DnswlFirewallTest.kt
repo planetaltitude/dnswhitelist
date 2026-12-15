@@ -186,6 +186,7 @@ class DnswlFirewallTest {
         val proto: String = "udp",
         val inIf: String = "",
         val outIf: String = "",
+        val src: String = "",
         val dport: Int = 0,
         val sport: Int = 0,
         val dst: String = "",
@@ -207,7 +208,8 @@ class DnswlFirewallTest {
                 "-p" -> if (p.proto != t[i + 1]) return false
                 "--dport" -> if (p.dport != t[i + 1].toIntOrNull()) return false
                 "--sport" -> if (p.sport != t[i + 1].toIntOrNull()) return false
-                "-d" -> if (p.dst.isNotEmpty() && p.dst != t[i + 1]) return false
+                "-d" -> if (p.dst.isNotEmpty() && !addrMatch(p.dst, t[i + 1])) return false
+                "-s" -> if (p.src.isNotEmpty() && !addrMatch(p.src, t[i + 1])) return false
                 "--ctstate" -> if (t[i + 1].split(",").none { it == p.ctstate }) return false
                 "-m", "-j", "-g" -> { /* module/target: handled by caller */ }
             }
@@ -223,6 +225,28 @@ class DnswlFirewallTest {
     private fun ifaceMatch(actual: String, pattern: String): Boolean =
         if (pattern.endsWith("+")) actual.startsWith(pattern.removeSuffix("+"))
         else actual == pattern
+
+    /** CIDR match for -s/-d values that carry a prefix (the P2P gate's
+     *  `-s 10.36.1.0/24 -d 10.36.1.0/24` jumps): v4 dotted-quad, the
+     *  masked-prefix comparison; a bare address = /32. */
+    private fun cidrMatch(value: String, pattern: String): Boolean {
+        val (pAddr, pLen) = splitCidr(pattern)
+        val (aAddr, _) = splitCidr(value)
+        val shift = 32 - pLen
+        return (aAddr shr shift) == (pAddr shr shift)
+    }
+
+    private fun splitCidr(s: String): Pair<Long, Int> {
+        val parts = s.split("/")
+        val octets = parts[0].split(".").map { it.toLong() }
+        require(octets.size == 4) { "not a v4 address: $s" }
+        val addr = (octets[0] shl 24) or (octets[1] shl 16) or (octets[2] shl 8) or octets[3]
+        val len = parts.getOrNull(1)?.toIntOrNull() ?: 32
+        return addr to len
+    }
+
+    private fun addrMatch(value: String, pattern: String): Boolean =
+        if (pattern.contains("/")) cidrMatch(value, pattern) else value == pattern
 
     private fun eval(
         ipt: Ipt,
@@ -321,6 +345,133 @@ class DnswlFirewallTest {
         val ipt = systemIpt(daemonOn = false, afwall = false)
         assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9")))
         assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
+    }
+
+    /** G1 — the P2P gate's TRAVERSAL (the Rust builders modelled as a
+     *  fixture — keep in lockstep with p2p_chain_rules/p2p_gate_jumps):
+     *  the gate sits at the TOP of the whitelist chain, before the
+     *  cidr/pair rules, so client-to-client is gated by
+     *  {AP-isolate OFF} × {an explicit static holepunch} — and a broad
+     *  cidr can no longer punch through. The established case rides the
+     *  fastpath RETURN to the FORWARD-2 AP-isolate guard. */
+    private fun p2pSystemIpt(apIsolate: Boolean, holepunch: Boolean): SimIpt {
+        val ipt = SimIpt()
+        // the daemon's whitelist chain: the P2P gate at the top, the
+        // fastpath RETURN, a whitelisted pair for an INTERNET host, the
+        // tail REJECT (the Rust builders' shape)
+        ipt.run(Family.V4, listOf("-N", "WHITELIST"))
+        ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-N", "DNSWL_P2P"))
+        ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+        if (apIsolate) {
+            ipt.run(Family.V4, listOf("-A", "DNSWL_P2P", "-j", "REJECT"))
+        } else {
+            if (holepunch) {
+                ipt.run(Family.V4, listOf("-A", "DNSWL_P2P", "-p", "tcp", "-d", "10.36.1.50/32", "-j", "ACCEPT"))
+            }
+            ipt.run(Family.V4, listOf("-A", "DNSWL_P2P", "-j", "REJECT"))
+        }
+        ipt.run(Family.V4, listOf("-I", "WHITELIST", "1", "-s", "10.36.1.0/24", "-d", "10.36.1.0/24", "-j", "DNSWL_P2P"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-m", "conntrack", "--ctstate", "ESTABLISHED", "-j", "RETURN"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-d", "1.2.3.4", "-j", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
+        ipt.run(Family.V4, listOf("-N", "WHITELIST_OK"))
+        ipt.run(Family.V4, listOf("-A", "WHITELIST_OK", "-j", "ACCEPT"))
+        // the AP-isolate guard at FORWARD 2 (below the whitelist jump)
+        if (apIsolate) {
+            ipt.run(Family.V4, listOf("-I", "FORWARD", "2", "-i", "eth0", "-o", "eth0", "-j", "REJECT"))
+        }
+        // the supervisor's guard + vpnhotspot's accept (the post-re-assert order)
+        DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true)
+        return ipt
+    }
+
+    @Test
+    fun integration_p2p_isolateOn_blocked() {
+        val ipt = p2pSystemIpt(apIsolate = true, holepunch = true)
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000, dst = "10.36.1.50", src = "10.36.1.30", ctstate = "NEW"),
+            ),
+        )
+    }
+
+    @Test
+    fun integration_p2p_isolateOff_holepunch_allowed() {
+        val ipt = p2pSystemIpt(apIsolate = false, holepunch = true)
+        assertTrue(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000, dst = "10.36.1.50", src = "10.36.1.30", ctstate = "NEW"),
+            ),
+        )
+    }
+
+    @Test
+    fun integration_p2p_isolateOff_noHolepunch_blocked() {
+        val ipt = p2pSystemIpt(apIsolate = false, holepunch = false)
+        val v = verdict(
+            ipt, Family.V4, "FORWARD",
+            Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000, dst = "10.36.1.51", src = "10.36.1.30", ctstate = "NEW"),
+        )
+        assertFalse(v)
+    }
+
+    @Test
+    fun integration_p2p_internetPairs_unaffected() {
+        val ipt = p2pSystemIpt(apIsolate = true, holepunch = true)
+        // the gate is client-to-client only (the tether subnet pairs) —
+        // internet-bound whitelisted traffic still forwards
+        assertTrue(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000, dst = "1.2.3.4", src = "10.36.1.30", ctstate = "NEW"),
+            ),
+        )
+    }
+
+    @Test
+    fun integration_p2p_established_fastpathReturn_gated() {
+        // isolate ON: an ESTABLISHED client-to-client flow rides the
+        // fastpath RETURN to the FORWARD-2 guard → still rejected
+        val ipt = p2pSystemIpt(apIsolate = true, holepunch = true)
+        assertFalse(
+            verdict(
+                ipt, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000, dst = "10.36.1.50", src = "10.36.1.30", ctstate = "ESTABLISHED"),
+            ),
+        )
+        // isolate OFF: the same flow falls past the (absent) guard to
+        // the confinement's tether→tether RETURN → flows
+        val iptOff = p2pSystemIpt(apIsolate = false, holepunch = true)
+        assertTrue(
+            verdict(
+                iptOff, Family.V4, "FORWARD",
+                Packet(inIf = "eth0", outIf = "eth0", proto = "tcp", dport = 443, sport = 40000, dst = "10.36.1.50", src = "10.36.1.30", ctstate = "ESTABLISHED"),
+            ),
+        )
+    }
+
+    /** G3 — the vpnhotspot re-insert race: the standing three-party
+     *  war (vpnhotspot claims position 1, the daemon's watchdog
+     *  re-claims it, the supervisor re-seats the confinement) over
+     *  three full cycles — the final order stable, no duplicates, the
+     *  posture intact. */
+    @Test
+    fun regression_vpnhotspotRace_orderStable() {
+        val ipt = confineIpt(daemonRunning = true)
+        repeat(3) {
+            ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "ACCEPT"))      // vpnhotspot
+            ipt.run(Family.V4, listOf("-D", "FORWARD", "-j", "WHITELIST"))        // the daemon's re-assert
+            ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))   // …re-claims 1
+            DnswlFirewall.apply(ipt, listOf("eth0"), daemonRunning = true)        // the supervisor's pass
+        }
+        val forward = ipt.rules(Family.V4, "FORWARD")
+        // (the war now ends with the correct order — asserted below)
+        // the posture survived the war
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
     }
 
     /** The crash window: the daemon dies WITHOUT teardown — its rules

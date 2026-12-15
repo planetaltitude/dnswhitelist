@@ -120,17 +120,22 @@ object DnswlFirewall {
         // iptables -I positions are 1-based — seating BELOW the jump
         // means inserting at (index + 2) as the -I position; absent → 1
         val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
-        val seatAt = if (wlIdx >= 0) wlIdx + 2 else 1
+        // seatIdx (0-based): directly below the daemon's whitelist jump;
+        // the -I insert position is seatIdx + 1 (iptables 1-based)
+        val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
         val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
         val current = forward.filter { it.contains("-j $FWD_CONFINE_CHAIN") }
-        if (current == desired) return
+        // the position check is the point: a content-only match would
+        // leave the jumps stranded below VPN Hotspot's accept-alls
+        // (the vpnhotspot-race incident — three dead accepts)
+        if (current.size == desired.size && forward.drop(seatIdx).take(current.size) == desired) return
         for (spec in current) {
             val tokens = spec.split(" ")
             // marked delete first, then the bare variant
             ipt.run(f, listOf("-D", "FORWARD") + tokens)
             ipt.run(f, listOf("-D", "FORWARD", "-i", tetherIfaceOf(tokens), "-j", FWD_CONFINE_CHAIN))
         }
-        var insertAt = seatAt
+        var insertAt = seatIdx + 1
         for (iface in tetherIfaces) {
             ipt.run(f, listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" "))
             insertAt++
