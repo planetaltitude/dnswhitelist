@@ -68,7 +68,7 @@ and the monitor's death-hook keep the surface exact.
 | USB toggle | usb0/rndis0 |
 |---|---|
 | ON (configured) | identical to eth0/wlan1: the confinement jumps, the daemon's coverage |
-| OFF (not configured) | INPUT new → DROP (the baseline); FORWARD → the whitelist tail (ON) — and the confinement jumps exist for the CANDIDATE ifaces regardless, so tunnel-bound usb0 traffic still confines to the tunnel; the daemon never serves usb0's DNS (the REDIRECTs are config-scoped), so nothing bootstraps |
+| OFF (not configured) | INPUT new → DROP (the baseline); FORWARD → **destination-governed by the whitelist** (the jump matches every source — a usb0 client CAN use whitelisted destinations; the coverage gap is DNS/bootstrap, since the REDIRECTs are config-scoped the daemon never learns its queries). The confinement jumps exist for the CANDIDATE ifaces regardless, so tunnel-bound usb0 traffic still confines to the tunnel; the daemon never serves usb0's DNS, so nothing bootstraps |
 | toggle OFF→ON | pure signed config: the iface set joins the daemon's coverage; no AFWall chore |
 
 ## F. The lifecycle invariants (cutting across every row)
