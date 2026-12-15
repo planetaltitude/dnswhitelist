@@ -26,7 +26,7 @@ one of them is a bug — fix both.
 | ON | another tethered client (P2P) | ACCEPT **only if** AP-isolate OFF **and** an explicit static-IP holepunch; otherwise REJECT | the `DNSWL_P2P` gate at the top of the whitelist chain |
 | OFF (deliberate toggle) | the VPN tunnel | forwards **unfiltered** (the toggle's promise; Mullvad's egress policy governs at the exit) | the confinement's tun RETURN; no whitelist judging |
 | OFF | direct egress | DROP | the confinement (identical on/off — the invariant) |
-| OFF | another tethered client | DROP (the strict confinement — DNS is dead anyway) | the confinement's daemon-off contents |
+| OFF | another tethered client | AP-isolate OFF → **flows** (strictly the toggle); AP-isolate ON → DROP | the confinement's contents follow the signed flag + the AP-isolate pref |
 | OFF | DNS | dead (no :5353 listener) | — |
 
 **The crash window** (intended-ON, daemon dead): the persisting
@@ -57,11 +57,12 @@ and the monitor's death-hook keep the surface exact.
 
 ## D. P2P (client ↔ client, the `DNSWL_P2P` gate)
 
-| AP-isolate | static holepunch for the pair | NEW client↔client | ESTABLISHED client↔client |
-|---|---|---|---|
-| ON | — (isolation is absolute) | REJECT (the gate, before the cidrs) | REJECT (the FORWARD-2 guard on the fastpath RETURN) |
-| OFF | present (static client IPs) | ACCEPT | ACCEPT |
-| OFF | absent | REJECT (the gate — cidrs are internet-only) | falls to the confinement: same-iface → the guard is off → the tunnel/peer posture; cross-iface → the peer path |
+| AP-isolate | NEW client↔client | ESTABLISHED client↔client |
+|---|---|---|
+| OFF | **flows** — the whitelist's early-RETURN hands it out, the confinement's tether↔tether RETURN passes it on (the whitelist never judges local addresses) | the fastpath RETURN → the same passthrough |
+| ON | **REJECT** — no early-RETURNs, the fail-closed tail (the FORWARD-2 guard backs the fastpath RETURN) | REJECT |
+
+*The IP whitelist (pairs/cidrs/static grants) is internet-destinations-only — it is never consulted for local tether addresses. AP-isolate ON is absolute; AP-isolate OFF is plain passthrough. The one exception: an intended-ON daemon that DIES — the supervisor tightens the confinement on the death detection, so client↔client drops (as with all other traffic) until the daemon returns.*
 
 ## E. USB
 
