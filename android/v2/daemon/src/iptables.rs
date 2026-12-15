@@ -14,6 +14,7 @@ pub const NFLOG_GROUP: u16 = 1;
 /// the netlink volume; the consumer-side 60s dedup bounds the log lines.
 pub const NFLOG_RATE_LIMIT: &str = "30/min";
 pub const NFLOG_RATE_BURST: u32 = 30;
+pub const P2P_CHAIN: &str = "DNSWL_P2P";
 /// Legacy shapes (5/min) accepted by whitelisted_chain_rule so rules from
 /// before the bump still match during dedup/teardown sweeps.
 pub const LEGACY_NFLOG_RATE_LIMITS: [&str; 1] = ["5/min"];
@@ -693,6 +694,35 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
     // subnet/dot/tail rules (stream append order = final chain layout; an
     // append after the tail REJECT would be a dead rule). v4-only: the
     // grants are IPv4 networks (ip_grammar rejects anything else).
+    // The P2P GATE rides ABOVE them: client-to-client (any tether-subnet
+    // pair) jumps to DNSWL_P2P before the cidr/pair rules can accept it —
+    // AP-isolate ON = REJECT; OFF = an explicit static holepunch (the
+    // ipset membership) ACCEPTs, everything else REJECTs. The cidr
+    // entries become internet-destinations-only (the v1.2.9 policy: P2P
+    // = isolation-off AND an explicit per-client holepunch).
+    filter_ops.push(restore_op_line(&v(&["-N", P2P_CHAIN])).unwrap_or_default());
+    for op in p2p_chain_rules(cfg, ipsets) {
+        let mut a = vec!["-A".to_string(), P2P_CHAIN.to_string()];
+        a.extend(op);
+        filter_ops.push(restore_op_line(&a).unwrap());
+    }
+    for s in &cfg.tether_subnets {
+        for d in &cfg.tether_subnets {
+            let mut a = vec![
+                "-I".to_string(),
+                chain.clone(),
+                "1".to_string(),
+                "-s".to_string(),
+                s.clone(),
+                "-d".to_string(),
+                d.clone(),
+                "-j".to_string(),
+                P2P_CHAIN.to_string(),
+            ];
+            a.extend(comment_args(cfg));
+            filter_ops.push(restore_op_line(&a).unwrap());
+        }
+    }
     for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
         let mut sorted: Vec<&String> = nets.iter().collect();
         sorted.sort(); // deterministic stream (HashSet order is random)
@@ -939,6 +969,53 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
 /// Returns fully-formed delete argv with the `-t` table prefix for
 /// non-filter tables (the Stage-5 lesson: chain-less -D specs were
 /// syntax errors, the sweep became log spam).
+/// The DNSWL_P2P chain's contents (the client-to-client gate):
+/// AP-isolate ON = a bare REJECT (isolation is absolute — the cidrs
+/// cannot punch through); OFF = an ACCEPT per static holepunch (the
+/// granted networks as destinations — the gate's `-s <subnet>` jump
+/// already guaranteed a tether client as the source), then the terminal
+/// REJECT. Pure; unit-tested below.
+pub fn p2p_chain_rules(cfg: &Config, ipsets: &Ipsets) -> Vec<Vec<String>> {
+    if cfg.ap_isolate {
+        return vec![v(&["-j", "REJECT"])];
+    }
+    let mut out = Vec::new();
+    for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
+        let mut sorted: Vec<&String> = nets.iter().collect();
+        sorted.sort();
+        for net in sorted {
+            out.push(v(&["-p", proto, "-d", net, "-j", "ACCEPT"]));
+        }
+    }
+    out.push(v(&["-j", "REJECT"]));
+    out
+}
+
+/// The P2P gate's whitelist-top jumps: one per ORDERED tether-subnet
+/// pair (same-subnet included — the cross-iface case; cross-SUBNET for
+/// multi-tether setups). Pure; unit-tested below.
+pub fn p2p_gate_jumps(cfg: &Config) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for s in &cfg.tether_subnets {
+        for d in &cfg.tether_subnets {
+            let mut cmd = vec![
+                "-I".to_string(),
+                cfg.whitelist_chain.clone(),
+                "1".to_string(),
+                "-s".to_string(),
+                s.clone(),
+                "-d".to_string(),
+                d.clone(),
+                "-j".to_string(),
+                P2P_CHAIN.to_string(),
+            ];
+            cmd.extend(comment_args(cfg));
+            out.push(cmd);
+        }
+    }
+    out
+}
+
 pub fn stale_inline_deletes(
     table: &str,
     chain: &str,
@@ -973,6 +1050,77 @@ pub fn stale_inline_deletes(
         out.push(del);
     }
     out
+}
+
+#[cfg(test)]
+mod p2p_gate_tests {
+    use super::{p2p_chain_rules, p2p_gate_jumps, Ipsets};
+    use crate::config::test_cfg;
+    use std::collections::HashSet;
+
+    fn ipsets(entries: &[(&str, &str)]) -> Ipsets {
+        let mut s = Ipsets::empty();
+        for (proto, net) in entries {
+            if *proto == "tcp" {
+                s.tcp.insert(net.to_string());
+            } else {
+                s.udp.insert(net.to_string());
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn isolate_on_is_absolute() {
+        let mut cfg = test_cfg();
+        cfg.ap_isolate = true;
+        let rules = p2p_chain_rules(&cfg, &ipsets(&[("tcp", "10.36.1.50/32")]));
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].contains(&"-j".to_string()) && rules[0].contains(&"REJECT".to_string()));
+    }
+
+    #[test]
+    fn isolate_off_holepunch_then_reject() {
+        let mut cfg = test_cfg();
+        cfg.ap_isolate = false;
+        let rules = p2p_chain_rules(&cfg, &ipsets(&[("tcp", "10.36.1.50/32"), ("udp", "10.36.1.51/32")]));
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].contains(&"-p".to_string()) && rules[0].contains(&"tcp".to_string()) && rules[0].contains(&"10.36.1.50/32".to_string()) && rules[0].contains(&"ACCEPT".to_string()));
+        assert!(rules[1].contains(&"udp".to_string()) && rules[1].contains(&"10.36.1.51/32".to_string()));
+        assert!(rules[2].contains(&"REJECT".to_string()));
+    }
+
+    #[test]
+    fn isolate_off_no_holepunch_is_reject_only() {
+        let mut cfg = test_cfg();
+        cfg.ap_isolate = false;
+        let rules = p2p_chain_rules(&cfg, &Ipsets::empty());
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].contains(&"REJECT".to_string()));
+    }
+
+    #[test]
+    fn gate_jumps_cover_subnet_pairs() {
+        let mut cfg = test_cfg();
+        cfg.tether_subnets = vec!["10.36.1.0/24".into(), "10.155.1.0/24".into()];
+        let jumps = p2p_gate_jumps(&cfg);
+        // ordered pairs incl. same-subnet: N²
+        assert_eq!(jumps.len(), 4);
+        for j in &jumps {
+            assert!(j.contains(&"-I".to_string()) && j.contains(&"WHITELIST".to_string()) && j.contains(&"DNSWL_P2P".to_string()));
+            assert!(j.contains(&"-s".to_string()) && j.contains(&"-d".to_string()));
+        }
+        let srcs: HashSet<&String> = jumps.iter().filter_map(|j| j.iter().position(|t| t == "-s").and_then(|p| j.get(p + 1))).collect();
+        assert_eq!(srcs.len(), 2);
+    }
+
+    #[test]
+    fn single_subnet_single_jump() {
+        let mut cfg = test_cfg();
+        // test_cfg carries two subnets — pin ONE for the N²=1 case
+        cfg.tether_subnets = vec!["10.36.1.0/24".into()];
+        assert_eq!(p2p_gate_jumps(&cfg).len(), 1);
+    }
 }
 
 #[cfg(test)]
