@@ -356,16 +356,19 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Button(onClick = { ExportHelper.exportLog(context) }) {
                 Text("logs")
             }
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = { showReportDialog = true }) {
-                Text("report")
-            }
         }
         Spacer(Modifier.height(4.dp))
         Text(
             "Exports go to Downloads via the system save dialog.",
             style = MaterialTheme.typography.labelSmall,
         )
+
+        Spacer(Modifier.height(16.dp))
+        // --- Submit ---
+        Text("Submit", style = MaterialTheme.typography.titleMedium)
+        Button(onClick = { showReportDialog = true }) {
+            Text("Bug report")
+        }
 
         Spacer(Modifier.height(16.dp))
         // --- Import (empty config set only) ---
@@ -451,17 +454,19 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         if (showReportDialog) {
             // the bundle itself travels via the Export → logs button (the
             // user redacts first); this dialog only warns + hands off
-            val ver = try {
-                context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
-            } catch (_: Exception) { "?" }
             val issueUrl = "https://github.com/planetaltitude/dnswhitelist/issues/new" +
-                "?title=" + java.net.URLEncoder.encode("Bug report (v$ver)", "UTF-8") +
+                "?title=" + java.net.URLEncoder.encode(
+                    "Bug report " + java.text.SimpleDateFormat(
+                        "yyyy-MM-dd", java.util.Locale.US,
+                    ).format(java.util.Date()),
+                    "UTF-8",
+                ) +
                 "&body=" + java.net.URLEncoder.encode(
                     "Steps to reproduce:\n1. \n\nExpected:\n\nActual:\n\n" +
                         "--- AFTER filling the above, paste the output of the " +
                         "app's Settings → Export → logs button below (REDACT " +
                         "client IPs and visited domains first — GitHub issues " +
-                        "are PUBLIC) ---\n\n<paste the dnswhitelist-logs.txt " +
+                        "are PUBLIC) ---\n\n<paste the dnswhitelist-logs-<date>.txt " +
                         "content here>\n",
                     "UTF-8",
                 )

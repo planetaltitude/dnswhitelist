@@ -328,37 +328,51 @@ object ExportHelper {
     fun exportLog(context: Context) {
         val activity = context as? android.app.Activity ?: return
         val f: File = DeviceStore.logFile(context)
-        val content = try {
-            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat ${f.absolutePath}"))
-            p.inputStream.bufferedReader().readText()
-        } catch (_: Exception) {
-            f.takeIf { it.exists() }?.readText() ?: ""
-        }
-        save(activity, buildReport(context, content), "dnswhitelist-logs.txt", MIME_TEXT)
+        // non-root: the daemon log lives in the app's OWN private dir —
+        // the direct read always works (the old su -c cat attempt added
+        // a root prompt for nothing)
+        val daemonLog = f.takeIf { it.exists() }?.readText()
+            ?: "(daemon.log not created yet — the daemon has not run)"
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
+            .format(java.util.Date())
+        save(activity, buildReport(context, daemonLog, stamp), "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
     }
 
     /**
-     * The full bug-report text: a header (app version + a warning that
-     * the contents are PUBLIC), the daemon log, and — when root is
-     * granted — the LIVE managed-chain dump (iptables-save +
-     * ip6tables-save + the FORWARD/WHITELIST counters). The chain dump
-     * is the artifact that diagnoses ordering disputes (AFWall's
-     * FORWARD DROPs vs the daemon's whitelist jump) and pair-matching
-     * failures — without it those bugs are undiagnosable from logs
-     * alone. Everything here ships to a public GitHub issue unless the
-     * user redacts; the daemon log contains visited domains and
-     * tether-client IPs.
+     * The full bug-report text: a header (export timestamp + app
+     * version + a warning that the contents are PUBLIC), the daemon
+     * log, the app's own logcat (non-root — an app may read its own
+     * uid's log buffer), and — when root is granted — the LIVE
+     * managed-chain dump (iptables-save + ip6tables-save + the
+     * FORWARD/WHITELIST counters). The chain dump is the artifact that
+     * diagnoses ordering disputes (AFWall's FORWARD DROPs vs the
+     * daemon's whitelist jump) and pair-matching failures — without it
+     * those bugs are undiagnosable from logs alone. Everything here
+     * ships to a public GitHub issue unless the user redacts; the logs
+     * contain visited domains and tether-client IPs.
      */
-    private fun buildReport(context: Context, daemonLog: String): String {
+    private fun buildReport(context: Context, daemonLog: String, stamp: String): String {
         val sb = StringBuilder()
         val ver = try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
         } catch (_: Exception) { "?" }
+        val exportedAt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+            .format(java.util.Date())
         sb.append("dnswhitelist bug-report bundle (app v$ver)\n")
+        sb.append("exported at: $exportedAt\n")
         sb.append("WARNING: this file is PUBLIC if shared — it contains visited ")
         sb.append("domains and tether-client IPs. Redact before submitting.\n\n")
         sb.append("=== daemon.log ===\n")
         sb.append(daemonLog)
+        sb.append("\n")
+        // non-root: an app may read its OWN uid's log buffer
+        val appLog = try {
+            val p = Runtime.getRuntime()
+                .exec(arrayOf("logcat", "-d", "--pid=${android.os.Process.myPid()}"))
+            p.inputStream.bufferedReader().readText()
+        } catch (_: Exception) { "" }
+        sb.append("\n=== logcat (this app, non-root) ===\n")
+        sb.append(appLog.ifEmpty { "(unavailable)" })
         sb.append("\n")
         // root-gated: the live chain state (empty section when su fails —
         // e.g. the very no-root situation this report may be about)
