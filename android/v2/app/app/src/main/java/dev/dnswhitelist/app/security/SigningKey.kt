@@ -192,7 +192,9 @@ object SigningKey {
     }
 
     private fun generateKey(context: Context, algo: HandoffAlgo) {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        // the load has the side effect the generator needs (the keystore
+        // initialized); the instance itself is not referenced after
+        KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val generator = KeyPairGenerator.getInstance(keystoreAlg(algo), ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,

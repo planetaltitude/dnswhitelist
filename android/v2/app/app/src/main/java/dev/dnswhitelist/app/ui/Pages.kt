@@ -54,7 +54,7 @@ object LogLineParser {
  * allow.
  */
 @Composable
-fun LogsPage(handoff: dev.dnswhitelist.app.store.HandoffStore, state: WhitelistState) {
+fun LogsPage(state: WhitelistState) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()

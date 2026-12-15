@@ -193,7 +193,7 @@ fun AppNav() {
         NavHost(nav, startDestination = "domains", Modifier.padding(padding)) {
             composable("domains") { DomainsPage(state, activeServer) }
             composable("ipblocks") { IpHubPage(state, activeServer) }
-            composable("logs") { LogsPage(handoff, state) }
+            composable("logs") { LogsPage(state) }
             composable("settings") {
                 SettingsPage(
                     activeServer = activeServer,
