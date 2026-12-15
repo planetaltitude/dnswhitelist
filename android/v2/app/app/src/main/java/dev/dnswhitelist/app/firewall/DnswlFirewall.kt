@@ -54,15 +54,19 @@ object DnswlFirewall {
         "-m conntrack --ctstate NEW -j DROP",
     )
 
-    /** The desired DNSWL_OUTPUT contents: the tunnel exemptions only —
-     *  everything else falls through to AFWall's per-app policy (or the
-     *  OS default when AFWall is absent). No uid-0 rule: the daemon is
-     *  governed like any app. */
+    /** The desired DNSWL_OUTPUT contents: the tunnel exemptions —
+     *  terminal ACCEPT at our layer, above AFWall's jump: tunnel-bound
+     *  53/853/443 skips AFWall's default-deny (the legacy script's
+     *  in-chain RETURN semantics — a RETURN in OUR chain would merely
+     *  hand the packet DOWN to AFWall's reject). Everything else falls
+     *  through to AFWall's per-app policy (or the OS default when
+     *  AFWall is absent). No uid-0 rule: the daemon is governed like
+     *  any app. */
     fun outputRules(): List<String> = listOf(
-        "-o tun+ -p udp --dport 53 -j RETURN",
-        "-o tun+ -p tcp --dport 53 -j RETURN",
-        "-o tun+ -p tcp --dport 853 -j RETURN",
-        "-o tun+ -p tcp --dport 443 -j RETURN",
+        "-o tun+ -p udp --dport 53 -j ACCEPT",
+        "-o tun+ -p tcp --dport 53 -j ACCEPT",
+        "-o tun+ -p tcp --dport 853 -j ACCEPT",
+        "-o tun+ -p tcp --dport 443 -j ACCEPT",
     )
 
     private fun jumpSpec(chain: String): List<String> =
