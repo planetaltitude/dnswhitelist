@@ -89,7 +89,7 @@ class BackupRestoreTest {
                 rsaSign(kp, wireMessage(10, "a.com\nb.org\n"))
             )
         )
-        File(s1, "tcp/whitelist_cidrs").apply { parentFile.mkdirs() }
+        File(s1, "tcp/whitelist_cidrs").apply { parentFile!!.mkdirs() }
             .writeBytes(wireMessage(11, "1.2.3.4\n"))
         File(s1, "tcp/whitelist_cidrs.sig").writeText(
             java.util.Base64.getEncoder().encodeToString(
@@ -316,7 +316,7 @@ class BackupRestoreTest {
     @Test
     fun `daemon_enabled flag bodies parse from wire format`() {
         val dir = tmp.newFolder("flag")
-        val on = File(dir, "on").writeBytes(wireMessage(1, "on\n"))
+        File(dir, "on").writeBytes(wireMessage(1, "on\n"))
         assertEquals(
             "on",
             Canonicalizer.readWireEntries(File(dir, "on"))!!.first(),
@@ -334,7 +334,7 @@ class BackupRestoreTest {
     fun `export sections carry no version-header fragments (the 9 echo)`() {
         val dir = tmp.newFolder("exp")
         File(dir, "whitelist").writeBytes(wireMessage(569, "a.com\nb.org\n"))
-        File(dir, "tcp/whitelist_cidrs").apply { parentFile.mkdirs() }
+        File(dir, "tcp/whitelist_cidrs").apply { parentFile!!.mkdirs() }
             .writeBytes(wireMessage(569, "151.101.3.42\n"))
         val text = ExportHelper.buildRulesetText("srv", dir)
         assertTrue(text.contains("# --- whitelist ---"))
