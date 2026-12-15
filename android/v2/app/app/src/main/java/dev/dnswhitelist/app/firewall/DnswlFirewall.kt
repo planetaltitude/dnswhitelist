@@ -104,6 +104,30 @@ object DnswlFirewall {
         add("-m conntrack --ctstate NEW -j DROP")
     }
 
+    /** The desired guard state for ONE family, as an iptables-restore
+     *  stream: the three owned chains declared (create/flush), their
+     *  contents in final order, COMMIT. The built-in chains are NOT in
+     *  the stream (the restore appends to them — the jumps are separate
+     *  ops). */
+    fun guardStream(
+        family: Family,
+        tetherIfaces: List<String>,
+        flagOn: Boolean,
+        daemonRunning: Boolean,
+        apIsolate: Boolean,
+    ): String = buildString {
+        append("*filter\n")
+        for (chain in listOf(INPUT_CHAIN, OUTPUT_CHAIN, FWD_CONFINE_CHAIN)) {
+            append(":$chain - [0:0]\n")
+        }
+        for (r in inputRules()) append("-A $INPUT_CHAIN $r\n")
+        for (r in outputRules()) append("-A $OUTPUT_CHAIN $r\n")
+        for (r in confinementRules(flagOn, daemonRunning, apIsolate, tetherIfaces)) {
+            append("-A $FWD_CONFINE_CHAIN $r\n")
+        }
+        append("COMMIT\n")
+    }
+
     /** The marked per-iface jumps: `-i <iface> -j DNSWL_FWD_CONFINE`. */
     fun confinementJumps(tetherIfaces: List<String>): List<List<String>> =
         tetherIfaces.map { iface -> listOf("-i", iface, "-j", FWD_CONFINE_CHAIN) + MARK.split(" ") }
@@ -183,16 +207,87 @@ object DnswlFirewall {
      * plus usb0/rndis0 when the USB toggle is on). `daemonRunning` =
      * the supervisor's live daemon state (drives the confinement's
      * strictness). */
-    fun apply(ipt: Ipt, tetherIfaces: List<String>, flagOn: Boolean, daemonRunning: Boolean, apIsolate: Boolean) {
+    fun apply(
+        ipt: Ipt,
+        tetherIfaces: List<String>,
+        flagOn: Boolean,
+        daemonRunning: Boolean,
+        apIsolate: Boolean,
+    ) {
         for (f in Family.entries) {
-            ensureChain(ipt, f, INPUT_CHAIN)
-            ensureContents(ipt, f, INPUT_CHAIN, inputRules())
-            ensureJump(ipt, f, "INPUT", INPUT_CHAIN)
-            ensureChain(ipt, f, OUTPUT_CHAIN)
-            ensureContents(ipt, f, OUTPUT_CHAIN, outputRules())
-            ensureJump(ipt, f, "OUTPUT", OUTPUT_CHAIN)
+            ipt.run(f, listOf("restore", guardStream(f, tetherIfaces, flagOn, daemonRunning, apIsolate)))
         }
-        applyConfine(ipt, tetherIfaces, flagOn, daemonRunning, apIsolate)
+        // the built-in chains' jumps are NOT in the restore stream (the
+        // restore appends to the built-ins — it can't repair them) —
+        // repair from the save-dumps (one per family)
+        for (f in Family.entries) {
+            val dump = ipt.run(f, listOf("save")).out.joinToString("\n")
+            repairJump(ipt, f, "INPUT", INPUT_CHAIN, dump)
+            repairJump(ipt, f, "OUTPUT", OUTPUT_CHAIN, dump)
+            repairConfinementJumps(ipt, f, tetherIfaces, flagOn, daemonRunning, apIsolate, dump)
+        }
+    }
+
+    /** The jump repair: the jump must be the FIRST -A rule of the
+     *  built-in chain (the forward_jump_owner discipline); displaced or
+     *  missing → delete every variant + re-insert at position 1. */
+    private fun repairJump(
+        ipt: Ipt,
+        f: Family,
+        builtin: String,
+        chain: String,
+        dump: String,
+    ) {
+        val forward = dump.lines()
+            .filter { it.startsWith("-A $builtin ") }
+            .map { it.removePrefix("-A $builtin ") }
+        val ours = forward.filter { it.contains("-j $chain") }
+        val firstIsOurs = forward.firstOrNull()?.contains("-j $chain") == true
+        // exactly one, at the top: done. Otherwise (displaced, missing,
+        // or duplicated): delete every variant + re-insert at position 1
+        if (ours.size == 1 && firstIsOurs) return
+        for (spec in ours) {
+            ipt.run(f, listOf("-D", builtin) + spec.split(" "))
+        }
+        ipt.run(f, listOf("-D", builtin, "-j", chain))
+        ipt.run(f, listOf("-I", builtin, "1", "-j", chain) + MARK.split(" "))
+    }
+
+    /** The confinement jumps' repair: the jumps must sit exactly below
+     *  the daemon's whitelist jump (above VPN Hotspot's accept-all) —
+     *  displaced/mis-populated → delete every variant + re-seat. */
+    private fun repairConfinementJumps(
+        ipt: Ipt,
+        f: Family,
+        tetherIfaces: List<String>,
+        flagOn: Boolean,
+        daemonRunning: Boolean,
+        apIsolate: Boolean,
+        dump: String,
+    ) {
+        val forward = dump.lines()
+            .filter { it.startsWith("-A FORWARD ") }
+            .map { it.removePrefix("-A FORWARD ") }
+        val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
+        val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
+        val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
+        val current = forward.filter { it.contains("-j $FWD_CONFINE_CHAIN") }
+        if (current.size == desired.size &&
+            forward.drop(seatIdx).take(current.size) == desired
+        ) return
+        for (spec in current) {
+            ipt.run(f, listOf("-D", "FORWARD") + spec.split(" "))
+            ipt.run(f, listOf("-D", "FORWARD", "-i", tetherIfaceOf(spec.split(" ")), "-j", FWD_CONFINE_CHAIN))
+        }
+        var insertAt = seatIdx + 1
+        for (iface in tetherIfaces) {
+            ipt.run(
+                f,
+                listOf("-I", "FORWARD", insertAt.toString(), "-i", iface, "-j", FWD_CONFINE_CHAIN) +
+                    MARK.split(" "),
+            )
+            insertAt++
+        }
     }
 
     /** The shape-test convenience: the base rules without the
@@ -238,20 +333,43 @@ object DnswlFirewall {
         apIsolate: Boolean,
     ): Boolean {
         for (f in Family.entries) {
-            val inRules = dumpRules(ipt, f, "INPUT")
-            if (inRules.firstOrNull()?.contains("-j $INPUT_CHAIN") != true) return false
-            val outRules = dumpRules(ipt, f, "OUTPUT")
-            if (outRules.firstOrNull()?.contains("-j $OUTPUT_CHAIN") != true) return false
-            if (dumpRules(ipt, f, INPUT_CHAIN) != inputRules()) return false
-            if (dumpRules(ipt, f, OUTPUT_CHAIN) != outputRules()) return false
-            if (dumpRules(ipt, f, FWD_CONFINE_CHAIN) != confinementRules(flagOn, daemonRunning, apIsolate, tetherIfaces)) {
-                return false
-            }
-            val forward = dumpRules(ipt, f, "FORWARD")
-            val wlIdx = forward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
+            // ONE save-dump per family: the whole check from a single
+            // round-trip. FOUR surfaces: the owned chains' contents, the
+            // built-in INPUT/OUTPUT's first-rule ownership (the AFWall
+            // displacement is INVISIBLE to the owned-chain checks — the
+            // save-rewrite's first draft missed the built-ins entirely),
+            // and the FORWARD's confinement seat.
+            val dump = ipt.run(f, listOf("save")).out.joinToString("\n")
+
+            fun ownedRules(chain: String): List<String> = dump.lines()
+                .filter { it.startsWith("-A $chain ") }
+                .map { it.removePrefix("-A $chain ") }
+
+            if (ownedRules(INPUT_CHAIN) != inputRules()) return false
+            if (ownedRules(OUTPUT_CHAIN) != outputRules()) return false
+            if (ownedRules(FWD_CONFINE_CHAIN) !=
+                confinementRules(flagOn, daemonRunning, apIsolate, tetherIfaces)
+            ) return false
+
+            // the built-in INPUT/OUTPUT: our jump must be the FIRST rule
+            val builtInInput = dump.lines()
+                .filter { it.startsWith("-A INPUT ") }
+                .map { it.removePrefix("-A INPUT ") }
+            if (builtInInput.firstOrNull()?.contains("-j $INPUT_CHAIN") != true) return false
+            val builtInOutput = dump.lines()
+                .filter { it.startsWith("-A OUTPUT ") }
+                .map { it.removePrefix("-A OUTPUT ") }
+            if (builtInOutput.firstOrNull()?.contains("-j $OUTPUT_CHAIN") != true) return false
+
+            // the FORWARD's confinement seat: below the daemon's
+            // whitelist jump, above VPN Hotspot's accept
+            val builtInForward = dump.lines()
+                .filter { it.startsWith("-A FORWARD ") }
+                .map { it.removePrefix("-A FORWARD ") }
+            val wlIdx = builtInForward.indexOfFirst { it.contains("-j $WHITELIST_JUMP_CHAIN") }
             val seatIdx = if (wlIdx >= 0) wlIdx + 1 else 0
-            val expectedJumps = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
-            if (forward.drop(seatIdx).take(expectedJumps.size) != expectedJumps) return false
+            val desired = confinementJumps(tetherIfaces).map { it.joinToString(" ") }
+            if (builtInForward.drop(seatIdx).take(desired.size) != desired) return false
         }
         return true
     }

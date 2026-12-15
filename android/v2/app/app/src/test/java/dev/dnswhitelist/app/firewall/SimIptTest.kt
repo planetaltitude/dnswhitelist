@@ -96,7 +96,6 @@ class SimIptTest {
         // same name, other family: a separate chain, still empty
         assertEquals(emptyList<String>(), ipt.rules(Family.V4, "T"))
     }
-}
 
     @Test
     fun restore_creates_flushes_and_appends() {
@@ -146,3 +145,4 @@ class SimIptTest {
         assertTrue(joined.contains("-A INPUT -j DNSWL_INPUT"))
         assertTrue(joined.contains("-P INPUT ACCEPT"))
     }
+}
