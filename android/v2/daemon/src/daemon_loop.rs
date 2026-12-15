@@ -522,6 +522,32 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // owned_rule_specs still covers those shapes; after this run they
     // are gone for good and the sweep is a cheap no-op.
     dedup_existing(ipt, cfg);
+    // stale-iface sweep: owned_rule_specs only knows the CURRENT iface
+    // set — rules bound to interfaces that LEFT the config (the USB
+    // toggle, a tether that moved) survive the keep_alive teardown
+    // forever. Sweep the live -S dumps of the built-in chains for our
+    // marked, iface-scoped rules bound to departed ifaces.
+    for (table, chain, family) in [
+        ("filter", "INPUT", "v4"),
+        ("filter", "FORWARD", "v4"),
+        ("filter", "OUTPUT", "v4"),
+        ("nat", "PREROUTING", "v4"),
+        ("raw", "PREROUTING", "v4"),
+        ("filter", "INPUT", "v6"),
+        ("filter", "FORWARD", "v6"),
+    ] {
+        let dump_args: Vec<String> = if table == "filter" {
+            vec!["-S".into(), chain.into()]
+        } else {
+            vec!["-t".into(), table.into(), "-S".into(), chain.into()]
+        };
+        let dump = ipt.run_capture(&(family, dump_args));
+        let lines: Vec<String> = dump.lines().map(|l| l.to_string()).collect();
+        let current = cfg.all_tether_interfaces.clone();
+        for del in crate::iptables::stale_inline_deletes(table, chain, &lines, &current) {
+            ipt.run_gated(&(family, del));
+        }
+    }
     let jump_ok = {
         let mut jump_check = vec![
             "-C".to_string(),

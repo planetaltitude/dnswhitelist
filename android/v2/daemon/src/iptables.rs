@@ -929,6 +929,146 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
     out
 }
 
+/// The stale-iface sweep, PURE: given ONE chain's `-S` dump lines, the
+/// current tether iface set — the MARKED rules iface-scoped to an
+/// interface that has LEFT the config (the keep_alive teardown never
+/// runs on a config-shape restart, so the last generation's inline
+/// per-iface rules — the tether INPUT baseline, the AP-isolate guards —
+/// would otherwise accumulate forever). Unmarked lines and iface-less
+/// marked lines (the whitelist jumps, the connmark fastpath) survive.
+/// Returns fully-formed delete argv with the `-t` table prefix for
+/// non-filter tables (the Stage-5 lesson: chain-less -D specs were
+/// syntax errors, the sweep became log spam).
+pub fn stale_inline_deletes(
+    table: &str,
+    chain: &str,
+    lines: &[String],
+    current_ifaces: &[String],
+) -> Vec<Vec<String>> {
+    let prefix = format!("-A {chain} ");
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(&prefix) else { continue };
+        if !rest.contains(COMMENT_MARK) {
+            continue; // not ours
+        }
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        let iface = tokens
+            .iter()
+            .position(|t| *t == "-i")
+            .and_then(|p| tokens.get(p + 1).copied());
+        let Some(iface) = iface else { continue }; // iface-less: keep
+        if current_ifaces.iter().any(|c| c == iface) {
+            continue; // still in the config: keep
+        }
+        let mut del = Vec::new();
+        if table != "filter" {
+            del.push("-t".to_string());
+            del.push(table.to_string());
+        }
+        del.push("-D".to_string());
+        del.push(chain.to_string());
+        del.extend(tokens.iter().map(|t| t.to_string()));
+        out.push(del);
+    }
+    out
+}
+
+#[cfg(test)]
+mod stale_inline_deletes_tests {
+    use super::stale_inline_deletes;
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn sweeps_departed_iface_rules() {
+        let input = lines(&[
+            "-A INPUT -i usb0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
+            "-A INPUT -i eth0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
+        ]);
+        let dels = stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]);
+        assert_eq!(dels.len(), 1);
+        let d = &dels[0];
+        assert_eq!(d[0], "-D");
+        assert_eq!(d[1], "INPUT");
+        assert!(d.contains(&"-i".to_string()) && d.contains(&"usb0".to_string()));
+        // the spec tokens survive verbatim (an exact -D match)
+        assert!(d.contains(&"--dport".to_string()) && d.contains(&"5353".to_string()));
+        assert!(d.iter().any(|t| t.contains("dnswhitelist")));
+    }
+
+    #[test]
+    fn keeps_current_iface_and_unmarked_rules() {
+        let input = lines(&[
+            "-A INPUT -i eth0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
+            "-A INPUT -i usb0 -p udp --dport 53 -j ACCEPT", // unmarked: not ours
+        ]);
+        assert!(stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string(), "usb0".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn keeps_iface_less_marked_rules() {
+        // the connmark fastpath + the whitelist jumps carry no -i
+        let input = lines(&[
+            "-A FORWARD -j WHITELIST -m comment --comment dnswhitelist",
+            "-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN -m comment --comment dnswhitelist",
+        ]);
+        assert!(stale_inline_deletes("filter", "FORWARD", &input, &vec!["eth0".to_string()]).is_empty());
+        assert!(stale_inline_deletes("filter", "INPUT", &input, &Vec::<String>::new()).is_empty());
+    }
+
+    #[test]
+    fn nat_deletes_carry_the_table_prefix() {
+        let input = lines(&[
+            "-A PREROUTING -i usb0 -p udp --dport 53 -j REDIRECT --to-ports 5353 -m comment --comment dnswhitelist",
+        ]);
+        let dels = stale_inline_deletes("nat", "PREROUTING", &input, &vec!["eth0".to_string()]);
+        assert_eq!(dels.len(), 1);
+        assert_eq!(&dels[0][0..3], &["-t".to_string(), "nat".to_string(), "-D".to_string()]);
+        assert_eq!(dels[0][3], "PREROUTING");
+    }
+
+    #[test]
+    fn ap_isolate_guards_sweep() {
+        let input = lines(&[
+            "-A FORWARD -i usb0 -o usb0 -j REJECT --reject-with icmp-port-unreachable -m comment --comment dnswhitelist",
+        ]);
+        let dels = stale_inline_deletes("filter", "FORWARD", &input, &vec!["eth0".to_string()]);
+        assert_eq!(dels.len(), 1);
+        assert!(dels[0].contains(&"usb0".to_string()));
+    }
+
+    #[test]
+    fn duplicates_each_get_a_delete() {
+        let input = lines(&[
+            "-A INPUT -i usb0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
+            "-A INPUT -i usb0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
+        ]);
+        assert_eq!(stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]).len(), 2);
+    }
+
+    #[test]
+    fn non_matching_prefix_ignored() {
+        let input = lines(&["-A FORWARD -i usb0 -j DROP -m comment --comment dnswhitelist"]);
+        // the chain name is part of the prefix: FORWARD lines don't sweep INPUT
+        assert!(stale_inline_deletes("filter", "INPUT", &input, &Vec::<String>::new()).is_empty());
+    }
+
+    #[test]
+    fn kernel_normalized_module_order_still_swept() {
+        // the kernel lists comment modules FIRST (the afwall_return_tests
+        // observation) — the marker check is order-agnostic
+        let input = lines(&[
+            "-A INPUT -m comment --comment dnswhitelist -i usb0 -p udp --dport 5353 -j RETURN",
+        ]);
+        assert_eq!(stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]).len(), 1);
+    }
+}
+
+
 pub fn subnet_dns_rules(subnet: &str) -> Vec<Vec<String>> {
     vec![
         v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", CONNMARK_OK_CHAIN]),
