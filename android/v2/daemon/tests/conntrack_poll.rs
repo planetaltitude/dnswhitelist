@@ -92,6 +92,18 @@ fn predicate_truth_table() {
     assert!(!is_blocked_candidate(&udp_flow, &a_udp));
     // ipset grant is per-proto: tcp set doesn't cover udp
     assert!(is_blocked_candidate(&udp_flow, &a_tcp));
+    // the phone's OWN address as the SOURCE = the :53-sourced reply
+    // socket's phantom entries (each reply is a fresh un-NAT'd flow) —
+    // our own egress, never a blocked client flow
+    let mut a_self = allow(&subnets, &[], &[], &[]);
+    a_self.self_addrs.insert("172.18.175.1".to_string());
+    let reply_phantom = CtEntry { src: "172.18.175.1".into(), dst: "172.18.175.128".into(),
+                                  proto: "udp".into(), connmark: 0, assured: false };
+    assert!(!is_blocked_candidate(&reply_phantom, &a_self));
+    // and the same flow WITHOUT the self-addr registered would have been
+    // a candidate (the exclusion is what suppresses it)
+    let a_noself = allow(&subnets, &[], &[], &[]);
+    assert!(is_blocked_candidate(&reply_phantom, &a_noself));
 }
 
 #[test]

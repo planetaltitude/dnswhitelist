@@ -123,17 +123,21 @@ OUTPUT
       ├─ -o tun+ tcp :53 → ACCEPT
       ├─ -o tun+ tcp :853 → ACCEPT    ◀ the daemon's upstream DoT
       ├─ -o tun+ tcp :443 → ACCEPT
-      ├─ udp sport 5353 → ACCEPT      ◀ the resolver's replies to tether
-      ├─ tcp sport 5353 → ACCEPT      ◀ clients — ANY interface, above
-                                      ▼ AFWall's jump
+      ├─ udp sport 5353 → ACCEPT      ◀ the listener-sourced FALLBACK
+      ├─ tcp sport 5353 → ACCEPT      ◀ replies
+      ├─ -s <iface-addr>/32 udp sport 53 -d <subnet> → ACCEPT ◀ the
+      ├─ -s <iface-addr>/32 tcp sport 53 -d <subnet> → ACCEPT ◀ :53-
+                                      ▼ sourced reply socket's exact pair
       └─ (everything else → RETURN ──▶ AFWall's per-app policy, unchanged)
 ```
 
-The `sport 5353` scoping is the narrowness guarantee: only packets from
-the resolver's port are accepted — nothing else on the phone binds that
-port, so the rule cannot open anything but the resolver's replies. The
-replies ACCEPT inside our chain, above AFWall's jump — **AFWall's
-rebuild cycles are structurally irrelevant to the DNS replies**. The
+The narrowness is two-layered: the `sport 5353` pair accepts only the
+listener-sourced fallback (nothing else on the phone binds that port);
+the `sport 53` pair pins the **exact** reply tuple — the tether iface's
+own address as the source, port 53, to that iface's subnet — nothing
+else on the phone can match it. The replies ACCEPT inside our chain,
+above AFWall's jump — **AFWall's rebuild cycles are structurally
+irrelevant to the DNS replies**. The
 existing tunnel exemptions (the `-o tun+` ACCEPTs) already worked this
 way for the daemon's upstream; the LAN-reply rules extend the same
 pattern to the client-facing leg.
@@ -231,9 +235,17 @@ client ─:53─▶ PREROUTING: our REDIRECT :53→:5353 ──▶ INPUT:
   ──▶ the resolver ──▶ the whitelist check ──▶ the upstream DoT:
   DNSWL_OUTPUT: -o tun+ :853 ACCEPT ──▶ tun0 ──▶ the VPN ──▶ the DNS server
   ──▶ the answer ──▶ the pair/hole learned ──▶ the reply:
-  OUTPUT: DNSWL_OUTPUT: sport 5353 ACCEPT ✓ ──▶ SO_BINDTODEVICE=eth0
-  ──▶ eth0 ✓ the client
+  OUTPUT: DNSWL_OUTPUT: the exact-pair ACCEPT ✓ (src=<iface-addr>:53 via
+  the pktinfo cmsg) ──▶ eth0 ✓ the client
 ```
+
+The reply's source = `(the tether iface's addr, port 53)` — the tuple
+the client's DNS stack validates. The listener-sourced replies (sport
+:5353) are dropped by the clients as martians — the python daemon's
+field-proven observation, carried in its source since 1.2.8 — which is
+why the :53-sourced reply socket exists (one persistent send-only
+socket; the per-datagram source pinned by the pktinfo cmsg; the
+per-datagram egress iface replaces SO_BINDTODEVICE).
 
 The non-whitelisted query: REFUSED by the resolver — the fail-closed
 DNS (the answer is a reply, just "not allowed").

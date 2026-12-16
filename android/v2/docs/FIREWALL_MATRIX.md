@@ -81,9 +81,9 @@ port still reads `:53`). No netd fall-open.
 | packet | verdict |
 |---|---|
 | tunnel-bound 53/853/443 (any uid, incl. the daemon) | ACCEPT at our layer (above AFWall's jump) |
-| the resolver's replies — udp/tcp sport :5353, ANY iface | ACCEPT at our layer (above AFWall's jump) — the structural AFWall-independence fix: AFWall's rebuild cycles wipe our uid-0 RETURN inside its chains, but the replies ACCEPT in OUR chain before AFWall's jump is ever reached, so the wipes cannot blackhole them |
+| the resolver's replies — the :53-sourced reply socket: src = (the tether iface's addr, **port 53**), dst = that iface's subnet | ACCEPT at our layer (above AFWall's jump) — the exact pair pinned by the per-iface `-s <addr>/32 --sport 53` accepts: the structural AFWall-independence fix (AFWall's rebuild cycles wipe our uid-0 RETURN inside its chains, but the replies ACCEPT in OUR chain before AFWall's jump is ever reached). The listener-sourced fallback replies (sport :5353) match the sport-5353 accept pair |
 | tunnel-bound, other ports | falls through → AFWall's per-app policy (present) / the OS default (absent) |
-| non-tunnel (any uid incl. the daemon) | AFWall's per-app policy (present) / the OS default (absent) — **no uid-0 exemption** (the sport-5353 ACCEPT covers the resolver's replies; everything else the daemon emits is governed like any app's traffic) |
+| non-tunnel (any uid incl. the daemon) | AFWall's per-app policy (present) / the OS default (absent) — **no uid-0 exemption** (the reply accepts cover only the exact reply pair — the tether iface's addr, port 53, to the tether subnet; everything else the daemon emits is governed like any app's traffic) |
 
 ## D. P2P (client ↔ client — the whitelist's early-RETURNs + the confinement's tether↔tether RETURNs)
 
@@ -124,12 +124,18 @@ port still reads `:53`). No netd fall-open.
   and the daemon's bootstrap reads serialize on
   `servers/<id>/.handoff.lock` — a config+sig pair spans two renames,
   and a read between them used to fail-close to embedded defaults.
-- **The reply anchoring**: the resolver's replies are
-  `SO_BINDTODEVICE`'d to the client's tether interface per reply —
-  the route follows that interface's own routes, never the main
-  table's default — and ACCEPTed in our own `DNSWL_OUTPUT` chain
-  (the sport-5353 LAN exemptions), so AFWall's rebuild cycles are
-  structurally irrelevant to the replies. The per-network fwmarks
+- **The reply anchoring**: the replies egress from the **:53-sourced
+  reply socket** — src = (the tether iface's addr, **port 53**), the
+  tuple the client's DNS stack validates (the listener-sourced replies
+  sport :5353 and the clients drop them as martians — the python
+  daemon's field-proven observation since 1.2.8; the kernel does not
+  reverse-NAT listener-sourced replies for REDIRECT'd queries). One
+  persistent send-only socket (IP_TRANSPARENT when :53 is held); the
+  per-datagram source address and egress iface ride the pktinfo cmsg
+  (`ipi_spec_dst` / `ipi_ifindex` — the per-datagram SO_BINDTODEVICE
+  equivalent), and the replies are ACCEPTed in our own `DNSWL_OUTPUT`
+  chain (the exact-pair sport-53 accepts), so AFWall's rebuild cycles
+  are structurally irrelevant to the replies. The per-network fwmarks
   stay tracked and logged (`reply anchor: <iface> <addr>/<len>
   fwmark 0x… (netId N, table T, via …)` at every bring-up) as the
   verification points — netd's mark scheme moved under the fixed

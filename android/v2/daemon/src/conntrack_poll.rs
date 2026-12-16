@@ -156,6 +156,12 @@ pub fn is_blocked_candidate(e: &CtEntry, allow: &AllowState) -> bool {
     if !allow.in_tether(&e.src) {
         return false;
     }
+    // the phone's own addrs AS THE SOURCE: the :53-sourced reply socket's
+    // phantom entries (each reply is a fresh un-NAT'd flow) — our own
+    // egress, never a blocked client flow
+    if allow.self_addrs.contains(&e.src) {
+        return false;
+    }
     // the server's own addrs: the client's DNS/infra flows to the
     // daemon itself — never blocks (the daemon SERVES these)
     if allow.self_addrs.contains(&e.dst) {
