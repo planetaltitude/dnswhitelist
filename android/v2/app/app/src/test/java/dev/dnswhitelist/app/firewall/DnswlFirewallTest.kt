@@ -19,9 +19,9 @@ class DnswlFirewallTest {
         val ipt = ipt()
         DnswlFirewall.apply(ipt)
         assertTrue(DnswlFirewall.isApplied(ipt))
-        assertEquals(DnswlFirewall.inputRules(), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.inputRules(flagOn = true), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
         assertEquals(DnswlFirewall.outputRules(), ipt.rules(Family.V4, DnswlFirewall.OUTPUT_CHAIN))
-        assertEquals(DnswlFirewall.inputRules(), ipt.rules(Family.V6, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.inputRules(flagOn = true), ipt.rules(Family.V6, DnswlFirewall.INPUT_CHAIN))
     }
 
     /** 2. AFWall displacement: a foreign rule lands at position 1 → the
@@ -68,7 +68,7 @@ class DnswlFirewallTest {
         ipt.run(Family.V4, listOf("-F", "AFWALL_INPUT"))
         ipt.run(Family.V4, listOf("-I", "INPUT", "1", "-j", "AFWALL_INPUT"))
         assertEquals(
-            DnswlFirewall.inputRules(),
+            DnswlFirewall.inputRules(flagOn = true),
             ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN),
         )
         DnswlFirewall.apply(ipt)
@@ -162,7 +162,7 @@ class DnswlFirewallTest {
                     DnswlFirewall.apply(ipt)
                     // daemon-side chains vary; the guard does not
                     assertEquals(
-                        DnswlFirewall.inputRules(),
+                        DnswlFirewall.inputRules(flagOn = true),
                         ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN),
                     )
                     assertEquals(
@@ -311,7 +311,7 @@ class DnswlFirewallTest {
             Verdict.Continue -> true // the built-in policy: ACCEPT
     }
 
-    private fun systemIpt(daemonOn: Boolean, afwall: Boolean): SimIpt {
+    private fun systemIpt(daemonOn: Boolean, afwall: Boolean, flagOn: Boolean = daemonOn): SimIpt {
         val ipt = ipt()
         if (afwall) {
             ipt.run(Family.V4, listOf("-N", "AFWALL_INPUT"))
@@ -327,6 +327,12 @@ class DnswlFirewallTest {
             ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-d", "1.2.3.4", "-j", "ACCEPT"))
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
+            // the v6 fail-closed inline REJECTs (build_ipv6_block_commands'
+            // shape: every tether proto REJECTed inline in v6 FORWARD —
+            // the v6 has no whitelist, it fails closed wholesale)
+            for (proto in listOf("udp", "tcp")) {
+                ipt.run(Family.V6, listOf("-I", "FORWARD", "1", "-i", "eth0", "-p", proto, "-j", "REJECT"))
+            }
         }
         // the configured set = the base tethers (the USB toggle off in
         // this fixture): the unconfigured-candidate DROPs must NOT
@@ -334,7 +340,7 @@ class DnswlFirewallTest {
         DnswlFirewall.apply(
             ipt,
             dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES,
-            flagOn = true, daemonRunning = true, apIsolate = false,
+            flagOn = flagOn, daemonRunning = daemonOn, apIsolate = false,
         )
         return ipt
     }
@@ -348,6 +354,40 @@ class DnswlFirewallTest {
         assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
         // DHCP survives everywhere (the tether must always be able to ask)
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", sport = 68, dport = 67)))
+    }
+
+    /** OFF (the deliberate disable): the restore shape — netd's proxy
+     *  (:53) flows to the phone (the no-whitelist DNS), our dead
+     *  :5353 does not answer, and the phone's own NEW input still
+     *  dies. The lockdown is maintained: no tether-iface RETURNs. */
+    @Test
+    fun posture_off_netdDnsFlows_lockdownKept() {
+        val ipt = systemIpt(daemonOn = false, afwall = false, flagOn = false)
+        // netd's proxied DNS (the client → the phone's :53) survives
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        // our dead :5353 gets nothing (the daemon's teardown is real)
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+        // the lockdown: the phone's other NEW input still dies
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
+        // DHCP survives
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", sport = 68, dport = 67)))
+    }
+
+    /** CRASH with intent-ON: the SIGNED flag stays on → the STRICT
+     *  shape (fail-closed): netd's :53 does NOT open (the DNS dies
+     *  visibly — the fail-closed alert, never a silent fail-open to
+     *  unfiltered DNS), the lockdown held. */
+    @Test
+    fun posture_crash_strictInput_failClosed() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // netd's :53 is NOT opened: the flag is on, the clients' DNS
+        // must come from our (dead) resolver — the fail-closed
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        // the dead :5353: the strict shape RETURNs it toward the
+        // listener socket — which no longer exists (the kernel replies
+        // ICMP-unreachable = the packet is lost). The iptables-level
+        // model shows "accepted"; the fail-closed reality is the dead
+        // listener. Not assertable at this model's layer.
     }
 
     /** ON: the daemon's upstream egress rides the tunnel — the tun+
@@ -811,5 +851,214 @@ class DnswlFirewallTest {
         assertFalse(ipt.chainExists(Family.V4, DnswlFirewall.FWD_CONFINE_CHAIN))
         val dump = ipt.run(Family.V4, listOf("-S")).out.joinToString("\n")
         assertFalse(dump.contains("DNSWL_"))
+    }
+
+    // ── the lifecycle transition chains (the toggle's state machine) ──
+    //
+    // The posture rows above assert the STATIC states; these assert the
+    // TRANSITIONS survive intact: the enable/disable/crash/restart
+    // sequences through the simulator, the full posture (the INPUT
+    // shape + the FORWARD layout + the machinery) at every stage.
+
+    /** The daemon's fail_open teardown, simulated: its chains flushed,
+     *  its jumps removed — "our rules removed, other apps' rules
+     *  intact" (the signed-disable semantics). */
+    private fun daemonFailOpenTeardownSim(ipt: SimIpt) {
+        for (f in listOf(Family.V4, Family.V6)) {
+            ipt.run(f, listOf("-F", "WHITELIST"))
+            ipt.run(f, listOf("-D", "FORWARD", "-j", "WHITELIST"))
+            ipt.run(f, listOf("-X", "WHITELIST"))
+            ipt.run(f, listOf("-D", "INPUT", "-j", "WHITELIST_IN"))
+            ipt.run(f, listOf("-F", "WHITELIST_IN"))
+            ipt.run(f, listOf("-X", "WHITELIST_IN"))
+        }
+    }
+
+    /** The daemon's re-bring-up, simulated: its chains rebuilt (the
+     *  whitelist machinery + the jumps; the dedup-before-insert is the
+     *  real daemon's discipline). */
+    private fun daemonBringUpSim(ipt: SimIpt) {
+        for (f in listOf(Family.V4, Family.V6)) {
+            ipt.run(f, listOf("-N", "WHITELIST"))
+            ipt.run(f, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
+            ipt.run(f, listOf("-A", "WHITELIST", "-j", "REJECT"))
+            ipt.run(f, listOf("-D", "INPUT", "-j", "WHITELIST_IN"))
+            ipt.run(f, listOf("-N", "WHITELIST_IN"))
+            ipt.run(f, listOf("-I", "INPUT", "1", "-j", "WHITELIST_IN"))
+        }
+    }
+
+    private fun assertOnPosture(ipt: SimIpt) {
+        // the INPUT: the strict shape (our resolver only)
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        // the FORWARD: the whitelist machinery + the confinement
+        assertTrue(ipt.rules(Family.V4, "FORWARD").first().contains("-j WHITELIST"))
+        assertTrue(ipt.rules(Family.V4, "FORWARD").any { it.contains(DnswlFirewall.FWD_CONFINE_CHAIN) })
+        assertTrue(DnswlFirewall.isApplied(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = true, apIsolate = false))
+    }
+
+    private fun assertOffPosture(ipt: SimIpt) {
+        // the INPUT: the restore shape (netd's :53 flows, the lockdown kept)
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
+        // the FORWARD: the whitelist machinery gone, the confinement holding,
+        // the tunnel-bound flows passing unfiltered
+        assertFalse(ipt.rules(Family.V4, "FORWARD").any { it.contains("-j WHITELIST") })
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "rmnet0", proto = "tcp", dport = 443, sport = 40000)))
+        assertTrue(DnswlFirewall.isApplied(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = false, daemonRunning = false, apIsolate = false))
+    }
+
+    /** L1 — the enable→disable chain: the OFF posture → the ON posture
+     *  → back to the OFF posture, every stage matching the spec. */
+    @Test
+    fun lifecycle_enableThenDisable_matchesSpec() {
+        // the fresh state: the daemon absent, the flag off
+        val ipt = systemIpt(daemonOn = false, afwall = false, flagOn = false)
+        assertOffPosture(ipt)
+        // the user enables: the daemon spawns and brings its machinery
+        daemonBringUpSim(ipt)
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = true, apIsolate = false)
+        assertOnPosture(ipt)
+        // the user disables: the daemon tears down and exits; the
+        // supervisor lands the daemon-down posture at disable-time
+        daemonFailOpenTeardownSim(ipt)
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = false, daemonRunning = false, apIsolate = false)
+        assertOffPosture(ipt)
+    }
+
+    /** L2 — the disable→enable chain (the re-enable path): the OFF
+     *  posture → the ON posture, the whitelist serving again. */
+    @Test
+    fun lifecycle_disableThenEnable_restoresWhitelist() {
+        val ipt = systemIpt(daemonOn = false, afwall = false, flagOn = false)
+        assertOffPosture(ipt)
+        daemonBringUpSim(ipt)
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = true, apIsolate = false)
+        assertOnPosture(ipt)
+    }
+
+    /** L3 — the crash with intent-ON: the daemon dies WITHOUT teardown
+     *  (its rules persist, fail-closed), the death-hook re-applies the
+     *  same strict shape — idempotent, nothing flips open. */
+    @Test
+    fun lifecycle_crashWithFlagOn_failClosed() {
+        val ipt = systemIpt(daemonOn = true, afwall = false, flagOn = true)
+        assertOnPosture(ipt)
+        // the crash: NO teardown — the rules persist, the process is gone
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false)
+        // the strict INPUT survives the death-hook (the fail-closed:
+        // netd's :53 stays closed, the DNS dies visibly)
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        assertTrue(
+            "the strict shape must re-assert idempotently after a crash",
+            DnswlFirewall.isApplied(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false),
+        )
+    }
+
+    /** L4 — the restart/config/whitelist churn: the daemon's chains
+     *  rebuilt twice in a row — the guard's shapes byte-stable across
+     *  every cycle (the no-leak invariant: the INPUT shape flips only
+     *  on the SIGNED flag, never on a restart or a config change). */
+    @Test
+    fun lifecycle_restartChurn_shapesStable() {
+        val ipt = systemIpt(daemonOn = true, afwall = false, flagOn = true)
+        assertOnPosture(ipt)
+        val inputBefore = ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN)
+        val forwardBefore = ipt.rules(Family.V4, "FORWARD")
+        // restart 1: the daemon's churn (its chains flushed + rebuilt)
+        daemonFailOpenTeardownSim(ipt)
+        daemonBringUpSim(ipt)
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = true, apIsolate = false)
+        assertEquals(inputBefore, ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(forwardBefore, ipt.rules(Family.V4, "FORWARD"))
+        // restart 2: the same, again
+        daemonFailOpenTeardownSim(ipt)
+        daemonBringUpSim(ipt)
+        DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = true, apIsolate = false)
+        assertEquals(inputBefore, ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(forwardBefore, ipt.rules(Family.V4, "FORWARD"))
+        assertOnPosture(ipt)
+    }
+
+    // ── the red-team: the adversarial patterns at the FORWARD layer ──
+    //
+    // The verdict-level assertions for the patterns the red-team walk
+    // probes: the C2 beacons, the CDN-fronting limit, the mislabeled
+    // destinations, the stale-generation flows — v4 and v6. The
+    // resolver-layer and rate-limiter bounds live in the daemon's own
+    // tests (the Rust suite).
+
+    /** RT1 — the CS HTTP(S) C2: the periodic :443/:80 to the
+     *  non-whitelisted IPs — the fail-closed tail REJECTs every one,
+     *  v4 and v6. The whitelist's answers never open these. */
+    @Test
+    fun redteam_httpC2_failClosed_bothFamilies() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // v4: the C2's SYNs to the non-whitelisted IPs
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9", sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 80, dst = "9.9.9.9", sport = 40000)))
+        // the retransmits (the C2's retry pattern): still rejected
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9", sport = 40000, ctstate = "ESTABLISHED")))
+        // v6: the client's v6 traffic is fail-closed rejected wholesale
+        assertFalse(verdict(ipt, Family.V6, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, sport = 40000)))
+    }
+
+    /** RT2 — the CDN-fronting: the C2 behind the WHITELISTED domain's
+     *  own IP on :443 — the IP-hole ACCEPTs it. THE DOCUMENTED L3/L4
+     *  GRANULARITY LIMIT: the host-header fronting is invisible at the
+     *  IP layer; the DNS-whitelist's granularity ends at the resolved
+     *  address. Pinned here so the limit is a known, tested fact —
+     *  not a surprise. */
+    @Test
+    fun redteam_cdnFronting_onWhitelistedIp_accepted_documentedLimit() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // the hole = the (client ↔ 1.2.3.4) pair from the fixture — the
+        // C2's :443 to THE SAME IP rides the hole
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "1.2.3.4", sport = 40000)))
+        // the DIFFERENT IP on the same port: still dark (the granularity
+        // is per-address, not per-domain-intent)
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "1.2.3.5", sport = 40000)))
+    }
+
+    /** RT3 — the mislabeled destination: a flow toward an IP the
+     *  client never resolved through us — no hole, the tail REJECTs
+     *  regardless of how the address was labeled upstream. */
+    @Test
+    fun redteam_mislabeledDestination_failClosed() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // the client's flow to an address outside every hole/pair —
+        // labeled "whitelisted" by the client's own resolver, our
+        // kernel has no hole for it
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "198.51.100.7", sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "udp", dport = 123, dst = "198.51.100.7", sport = 40000)))
+    }
+
+    /** RT4 — the stale-generation flows: a flow connmark-marked with an
+     *  OLD generation (pre-restart) — the fastpath's gen-match fails,
+     *  the packet re-judges through the rules and the hole re-accepts
+     *  + re-marks (the still-allowed flows survive the restart; the
+     *  de-whitelisted ones die at the tail). */
+    @Test
+    fun redteam_staleGeneration_reJudged_stillAllowedSurvives() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // the paired dst with a STALE connmark: the fastpath misses,
+        // the rules re-judge — the pair rule re-accepts (the hole is
+        // destination-scoped, not generation-scoped)
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "1.2.3.4", sport = 40000, ctstate = "ESTABLISHED", connmark = 0x1L)))
+        // the stale-marked flow to a NON-hole dst: dies at the tail
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 443, dst = "9.9.9.9", sport = 40000, ctstate = "ESTABLISHED", connmark = 0x1L)))
+    }
+
+    /** RT5 — the client-DoT: the tether client's :853 attempts —
+     *  policy-rejected (the clients use our resolver); the DNS still
+     *  works via the intercepted :53. Both families. */
+    @Test
+    fun redteam_clientDot853_rejected_bothFamilies() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 853, dst = "45.83.223.209", sport = 40000)))
+        assertFalse(verdict(ipt, Family.V6, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 853, sport = 40000)))
     }
 }

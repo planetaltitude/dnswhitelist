@@ -182,12 +182,28 @@ class DaemonSupervisorService : Service() {
                 // self-tears-down (fail_open) on its own mtime watch;
                 // here: the monitor stands down (no respawn) + the
                 // foreground UI clears. The daemon's exit completes the
-                // disable. The guard already ran in spawnDaemon (if a
-                // respawn was pending).
+                // disable — and THEN the daemon-down posture lands
+                // IMMEDIATELY (the INPUT restore-shape: netd's :53
+                // flows). The pre-rc6 gap: the strict INPUT shape
+                // lingered until the 30s pass (the clients' DNS dead
+                // for 30+s after disable).
                 beginToggle()
                 stopping = true
                 monitorThread?.interrupt()
                 stopForeground(STOP_FOREGROUND_REMOVE)
+                daemonPid?.let { pid ->
+                    val deadline = System.currentTimeMillis() + 20_000
+                    while (System.currentTimeMillis() < deadline) {
+                        val alive = Shell.cmd("kill -0 $pid 2>/dev/null && echo alive || echo gone")
+                            .exec().out.lastOrNull()?.trim() == "alive"
+                        if (!alive) break
+                        Thread.sleep(250)
+                    }
+                    Shell.cmd("kill -KILL $pid 2>/dev/null").exec() // failsafe
+                }
+                daemonPid = null
+                applyGuard() // flagOn=false → the restore shape, landed at disable-time
+                confirmToggle() // the disable is confirmed: the posture landed
                 // NOT stopSelf: the toggle may re-enable → ACTION_RESTART
             }
             else -> {

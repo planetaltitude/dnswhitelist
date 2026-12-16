@@ -1739,7 +1739,23 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             Err(_) => break, // shutdown or fatal
         };
         if !shared.rate_limiter_udp.allow(&src.ip().to_string()) {
-            shared.log(format!("[-] Rate limited: {}", src.ip()));
+            RATE_LIMITED_DROPS.fetch_add(1, Ordering::Relaxed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let last = RATE_LIMITED_WARN_AT.load(Ordering::SeqCst);
+            if now.saturating_sub(last) >= 60
+                && RATE_LIMITED_WARN_AT
+                    .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let dropped = RATE_LIMITED_DROPS.swap(0, Ordering::Relaxed);
+                shared.log(format!(
+                    "[-] rate limited {} queries in the last 60s; the last from {}",
+                    dropped, src.ip(),
+                ));
+            }
             continue;
         }
         let shared = shared.clone();
@@ -1785,6 +1801,37 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         std::thread::spawn(move || {
             let log = shared.log.clone();
             let mut sink = RuleInsertSink { shared: shared.clone() };
+            // The mislabel check: the REDIRECTed query's pre-NAT
+            // destination must be one of OUR tether addresses. Anything
+            // else reaching the resolver is a mislabeled/foreign packet
+            // (a raw-socket attacker, a policy-table escape) — dropped
+            // with a bounded warning carrying the detail. The
+            // orig-dst-less fallback (the sockopt hiccup) proceeds
+            // unfiltered: failing closed there would take down all DNS
+            // on a sockopt hiccup.
+            if let Some((dst_ip, dst_port)) = _orig {
+                if !crate::listeners::addr_in_tracked_subnets(&shared.reply_marks, dst_ip) {
+                    MISLABELED_DROPS.fetch_add(1, Ordering::Relaxed);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let last = MISLABELED_WARN_AT.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= 60
+                        && MISLABELED_WARN_AT
+                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        let dropped = MISLABELED_DROPS.swap(0, Ordering::Relaxed);
+                        log(format!(
+                            "[!] dropped {} mislabeled/foreign queries in the last 60s; the last: src={} orig-dst={}:{} (not a tracked tether address)",
+                            dropped, src, dst_ip, dst_port,
+                        ));
+                    }
+                    shared.udp_workers.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+            }
             if let Some(r) = run_query_split(&shared, &data, &src.ip().to_string(), shared.cfg.upstream_dns, &mut sink) {
                 // the reply's routing anchor: SO_BINDTODEVICE the client's
                 // tether interface — the route then follows THAT
@@ -1821,6 +1868,22 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 
 /// Unix-seconds of the last UDP_WORKER-cap drop warning (rate limit).
 static UDP_WORKER_DROP_LOGGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The mislabeled/foreign-query drop bookkeeping: the drop counter +
+/// the last warning's unix-seconds (the same 60s-dedup pattern as the
+/// worker-cap warning — a flood must not spam the log, which is
+/// itself a DoS on the log).
+static MISLABELED_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static MISLABELED_WARN_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The rate-limited query/connection bookkeeping: the same 60s-dedup
+/// pattern for both listeners' limiters.
+static RATE_LIMITED_DROPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static RATE_LIMITED_WARN_AT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 /// Split-phase query execution for listener threads: validate under lock,
@@ -2102,7 +2165,23 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     }
                 }
                 if !shared.rate_limiter_tcp.allow(&addr.ip().to_string()) {
-                    shared.log(format!("[-] Rate limited: {}", addr.ip()));
+                    RATE_LIMITED_DROPS.fetch_add(1, Ordering::Relaxed);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let last = RATE_LIMITED_WARN_AT.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= 60
+                        && RATE_LIMITED_WARN_AT
+                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        let dropped = RATE_LIMITED_DROPS.swap(0, Ordering::Relaxed);
+                        shared.log(format!(
+                            "[-] rate limited {} connections in the last 60s; the last from {}",
+                            dropped, addr.ip(),
+                        ));
+                    }
                     continue;
                 }
                 let shared = shared.clone();

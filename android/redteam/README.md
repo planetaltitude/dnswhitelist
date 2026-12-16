@@ -6,8 +6,10 @@ firewall from the least-privileged position: the client side. No root, one
 permission (`INTERNET` + the normal install-time `ACCESS_NETWORK_STATE`
 for gateway auto-detection from the OS IP config).
 
-119 probes in seven groups, **1:1 parity with `linux/redteam/redteam.py`**
-(same probe ids, same expected-vs-observed semantics): 19 app-parity
+122 probes in seven groups. **Probe parity with `linux/redteam/redteam.py`
+has drifted** — the Linux suite is at 146 (the newer probes never got
+ported; see the alignment section below). The probe *semantics* remain
+1:1 (same probe ids, same expected-vs-observed semantics): 19 app-parity
 probes + 22 wave-2 (resolution-bypass and fuzz families) + 30 wave-3
 (qtype/class/flag variance, watcher-evasion, port-breadth matrices, the
 ICMP plane, UPnP discovery) + 13 wave-4 parser-attack probes + 30
@@ -113,3 +115,22 @@ again for the `fc.dark_sweep`.
 A FAIL is a real finding; a SKIP just means the precondition (learned IP,
 peer IP, prior run) was missing. Copy the report into the release notes /
 bug report.
+
+## Alignment with the Linux suite (test_redteam.py)
+
+The Android suite's probe list drifted from the Linux twin: the Linux
+suite is at 146 probes, the Android app at 122 — the Linux-side
+additions (the svcb64/any-whitelisted/ns-glue-strip/whitelisted-qtype
+family, the newer fuzz waves, the raw-socket probes, the
+sustained-rate-recovery and pair-persistence pairs, the adb/debug-port/
+control-plane evasion probes) never got ported, and the interleaving
+drifted. The probe *semantics* are 1:1; the ordering and coverage are
+not.
+
+The sync discipline: when a probe is added to `linux/redteam`, the
+same probe lands in `Suite.kt`'s list at the same relative position
+in the same run. The new adversarial probes (the Cobalt Strike C2
+patterns, the reflected DNS, the mislabeled packets) land on BOTH
+sides in the same commit. The raw-socket probes (`raw.*`) are
+Linux-only by nature (root raw sockets) — the Android suite skips
+them by design.

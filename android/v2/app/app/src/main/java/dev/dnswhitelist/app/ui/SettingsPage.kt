@@ -534,8 +534,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Text(
             "• VPN Hotspot (github.com/Mygod/VPNHotspot) — the tethering " +
                 "app: ethernet (eth0) or Wi-Fi (wlan1) tether. USB " +
-                "tethering (usb0/rndis0) is optional — Settings toggle, " +
-                "default off; prefer ethernet.",
+                "tethering (usb0/rndis0/ncm0) is optional — Settings " +
+                "toggle, default off; prefer ethernet. Its service must " +
+                "stay running: it provides the tether→VPN routing and " +
+                "masquerade — without it no tether client reaches the " +
+                "internet through the tunnel.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -592,11 +595,14 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Spacer(Modifier.height(6.dp))
         Text(
             "5. Turn the whitelist off with the Settings toggle " +
-                "(biometric-gated): the daemon pauses and the tether " +
-                "stays CONFINED to the VPN tunnel — DNS and direct " +
-                "(non-tunnel) egress die; tunnel-bound traffic flows " +
-                "unfiltered (the VPN's egress policy governs). Closing " +
-                "the app while the toggle is ON changes nothing — " +
+                "(biometric-gated): the daemon pauses, tether clients " +
+                "switch to this phone's own DNS resolvers (unfiltered " +
+                "answers), tunnel-bound traffic keeps flowing through " +
+                "the VPN unfiltered (the VPN's egress policy governs), " +
+                "direct (non-tunnel) egress stays blocked, and tether " +
+                "clients still cannot reach this phone itself. " +
+                "Re-enabling restores the whitelist DNS and filtering. " +
+                "Closing the app while the toggle is ON changes nothing — " +
                 "keep-alive keeps the supervisor (and the confinement) " +
                 "enforcing.",
             style = MaterialTheme.typography.bodySmall,

@@ -37,22 +37,37 @@ object DnswlFirewall {
     const val OUTPUT_CHAIN = "DNSWL_OUTPUT"
     private const val MARK = "-m comment --comment dnswhitelist"
 
-    /** The desired DNSWL_INPUT contents, in order. Iface-agnostic on
-     *  purpose: the tether-DNS RETURN matches the daemon's resolver
-     *  port, not interface names — zero drift when ifaces appear,
-     *  renumber, or the USB set changes (an unconfigured iface's other
-     *  traffic still dies at the DROP). */
-    fun inputRules(): List<String> = listOf(
-        "-i lo -j RETURN",
-        "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
-        "-p udp --sport 67 --dport 68 -j RETURN",
-        "-p udp --sport 68 --dport 67 -j RETURN",
-        "-p udp --sport 546 --dport 547 -j RETURN",
-        "-p udp --sport 547 --dport 546 -j RETURN",
-        "-p udp --dport 5353 -j RETURN",
-        "-p tcp --dport 5353 -j RETURN",
-        "-m conntrack --ctstate NEW -j DROP",
-    )
+    /** The desired DNSWL_INPUT contents. State-shaped by the SIGNED
+     *  toggle (flagOn — NOT the process liveness: a crash with intent-ON
+     *  keeps the strict shape, fail-closed, DNS visibly dead; a
+     *  deliberate OFF flips to the restore shape):
+     *  - flagOn (the daemon carries it): the strict — the clients' DNS
+     *    = our :5353 resolver only; everything else NEW-dropped.
+     *  - !flagOn (the deliberate OFF): the restore — udp/tcp :53 RETURN
+     *    (netd's proxy: the unfiltered DNS), the NEW→DROP lockdown kept
+     *    (no tether-iface RETURNs: the clients reach the phone for
+     *    DNS/DHCP only, in both modes).
+     *  The daemon-running case = flagOn by definition (the daemon only
+     *  runs when enabled). */
+    fun inputRules(flagOn: Boolean): List<String> = buildList {
+        add("-i lo -j RETURN")
+        add("-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
+        add("-p udp --sport 67 --dport 68 -j RETURN")
+        add("-p udp --sport 68 --dport 67 -j RETURN")
+        add("-p udp --sport 546 --dport 547 -j RETURN")
+        add("-p udp --sport 547 --dport 546 -j RETURN")
+        if (flagOn) {
+            // the daemon's resolver: the whitelist-only DNS
+            add("-p udp --dport 5353 -j RETURN")
+            add("-p tcp --dport 5353 -j RETURN")
+        } else {
+            // the deliberate OFF: netd's proxy (the phone's upstream
+            // resolvers) — the no-whitelist DNS
+            add("-p udp --dport 53 -j RETURN")
+            add("-p tcp --dport 53 -j RETURN")
+        }
+        add("-m conntrack --ctstate NEW -j DROP")
+    }
 
     /** The desired DNSWL_OUTPUT contents: the tunnel exemptions —
      *  terminal ACCEPT at our layer, above AFWall's jump: tunnel-bound
@@ -142,7 +157,7 @@ object DnswlFirewall {
         for (chain in listOf(INPUT_CHAIN, OUTPUT_CHAIN, FWD_CONFINE_CHAIN)) {
             append(":$chain - [0:0]\n")
         }
-        for (r in inputRules()) append("-A $INPUT_CHAIN $r\n")
+        for (r in inputRules(flagOn)) append("-A $INPUT_CHAIN $r\n")
         for (r in outputRules()) append("-A $OUTPUT_CHAIN $r\n")
         for (r in confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)) {
             append("-A $FWD_CONFINE_CHAIN $r\n")
@@ -317,7 +332,7 @@ object DnswlFirewall {
 
     /** The chain state exactly as `apply` would leave it — the tests'
      *  oracle. */
-    fun expectedInputRules(): List<String> = inputRules()
+    fun expectedInputRules(flagOn: Boolean): List<String> = inputRules(flagOn)
     fun expectedOutputRules(): List<String> = outputRules()
 
     /** Full removal: delete all jumps (marked, then the bare legacy
@@ -363,7 +378,7 @@ object DnswlFirewall {
                 .filter { it.startsWith("-A $chain ") }
                 .map { it.removePrefix("-A $chain ") }
 
-            if (ownedRules(INPUT_CHAIN) != inputRules()) return false
+            if (ownedRules(INPUT_CHAIN) != inputRules(flagOn)) return false
             if (ownedRules(OUTPUT_CHAIN) != outputRules()) return false
             if (ownedRules(FWD_CONFINE_CHAIN) !=
                 confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)

@@ -252,6 +252,25 @@ pub fn set_so_bindtodevice<S: std::os::fd::AsRawFd>(sock: &S, iface: &str) -> bo
     rc == 0
 }
 
+/// True when `ip` falls inside any tracked tether subnet. The
+/// REDIRECTed DNS queries' pre-NAT destination must be one of OUR
+/// tether addresses — anything else reaching the resolver is a
+/// mislabeled/foreign packet (a raw-socket attacker, a policy-table
+/// escape) and gets dropped at the application layer with a warning.
+/// Pure.
+pub fn addr_in_tracked_subnets(
+    marks: &[(std::net::Ipv4Addr, u8, u32, String)],
+    ip: std::net::Ipv4Addr,
+) -> bool {
+    let c = u32::from(ip);
+    marks.iter().any(|(net, len, _, _)| {
+        let n = u32::from(*net);
+        let l = (*len).min(32);
+        let mask = if l == 0 { 0 } else { u32::MAX << (32 - l) };
+        (n & mask) == (c & mask)
+    })
+}
+
 /// Insert into the iface map under the tracking policy: BOUNDED
 /// (`cap`) and DISJOINT (two tracked subnets may never overlap — an
 /// overlapping pair would make the client's network ambiguous). On an
@@ -539,6 +558,26 @@ default dev tun0 table 1051";
         assert_eq!(iface_for_client(&marks, Ipv4Addr::new(10, 198, 228, 186)), Some("eth0".to_string()));
         assert_eq!(iface_for_client(&marks, Ipv4Addr::new(10, 75, 139, 4)), Some("ncm0".to_string()));
         assert_eq!(iface_for_client(&marks, Ipv4Addr::new(192, 168, 1, 1)), None);
+    }
+
+    #[test]
+    fn addr_in_tracked_subnets_membership() {
+        let m = vec![
+            (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000, "eth0".to_string()),
+            (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000, "ncm0".to_string()),
+        ];
+        assert!(addr_in_tracked_subnets(&m, Ipv4Addr::new(10, 198, 228, 186)));
+        assert!(addr_in_tracked_subnets(&m, Ipv4Addr::new(10, 75, 139, 4)));
+        // the outside: foreign, mislabeled
+        assert!(!addr_in_tracked_subnets(&m, Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(!addr_in_tracked_subnets(&m, Ipv4Addr::new(10, 198, 229, 1)));
+        // the /0 edge: everything is inside
+        let z = vec![(Ipv4Addr::new(0, 0, 0, 0), 0, 0, "any".to_string())];
+        assert!(addr_in_tracked_subnets(&z, Ipv4Addr::new(1, 2, 3, 4)));
+        // the /32 edge: only the exact address
+        let h = vec![(Ipv4Addr::new(10, 0, 0, 1), 32, 0, "host".to_string())];
+        assert!(addr_in_tracked_subnets(&h, Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(!addr_in_tracked_subnets(&h, Ipv4Addr::new(10, 0, 0, 2)));
     }
 
     #[test]

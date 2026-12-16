@@ -1478,3 +1478,38 @@ fn confinement_seat_err_when_excess_jumps() {
     assert_eq!(plan[0], (2, "wlan1".to_string()), "the re-seat starts right below the whitelist jump");
     assert_eq!(plan[4], (6, "ncm0".to_string()));
 }
+
+// ── the iface-map's renumbering guard ──
+//
+// The tether subnet renumbers between boots/sessions (the rc4/rc5
+// field data: 10.238.179.x → 10.198.228.x → 10.89.164.x). The map is
+// rebuilt at every bring-up, so the client's OLD subnet must miss the
+// rebuilt map (no stale anchoring) and the NEW subnet must hit.
+
+#[test]
+fn iface_map_renumbering_old_client_misses_new_hits() {
+    let mut m: Vec<(std::net::Ipv4Addr, u8, u32, String)> = vec![(
+        std::net::Ipv4Addr::new(10, 198, 228, 89),
+        24,
+        0x6a0000,
+        "eth0".to_string(),
+    )];
+    let client_old = std::net::Ipv4Addr::new(10, 198, 228, 186);
+    assert_eq!(
+        dns_whitelist_daemon::listeners::iface_for_client(&m, client_old),
+        Some("eth0".to_string())
+    );
+    // the renumber: the map rebuilt with the NEW subnet
+    m.clear();
+    m.push((
+        std::net::Ipv4Addr::new(10, 89, 164, 23),
+        24,
+        0x10067,
+        "eth0".to_string(),
+    ));
+    assert_eq!(dns_whitelist_daemon::listeners::iface_for_client(&m, client_old), None, "the old client's subnet is gone from the map — no stale anchoring");
+    assert_eq!(
+        dns_whitelist_daemon::listeners::iface_for_client(&m, std::net::Ipv4Addr::new(10, 89, 164, 186)),
+        Some("eth0".to_string())
+    );
+}

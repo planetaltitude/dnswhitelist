@@ -71,7 +71,7 @@ tag (monotonic; v1.2.8 shipped 430).
   returns. The distinction rides the signed flag: the supervisor knows
   the difference between "the user turned it off" and "it broke".
 
-### The rc2→rc4 field fixes (the device walk's findings)
+### The rc2→rc6 field fixes (the device walk's findings)
 - **The supervisor's guard restore never actually ran** (rc4 root
   cause): the "restore" verb was joined into a shell pseudo-command
   (`iptables restore <multiline-stream>`) that no iptables binary
@@ -119,6 +119,31 @@ tag (monotonic; v1.2.8 shipped 430).
   the same pgrep + `/proc/<pid>/exe` verification the adoption path
   uses, and every emitted command is fixed tokens plus explicit
   values (the daemon was already pure argv).
+- **The replies are device-bound, not fwmark-marked (rc6)**: the
+  resolver's replies to tether clients are `SO_BINDTODEVICE`'d to the
+  client's interface per reply — the route follows that interface's
+  own routes, never the main table's default. The old fixed reply
+  fwmark (`0x20000` = "netId 2") only worked on the boots where the
+  tether's network happened to *be* netId 2 — netd's policy-table
+  scheme moved underneath it (the rc4/rc5 walk's "tethering works
+  sometimes"), and the per-network fwmarks are now tracked and logged
+  (`reply anchor: <iface> … (netId N, table T, via …)`) as the
+  verification points instead.
+- **The INPUT baseline is state-shaped by the signed toggle (rc6)**:
+  daemon ON = the strict `:5353` shape (the whitelist-only DNS);
+  daemon OFF = the netd-`:53` restore shape (the no-whitelist DNS via
+  the phone's own resolvers) — the lockdown maintained in both modes
+  (the clients reach the phone for DNS/DHCP only), and the shape keys
+  on the SIGNED toggle, not the process liveness: a crash with
+  intent-ON keeps the strict shape — the DNS fails closed, visibly.
+  The disable lands the restore shape at disable-time (the bounded
+  exit-wait + the apply), closing the 30-second dead-DNS window.
+- **The lifecycle + anti-thrash suite**: the enable/disable/crash/
+  restart transition chains asserted end-to-end through the simulator,
+  the re-assert cycles byte-stable (the re-assert war detector), the
+  iface-map's renumbering guard, and the duplicate-confinement-jump
+  collapse (two writers once both seated their own set and every
+  check stayed green with ten jumps).
 
 ### Pre-release (RC) support in the pipeline
 - Any hyphenated version (`1.2.9-rc1`) is a semver pre-release: the
