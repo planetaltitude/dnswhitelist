@@ -1322,6 +1322,23 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         (log)("[!] xt_comment unavailable; shared-chain rules unmarked (fail_open sweep falls back to shape matching)".to_string());
     }
 
+    // the :53-sourced raw reply socket: created BEFORE the listeners so
+    // the workers find it set. NO port bind (the first attempt's :53
+    // bind broke VPN Hotspot's tether setup — the system's dnsmasq owns
+    // the tether's :53); the headers are self-built instead.
+    match crate::listeners::raw_reply_socket() {
+        Ok(s) => {
+            let _ = REPLY_SOCK.set(s);
+            (log)("[*] reply socket: raw (IP_HDRINCL) — replies source from the client's server-tuple, no port bind".to_string());
+        }
+        Err(e) => {
+            (log)(format!(
+                "[!] raw reply socket creation failed: {} — replies fall back to the listener source (sport 5353; clients may drop them as martians)",
+                e
+            ));
+        }
+    }
+
     // tap binds FIRST: the TEE rule's emission consults TAP_ARMED
     // (the mirror rule only exists while a listener is bound)
     let tap_bound = crate::tapmirror::bind_taps(&cfg.tether_interfaces, &log);
@@ -1867,26 +1884,62 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 }
             }
             if let Some(r) = run_query_split(&shared, &data, &src.ip().to_string(), shared.cfg.upstream_dns, &mut sink) {
-                // the reply's routing anchor: SO_BINDTODEVICE the client's
-                // tether interface — the route then follows THAT
-                // interface's own routes (its connected route reaches the
-                // client), never the main table's default (the tunnel).
-                // The per-query clone makes the per-reply set race-free.
-                // Listener-sourced (sport 5353) = the rc7-proven shape;
-                // whether the kernel reverse-NATs the sport to :53 is
-                // the open question the paired query/reply logs and the
-                // conntrack reply-counters adjudicate (the rc8 walk's
-                // [UNREPLIED] cycling vs rc7's "worked most of the
-                // time"). The :53-sourced socket variant was REVERTED:
-                // its :53 bind broke VPN Hotspot's tether setup
-                // (EADDRINUSE — the "internal error" the walk surfaced).
+                // the reply's routing anchor. PRIMARY path: the raw
+                // :53-sourced reply socket — ONE sendmsg with the IPv4+UDP
+                // headers self-built (src = the client's intended
+                // server-addr, port 53) and the pktinfo cmsg pinning the
+                // egress iface (the client's tether iface). The listener-
+                // sourced replies sport :5353 and the clients drop them
+                // as martians (the python daemon's field-proven
+                // observation; the wire-capture confirmed the reply
+                // frames absent from eth0). FALLBACK path (no raw socket
+                // / no ifindex / no addr / v6): the listener clone +
+                // SO_BINDTODEVICE, logged as anchor=.
                 let mut anchor = String::from("UNBOUND");
+                let mut sent = false;
                 if let std::net::IpAddr::V4(client) = src.ip() {
                     if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
-                        if !crate::listeners::set_so_bindtodevice(&reply_sock, &iface) {
-                            log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
+                        anchor = iface.clone();
+                        // the reply's source address = the tether iface's
+                        // own address (what the client sent to) — the
+                        // same value the DNSWL_OUTPUT sport-53 accept
+                        // pins; from the bring-up's detected subnet
+                        // string ("10.33.52.243/24" → "10.33.52.243")
+                        let spec_ip = shared
+                            .cfg
+                            .tether_interfaces
+                            .iter()
+                            .position(|i| i == &iface)
+                            .and_then(|i| shared.cfg.tether_subnets.get(i))
+                            .and_then(|sub| sub.split('/').next().map(String::from))
+                            .and_then(|a| a.parse::<std::net::Ipv4Addr>().ok());
+                        let reply = REPLY_SOCK.get().and_then(|sock| {
+                            let ifidx = crate::listeners::ifindex_of(&iface)?;
+                            Some((sock, ifidx))
+                        });
+                        if let (Some((sock, ifidx)), Some(sip)) = (reply, spec_ip) {
+                            match crate::listeners::send_reply_raw(
+                                sock, &r, src, ifidx, sip,
+                            ) {
+                                Ok(_) => {
+                                    log(format!(
+                                        "reply: → {} id={} len={} src={}:53 via={} (raw)",
+                                        src,
+                                        dns_id(&r),
+                                        r.len(),
+                                        sip,
+                                        iface,
+                                    ));
+                                    sent = true;
+                                }
+                                Err(e) => {
+                                    log(format!(
+                                        "[!] raw reply send failed: {} -> {} bytes: {} (errno {}); falling back to the listener source",
+                                        src, r.len(), e, e.raw_os_error().unwrap_or(-1),
+                                    ));
+                                }
+                            }
                         }
-                        anchor = iface;
                     } else {
                         // LOUD (the rc8 walk's silent-loss candidate): no
                         // anchor = the reply's route falls to the policy
@@ -1897,28 +1950,37 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                         ));
                     }
                 }
-                match reply_sock.send_to(&r, src) {
-                    Ok(_) => {
-                        log(format!(
-                            "reply: → {} id={} len={} anchor={} (listener)",
-                            src,
-                            dns_id(&r),
-                            r.len(),
-                            anchor,
-                        ));
+                if !sent {
+                    if let std::net::IpAddr::V4(client) = src.ip() {
+                        if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
+                            if !crate::listeners::set_so_bindtodevice(&reply_sock, &iface) {
+                                log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
+                            }
+                        }
                     }
-                    Err(e) => {
-                        stats.reply_errors.fetch_add(1, Ordering::Relaxed);
-                        // full tuple + errno: distinguishes route (ENETUNREACH/
-                        // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
-                        // failure classes for the wlan1-reply bug
-                        log(format!(
-                            "[!] reply send failed: {} -> {} bytes: {} (errno {})",
-                            src,
-                            r.len(),
-                            e,
-                            e.raw_os_error().unwrap_or(-1),
-                        ));
+                    match reply_sock.send_to(&r, src) {
+                        Ok(_) => {
+                            log(format!(
+                                "reply: → {} id={} len={} anchor={} (listener)",
+                                src,
+                                dns_id(&r),
+                                r.len(),
+                                anchor,
+                            ));
+                        }
+                        Err(e) => {
+                            stats.reply_errors.fetch_add(1, Ordering::Relaxed);
+                            // full tuple + errno: distinguishes route (ENETUNREACH/
+                            // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
+                            // failure classes for the wlan1-reply bug
+                            log(format!(
+                                "[!] reply send failed: {} -> {} bytes: {} (errno {})",
+                                src,
+                                r.len(),
+                                e,
+                                e.raw_os_error().unwrap_or(-1),
+                            ));
+                        }
                     }
                 }
             }
@@ -1931,6 +1993,16 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 static UDP_WORKER_DROP_LOGGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+
+/// The :53-sourced raw reply socket (see listeners::raw_reply_socket
+/// for the design): ONE persistent SOCK_RAW/IP_HDRINCL socket; per
+/// reply the IPv4+UDP headers are self-built with src = (the tether
+/// iface's addr, 53) and the pktinfo cmsg pins the egress iface. Set
+/// once at bring-up; absent (a failed creation) = the workers fall
+/// back to the listener-sourced send — the pre-fix behavior, logged
+/// at bring-up.
+static REPLY_SOCK: std::sync::OnceLock<std::net::UdpSocket> =
+    std::sync::OnceLock::new();
 
 /// Unix-seconds of the last TCP-cap drop warning (rate limit).
 static TCP_CLIENT_DROP_LOGGED: std::sync::atomic::AtomicU64 =
