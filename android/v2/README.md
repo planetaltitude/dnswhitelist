@@ -56,7 +56,26 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   without AFWall+ present. [`afwall_custom.sh`](afwall_custom.sh) is
   optional-legacy: extra daemon-down hardening for installs that want
   it (its per-iface FORWARD drops sit below VPN Hotspot's accept-all
-  and only matter while the daemon is off).
+  and only matter while the daemon is off). AFWall+'s own **startup
+  script** option is a separate hazard: ticking it may soft-brick a
+  GrapheneOS phone at boot (cause unclear, possibly unrelated to
+  dnswhitelist — treat it as unticked on GrapheneOS). **Recovery if
+  bricked**: boot into safe mode → uninstall AFWall+ → boot back to
+  normal mode (root intact) → reinstall → tick/untick the
+  startup-script option once, which triggers AFWall+'s own
+  startup-script cleanup path.
+- **A phone in this setup is the tether SERVER only.** Do not also use
+  a phone running this app as a tether *client*: the app's INPUT
+  baseline (its default-deny, kept armed whenever the app is open)
+  blocks the tether's DNS replies from being received on that phone —
+  queries transmit fine, answers are silently dropped ("DNS answered,
+  page dead"), and the symptom reads exactly like a server-side fault.
+  If you must flip a phone between the server and client roles:
+  **restart it and leave DNS Whitelist closed on the client side.**
+  Diagnosed the long way on 2026-12-16: the server's walk-instrument
+  showed perfectly-formed replies (raw socket, `src=<iface>:53`)
+  leaving the phone while the client's 1.2.8-era firewall ate every
+  one of them.
 
 ## Install
 

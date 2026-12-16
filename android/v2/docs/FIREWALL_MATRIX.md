@@ -151,6 +151,12 @@ port still reads `:53`). No netd fall-open.
   tether (its OS marks the tether unvalidated and prefers its own
   radios) — bitten twice (rc2, rc6-era). Check the client's network
   status before blaming the stack.
+- The client phone must not be running this app's firewall: its INPUT
+  baseline blocks the tether's DNS replies (the both-ends interaction —
+  the README's Requirements note). Server-side walks: rule out the
+  client's app state before touching the server's rules. Revisit the
+  client-side use once 1.2.9-rc8 is confirmed working (which would
+  allow disable on the client).
 - The disable completes via the daemon's own fail_open teardown plus
   the bounded exit-wait; the INPUT shape is STATIC (the ctorig `:53`
   RETURN is part of the always-on ruleset), so no apply is needed at
