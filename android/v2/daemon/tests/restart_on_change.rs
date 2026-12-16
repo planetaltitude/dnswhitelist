@@ -35,7 +35,6 @@ mod key {
         }
         /// SEC1-uncompressed pubkey bytes (the daemon pins this).
         pub fn pubkey_sec1(&self) -> String {
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
             let point = self.key.verifying_key().to_encoded_point(false);
             dns_whitelist_daemon::signed_files::b64_encode(point.as_bytes())
         }
@@ -143,29 +142,6 @@ impl H2 {
         .unwrap();
     }
 
-    fn load(&self) {
-        let mut pipeline = Pipeline::new(std::collections::HashSet::new(), 64);
-        let log = self.log_lines.clone();
-        let logfn: Arc<dyn Fn(String) + Send + Sync> =
-            Arc::new(move |line: String| log.lock().unwrap().push(line));
-        let counter = AtomicU64::new(0); // injectable: isolated per test
-        load_signed_state_once(
-            &self.poller,
-            &mut pipeline,
-            &self.ipsets,
-            &logfn,
-            &AtomicBool::new(false),
-            &counter,
-            &AtomicU64::new(0),
-            &AtomicU64::new(0),
-            &|| {
-                self.restarts.fetch_add(1, Ordering::SeqCst);
-            },
-            None,
-            None,
-        );
-    }
-
     fn restart_count(&self) -> u64 {
         self.restarts.load(Ordering::SeqCst)
     }
@@ -212,8 +188,6 @@ impl TestSignerRoundtrip {
 #[test]
 fn loader_integration_restart_on_version_change() {
     let h = make_harness();
-    // fresh counter per harness: 0 = first load in THIS test's lifetime
-    let counter = std::cell::Cell::new(0u64);
     // NOTE: load() creates a fresh AtomicU64(0) each call — that makes
     // every call a "first load". For version tracking across calls the
     // test needs a persistent counter; rebuild load to take one.
@@ -269,10 +243,6 @@ fn loader_integration_restart_on_version_change() {
 fn loader_integration_ipset_first_load_swaps_state_without_restart() {
     let h = make_harness();
     let mut pipeline = Pipeline::new(std::collections::HashSet::new(), 64);
-    let logfn: Arc<dyn Fn(String) + Send + Sync> = {
-        let log = h.log_lines.clone();
-        Arc::new(move |line: String| log.lock().unwrap().push(line))
-    };
     let wl_counter = AtomicU64::new(0);
     let ip_tcp_counter = AtomicU64::new(0);
     let ip_udp_counter = AtomicU64::new(0);

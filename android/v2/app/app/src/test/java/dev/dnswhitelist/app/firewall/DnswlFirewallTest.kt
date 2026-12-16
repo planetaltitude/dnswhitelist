@@ -19,9 +19,9 @@ class DnswlFirewallTest {
         val ipt = ipt()
         DnswlFirewall.apply(ipt)
         assertTrue(DnswlFirewall.isApplied(ipt))
-        assertEquals(DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.inputRules(), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
         assertEquals(DnswlFirewall.outputRules(), ipt.rules(Family.V4, DnswlFirewall.OUTPUT_CHAIN))
-        assertEquals(DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES), ipt.rules(Family.V6, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.inputRules(), ipt.rules(Family.V6, DnswlFirewall.INPUT_CHAIN))
     }
 
     /** 2. AFWall displacement: a foreign rule lands at position 1 → the
@@ -68,7 +68,7 @@ class DnswlFirewallTest {
         ipt.run(Family.V4, listOf("-F", "AFWALL_INPUT"))
         ipt.run(Family.V4, listOf("-I", "INPUT", "1", "-j", "AFWALL_INPUT"))
         assertEquals(
-            DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES),
+            DnswlFirewall.inputRules(),
             ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN),
         )
         DnswlFirewall.apply(ipt)
@@ -162,7 +162,7 @@ class DnswlFirewallTest {
                     DnswlFirewall.apply(ipt)
                     // daemon-side chains vary; the guard does not
                     assertEquals(
-                        DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES),
+                        DnswlFirewall.inputRules(),
                         ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN),
                     )
                     assertEquals(
@@ -188,6 +188,24 @@ class DnswlFirewallTest {
         val ours = input.indexOfFirst { it.contains("-j ${DnswlFirewall.INPUT_CHAIN}") }
         val theirs = input.indexOfFirst { it.contains("-j AFWALL_INPUT") }
         assertTrue(ours >= 0 && theirs > ours)
+    }
+
+    /** The reply-path's AFWall-independence — the design note's promised
+     *  behavioral row. The AFWall-rebuild scenario: AFWall's rebuild
+     *  cycle wiped our uid-0 RETURN inside ITS chains (the fixture's
+     *  AFWALL chain carries only the REJECT — the wiped state). The
+     *  resolver's reply (sport :5353, any iface) must still ACCEPT at
+     *  OUR layer, above AFWall's jump — the rebuild cycle cannot
+     *  blackhole the replies. The contrast row: a non-reply packet
+     *  still falls through to AFWall's REJECT. */
+    @Test
+    fun reply_sport5353_acceptsAboveAfwall_despiteWipedUidReturn() {
+        val ipt = systemIpt(daemonOn = true, afwall = true)
+        // the resolver's replies — udp and tcp, tether and non-tether ifaces
+        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 5353, dport = 40000, outIf = "eth0")))
+        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "tcp", sport = 5353, dport = 40001, outIf = "wlan1")))
+        // the contrast: everything else the phone emits still dies at AFWall
+        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 40000, dport = 443, outIf = "eth0")))
     }
 
     // ---- the mini packet evaluator (test-only): walks a chain the way
@@ -231,7 +249,10 @@ class DnswlFirewallTest {
                 // raw-packet model the client's pre-NAT dport IS the
                 // packet's dport — the ctorig match and the plain dport
                 // match coincide, which is what makes the DNAT'd-query
-                // rows testable at this layer
+                // rows testable at this layer. The real device's netd
+                // DNATs the client's :53 to an ephemeral proxy port
+                // before INPUT (the post-NAT port can never match) —
+                // the pre-NAT tuple's :53 is what the rule keys on.
                 "--ctorigdstport" -> if (p.dport != t[i + 1].toIntOrNull()) return false
                 "--sport" -> if (p.sport != t[i + 1].toIntOrNull()) return false
                 "-d" -> if (p.dst.isNotEmpty() && !addrMatch(p.dst, t[i + 1])) return false
@@ -249,6 +270,7 @@ class DnswlFirewallTest {
             }
             i += when (t[i]) {
                 "-i", "-o", "-p", "--dport", "--sport", "-d", "-s", "--ctstate",
+                "--ctorigdstport",
                 "--mark", "--reject-with", "--comment", "--to-ports" -> 2
                 else -> 1
             }
@@ -362,24 +384,27 @@ class DnswlFirewallTest {
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", sport = 68, dport = 67)))
     }
 
-    /** OFF (the deliberate disable): the restore shape — the clients'
-     *  DNS reaches netd's proxy. netd DNATs the clients' :53 to its own
-     *  local proxy port BEFORE INPUT (the post-NAT dport is an
-     *  ephemeral port a port-scoped rule can never match), so the
-     *  restore match is the CONNTRACK ORIGINAL port
-     *  (--ctorigdstport 53), per configured tether iface. The
-     *  lockdown is kept: the clients reach the phone for DNS/DHCP
-     *  only; the phone's other NEW input still dies. */
+    /** OFF (the deliberate disable): the STATIC shape — the ctorig
+     *  :53 RETURN is present in every state. With the daemon down its
+     *  REDIRECT is gone (the fail_open teardown), so the client's :53
+     *  reaches netd's DNAT → the local proxy; the rule's conntrack
+     *  ORIGINAL-port match sees the pre-NAT :53 and returns it toward
+     *  the delivery. The lockdown is kept: the clients reach the phone
+     *  for DNS/DHCP only; the phone's other NEW input still dies. */
     @Test
     fun posture_off_netdDnsFlows_lockdownKept() {
         val ipt = systemIpt(daemonOn = false, afwall = false, flagOn = false)
-        // netd's proxied DNS (the client → the phone's :53, DNAT'd in
-        // PREROUTING to netd's local proxy port) survives — the
-        // ctorigdstport match sees the client's original :53
+        // netd's proxied DNS: the client → the phone's :53 → netd's
+        // DNAT → the local proxy — the ctorigdstport match keys on the
+        // pre-NAT :53 (the post-NAT port is netd's ephemeral and can
+        // never match a port-scoped rule)
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "tcp", dport = 53, sport = 40001)))
-        // our dead :5353 gets nothing (the daemon's teardown is real)
-        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+        // our dead :5353: the static RETURN hands it toward the dead
+        // listener — the iptables level ACCEPTs (the fall-through),
+        // the socket layer kills it (the ICMP unreachable). The
+        // fail-closed reality is the dead port, not the firewall.
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
         // the lockdown: the phone's other NEW input still dies
         assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
         // DHCP survives
@@ -395,9 +420,13 @@ class DnswlFirewallTest {
     @Test
     fun posture_crash_strictInput_failClosed() {
         val ipt = systemIpt(daemonOn = true, afwall = false)
-        // netd's :53 is NOT opened: the flag is on, the clients' DNS
-        // must come from our (dead) resolver — the fail-closed
-        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        // the static :53 row exists in every state, but on a crash it
+        // is unreachable end-to-end: the daemon's PREROUTING REDIRECT
+        // is kernel-resident and persists through the death, so the
+        // clients' :53 stays intercepted to the dead :5353 — the
+        // fail-closed DNS-dead-visibly posture, exactly as the design's
+        // state machine specifies (no netd fall-open)
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
         // the dead :5353: the strict shape RETURNs it toward the
         // listener socket — which no longer exists (the kernel replies
         // ICMP-unreachable = the packet is lost). The iptables-level
@@ -904,9 +933,11 @@ class DnswlFirewallTest {
     }
 
     private fun assertOnPosture(ipt: SimIpt) {
-        // the INPUT: the strict shape (our resolver only)
+        // the INPUT: the static shape — both DNS RETURNs, the :53
+        // pre-empted by the REDIRECT in PREROUTING (the iptables level
+        // shows the RETURN, the interception is upstream of it)
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
-        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
         // the FORWARD: the whitelist machinery + the confinement
         assertTrue(ipt.rules(Family.V4, "FORWARD").first().contains("-j WHITELIST"))
         assertTrue(ipt.rules(Family.V4, "FORWARD").any { it.contains(DnswlFirewall.FWD_CONFINE_CHAIN) })
@@ -914,9 +945,11 @@ class DnswlFirewallTest {
     }
 
     private fun assertOffPosture(ipt: SimIpt) {
-        // the INPUT: the restore shape (netd's :53 flows, the lockdown kept)
+        // the INPUT: the static shape — the :53 flows (netd's restore ✓),
+        // the :5353 fall-through (the iptables level ACCEPTs, the dead
+        // listener kills it at the socket layer)
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
-        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
         assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
         // the FORWARD: the whitelist machinery gone, the confinement holding,
         // the tunnel-bound flows passing unfiltered
@@ -964,11 +997,15 @@ class DnswlFirewallTest {
         assertOnPosture(ipt)
         // the crash: NO teardown — the rules persist, the process is gone
         DnswlFirewall.apply(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false)
-        // the strict INPUT survives the death-hook (the fail-closed:
-        // netd's :53 stays closed, the DNS dies visibly)
-        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        // the static INPUT survives the death-hook; the :53 row is
+        // present but unreachable end-to-end — the daemon's PREROUTING
+        // REDIRECT is kernel-resident and persists through the crash,
+        // so the clients' :53 stays intercepted to the dead :5353:
+        // fail-closed held (the design's state machine), no netd
+        // fall-open
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
         assertTrue(
-            "the strict shape must re-assert idempotently after a crash",
+            "the static shape must re-assert idempotently after a crash",
             DnswlFirewall.isApplied(ipt, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES, flagOn = true, daemonRunning = false, apIsolate = false),
         )
     }
@@ -1075,5 +1112,66 @@ class DnswlFirewallTest {
         val ipt = systemIpt(daemonOn = true, afwall = false)
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 853, dst = "45.83.223.209", sport = 40000)))
         assertFalse(verdict(ipt, Family.V6, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 853, sport = 40000)))
+    }
+
+    /** The mirror lock: the app's static guard builders must equal the
+     *  checked-in `guard_mirror.spec` — the same fixture the daemon's
+     *  Rust suite asserts against. Either side drifting from the
+     *  fixture fails ITS suite, so the Kotlin/Rust mirror pair cannot
+     *  diverge silently again (the rc9 audit: the Rust INPUT lacked
+     *  the :53 RETURNs while the Kotlin had them, and both suites
+     *  stayed green because each only tested itself). */
+    @Test
+    fun guardBuilders_matchMirrorFixture() {
+        val txt = mirrorFixtureText()
+        val sections = LinkedHashMap<String, MutableList<String>>()
+        var current: String? = null
+        for (raw in txt.lines()) {
+            val line = raw.substringBefore('#').trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                val name = line.removeSurrounding("[", "]")
+                sections.getOrPut(name) { mutableListOf() }
+                current = name
+                continue
+            }
+            sections[current ?: throw AssertionError("rule line outside a [section]")]
+                ?.add(line)
+        }
+
+        assertEquals(
+            "the app's DNSWL_INPUT drifted from guard_mirror.spec — " +
+                "update the builder AND the fixture together, never one alone",
+            sections["input"], DnswlFirewall.inputRules(),
+        )
+        assertEquals(
+            "the app's DNSWL_OUTPUT drifted from guard_mirror.spec — " +
+                "update the builder AND the fixture together, never one alone",
+            sections["output"], DnswlFirewall.outputRules(),
+        )
+        assertEquals(
+            "the app's confinement-candidate set drifted from " +
+                "guard_mirror.spec — update the list AND the fixture " +
+                "together, never one alone (the daemon's " +
+                "TETHER_CANDIDATES must stay in lockstep)",
+            sections["candidates"],
+            dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES,
+        )
+    }
+
+    /** The fixture lives at the v2 root (shared with the daemon's Rust
+     *  suite) — resolve it by walking up from the test working dir, so
+     *  the test is independent of Gradle's cwd convention. */
+    private fun mirrorFixtureText(): String {
+        var dir = java.io.File(".").absoluteFile
+        repeat(6) {
+            val f = java.io.File(dir, "guard_mirror.spec")
+            if (f.exists()) return f.readText()
+            dir = dir.parentFile ?: dir
+        }
+        throw AssertionError(
+            "guard_mirror.spec not found above ${java.io.File(".").absolutePath} — " +
+                "the mirror lock fixture is missing from the checkout"
+        )
     }
 }

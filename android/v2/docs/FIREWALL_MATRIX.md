@@ -13,8 +13,8 @@ one of them is a bug — fix both.
 |---|---|---|
 | AFWall+ (optional) | per-app OUTPUT policy for the phone's traffic (its UI, no custom script) | its own apply cycle |
 | **VPN Hotspot** | **the tether→VPN masquerade and routing** (`-s <subnet> -o tun0 MASQUERADE` + its FORWARD accepts) — the whitelist stack assumes its service is ARMED; without it no tether client reaches the internet through the tunnel, in any daemon state | its own service lifecycle |
-| the supervisor (app, root) | the DAEMON-DOWN guard posture: `DNSWL_INPUT` (the phone-wide INPUT baseline — state-shaped by the signed toggle: the strict `:5353` shape when ON, the netd-`:53` restore shape when OFF), `DNSWL_OUTPUT` (the tunnel exemptions), `DNSWL_FWD_CONFINE` (the tether confinement) — applied pre-spawn, on the death-hook, at the disable-time, and at teardown; the 30s pass re-asserts it only while the daemon is down, gated off the toggle and the 15s post-spawn settle window | daemon off, app close, AFWall churn |
-| the daemon (root) | the whitelist FORWARD machinery: the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring — **and, while it runs, the guard chains themselves**: its `--noflush` restore carries `DNSWL_*` + their jumps (single writer — the rc3 field failure was the two processes restoring over the same table) | its own lifecycle (signed config = ground truth) |
+| the supervisor (app, root) | the process lifecycle: the spawn/stop/the handoff lock — plus **ONE narrow fail-safe write**: at the daemon-down moments (the death-hook, the give-up ladder, ACTION_STOP) the guard chains are rewritten with the daemon-down confinement form (the tight fail-safe when the flag is ON — the respawn-gap window would otherwise be fail-open for client↔client when AP-isolate is off). The disable paths apply NOTHING (the daemon's leave-behind is already the OFF posture). Never a write while the daemon runs — the daemon is the single writer while up | the process lifecycle + the fail-safe write |
+| the daemon (root) | EVERYTHING iptables: the whitelist machinery (the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring), the confinement, **and the static INPUT/OUTPUT rulesets** (`DNSWL_INPUT` with both DNS RETURNs, `DNSWL_OUTPUT` with the tunnel exemptions and the sport-5353 LAN-reply ACCEPTs) + the reply anchoring (`SO_BINDTODEVICE` per reply) — the single writer, always | its own lifecycle (signed config = ground truth) |
 
 ## A. The tethered clients (FORWARD)
 
@@ -33,41 +33,64 @@ one of them is a bug — fix both.
 **The crash window** (intended-ON, daemon dead): the persisting
 whitelist rules keep judging — whitelisted destinations still forward,
 the tail still rejects the rest → fail-closed, visibly broken → the
-alert. The confinement holds throughout; the supervisor's guard pass
-and the monitor's death-hook keep the surface exact.
+alert. The confinement holds throughout; the monitor's death-hook
+lands the one fail-safe apply (the confinement tightened for the
+respawn gap — the guard pass is deleted, nothing re-asserts: the
+persisted surface plus the tightening hold it exact).
 
-## B. The phone's INPUT (the `DNSWL_INPUT` baseline — state-shaped by the SIGNED toggle)
+## B. The phone's INPUT (the `DNSWL_INPUT` baseline — static, never state-shaped)
 
-| packet | ON (flag=on — the daemon carries it) | OFF (flag=off — the deliberate disable) |
-|---|---|---|
-| lo / ESTABLISHED,RELATED / DHCP | RETURN | RETURN |
-| the tether's DNS | udp/tcp **:5353 RETURN → our resolver** (the whitelist-only answers) | udp/tcp **:53 RETURN → netd's proxy** (the unfiltered DNS) |
-| the phone's other NEW input | DROP | DROP |
+| packet | verdict — every daemon state, both toggle positions |
+|---|---|
+| lo / ESTABLISHED,RELATED / DHCP | RETURN |
+| tether's DNS to OUR resolver — udp/tcp :5353 | RETURN → our resolver: the whitelist-only answers (the daemon running); the daemon off: the RETURN hands the packet toward the dead listener — the iptables level ACCEPTs (the fall-through), the socket layer kills it (the ICMP unreachable — fail-closed, harmless) |
+| tether's DNS to NETD's proxy — udp/tcp :53 | RETURN (the match is the CONNTRACK ORIGINAL port — `--ctorigdstport 53` — because netd DNATs the client's :53 to an ephemeral proxy port before INPUT; a post-NAT port match can never work) → netd's proxy: the no-whitelist DNS (the daemon off — the deliberate-disable restore); the daemon on: our REDIRECT intercepts the :53 to :5353 in PREROUTING first, and this rule matches the REDIRECT'd packet too (the ORIGINAL port survives the REDIRECT) — the same verdict the :5353 RETURN already gave |
+| the phone's other NEW/INVALID input (the tether or non-tether) | DROP (the terminal rule is a PLAIN DROP — conntrack-INVALID spoofed packets die here too, they cannot fall past the chain end to INPUT's policy ACCEPT) |
 
-The shape keys on the SIGNED toggle state (`flagOn`), NOT the process
-liveness: a crash with intent-ON keeps the strict shape — the DNS dies
-*visibly and fail-closed* (netd's `:53` stays closed), never a silent
-fail-open to unfiltered DNS. The disable lands the restore shape at
-disable-time (the bounded exit-wait + the apply). The lockdown is
-maintained in BOTH modes: no tether-iface RETURNs — the clients reach
-the phone for DNS/DHCP only; the tether↔tether posture stays the
-confinement's business (the AP-isolate toggle), untouched.
+The static shape: **both DNS RETURNs present in every state**. The
+`:5353` serves the daemon's resolver when it runs; the `:53` serves
+netd's proxy when it doesn't (the deliberate-OFF's no-whitelist DNS).
+Each is harmless in the state where it's "wrong": the ON + `:53` sees
+our REDIRECT intercept the query to `:5353` in PREROUTING first (the
+ctorig rule then matches the REDIRECT'd packet on the ORIGINAL port —
+the same RETURN verdict the `:5353` rule already gave); the OFF +
+`:5353` RETURNs toward the dead listener — the
+iptables level ACCEPTs (the fall-through), the socket layer kills it
+(fail-closed, harmless). The shape keys on **nothing**: no flag-driven
+flip, no state transition, no apply at disable-time — the rules are the
+same forever, and the lockdown (the terminal DROP — NEW *and* INVALID)
+is maintained in every state.
+
+**The spec-first note**: the static shape is IMPLEMENTED on this branch
+(the daemon's carried restore carries it; the supervisor's iptables
+surface is zero). The previously published rc shipped the state-shaped
+predecessor (the flagOn-driven `:5353`/`:53` flip). The design and the
+migration are in `FIREWALL_DESIGN.md`.
+
+**The crash semantics (NOT a trade — fail-closed held)**: with the
+static shape, a crash with intent-ON leaves every kernel rule
+persisting — including the daemon's PREROUTING REDIRECT. The clients'
+`:53` stays intercepted to the dead `:5353`: the DNS dies visibly,
+fail-closed, exactly like the rc7 predecessor. The static `:53` row is
+present but unreachable end-to-end while the REDIRECT stands (the
+REDIRECT rewrites the port before INPUT; only the conntrack ORIGINAL
+port still reads `:53`). No netd fall-open.
 
 ## C. The phone's OUTPUT (`DNSWL_OUTPUT` — the tunnel exemptions)
 
 | packet | verdict |
 |---|---|
 | tunnel-bound 53/853/443 (any uid, incl. the daemon) | ACCEPT at our layer (above AFWall's jump) |
+| the resolver's replies — udp/tcp sport :5353, ANY iface | ACCEPT at our layer (above AFWall's jump) — the structural AFWall-independence fix: AFWall's rebuild cycles wipe our uid-0 RETURN inside its chains, but the replies ACCEPT in OUR chain before AFWall's jump is ever reached, so the wipes cannot blackhole them |
 | tunnel-bound, other ports | falls through → AFWall's per-app policy (present) / the OS default (absent) |
-| non-tunnel (any uid incl. the daemon) | AFWall's per-app policy (present) / the OS default (absent) — **no uid-0 exemption** |
-| the supervisor's own rules | marked (`comment dnswhitelist`), position 1, re-asserted every pass |
+| non-tunnel (any uid incl. the daemon) | AFWall's per-app policy (present) / the OS default (absent) — **no uid-0 exemption** (the sport-5353 ACCEPT covers the resolver's replies; everything else the daemon emits is governed like any app's traffic) |
 
-## D. P2P (client ↔ client, the `DNSWL_P2P` gate)
+## D. P2P (client ↔ client — the whitelist's early-RETURNs + the confinement's tether↔tether RETURNs)
 
 | AP-isolate | NEW client↔client | ESTABLISHED client↔client |
 |---|---|---|
-| OFF | **flows** — the whitelist's early-RETURN hands it out, the confinement's tether↔tether RETURN passes it on (the whitelist never judges local addresses) | the fastpath RETURN → the same passthrough |
-| ON | **REJECT** — no early-RETURNs, the fail-closed tail (the FORWARD-2 guard backs the fastpath RETURN) | REJECT |
+| OFF | **flows** — the whitelist's early-RETURN (installed when `!ap_isolate`) hands it out before the pairs/tail, the confinement's tether↔tether RETURN passes it on | the gen-gated fastpath ACCEPT → the same passthrough |
+| ON | **REJECT** — no early-RETURNs, the fail-closed tail | the gen-gated fastpath only shelters conns marked with the CURRENT generation — and with AP-isolate ON no P2P NEW can establish, so no gen-current P2P conn exists; a pre-toggle conn carries a stale gen, misses the fastpath, and re-judges → the tail REJECT |
 
 *The IP whitelist (pairs/cidrs/static grants) is internet-destinations-only — it is never consulted for local tether addresses. AP-isolate ON is absolute; AP-isolate OFF is plain passthrough. The one exception: an intended-ON daemon that DIES — the supervisor tightens the confinement on the death detection, so client↔client drops (as with all other traffic) until the daemon returns.*
 
@@ -84,12 +107,19 @@ confinement's business (the AP-isolate toggle), untouched.
 - The toggle serialization: one enable/disable transition at a time
   (`toggleBusy` + the 15s failsafe); the signed files stay the
   daemon's only ground truth.
-- The single-writer split: the daemon carries the guard chains in its
-  own restore while it runs; the supervisor touches iptables only in
-  the daemon-down moments. The supervisor's restore is a real
-  `iptables-restore --noflush` (the pre-rc4 "restore" verb never ran a
-  real restore — the shell-joined pseudo-command is why the rc3 walk
-  found no DNSWL chains at all).
+- The single-writer split, taken to its rc8 conclusion: the daemon
+  carries EVERYTHING iptables — the whitelist machinery, the
+  confinement, and the static INPUT/OUTPUT rulesets — in its own
+  restore, always. While the daemon RUNS the supervisor touches
+  iptables never: its routine surface (the 30s pass, the state-shaped
+  INPUT, the disable-time apply) is deleted, and the supervisor's
+  restore was
+  the real `iptables-restore --noflush` that the pre-rc4 "restore"
+  verb never was (the shell-joined pseudo-command is why the rc3 walk
+  found no DNSWL chains at all). The supervisor's ONE remaining write
+  is the daemon-down fail-safe (the death-hook, the give-up ladder,
+  ACTION_STOP — the confinement tightened for the respawn gap; see the
+  layers table and section B).
 - The handoff lock (fcntl, both sides): the app's signed write batches
   and the daemon's bootstrap reads serialize on
   `servers/<id>/.handoff.lock` — a config+sig pair spans two renames,
@@ -97,24 +127,30 @@ confinement's business (the AP-isolate toggle), untouched.
 - **The reply anchoring**: the resolver's replies are
   `SO_BINDTODEVICE`'d to the client's tether interface per reply —
   the route follows that interface's own routes, never the main
-  table's default. The per-network fwmarks stay tracked and logged
-  (`reply anchor: <iface> <addr>/<len> fwmark 0x… (netId N, table T,
-  via …)` at every bring-up) as the verification points — netd's mark
-  scheme moved under the fixed netId-2 guess once already (the rc4
-  walk's "tethering works sometimes").
+  table's default — and ACCEPTed in our own `DNSWL_OUTPUT` chain
+  (the sport-5353 LAN exemptions), so AFWall's rebuild cycles are
+  structurally irrelevant to the replies. The per-network fwmarks
+  stay tracked and logged (`reply anchor: <iface> <addr>/<len>
+  fwmark 0x… (netId N, table T, via …)` at every bring-up) as the
+  verification points — netd's mark scheme moved under the fixed
+  netId-2 guess once already (the rc4 walk's "tethering works
+  sometimes").
 - **The walk checklist**: the client's connectivity-check domain must
   be whitelisted, or a dual-network client silently routes around the
   tether (its OS marks the tether unvalidated and prefers its own
   radios) — bitten twice (rc2, rc6-era). Check the client's network
   status before blaming the stack.
-- The disable lands the daemon-down posture at disable-time (the
-  bounded exit-wait + the apply): the INPUT restore-shape (netd's
-  `:53` flows) arrives at disable, not 30+ seconds later.
-- The guard pass (30s, root-gated, daemon-down-only, gated off the
-  toggle and the 15s post-spawn settle window) + the monitor's
-  death-hook: the surface re-asserted within one cycle of any churn;
-  every apply logs its ApplySummary (a transition-only log hid the
-  entire rc3 failure spiral).
+- The disable completes via the daemon's own fail_open teardown plus
+  the bounded exit-wait; the INPUT shape is STATIC (the ctorig `:53`
+  RETURN is part of the always-on ruleset), so no apply is needed at
+  disable — the posture is the static ruleset's, by construction. The
+  crash semantics are fail-closed (section B: the persisting REDIRECT
+  keeps the clients on the dead `:5353` — no netd fall-open).
+- The 30s guard pass: DELETED in the rc8 plan — with the static
+  rulesets and the single-writer daemon, there is nothing for it to
+  re-assert that the daemon's own watchdog doesn't, and its absence
+  closes the rc7 pass-vs-bring-up race class. Every apply the daemon
+  performs logs its outcome.
 - The stale-iface sweep: config-shape changes leave no orphaned
   per-iface rules behind.
 - The 16KB-aligned daemon .so (the installer requirement).

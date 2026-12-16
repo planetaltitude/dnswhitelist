@@ -154,6 +154,15 @@ fun DomainsPage(state: WhitelistState, serverName: String) {
             IconButton(onClick = {
                 val d = newDomain.trim()
                 if (d.isEmpty() || activity == null) return@IconButton
+                // VISIBLE rejection before the gate: the daemon's
+                // domain_grammar is strict (one unsafe line rejects the
+                // WHOLE signed file — the entire whitelist would
+                // silently fail to apply), so an unsafe entry must be
+                // refused here, at input, where the user can see why.
+                if (!Canonicalizer.qnameIsSafe(d.lowercase().trimEnd('.'))) {
+                    message = "not a valid domain name: use letters, digits, dots and hyphens (no spaces, empty labels, or leading/trailing hyphens)"
+                    return@IconButton
+                }
                 Gatekeeper.authenticate(
                     activity,
                     title = "Add domain",

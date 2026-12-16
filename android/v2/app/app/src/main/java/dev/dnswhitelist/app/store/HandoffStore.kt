@@ -2,7 +2,6 @@ package dev.dnswhitelist.app.store
 
 import android.content.Context
 import java.io.File
-import java.security.MessageDigest
 
 /**
  * Canonical whitelist state (FLOWS.md canonicalization contract):
@@ -17,9 +16,37 @@ object Canonicalizer {
         val sorted = entries
             .map { it.trim().lowercase().trimEnd('.') }
             .filter { it.isNotEmpty() }
+            // STRICT: hostname-safe entries only — the daemon's
+            // domain_grammar is strict (one unsafe line rejects the WHOLE
+            // signed file, fail-closed to the previous state), so an
+            // unsafe entry must never enter the file. This is the exact
+            // mirror of daemon/src/grammar.rs `qname_is_safe` — keep in
+            // lockstep (the IP side learned this the hard way: the
+            // daemon's ip_grammar rejected the whole file silently and
+            // the grant never landed).
+            .filter { qnameIsSafe(it) }
             .distinct()
             .sortedBy { it }
         return if (sorted.isEmpty()) "" else sorted.joinToString("\n") + "\n"
+    }
+
+    /** Mirror of the daemon's `qname_is_safe` (grammar.rs): RFC 1123
+     *  hostname chars only (letters, digits, hyphen, dot; underscore
+     *  kept for DNS-SD), ≤253 chars, no empty labels (".."), no leading
+     *  dot, per-label ≤63 and no label edge-hyphens. The daemon logs
+     *  and firewall-builds these strings — anything else is log
+     *  poisoning / argv injection surface. */
+    fun qnameIsSafe(qname: String): Boolean {
+        if (qname.isEmpty() || qname.length > 253) return false
+        if (!qname.all { it in 'a'..'z' || it in '0'..'9' || it == '.' || it == '-' || it == '_' }) {
+            return false
+        }
+        if (qname.contains("..") || qname.startsWith('.')) return false
+        for (label in qname.split('.')) {
+            if (label.length > 63) return false
+            if (label.startsWith('-') || label.endsWith('-')) return false
+        }
+        return true
     }
 
     fun ipEntries(entries: Set<String>): String {
@@ -288,12 +315,6 @@ class HandoffStore(private val context: Context, private val serverName: String)
             dev.dnswhitelist.app.security.SigningKey.activeAlgo().tag, keyBytes)
     }
 
-    fun pubkeyFingerprint(): String? {
-        val keyBytes = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
-            ?: return null
-        return MessageDigest.getInstance("SHA-256").digest(keyBytes)
-            .joinToString("") { "%02x".format(it) }
-    }
 
     private fun peekFile(name: String): ByteArray? {
         val f = File(dir, name)

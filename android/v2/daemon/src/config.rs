@@ -47,15 +47,6 @@ pub struct Config {
     pub rate_limit_qps: u64,
     pub rate_limit_burst: u64,
     pub max_tcp_clients: usize,
-    pub reply_fwmark: u32,
-    pub resource_limits: bool,
-    /// Keep the raw :53 fail-closed drops AFTER app teardown (4-chain
-    /// architecture): tether clients keep a DNS blackhole while the app
-    /// is closed. Default false — with stateless start the drops are
-    /// re-added within ~1s of relaunch, so persisting is optional.
-    /// SUPERSEDED by teardown_policy (migrated at load: true→fail_closed,
-    /// false→fail_open); kept for one release for config compatibility.
-    pub persist_fail_closed: bool,
     /// What happens to the firewall when the app closes (re-read from
     /// the config FILE at teardown time so Settings changes apply on
     /// the next close without a daemon restart):
@@ -165,12 +156,6 @@ pub fn from_slice(body: &[u8]) -> Result<Config, String> {
         rate_limit_qps: get("RATE_LIMIT_QPS").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(25),
         rate_limit_burst: get("RATE_LIMIT_BURST").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(10),
         max_tcp_clients: get("MAX_TCP_CLIENTS").and_then(|v| jstr(&v)).and_then(|s| s.parse().ok()).unwrap_or(32),
-        reply_fwmark: get("REPLY_FWMARK").and_then(|v| jstr(&v)).and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok()).unwrap_or(0x20000),
-        resource_limits: get("RESOURCE_LIMITS").map(|v| matches!(v, crate::minijson::Json::Bool(true))).unwrap_or(false),
-        // default TRUE: fail-closed DNS while the app is closed is the
-        // safer posture (tether clients get a blackhole, not open
-        // tethering) — the Settings toggle can relax it
-        persist_fail_closed: get("PERSIST_FAIL_CLOSED").map(|v| matches!(v, crate::minijson::Json::Bool(false))).unwrap_or(true),
         // fail_closed default (safer posture); invalid values → default
         teardown_policy: {
             let v = get("TEARDOWN_POLICY").and_then(|v| jstr(&v))
@@ -215,9 +200,6 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         rate_limit_qps: 25,
         rate_limit_burst: 10,
         max_tcp_clients: 32,
-        reply_fwmark: 0x20000,
-        resource_limits: false,
-        persist_fail_closed: true,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true, // probed at startup anyway
         ap_isolate: true,
@@ -494,9 +476,6 @@ pub fn test_cfg() -> Config {
         rate_limit_qps: 25,
         rate_limit_burst: 10,
         max_tcp_clients: 32,
-        reply_fwmark: 0x20000,
-        resource_limits: false,
-        persist_fail_closed: true,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true,
         ap_isolate: true,

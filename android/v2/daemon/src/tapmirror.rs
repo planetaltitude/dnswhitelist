@@ -123,7 +123,7 @@ pub fn parse_frame(raw: &[u8]) -> Option<MirrorFrame> {
     None
 }
 
-/// Proto byte → contract label (shared semantics with nfqueue_consumer).
+/// Proto byte → contract label (the blocked-flow log contract).
 pub fn proto_name(p: u8) -> &'static str {
     match p {
         1 => "icmp",

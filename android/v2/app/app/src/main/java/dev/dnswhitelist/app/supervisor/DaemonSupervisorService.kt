@@ -27,70 +27,12 @@ class DaemonSupervisorService : Service() {
     private var daemonPid: Int? = null
     private var restarts = 0
     private var monitorThread: Thread? = null
-    private var guardThread: Thread? = null
     @Volatile private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
         initLibsu()
         startForeground(NOTIF_ID, buildNotification("Starting daemon…"))
-        startGuard()
-    }
-
-    /**
-     * The supervisor-owned firewall guard. Ownership split (the rc4
-     * single-writer fix): while the DAEMON runs, the daemon's own
-     * bring-up restore carries the DNSWL_* chains (it knows the flag,
-     * AP-isolate, and the tether set) — the supervisor must NOT touch
-     * iptables then (its old plain-table restore was the RC3 field
-     * failure: it wiped the daemon's FORWARD jump mid-bring-up, every
-     * 30s pass, silently). The supervisor applies only in the
-     * daemon-DOWN moments — the death-hook before a respawn, the
-     * give-up ladder's end, the signed-disable stand-down, and
-     * ACTION_STOP — and the 30s pass below exists solely to re-assert
-     * the daemon-OFF posture against AFWall churn while nothing else
-     * owns the surface.
-     */
-    private fun startGuard() {
-        guardThread?.interrupt()
-        guardThread = Thread {
-            while (true) {
-                try { Thread.sleep(30_000) } catch (_: InterruptedException) { return@Thread }
-                if (!guardPassShouldRun(
-                        RootState.state == RootState.State.GRANTED,
-                        daemonPid != null,
-                        toggleBusy,
-                        lastSpawnAt,
-                        System.currentTimeMillis(),
-                    )
-                ) {
-                    continue
-                }
-                val ifaces = dev.dnswhitelist.app.store.DeviceStore
-                    .configuredTetherInterfaces(this)
-                val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
-                val isolate = getSharedPreferences("settings", 0)
-                    .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
-                val applied = runCatching {
-                    DnswlFirewall.isApplied(ShellIpt(), ifaces, flagOn, false, isolate)
-                }.getOrDefault(false)
-                if (applied) continue
-                // EVERY apply logs its summary — the rc3 lesson: a
-                // transition-only log (lastApplied) hid the entire
-                // failure spiral (apply "succeeds" as a runCatching
-                // non-throw while every command inside failed).
-                val summary = runCatching {
-                    DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, false, isolate)
-                }.getOrNull()
-                val line = when {
-                    summary == null -> "[!] firewall guard pass (daemon down): apply threw"
-                    summary.failures > 0 ->
-                        "[!] firewall guard pass (daemon down): ${summary.describe()}"
-                    else -> "[*] firewall guard pass (daemon down): ${summary.describe()}"
-                }
-                logToDaemonLog(line)
-            }
-        }.apply { isDaemon = true; start() }
     }
 
     /** The CONFIGURED tether interface set (the confinement's loose-
@@ -182,11 +124,15 @@ class DaemonSupervisorService : Service() {
                 // self-tears-down (fail_open) on its own mtime watch;
                 // here: the monitor stands down (no respawn) + the
                 // foreground UI clears. The daemon's exit completes the
-                // disable — and THEN the daemon-down posture lands
-                // IMMEDIATELY (the INPUT restore-shape: netd's :53
-                // flows). The pre-rc6 gap: the strict INPUT shape
-                // lingered until the 30s pass (the clients' DNS dead
-                // for 30+s after disable).
+                // disable — and the daemon-down posture is ALREADY in
+                // place the moment the daemon dies (its fail_open
+                // teardown swept the REDIRECT and the whitelist
+                // machinery but SPARED the static INPUT/OUTPUT, the
+                // confinement, and their jumps — the leave-behind IS
+                // the OFF posture: the ctorig :53 row flows netd's
+                // proxy, nothing to land, nothing to wait for. The
+                // pre-rc6 gap — the strict shape lingering until the
+                // old 30s pass — is structurally impossible now).
                 beginToggle()
                 stopping = true
                 monitorThread?.interrupt()
@@ -202,8 +148,12 @@ class DaemonSupervisorService : Service() {
                     Shell.cmd("kill -KILL $pid 2>/dev/null").exec() // failsafe
                 }
                 daemonPid = null
-                applyGuard() // flagOn=false → the restore shape, landed at disable-time
-                confirmToggle() // the disable is confirmed: the posture landed
+                confirmToggle() // the disable is confirmed: the daemon's own
+                // fail_open teardown left the confinement and the static
+                // INPUT in place — the daemon-down posture is already correct
+                // for flag=off (the leave-behind = the loose form matching
+                // !apIsolate, and the static INPUT/OUTPUT are untouched by
+                // the fail_open sweep). No apply needed.
                 // NOT stopSelf: the toggle may re-enable → ACTION_RESTART
             }
             else -> {
@@ -292,17 +242,6 @@ class DaemonSupervisorService : Service() {
      *  adopt/respawn sequence as one critical section. */
     private val spawnLock = Any()
 
-    /**
-     * The last spawn's timestamp (set at the exec, not the pid
-     * capture): the daemon's bring-up continues ~1-2s PAST the pid
-     * capture, and the 30s guard pass landing inside that window races
-     * the bring-up's restore (the rc4 field race: the pass's stale-dump
-     * repairs shoved the daemon's fresh FORWARD jump off position 1).
-     * The pass skips for SETTLE_MS after this. Adoption does NOT set
-     * it (an adopted daemon is already running, bring-up long done).
-     */
-    @Volatile private var lastSpawnAt: Long = 0L
-
     /** The action executor: the single thread every onStartCommand body
      *  runs on — OFF the main thread (the RC2 ANR) and SERIALIZED
      *  (the same discipline as spawnLock, across the dispatch paths). */
@@ -320,9 +259,13 @@ class DaemonSupervisorService : Service() {
             updateNotif("Daemon disabled (enable in Settings)")
             // NO apply here: this path precedes the root request (an su
             // prompt for a disabled daemon is hostile), and with no root
-            // granted no apply could succeed anyway. The 30s guard pass
-            // owns the daemon-down posture once root is available; the
-            // kernel-resident rules from the previous session persist.
+            // granted no apply could succeed anyway. Nothing needs one:
+            // the kernel-resident rules from the previous session
+            // persist — the static INPUT/OUTPUT and the confinement are
+            // state-independent or already in their daemon-down form,
+            // and no daemon will run to churn them. (The deleted 30s
+            // guard pass used to own this posture; persistence owns it
+            // now.)
             return true
         }
         if (daemonPid != null) return true
@@ -389,7 +332,6 @@ class DaemonSupervisorService : Service() {
         // paths are single-quoted (belt-and-braces; the components are
         // sanitized ids under the framework filesDir).
         val cmd = "setsid '$bin' '$handoff' '$state' >> '${logFile.absolutePath}' 2>&1 &"
-        lastSpawnAt = System.currentTimeMillis() // the settle window starts at the exec
         Shell.cmd(cmd).exec()
         var pid: Int? = null
         val pidDeadline = System.currentTimeMillis() + 2000
@@ -597,10 +539,10 @@ class DaemonSupervisorService : Service() {
                     // the daemon exited and the signed flag says off: the
                     // disable is CONFIRMED (fully torn down + exited)
                     confirmToggle()
-                    // the daemon-down posture takes over from the daemon's
-                    // own surface (which its fail_open teardown just stripped)
+                    // the daemon's fail_open teardown spared the static INPUT
+                    // and the confinement — the leave-behind = correct for
+                    // flag=off (the loose form matching !apIsolate)
                     daemonPid = null
-                    applyGuard()
                     logToDaemonLog("[*] daemon disabled by signed config; monitor standing down")
                     return@Thread
                 }
@@ -732,20 +674,6 @@ class DaemonSupervisorService : Service() {
          *  (a negative elapsed reads as expired). Pure for the unit test. */
         fun busyNow(busy: Boolean, busyAt: Long, now: Long): Boolean =
             busy && (now - busyAt in 0 until 15_000)
-
-        /** The 30s guard pass's run-decision, pure for the unit test:
-         *  root granted + the daemon down + not mid-toggle + outside
-         *  the post-spawn settle window. The backwards-clock case
-         *  (now < lastSpawnAt) reads as INSIDE the window
-         *  (conservative: a clock jump cannot start a racing pass). */
-        fun guardPassShouldRun(
-            rootGranted: Boolean,
-            daemonRunning: Boolean,
-            toggleBusy: Boolean,
-            lastSpawnAt: Long,
-            now: Long,
-        ): Boolean =
-            rootGranted && !daemonRunning && !toggleBusy && now - lastSpawnAt >= 15_000
 
         /**
          * libsu's setDefaultBuilder throws "main shell was already created"

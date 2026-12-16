@@ -54,7 +54,7 @@ fn test_orig_dst_malformed_never_panics() {
 
 #[test]
 fn test_udp_bind_and_roundtrip() {
-    let server = UdpServer::bind(0, 0).unwrap(); // ephemeral port, no mark
+    let server = UdpServer::bind(0).unwrap(); // ephemeral port, no mark
     let port = server.sock.local_addr().unwrap().port();
     let client = UdpSocket::bind("127.0.0.1:0").unwrap();
     client.send_to(b"ping", ("127.0.0.1", port)).unwrap();
@@ -71,7 +71,7 @@ fn test_udp_bind_and_roundtrip() {
 
 #[test]
 fn test_tcp_framing_roundtrip() {
-    let server = TcpServer::bind(0, 0).unwrap();
+    let server = TcpServer::bind(0).unwrap();
     let port = server.listener.local_addr().unwrap().port();
     let t = thread::spawn(move || {
         let (mut stream, _) = server.listener.accept().unwrap();
@@ -92,7 +92,7 @@ fn test_tcp_framing_roundtrip() {
 
 #[test]
 fn test_tcp_client_disconnect_no_panic() {
-    let server = TcpServer::bind(0, 0).unwrap();
+    let server = TcpServer::bind(0).unwrap();
     let port = server.listener.local_addr().unwrap().port();
     let t = thread::spawn(move || {
         let (mut stream, _) = server.listener.accept().unwrap();

@@ -139,7 +139,6 @@ fn test_udp_worker_cap_never_exceeded_under_storm() {
     use std::sync::Mutex;
     let counter = Arc::new(AtomicUsize::new(0));
     let held = Arc::new(Mutex::new(0usize));
-    let release = Arc::new(std::sync::Barrier::new(1));
     const CAP: usize = 64;
     let mut handles = Vec::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -171,4 +170,23 @@ fn test_udp_worker_cap_never_exceeded_under_storm() {
     assert_eq!(held.lock().unwrap().clone(), CAP, "exactly CAP held");
     assert_eq!(dropped.load(Ordering::SeqCst), 500 - CAP, "rest dropped");
     assert_eq!(counter.load(Ordering::SeqCst), CAP, "held slots counted");
+}
+
+/// The TCP-client cap (MAX_TCP_CLIENTS, wired into serve_tcp_forever's
+/// accept loop): admit below cap, drop AT cap — the fail-closed direction
+/// (the client reconnects; DNS tolerates loss). The daemon_loop harness
+/// exercises the UDP shape (CAP=64); this pins the TCP decision that the
+/// config knob actually gates the accept loop.
+#[test]
+fn tcp_cap_admits_below_and_drops_at_config_cap() {
+    use dns_whitelist_daemon::daemon_loop::tcp_cap_admits;
+    // admit: below cap (0..cap) — Some(n+1), the CAS's next value
+    assert_eq!(tcp_cap_admits(0, 32), Some(1));
+    assert_eq!(tcp_cap_admits(31, 32), Some(32));
+    // drop: AT cap and above — None
+    assert_eq!(tcp_cap_admits(32, 32), None);
+    assert_eq!(tcp_cap_admits(33, 32), None);
+    // degenerate cap: config grammar floors at 1 — nothing is admitted
+    assert_eq!(tcp_cap_admits(0, 1), Some(1));
+    assert_eq!(tcp_cap_admits(1, 1), None);
 }

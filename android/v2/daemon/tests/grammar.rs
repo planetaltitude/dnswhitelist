@@ -60,9 +60,8 @@ fn test_structural_rejections() {
 #[test]
 fn test_length_bound() {
     // 253 total chars across valid (<=63) labels is fine
-    let last = 253 - 63 * 3 - 3 - 1;
-    let name = format!("{}.{}.{}.{}.{}", "x".repeat(63), "x".repeat(63), "x".repeat(63), "x".repeat(last), "com");
-    // rebuild to match python: ".".join(["x"*63]*3) + "." + "x"*(253-63*3-3-1)
+    // 253 total chars across valid (<=63) labels: ".".join(["x"*63]*3)
+    // + "." + "x"*(253-63*3-3-1)
     let name_py = format!("{}.{}.{}.{}", "x".repeat(63), "x".repeat(63), "x".repeat(63), "x".repeat(253 - 63 * 3 - 3 - 1));
     assert_eq!(name_py.chars().count(), 252);
     assert!(qname_is_safe(&name_py));

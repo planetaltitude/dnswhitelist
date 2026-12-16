@@ -1,11 +1,15 @@
 //! UDP/TCP listeners — Rust port of serve_udp/serve_tcp/_make_udp_listener/
 //! _serve_tcp_client. The UDP listener learns each packet's ORIGINAL
 //! destination (IP_RECVORIGDSTADDR) so replies can be sourced correctly
-//! under REDIRECT, carries the reply fwmark (SO_MARK via the root daemon
-//! directly), and replies FROM the listener (never a rebound socket —
-//! the wedging behavior is documented in the python source).
+//! under REDIRECT, and replies FROM the listener (never a rebound socket —
+//! the wedging behavior is documented in the python source). The listener
+//! socket carries NO fwmark (no SO_MARK anywhere in the reply path —
+//! a socket-wide mark would misroute every reply across tether
+//! networks); the per-reply ROUTING
+//! anchor is the SO_BINDTODEVICE on the reply clone (the client's tether
+//! interface), and the per-network fwmark discovered at bring-up is log
+//! visibility only (netId in the log line, tied to logcat's network{N}).
 
-use crate::rate_limiter::RateLimiter;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +18,6 @@ use std::sync::Arc;
 pub const IP_RECVORIGDSTADDR: i32 = 20; // linux/in.h IP_ORIGDSTADDR
 pub const SOL_IP: i32 = 0;
 pub const SOL_SOCKET: i32 = 1;
-pub const SO_MARK: i32 = 36;
 const RECV_BUF: usize = 4096;
 const CMSG_BUF: usize = 512;
 
@@ -67,30 +70,27 @@ pub struct ListenerStats {
 
 pub struct UdpServer {
     pub sock: UdpSocket,
-    pub rate_limiter: Arc<RateLimiter>,
     pub stats: Arc<ListenerStats>,
 }
 
 impl UdpServer {
     /// Create+bind the UDP listener with IP_RECVORIGDSTADDR (best-effort)
-    /// and the reply fwmark. Parity: _make_udp_listener.
+    /// and NO socket mark (the reply anchor is the per-clone
+    /// SO_BINDTODEVICE — a socket-wide mark would policy-route every
+    /// reply through one network's table). Parity: _make_udp_listener.
     ///
     /// NO SO_REUSEADDR (Stage 5 thrash incident): with it, a second
     /// daemon silently CO-binds the same UDP port (both "listen", clients
     /// get split answers) instead of failing loudly. The supervisor's
     /// port-clear guard + this bind failure are the correct pairing.
-    pub fn bind(port: u16, fwmark: u32) -> std::io::Result<UdpServer> {
+    pub fn bind(port: u16) -> std::io::Result<UdpServer> {
         let sock = UdpSocket::bind(("0.0.0.0", port))?;
         sock.set_nonblocking(false)?;
         let _ = sock.set_broadcast(false);
         // IP_RECVORIGDSTADDR best-effort (failure => recvfrom fallback)
         set_ip_recvorigdstaddr(&sock);
-        if fwmark != 0 {
-            set_so_mark(&sock, fwmark);
-        }
         Ok(UdpServer {
             sock,
-            rate_limiter: Arc::new(RateLimiter::new(25, 10)),
             stats: Arc::new(ListenerStats::default()),
         })
     }
@@ -105,26 +105,26 @@ impl UdpServer {
 // set_reuseaddr removed (Stage 5): see UdpServer::bind — a second
 // daemon must FAIL to bind, not silently co-own the port.
 
-// ── the per-network reply fwmark ──
+// ── the per-network iface map (the reply anchor's lookup key) ──
 //
-// netd routes each network's traffic through fwmark-scoped policy
-// tables (`ip rule`: fwmark <netId><<16>/<mask> lookup <table>), and
-// the tether network's routes live ONLY in its own table — the main
+// The tether network's routes live ONLY in its own netd policy table
+// (`ip rule`: fwmark <netId><<16>/<mask> lookup <table>) — the main
 // table's default is the VPN tunnel. The resolver's replies to tether
-// clients therefore MUST carry the tether network's fwmark, or they
-// route into the tunnel and die (client-visible: a DNS retry storm,
-// `name not resolved`, no data flows). The mark was previously a
-// fixed netId-2 guess (REPLY_FWMARK 0x20000) — correct only when the
-// tether's network happened to be netId 2, which is exactly why
-// tethering worked "sometimes": when some live network owned netId 2,
-// replies were policy-routed out that network instead (the rc4 walk's
-// eth-vs-usb split: eth was netId 2 that boot, the USB tether was
-// netId 106).
+// clients must therefore be ROUTED out the client's tether interface,
+// or they die in the tunnel (client-visible: a DNS retry storm, `name
+// not resolved`, no data flows). The mark was previously the routing
+// anchor — a fixed netId-2 guess (REPLY_FWMARK 0x20000), correct only
+// when the tether's network happened to be netId 2, which is exactly
+// why tethering worked "sometimes" (the rc4 walk's eth-vs-usb split:
+// eth was netId 2 that boot, the USB tether was netId 106).
 //
-// ONE listener, per-reply marks: the worker's reply socket is a
-// per-query clone (no shared state, no race), so the correct mark is
-// set on the CLONE just before send_to — the lookup key is the
-// client's address against the discovered tether (subnet, mark) map.
+// The CURRENT anchor is per-reply SO_BINDTODEVICE: the worker's reply
+// socket is a per-query clone (no shared state, no race) bound to the
+// client's tether interface — the route follows that iface's own
+// routes regardless of which netId the tether drew this boot. The
+// discovered per-network fwmark is kept in the iface map for LOG
+// visibility only (netId = mark >> 16 ties our line to logcat's
+// network{N}); no socket in the reply path carries a mark.
 
 /// The reply-mark map's hard cap. The map's natural size = the
 /// configured tether iface count (≤ the five candidates); the cap
@@ -154,10 +154,11 @@ pub fn tables_for_iface(routes_output: &str, iface: &str) -> Vec<String> {
 
 /// The first fwmark policy rule (from `ip rule show` output) whose
 /// lookup table is one of `tables` → (the rule's mark VALUE with the
-/// mask stripped, the matched table, the full rule line) — the value
-/// is what SO_MARK must be set to; the table + the rule line are the
-/// log's provenance (a wrong mark traces to its rule at a glance).
-/// Pure.
+/// mask stripped, the matched table, the full rule line). No socket
+/// carries the mark any more (the reply anchor is SO_BINDTODEVICE) —
+/// the value feeds the iface map's LOG line only (netId = mark >> 16);
+/// the table + the rule line are the log's provenance (a wrong mark
+/// traces to its rule at a glance). Pure.
 pub fn fwmark_for_tables(rules_output: &str, tables: &[String]) -> Option<(u32, String, String)> {
     for line in rules_output.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
@@ -320,22 +321,6 @@ fn set_ip_recvorigdstaddr(sock: &UdpSocket) {
     }
 }
 
-pub fn set_so_mark<S: std::os::fd::AsRawFd>(sock: &S, mark: u32) -> bool {
-    // SAFETY: `libc_setsockopt` pass-through (see its note) — fd is a
-    // live socket, optval points at a live `u32`, optlen exactly its
-    // size; SO_MARK is a plain int option on bionic/glibc.
-    let rc = unsafe {
-        libc_setsockopt(
-            sock.as_raw_fd(),
-            SOL_SOCKET,
-            SO_MARK,
-            &mark as *const u32 as *const core::ffi::c_void,
-            4,
-        )
-    };
-    rc == 0
-}
-
 // SAFETY (declaration): the extern declaration itself is unchecked —
 // the ABI contract (BSD sockets setsockopt: int fd, int level, int
 // optname, const void* optval, socklen_t optlen) is stable across
@@ -444,22 +429,22 @@ pub fn recvmsg_udp(sock: &UdpSocket) -> std::io::Result<(Vec<u8>, SocketAddr, Op
     Ok((buf, src, orig_dst))
 }
 
-/// TCP accept loop state (thread-per-connection with a bounded semaphore).
+/// TCP accept loop state. Thread-per-connection; the CONCURRENCY cap is
+/// the accept loop's CAS counter (shared.tcp_clients, wired from the
+/// config's MAX_TCP_CLIENTS — the same pattern as the UDP workers), NOT
+/// a semaphore here: an earlier doc claimed a bounded semaphore that
+/// never existed. The rate limiter lives in Shared (config-wired) —
+/// these fields never carried one that was read.
 pub struct TcpServer {
     pub listener: TcpListener,
-    pub rate_limiter: Arc<RateLimiter>,
     pub stats: Arc<ListenerStats>,
 }
 
 impl TcpServer {
-    pub fn bind(port: u16, fwmark: u32) -> std::io::Result<TcpServer> {
+    pub fn bind(port: u16) -> std::io::Result<TcpServer> {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
-        if fwmark != 0 {
-            set_so_mark(&listener, fwmark);
-        }
         Ok(TcpServer {
             listener,
-            rate_limiter: Arc::new(RateLimiter::new(25, 10)),
             stats: Arc::new(ListenerStats::default()),
         })
     }

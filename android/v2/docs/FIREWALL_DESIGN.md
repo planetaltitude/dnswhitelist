@@ -2,9 +2,12 @@
 
 The design note for the rc8 simplification: what the firewall becomes,
 why each piece is the way it is, the expected behavior in every state,
-and the limits that are documented rather than fixed. The behavior
-matrix (`FIREWALL_MATRIX.md`) describes the *current* (pre-rc8) shape
-until this plan lands; this note describes the target and the reasoning.
+and the limits that are documented rather than fixed. The design is
+IMPLEMENTED on this branch (the daemon's carried restore carries the
+static shape; the supervisor's iptables surface is one narrow fail-safe
+write — see the ownership section); the behavior
+matrix (`FIREWALL_MATRIX.md`) section B describes the same shape, and
+the previously published rc shipped the state-shaped predecessor.
 
 ## The summary
 
@@ -21,9 +24,13 @@ The firewall collapses to:
 3. **The FORWARD plane unchanged**: the daemon carries the whitelist
    machinery and the confinement exactly as rc7 did; the fail-closed
    backstop covers the restart windows.
-4. **The supervisor's iptables surface deleted**: the 30-second guard
-   pass, the state-shaped INPUT, and the disable-time apply are all
-   removed — the supervisor owns the process lifecycle only.
+4. **The supervisor's routine iptables surface deleted**: the 30-second
+   guard pass, the state-shaped INPUT, and the disable-time apply are
+   all removed. What REMAINS is one narrow fail-safe write: at the
+   daemon-down moments (the death-hook, the give-up ladder, ACTION_STOP)
+   the supervisor rewrites the three guard chains with the daemon-down
+   confinement form — the tightening the respawn gap needs (below). The
+   disable paths apply nothing (the leave-behind is already correct).
 
 The net code change is expected to be negative: the pass, the shape
 logic, and the disable-wait/apply flow all go away.
@@ -61,19 +68,31 @@ INPUT
       ├─ DHCP 67↔68, 546↔547 → RETURN
       ├─ udp :5353 → RETURN      ◀ the daemon's resolver (the whitelist DNS)
       ├─ tcp :5353 → RETURN
-      ├─ udp :53 → RETURN        ◀ netd's proxy (the no-whitelist DNS)
-      ├─ tcp :53 → RETURN
-      └─ --ctstate NEW → DROP    ◀ the lockdown — both modes, always
+      ├─ --ctorigdstport 53 → RETURN ◀ netd's proxy (the no-whitelist
+      │        DNS) — the CONNTRACK ORIGINAL port: netd DNATs the
+      │        client's :53 to an ephemeral proxy port before INPUT, so
+      │        a post-NAT port match can never work; the pre-NAT :53
+      │        always does. Survives the REDIRECT too (the ORIGINAL
+      │        port still reads 53 post-REDIRECT — same verdict).
+      └─ -j DROP                 ◀ the lockdown — both modes, always;
+                                   PLAIN drop: NEW *and* INVALID die
+                                   here (a NEW-only tail lets
+                                   conntrack-INVALID spoofs fall past
+                                   the chain end to INPUT's policy
+                                   ACCEPT)
 ```
 
 Both DNS RETURNs are present in every state. Each is harmless in the
 state where it's "wrong":
 
-- **ON + :53** → pre-empted by our REDIRECT in PREROUTING (the client's
-  :53 is intercepted to :5353 before INPUT sees it). The rule never
-  matches; harmless.
-- **OFF + :5353** → returns toward a listener that no longer exists;
-  the packet continues to the NEW→DROP. Harmless.
+- **ON + :53** → our REDIRECT intercepts the client's :53 to :5353 in
+  PREROUTING before INPUT sees it. The ctorig rule then matches the
+  REDIRECT'd packet too — the conntrack ORIGINAL port survives the
+  REDIRECT — and returns the same verdict the :5353 RETURN one line
+  above already gave. Harmless either way.
+- **OFF + :5353** → returns toward a listener that no longer exists —
+  the iptables level ACCEPTs (the fall-through toward INPUT's policy),
+  the socket layer kills it (the ICMP unreachable). Harmless.
 
 This is what makes the ruleset **state-independent**: no shape flip, no
 flag-driven parameter, no apply at state transitions. The daemon's
@@ -86,8 +105,8 @@ Expected behavior:
 
 | state | the tether client's DNS | the tether client → the phone (other ports) | non-tether → the phone |
 |---|---|---|---|
-| ON | our resolver: the whitelist-only answers | NEW→DROP (the lockdown) | DROP |
-| OFF | netd's proxy: every domain resolves (the no-whitelist DNS) | NEW→DROP (the lockdown) | DROP |
+| ON | our resolver: the whitelist-only answers | terminal DROP (the lockdown — NEW and INVALID) | DROP |
+| OFF | netd's proxy: every domain resolves (the no-whitelist DNS) | terminal DROP (the lockdown — NEW and INVALID) | DROP |
 
 The deliberate-OFF keeps the clients' DNS *unfiltered* (netd's proxy =
 the phone's upstream resolvers) — the no-whitelist semantics. The crash
@@ -161,14 +180,21 @@ re-mark seamlessly. Covered by the existing connmark-generation tests.
 
 ```
 [BOOT] ──▶ the supervisor: the handoff lock + the spawn
-             (no iptables surface — the daemon's restore is the only
-              writer; the static rulesets are part of its stream)
+             (no iptables at spawn — the daemon's restore is the
+              first writer; the static rulesets are part of its
+              stream)
    ▼
 [RUNNING] ──▶ the churn-restarts: the daemon's own fail-closed
    │           backstop + the full re-restore (the shapes static —
    │           nothing to flip, nothing to race)
    ├──▶ the crash: the rules persist + the flag=on → the fail-closed
-   │     held (the death-hook is process-lifecycle only — no apply)
+   │     held + the death-hook's ONE apply: the confinement TIGHTENED
+   │     (the daemon's leave-behind was the RUNNING form; with
+   │     AP-isolate off, the persisting whitelist P2P RETURNs would
+   │     hand client↔client back to FORWARD into a loose confinement —
+   │     a fail-open respawn-gap window. The tightening removes the
+   │     P2P RETURNs → the terminal DROP. The single-writer peace is
+   │     kept: the daemon is DOWN — no interleaving is possible)
    ├──▶ the toggle-off: the flag=off → the daemon's fail_open teardown
    │     ──▶ [OFF] (the static rules = the whole posture; the
    │          confinement spared by the teardown ✓)
@@ -180,12 +206,20 @@ re-mark seamlessly. Covered by the existing connmark-generation tests.
         outbound, per its per-app policy
 ```
 
-The supervisor's remaining iptables surface: **zero**. The pre-spawn
-apply is gone (the daemon's restore carries everything), the pass is
-gone (nothing to re-assert that the daemon's own watchdog doesn't), the
-disable-time apply is gone (the static shapes need no landing). The
-supervisor owns: the spawn, the stop, the handoff lock, the toggle
-gates.
+The supervisor's remaining iptables surface: **one narrow fail-safe
+write**. The pre-spawn apply is gone (the daemon's restore carries
+everything), the pass is gone (nothing to re-assert that the daemon's
+own watchdog doesn't), the disable-time apply is gone (the static
+shapes need no landing — the daemon's leave-behind IS the OFF
+posture). What remains is the daemon-down fail-safe apply: at the
+death-hook, the give-up ladder's end, and ACTION_STOP, the supervisor
+rewrites the three guard chains with the daemon-down confinement form
+(the tight fail-safe when the flag is ON) and re-seats the jumps for
+the respawn gap. The disable paths apply nothing. The daemon stays the
+single writer WHILE RUNNING — the fail-safe write happens only while
+it is DOWN, so the two writers can never interleave (the xtables-lock
+contention stays dead). The supervisor owns: the spawn, the stop, the
+handoff lock, the toggle gates, and that one write.
 
 ## The DNS routing paths (both modes)
 
@@ -231,8 +265,11 @@ our resolver's upstream ──▶ DNSWL_OUTPUT: -o tun+ :853 ACCEPT ✓ ──�
 │ (root)      │ confinement, the static INPUT/OUTPUT rulesets, the       │
 │             │ reply anchoring — the single writer, always              │
 ├─────────────┼──────────────────────────────────────────────────────────┤
-│ the         │ the process lifecycle: the spawn/stop/the handoff lock — │
-│ supervisor  │ ZERO iptables surface                                    │
+│ the         │ the process lifecycle: the spawn/stop/the handoff lock + │
+│ supervisor  │ ONE narrow fail-safe write: at the daemon-down moments   │
+│             │ (the death-hook, the give-up, ACTION_STOP) the guard     │
+│             │ chains are rewritten with the daemon-down confinement    │
+│             │ (the tight fail-safe) — never while the daemon runs      │
 ├─────────────┼──────────────────────────────────────────────────────────┤
 │ AFWall+     │ the phone's own per-app OUTPUT — the replies and the     │
 │ (optional)  │ DNS never reach its chains (the rc8 structural fix)      │
@@ -270,6 +307,13 @@ engineering gaps:
    the kernel replies ICMP-unreachable and the packet is lost. The
    iptables-level model shows "accepted"; the reality is the fail-closed
    dead port. Not assertable at the packet-evaluator's layer.
+5. **The concurrency caps**: the UDP workers cap at 64 concurrent
+   upstream-bound workers (a hardwired const); the TCP clients cap at
+   the config's `MAX_TCP_CLIENTS` (default 32, grammar-validated
+   1..4096) — the accept loop drops at cap, fail-closed, with the
+   60s-dedup warning. Both are the spoofed-source / slow-client-herd
+   guards: the per-src rate limiter bounds ONE client; the caps bound
+   the herd.
 
 ## The test coverage
 

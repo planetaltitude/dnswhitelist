@@ -268,9 +268,6 @@ exit 0
             rate_limit_qps: 25,
             rate_limit_burst: 10,
             max_tcp_clients: 32,
-            reply_fwmark: 0x20000,
-            resource_limits: false,
-            persist_fail_closed: false,
             teardown_policy: "fail_closed".to_string(),
             comment_mark: false,
             ap_isolate: true,
@@ -435,8 +432,10 @@ mod tests {
                 )),
                 pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
                 udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                reply_marks: Vec::new(),
+                iface_map: Vec::new(),
             })
         };
 
@@ -783,7 +782,7 @@ mod midrun_recovery {
         // "something else is off" class via a state the fake keeps
         // failing: flush again right before each cycle so re-asserts
         // never stick)
-        let mut pipeline = Pipeline::new(HashSet::new(), 500);
+        let pipeline = Pipeline::new(HashSet::new(), 500);
         for cycle in 1..=3 {
             env.flush_builtin_chains();
             let _ready = sup.watchdog_cycle();

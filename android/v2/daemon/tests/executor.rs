@@ -66,3 +66,21 @@ fn nat_jump_ownership_uses_same_decision_as_forward() {
     ];
     assert!(!forward_jump_owner(&displaced, "WHITELIST_NAT"));
 }
+
+#[test]
+fn guard_output_jump_reclaims_over_foreign_jump() {
+    // the reply-path's AFWall-independence (the design note's promised
+    // row, Rust side): AFWall's OUTPUT jump seating ABOVE our
+    // DNSWL_OUTPUT jump would hand the resolver's replies DOWN to
+    // AFWall's default-deny — the re-assert must read that layout as
+    // displacement and reclaim position 1, so the sport-5353 ACCEPTs
+    // judge before AFWall's jump is ever reached.
+    use dns_whitelist_daemon::iptables::GUARD_OUTPUT_CHAIN;
+    let displaced = ["-A OUTPUT -j AFWALL", "-A OUTPUT -j DNSWL_OUTPUT"];
+    assert!(!forward_jump_owner(&displaced, GUARD_OUTPUT_CHAIN));
+
+    // owned: our jump first, the foreign jump below — the coexistence
+    // layout the re-assert converges to
+    let owned = ["-A OUTPUT -j DNSWL_OUTPUT", "-A OUTPUT -j AFWALL"];
+    assert!(forward_jump_owner(&owned, GUARD_OUTPUT_CHAIN));
+}

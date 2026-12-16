@@ -1,8 +1,8 @@
 // UNSAFE POLICY (the whole daemon): `unsafe` is confined to raw
-// syscall shims in FIVE files — daemon_loop.rs (signal), listeners.rs
-// (setsockopt/recvmsg), nflog_consumer.rs + nfqueue_consumer.rs
-// (netlink socket setup/recv/send), tapmirror.rs (AF_PACKET tap).
-// Everything else — DNS wire parsing, the NFLOG/NFQUEUE frame readers,
+// syscall shims in FOUR files — daemon_loop.rs (signal), listeners.rs
+// (setsockopt/recvmsg), nflog_consumer.rs (netlink socket
+// setup/recv/send), tapmirror.rs (AF_PACKET tap).
+// Everything else — DNS wire parsing, the NFLOG frame readers,
 // the signed-file/crypto verify paths — is safe Rust parsing plain
 // slices. Every unsafe block carries a `// SAFETY:` comment stating
 // the C contract it relies on; new unsafe requires one too
@@ -18,7 +18,6 @@ pub mod grammar;
 pub mod iptables;
 pub mod minijson;
 pub mod nflog;
-pub mod nfqueue_consumer;
 pub mod tapmirror;
 pub mod pipeline;
 pub mod rate_limiter;

@@ -110,10 +110,25 @@ pub const GUARD_CHAINS: [&str; 3] =
 /// INTERFACES` (base + USB) — keep in lockstep.
 pub const TETHER_CANDIDATES: [&str; 5] = ["wlan1", "eth0", "usb0", "rndis0", "ncm0"];
 
-/// DNSWL_INPUT's contents (one family) — the phone-wide INPUT
-/// baseline: lo/established/DHCP RETURNs, the daemon resolver's port,
-/// then the default-deny DROP. Iface-agnostic on purpose (zero drift
-/// when ifaces appear or renumber). Mirror of `DnswlFirewall.inputRules`.
+/// DNSWL_INPUT's contents (one family) — STATIC, never state-shaped:
+/// lo/established/DHCP RETURNs, both DNS ports' RETURNs, then the
+/// terminal DROP. Both RETURNs live in every state — :5353 is the
+/// daemon resolver's delivery path (a dead listener falls through at
+/// the socket layer, harmless); :53 is netd's proxy path, matched on
+/// the CONNTRACK ORIGINAL port (`--ctorigdstport 53`): netd DNATs the
+/// client's :53 to its local proxy port (an ephemeral, re-bound per
+/// session) before INPUT, so a post-NAT port match can never work —
+/// the pre-NAT tuple's :53 always does. While the daemon runs, our
+/// PREROUTING REDIRECT intercepts the client's :53 to :5353 first and
+/// this rule matches it too (the conntrack ORIGINAL port survives the
+/// REDIRECT) — the same verdict the :5353 RETURN already gave.
+/// Iface-agnostic on purpose (zero drift when ifaces appear or
+/// renumber). The terminal rule is a PLAIN DROP — not `--ctstate NEW`
+/// — so NEW *and* INVALID states die here: a NEW-only tail lets
+/// conntrack-INVALID spoofed packets fall past the chain end back to
+/// INPUT's policy ACCEPT. Mirror of `DnswlFirewall.inputRules`; locked
+/// to the Kotlin side by `guard_mirror.spec` (both suites assert
+/// against it).
 pub fn guard_input_rules() -> Vec<Vec<String>> {
     vec![
         v(&["-i", "lo", "-j", "RETURN"]),
@@ -124,21 +139,30 @@ pub fn guard_input_rules() -> Vec<Vec<String>> {
         v(&["-p", "udp", "--sport", "547", "--dport", "546", "-j", "RETURN"]),
         v(&["-p", "udp", "--dport", "5353", "-j", "RETURN"]),
         v(&["-p", "tcp", "--dport", "5353", "-j", "RETURN"]),
+        v(&["-m", "conntrack", "--ctorigdstport", "53", "-j", "RETURN"]),
         v(&["-j", "DROP"]),
     ]
 }
 
 /// DNSWL_OUTPUT's contents — the tunnel exemptions: tunnel-bound
 /// 53/853/443 terminal-ACCEPT above AFWall's jump (the daemon's own
-/// DoT egress survives AFWall's default-deny); everything else falls
-/// through to AFWall's per-app policy. No uid-0 exemption. Mirror of
-/// `DnswlFirewall.outputRules`.
+/// DoT egress survives AFWall's default-deny), then the resolver
+/// replies' ACCEPT: sport-5353 udp/tcp on ANY iface. The reply ACCEPT
+/// is the structural AFWall-independence fix — the replies ACCEPT in
+/// OUR chain before AFWall's jump is ever reached, so AFWall's
+/// rebuild cycles (which wipe our uid-0 RETURN inside its chains)
+/// cannot blackhole them. Everything else falls through to AFWall's
+/// per-app policy. No uid-0 exemption. Mirror of
+/// `DnswlFirewall.outputRules`; locked to the Kotlin side by
+/// `guard_mirror.spec` (both suites assert against it).
 pub fn guard_output_rules() -> Vec<Vec<String>> {
     vec![
         v(&["-o", "tun+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
         v(&["-o", "tun+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]),
         v(&["-o", "tun+", "-p", "tcp", "--dport", "853", "-j", "ACCEPT"]),
         v(&["-o", "tun+", "-p", "tcp", "--dport", "443", "-j", "ACCEPT"]),
+        v(&["-p", "udp", "--sport", "5353", "-j", "ACCEPT"]),
+        v(&["-p", "tcp", "--sport", "5353", "-j", "ACCEPT"]),
     ]
 }
 
@@ -400,38 +424,7 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
     cmds
 }
 
-/// Exact inverses of build_inbound_baseline_commands (+ legacy shapes).
-pub fn build_inbound_baseline_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
-    let mut cmds = Vec::new();
-    let port = cfg.proxy_listen_port.to_string();
-    for iface in &cfg.tether_interfaces {
-        for family in ["v4", "v6"] {
-            cmds.push((family, v(&["-D", "INPUT", "-i", iface, "-j", "DROP"])));
-            let mut nflog = vec!["-D".to_string(), "INPUT".into(), "-i".into(), iface.clone()];
-            nflog.extend(nflog_tail_args("in"));
-            nflog.push(NFLOG_SNAPLEN.to_string());
-            nflog.push("--nflog-group".into());
-            nflog.push(NFLOG_GROUP.to_string());
-            cmds.push((family, nflog));
-        }
-        cmds.push((
-            "v4",
-            v(&["-D", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
-        ));
-        for proto in ["udp", "tcp"] {
-            for subnet in &cfg.tether_subnets {
-                cmds.push((
-                    "v4",
-                    v(&["-D", "INPUT", "-i", iface, "-s", subnet, "-p", proto, "--dport", &port, "-j", "ACCEPT"]),
-                ));
-            }
-        }
-    }
-    cmds
-}
 
-/// Conntrack-scoped ACCEPTs for the resolver port on tether interfaces —
-/// the DELIVERY PATH for REDIRECTed traffic. Parity: build_input_rules.
 pub fn build_input_rules(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
     let port = cfg.proxy_listen_port.to_string();
@@ -1431,34 +1424,6 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
     out
 }
 
-/// The conntrack fast-path rule shape (ESTABLISHED,RELATED ACCEPT).
-/// Emitted at WHITELIST position 1 by the bring-up stream; the tail
-/// keeps a copy too (belt-and-braces: if the fast-path copy is ever
-/// deleted, established traffic still matches before the REJECT tail).
-pub fn conntrack_fastpath_rule() -> Vec<String> {
-    v(&["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"])
-}
-
-/// Marked fast-path shape (the canonical insert: marker appended after
-/// the target). The marker makes re-assert identification exact — the
-/// kernel's ctstate-order normalization (ESTABLISHED,RELATED listed
-/// back as RELATED,ESTABLISHED) only matters for shape matching, and
-/// the marker sidesteps it entirely.
-pub fn conntrack_fastpath_rule_marked(cfg: &Config) -> Vec<String> {
-    let mut r = conntrack_fastpath_rule();
-    r.extend(comment_args(cfg));
-    r
-}
-
-/// Same rule with the kernel's normalized ctstate order — the kernel
-/// lists ESTABLISHED,RELATED back as RELATED,ESTABLISHED, and -D
-/// matching is order-sensitive (observed live: exact-shape -D failed
-/// "Bad rule" against the normalized listing). Kept for the
-/// comment_mark=false fallback (no marker → shape matching required).
-pub fn conntrack_fastpath_rule_swapped() -> Vec<String> {
-    v(&["-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"])
-}
-
 // ─── CONNMARK GENERATION: established-flow re-judging without conntrack
 // ─── writes (the P1a alternative — chosen over the netlink CT-DELETE
 // ─── flush: zero kernel-write permissions needed, and still-allowed
@@ -1689,38 +1654,7 @@ pub fn build_restart_window_removal(cfg: &Config) -> Vec<(Vec<String>, Vec<Strin
         .collect()
 }
 
-/// The uplink interfaces: the default-route ifaces + rmnet*/wlan0 (the
-/// phone's own data/wifi paths). Read live from /proc/net/route +
-/// /proc/net/dev. RETAINED for diagnostics/other callers.
-pub fn uplink_interfaces() -> Vec<String> {
-    let tether: Vec<String> = crate::config::tether_iface_names();
-    let mut out = Vec::new();
-    if let Ok(rt) = std::fs::read_to_string("/proc/net/route") {
-        for line in rt.lines().skip(1) {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            // destination 00000000 = default route
-            if f.len() > 1 && f[1] == "00000000" && !out.contains(&f[0].to_string()) {
-                out.push(f[0].to_string());
-            }
-        }
-    }
-    // the cellular ifaces (rmnet*) — the phone's data path even without
-    // a default route moment
-    if let Ok(ifaces) = std::fs::read_to_string("/proc/net/dev") {
-        for line in ifaces.lines().skip(2) {
-            if let Some(name) = line.split(':').next() {
-                let name = name.trim();
-                if (name.starts_with("rmnet") || name.starts_with("wlan0"))
-                    && !tether.contains(&name.to_string())
-                    && !out.contains(&name.to_string())
-                {
-                    out.push(name.to_string());
-                }
-            }
-        }
-    }
-    out
-}
+
 
 /// All iptables invocations as (family, argv) tuples. Order matters.
 /// Parity: build_iptables_commands.

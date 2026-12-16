@@ -161,7 +161,6 @@ fn test_max_entries_cap() {
 fn test_lru_evicts_least_recently_used() {
     let mut p = make_pipeline(&["google.com"], 2);
     let mut sink = RecordingSink { pairs: vec![] };
-    let upstream = upstream_a_response("google.com", [1, 1, 1, 1], 0x1234);
     // learn A(50), B(51)
     p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "");
     p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1", "");
@@ -222,7 +221,7 @@ fn test_malformed_qname_dropped() {
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
     // qname with a space reaches the parser via raw wire labels
-    let mut q = wire_query("evil");
+    let q = wire_query("evil");
     // splice in "evil spaces" — encode "evil spaces.com" label form
     let mut bad = Vec::new();
     bad.extend_from_slice(&0x1234u16.to_be_bytes());

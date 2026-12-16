@@ -164,7 +164,7 @@ pub struct Shared {
     /// (the tunnel), which is why replies died on every tether whose
     /// network didn't happen to be netId 2 under the old fixed-mark
     /// guess. Kept bounded + disjoint by insert_iface_map.
-    pub reply_marks: Vec<(std::net::Ipv4Addr, u8, u32, String)>,
+    pub iface_map: Vec<(std::net::Ipv4Addr, u8, u32, String)>,
     /// GLOBAL concurrent UDP-query-worker count (the adversarial cap):
     /// the per-client rate limiter bounds ONE client, but a tether-
     /// adjacent attacker with a raw socket can SPOOF source IPs (new
@@ -178,6 +178,16 @@ pub struct Shared {
     /// Suppressed drop count since the last UDP_WORKER drop warning
     /// (one log line per 60s max — a flood must not spam the log).
     pub udp_worker_drops: Arc<std::sync::atomic::AtomicUsize>,
+    /// GLOBAL concurrent TCP-client count — the same adversarial cap as
+    /// udp_workers, wired from the config's MAX_TCP_CLIENTS (the TCP
+    /// shape is worse than UDP for a slow client: one pinned thread +
+    /// an upstream socket per CONNECTION, held as long as the client
+    /// keeps the socket open). Overflow = DROP (fail-closed: the client
+    /// reconnects; DNS tolerates loss) + a rate-limited warning.
+    pub tcp_clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// Suppressed drop count since the last TCP-cap drop warning
+    /// (one log line per 60s max).
+    pub tcp_client_drops: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
@@ -1359,7 +1369,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // deterministic per environment) with a loud log — never the
     // legacy netId-2 guess, which routed replies out whichever network
     // happened to own netId 2 (the "tethering works sometimes" bug).
-    let mut reply_marks: Vec<(std::net::Ipv4Addr, u8, u32, String)> = Vec::new();
+    let mut iface_map: Vec<(std::net::Ipv4Addr, u8, u32, String)> = Vec::new();
     for (iface, subnet) in cfg.tether_interfaces.iter().zip(&cfg.tether_subnets) {
         let addr_str = subnet.split('/').next().unwrap_or("");
         let len = subnet
@@ -1380,7 +1390,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
             }
         };
         if crate::listeners::insert_iface_map(
-            &mut reply_marks,
+            &mut iface_map,
             (addr, len, mark, iface.clone()),
             crate::listeners::REPLY_MARK_MAP_CAP,
         ) {
@@ -1422,7 +1432,9 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
         udp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         udp_worker_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        reply_marks,
+        tcp_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        tcp_client_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        iface_map,
     });
     // the shared stop is separate from the outer run stop? Keep one:
     let _ = &shared;
@@ -1489,10 +1501,11 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
             crate::conntrack_poll::run_conntrack_poll(shared, stop);
         }));
     }
-    // (the nfqueue consumer is UNWIRED on this deployment: queue-create
-    // is kernel-blocked here — the tee-mirror is the log plane; the
-    // module + tests stay for stock-kernel deployments, see
-    // nfqueue_consumer.rs. The tail no longer emits an NFQUEUE rule.)
+    // (the nfqueue log plane is GONE: it was built for kernels where
+    // NFLOG config is blocked, but the tail's NFQUEUE handoff was
+    // removed before it ever shipped — the tee-mirror is the blocked-
+    // flow log plane everywhere. Git history carries the module if a
+    // future kernel ever needs it.)
     // tee-mirror consumer: AF_PACKET tap on the mirror surface — reads
     // the TEE-cloned doomed packets (full headers) and logs the blocked
     // flows (the reject-moment plane that works on this kernel)
@@ -1712,7 +1725,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
     // the LISTENER carries no mark: the mark is meaningless on the
     // receive side, and the reply CLONES get their per-reply mark
     // below (an inherited mark here would be the stale netId-2 guess)
-    let server = match UdpServer::bind(cfg.proxy_listen_port, 0) {
+    let server = match UdpServer::bind(cfg.proxy_listen_port) {
         Ok(s) => s,
         Err(e) => {
             shared.log(format!("[!] UDP bind failed: {} (another daemon on :{}?)", e, cfg.proxy_listen_port));
@@ -1810,7 +1823,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             // unfiltered: failing closed there would take down all DNS
             // on a sockopt hiccup.
             if let Some((dst_ip, dst_port)) = _orig {
-                if !crate::listeners::addr_in_tracked_subnets(&shared.reply_marks, dst_ip) {
+                if !crate::listeners::addr_in_tracked_subnets(&shared.iface_map, dst_ip) {
                     MISLABELED_DROPS.fetch_add(1, Ordering::Relaxed);
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -1841,7 +1854,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 // v6 clients / no match = unbound (the send-failure
                 // logging covers the outcome).
                 if let std::net::IpAddr::V4(client) = src.ip() {
-                    if let Some(iface) = crate::listeners::iface_for_client(&shared.reply_marks, client) {
+                    if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
                         if !crate::listeners::set_so_bindtodevice(&reply_sock, &iface) {
                             log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
                         }
@@ -1869,6 +1882,22 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 /// Unix-seconds of the last UDP_WORKER-cap drop warning (rate limit).
 static UDP_WORKER_DROP_LOGGED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// Unix-seconds of the last TCP-cap drop warning (rate limit).
+static TCP_CLIENT_DROP_LOGGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// The TCP-client cap decision, pure for the unit test: `n < cap` →
+/// admit (Some(n+1), the CAS's next value), else None (drop at cap).
+/// Mirrors the UDP workers' closure; the accept loop feeds it to
+/// try_update against `shared.tcp_clients`.
+pub fn tcp_cap_admits(n: usize, cap: usize) -> Option<usize> {
+    if n < cap {
+        Some(n + 1)
+    } else {
+        None
+    }
+}
 
 /// The mislabeled/foreign-query drop bookkeeping: the drop counter +
 /// the last warning's unix-seconds (the same 60s-dedup pattern as the
@@ -2137,7 +2166,7 @@ impl crate::pipeline::PairSink for RuleInsertSink {
 fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
     // the LISTENER carries no mark (see serve_udp_forever): the
     // accepted streams get their per-connection mark below
-    let server = match TcpServer::bind(cfg.proxy_listen_port, 0) {
+    let server = match TcpServer::bind(cfg.proxy_listen_port) {
         Ok(s) => s,
         Err(e) => {
             shared.log(format!("[!] TCP bind failed: {}", e));
@@ -2158,7 +2187,7 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 // stream inherits the listener's (none), so set it per
                 // connection
                 if let std::net::IpAddr::V4(client) = addr.ip() {
-                    if let Some(iface) = crate::listeners::iface_for_client(&shared.reply_marks, client) {
+                    if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
                         if !crate::listeners::set_so_bindtodevice(&stream, &iface) {
                             shared.log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
                         }
@@ -2185,6 +2214,39 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     continue;
                 }
                 let shared = shared.clone();
+                // GLOBAL CAP (wired from the config's MAX_TCP_CLIENTS —
+                // the same adversarial-cap pattern as the UDP workers):
+                // one pinned thread + an upstream socket per CONNECTION,
+                // held as long as the client keeps the socket open — a
+                // slow client herd must not accumulate threads unbounded.
+                // At cap: drop NOW (fail-closed, the client reconnects)
+                // and log at most once per 60s.
+                if shared
+                    .tcp_clients
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        crate::daemon_loop::tcp_cap_admits(n, cfg.max_tcp_clients)
+                    })
+                    .is_err()
+                {
+                    let drops = shared.tcp_client_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let last = TCP_CLIENT_DROP_LOGGED.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= 60
+                        && TCP_CLIENT_DROP_LOGGED
+                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        shared.log(format!(
+                            "[!] TCP client cap ({}) reached: dropped {} connections since last warning (fail-closed; slow-client herd likely)",
+                            cfg.max_tcp_clients, drops
+                        ));
+                        shared.tcp_client_drops.store(0, Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 std::thread::spawn(move || {
                     let upstream = shared.cfg.upstream_dns;
                     // The TCP connection may outlive a whitelist swap (a
@@ -2200,6 +2262,7 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     TcpServer::serve_client(&mut stream, &mut |q| {
                         run_query_split(&shared, q, &addr.ip().to_string(), upstream, &mut sink)
                     });
+                    shared.tcp_clients.fetch_sub(1, Ordering::SeqCst);
                 });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {

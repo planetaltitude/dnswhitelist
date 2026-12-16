@@ -163,12 +163,25 @@ fun LogsPage(state: WhitelistState) {
                                     title = "Whitelist domain",
                                     subtitle = blocked.qname,
                                     onSuccess = {
-                                        state.addDomain(
-                                            blocked.qname,
-                                            { v, c -> WhitelistSigner.sign(v, c) },
-                                            context,
-                                        )
-                                        message = "added ${blocked.qname}"
+                                        // the daemon-originated qname is
+                                        // usually grammar-clean, but a
+                                        // crafted query must not reach the
+                                        // signed file either (one unsafe
+                                        // line rejects the WHOLE file)
+                                        val safe =
+                                            dev.dnswhitelist.app.store.Canonicalizer.qnameIsSafe(
+                                                blocked.qname.lowercase().trimEnd('.')
+                                            )
+                                        if (safe) {
+                                            state.addDomain(
+                                                blocked.qname,
+                                                { v, c -> WhitelistSigner.sign(v, c) },
+                                                context,
+                                            )
+                                            message = "added ${blocked.qname}"
+                                        } else {
+                                            message = "not a valid domain name: ${blocked.qname}"
+                                        }
                                     },
                                     onError = { message = "add failed: $it" },
                                 )

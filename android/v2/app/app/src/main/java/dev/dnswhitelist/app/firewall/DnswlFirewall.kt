@@ -37,58 +37,67 @@ object DnswlFirewall {
     const val OUTPUT_CHAIN = "DNSWL_OUTPUT"
     private const val MARK = "-m comment --comment dnswhitelist"
 
-    /** The desired DNSWL_INPUT contents. State-shaped by the SIGNED
-     *  toggle (flagOn — NOT the process liveness: a crash with intent-ON
-     *  keeps the strict shape, fail-closed, DNS visibly dead; a
-     *  deliberate OFF flips to the restore shape):
-     *  - flagOn (the daemon carries it): the strict — the clients' DNS
-     *    = our :5353 resolver only; everything else NEW-dropped.
-     *  - !flagOn (the deliberate OFF): the restore — the clients' DNS
-     *    reaches netd's proxy. netd DNATs the clients' :53 to its own
-     *    local proxy port (an ephemeral port, re-bound per session), so
-     *    a post-NAT port match can never work — the match is on the
-     *    CONNTRACK ORIGINAL port (--ctorigdstport 53), per configured
-     *    tether interface. The NEW→DROP lockdown kept: no
-     *    tether-iface RETURNs — the clients reach the phone for
-     *    DNS/DHCP only, in both modes.
-     *  The daemon-running case = flagOn by definition (the daemon only
-     *  runs when enabled). */
-    fun inputRules(flagOn: Boolean, configuredIfaces: List<String>): List<String> = buildList {
-        add("-i lo -j RETURN")
-        add("-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
-        add("-p udp --sport 67 --dport 68 -j RETURN")
-        add("-p udp --sport 68 --dport 67 -j RETURN")
-        add("-p udp --sport 546 --dport 547 -j RETURN")
-        add("-p udp --sport 547 --dport 546 -j RETURN")
-        if (flagOn) {
-            // the daemon's resolver: the whitelist-only DNS
-            add("-p udp --dport 5353 -j RETURN")
-            add("-p tcp --dport 5353 -j RETURN")
-        } else {
-            // the deliberate OFF: netd's proxy DNS. The clients' :53 is
-            // DNAT'd by netd to its local proxy port before INPUT — the
-            // match is the conntrack ORIGINAL port (the pre-NAT :53),
-            // scoped to each configured tether iface.
-            for (iface in configuredIfaces) {
-                add("-i $iface -m conntrack --ctorigdstport 53 -j RETURN")
-            }
-        }
-        add("-m conntrack --ctstate NEW -j DROP")
-    }
+    /** The desired DNSWL_INPUT contents — STATIC, never state-shaped.
+     *  Both DNS RETURNs are present in every state:
+     *  - :5353 → the daemon's resolver (the whitelist-only DNS) — the
+     *    daemon running: the delivery path; the daemon off: the
+     *    RETURN hands the packet back toward a dead listener — the
+     *    iptables level ACCEPTs (the fall-through), the socket layer
+     *    kills it (the ICMP unreachable). Harmless.
+     *  - :53 → netd's proxy (the no-whitelist DNS) — the daemon off:
+     *    the deliberate-disable restore (netd's proxy answers every
+     *    domain). The match is the CONNTRACK ORIGINAL port
+     *    (--ctorigdstport 53) — netd DNATs the client's :53 to its
+     *    local proxy port (an ephemeral, re-bound per session) before
+     *    INPUT, so a post-NAT port match can never work; the pre-NAT
+     *    tuple's :53 always does. The daemon on: our PREROUTING
+     *    REDIRECT intercepts the client's :53 to :5353 first — the
+     *    conntrack ORIGINAL port is STILL 53 post-REDIRECT, so this
+     *    rule matches there too, returning the same verdict the :5353
+     *    RETURN one line above already gave. Harmless either way.
+     *  The shape keys on NOTHING: no flag-driven flip, no state
+     *  transition, no apply at disable-time — the rules are the same
+     *  forever, and the lockdown (the terminal DROP) is maintained in
+     *  every state. The terminal rule is a PLAIN DROP — not
+     *  `--ctstate NEW` — so NEW *and* INVALID conntrack states die
+     *  here: a NEW-only tail lets conntrack-INVALID spoofed packets
+     *  fall past the chain end back to INPUT's policy ACCEPT. Mirror
+     *  of the daemon's `guard_input_rules`; locked to the Rust side
+     *  by `guard_mirror.spec` (both suites assert against it). */
+    fun inputRules(): List<String> = listOf(
+        "-i lo -j RETURN",
+        "-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN",
+        "-p udp --sport 67 --dport 68 -j RETURN",
+        "-p udp --sport 68 --dport 67 -j RETURN",
+        "-p udp --sport 546 --dport 547 -j RETURN",
+        "-p udp --sport 547 --dport 546 -j RETURN",
+        "-p udp --dport 5353 -j RETURN",
+        "-p tcp --dport 5353 -j RETURN",
+        "-m conntrack --ctorigdstport 53 -j RETURN",
+        "-j DROP",
+    )
 
     /** The desired DNSWL_OUTPUT contents: the tunnel exemptions —
      *  terminal ACCEPT at our layer, above AFWall's jump: tunnel-bound
      *  53/853/443 skips AFWall's default-deny (the legacy script's
      *  in-chain RETURN semantics — a RETURN in OUR chain would merely
-     *  hand the packet DOWN to AFWall's reject). Everything else falls
-     *  through to AFWall's per-app policy (or the OS default when
-     *  AFWall is absent). No uid-0 rule: the daemon is governed like
-     *  any app. */
+     *  hand the packet DOWN to AFWall's reject) — then the resolver
+     *  replies' ACCEPT: sport-5353 udp/tcp on ANY iface. The reply
+     *  ACCEPT is the structural AFWall-independence fix — the replies
+     *  ACCEPT in OUR chain before AFWall's jump is ever reached, so
+     *  AFWall's rebuild cycles (which wipe our uid-0 RETURN inside its
+     *  chains) cannot blackhole them. Everything else falls through to
+     *  AFWall's per-app policy (or the OS default when AFWall is
+     *  absent). No uid-0 rule: the daemon is governed like any app.
+     *  Mirror of the daemon's `guard_output_rules`; locked to the
+     *  Rust side by `guard_mirror.spec`. */
     fun outputRules(): List<String> = listOf(
         "-o tun+ -p udp --dport 53 -j ACCEPT",
         "-o tun+ -p tcp --dport 53 -j ACCEPT",
         "-o tun+ -p tcp --dport 853 -j ACCEPT",
         "-o tun+ -p tcp --dport 443 -j ACCEPT",
+        "-p udp --sport 5353 -j ACCEPT",
+        "-p tcp --sport 5353 -j ACCEPT",
     )
 
     const val FWD_CONFINE_CHAIN = "DNSWL_FWD_CONFINE"
@@ -108,7 +117,8 @@ object DnswlFirewall {
      *
      *   !apIsolate && (daemonRunning || !flagOn) → the loose form
      *     (tether↔tether RETURNs for the CONFIGURED ifaces — P2P
-     *     flows, never whitelist-gated);
+     *     flows, not gated by the whitelist pairs: the whitelist's
+     *     early-RETURNs are the P2P gate, installed when !apIsolate);
      *   otherwise → the tight form (client↔client dropped): AP-isolate
      *     ON, or the deliberate-off's strict confinement, or the
      *     crash fail-safe (the flag ON with the daemon dead).
@@ -164,7 +174,7 @@ object DnswlFirewall {
         for (chain in listOf(INPUT_CHAIN, OUTPUT_CHAIN, FWD_CONFINE_CHAIN)) {
             append(":$chain - [0:0]\n")
         }
-        for (r in inputRules(flagOn, configuredIfaces)) append("-A $INPUT_CHAIN $r\n")
+        for (r in inputRules()) append("-A $INPUT_CHAIN $r\n")
         for (r in outputRules()) append("-A $OUTPUT_CHAIN $r\n")
         for (r in confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)) {
             append("-A $FWD_CONFINE_CHAIN $r\n")
@@ -195,10 +205,6 @@ object DnswlFirewall {
      */
 
 
-    private fun tetherIfaceOf(tokens: List<String>): String {
-        val i = tokens.indexOf("-i")
-        return if (i >= 0 && i + 1 < tokens.size) tokens[i + 1] else "?"
-    }
 
     private fun jumpSpec(chain: String): List<String> =
         listOf("-j", chain) + MARK.split(" ")
@@ -337,12 +343,6 @@ object DnswlFirewall {
      *  off). */
     fun apply(ipt: Ipt) = apply(ipt, emptyList(), flagOn = true, daemonRunning = true, apIsolate = false)
 
-    /** The chain state exactly as `apply` would leave it — the tests'
-     *  oracle. */
-    fun expectedInputRules(flagOn: Boolean, configuredIfaces: List<String>): List<String> =
-        inputRules(flagOn, configuredIfaces)
-    fun expectedOutputRules(): List<String> = outputRules()
-
     /** Full removal: delete all jumps (marked, then the bare legacy
      *  variant), flush, delete the chains — the built-in INPUT/OUTPUT
      *  jumps and the FORWARD confinement jumps. After this, `-S` shows
@@ -386,7 +386,7 @@ object DnswlFirewall {
                 .filter { it.startsWith("-A $chain ") }
                 .map { it.removePrefix("-A $chain ") }
 
-            if (ownedRules(INPUT_CHAIN) != inputRules(flagOn, configuredIfaces)) return false
+            if (ownedRules(INPUT_CHAIN) != inputRules()) return false
             if (ownedRules(OUTPUT_CHAIN) != outputRules()) return false
             if (ownedRules(FWD_CONFINE_CHAIN) !=
                 confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)

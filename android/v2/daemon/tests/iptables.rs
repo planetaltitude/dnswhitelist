@@ -23,9 +23,6 @@ fn make_cfg() -> Config {
         rate_limit_qps: 25,
         rate_limit_burst: 10,
         max_tcp_clients: 32,
-        reply_fwmark: 0x20000,
-        resource_limits: false,
-        persist_fail_closed: false,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: false,
         ap_isolate: true,
@@ -603,23 +600,6 @@ fn test_raw_shape_gateway_extraction_parity() {
         .collect();
     assert!(!live_gws.contains(&"10.231.221.198".to_string()));
     assert!(live_gws.contains(&"192.168.43.0".to_string()));
-}
-
-// === PERSIST_FAIL_CLOSED toggle (Settings page → daemon config) ===
-
-#[test]
-fn teardown_flush_raw_respects_persist_toggle() {
-    let mut cfg = make_cfg();
-    // default: raw chain IS flushed at teardown
-    let s = build_teardown_flush_stream_raw(&cfg);
-    assert_eq!(s, "*raw\n-F WHITELIST_RAW\nCOMMIT\n");
-    // the toggle lives on the config struct; teardown_firewall consults
-    // cfg.persist_fail_closed (integration path) — here we pin the
-    // stream builder contract the toggle gates on
-    cfg.persist_fail_closed = true;
-    // stream itself unchanged; the CALLER skips it. Document via the
-    // config flag shape:
-    assert!(cfg.persist_fail_closed);
 }
 
 // === TEARDOWN_POLICY 3-mode tests (fail-closed / fail-open / keep-alive) ===
@@ -1511,5 +1491,61 @@ fn iface_map_renumbering_old_client_misses_new_hits() {
     assert_eq!(
         dns_whitelist_daemon::listeners::iface_for_client(&m, std::net::Ipv4Addr::new(10, 89, 164, 186)),
         Some("eth0".to_string())
+    );
+}
+
+/// The mirror lock: the daemon's static guard builders must equal the
+/// checked-in `guard_mirror.spec` — the same fixture the app's
+/// `DnswlFirewall` suite asserts against. Either side drifting from
+/// the fixture fails ITS suite, so the Rust/Kotlin mirror pair cannot
+/// diverge silently again (the rc9 audit: the Rust INPUT lacked the
+/// :53 RETURNs while the Kotlin had them, and both suites stayed
+/// green because each only tested itself).
+#[test]
+fn guard_builders_match_mirror_fixture() {
+    let txt = include_str!("../../guard_mirror.spec");
+    let mut sections: std::collections::HashMap<&str, Vec<Vec<String>>> =
+        std::collections::HashMap::new();
+    let mut current: Option<&str> = None;
+    for raw in txt.lines() {
+        let line = raw.split('#').next().unwrap().trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            current = Some(name);
+            sections.entry(name).or_default();
+            continue;
+        }
+        let sec = current.expect("rule line outside a [section]");
+        sections
+            .get_mut(sec)
+            .unwrap()
+            .push(line.split_whitespace().map(String::from).collect());
+    }
+
+    assert_eq!(
+        guard_input_rules(),
+        sections["input"],
+        "the daemon's DNSWL_INPUT drifted from guard_mirror.spec — \
+         update the builder AND the fixture together, never one alone"
+    );
+    assert_eq!(
+        guard_output_rules(),
+        sections["output"],
+        "the daemon's DNSWL_OUTPUT drifted from guard_mirror.spec — \
+         update the builder AND the fixture together, never one alone"
+    );
+
+    let candidates: Vec<String> = sections["candidates"]
+        .iter()
+        .map(|v| v.join(" "))
+        .collect();
+    assert_eq!(
+        TETHER_CANDIDATES.to_vec(),
+        candidates,
+        "the daemon's confinement-candidate set drifted from \
+         guard_mirror.spec — update the const AND the fixture together, \
+         never one alone (the app's DeviceStore must stay in lockstep)"
     );
 }

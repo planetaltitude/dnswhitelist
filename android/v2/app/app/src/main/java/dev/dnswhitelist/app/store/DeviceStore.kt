@@ -90,12 +90,6 @@ object DeviceStore {
         return prefs.getString("device", null) ?: DEFAULT_DEVICE
     }
 
-    /** One-time device naming (migration prompt). */
-    fun setDeviceName(context: Context, name: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("device", sanitize(name)).apply()
-    }
-
     fun deviceDir(context: Context): File =
         File(repoRoot(context), "devices/${deviceName(context)}").apply { mkdirs() }
 

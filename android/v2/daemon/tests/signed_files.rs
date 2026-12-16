@@ -4,7 +4,7 @@
 
 use dns_whitelist_daemon::signed_files::*;
 use p256::ecdsa::signature::Signer;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p256::ecdsa::{Signature, SigningKey};
 use p256::SecretKey;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -35,7 +35,6 @@ impl TestSigner {
     }
     fn pubkey_raw(&self) -> Vec<u8> {
         // SEC1 uncompressed point (what the app writes)
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
         self.0.verifying_key().to_encoded_point(false).as_bytes().to_vec()
     }
     fn sign(&self, version: u64, content: &[u8]) -> String {
@@ -296,7 +295,7 @@ fn test_signed_config_tamper_rejected() {
     let dir = tempdir("cfg_tamper");
     let state_dir = tempdir("cfg_tamper_state");
     let (logger, _log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    let _poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     // sign the honest body, then flip UPSTREAM_DNS to an attacker resolver
     let honest = config_body();
@@ -418,7 +417,7 @@ fn poll_detects_same_mtime_size_changes() {
 
 #[test]
 fn test_pubkey_v2_tag_parsing() {
-    use dns_whitelist_daemon::signed_files::{parse_pubkey_v2, SigAlgo};
+    use dns_whitelist_daemon::signed_files::parse_pubkey_v2;
 
     // well-formed ecdsa-p256 file (65-byte SEC1 point)
     let key = vec![0x04u8; 65];
@@ -445,8 +444,7 @@ fn test_pubkey_v2_tag_parsing() {
 #[test]
 fn test_pubkey_file_legacy_fallback_still_pins() {
     // an untagged raw SEC1 key (older deployments) must still pin as P-256
-    use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
-    use p256::ecdsa::signature::Signer;
+    use dns_whitelist_daemon::signed_files::parse_pubkey_file;
     use p256::ecdsa::SigningKey;
     use p256::SecretKey;
     let secret = SecretKey::from_slice(&[9u8; 32]).unwrap();
@@ -460,7 +458,7 @@ fn test_pubkey_file_legacy_fallback_still_pins() {
 #[cfg(feature = "mldsa")]
 #[test]
 fn test_pubkey_v2_mldsa87_shape_rejects_wrong_length() {
-    use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
+    use dns_whitelist_daemon::signed_files::parse_pubkey_file;
     // an mldsa87 tag with a 2591-byte key must not pin (2592 expected);
     // the RAW 2592-byte vk pins (the app strips SPKI client-side)
     let bad = format!(

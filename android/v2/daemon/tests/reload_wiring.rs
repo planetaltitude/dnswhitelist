@@ -12,7 +12,7 @@ use dns_whitelist_daemon::daemon_loop::{load_signed_config, Shared};
 use dns_whitelist_daemon::listeners::StopFlag;
 use dns_whitelist_daemon::pipeline::Pipeline;
 use dns_whitelist_daemon::rate_limiter::RateLimiter;
-use dns_whitelist_daemon::signed_files::{config_grammar, Poller};
+use dns_whitelist_daemon::signed_files::Poller;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,7 +50,6 @@ mod key {
             dns_whitelist_daemon::signed_files::b64_encode(sig.to_der().as_bytes())
         }
         pub fn pubkey_raw(&self) -> Vec<u8> {
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
             self.key.verifying_key().to_encoded_point(false).as_bytes().to_vec()
         }
     }
@@ -101,10 +100,6 @@ struct H {
     poller: Poller,
     signer: TestSigner,
     shared: Arc<Shared>,
-    /// both sinks: the poller's own log AND Shared.log (the hot-reload
-    /// lines and reject reasons go to Shared.log, poll lines to the
-    /// poller's sink)
-    logs: Arc<Mutex<Vec<String>>>,
 }
 
 fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
@@ -128,8 +123,10 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         )),
         pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
                 udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                reply_marks: Vec::new(),
+                iface_map: Vec::new(),
     });
     (shared, log_lines)
 }
@@ -144,7 +141,7 @@ fn make_harness(shared: Arc<Shared>, shared_logs: Arc<Mutex<Vec<String>>>) -> H 
         Arc::new(move |line: String| rl.lock().unwrap().push(line)),
     );
     let signer = TestSigner::new();
-    let h = H { handoff, poller, signer, shared, logs: shared_logs };
+    let h = H { handoff, poller, signer, shared };
     // pair: the pubkey file is the TOFU target
     std::fs::write(h.handoff.join("pubkey"), h.signer.pubkey_raw()).unwrap();
     h
