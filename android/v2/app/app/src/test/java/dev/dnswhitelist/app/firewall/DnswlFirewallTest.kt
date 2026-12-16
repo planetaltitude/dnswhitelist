@@ -19,9 +19,9 @@ class DnswlFirewallTest {
         val ipt = ipt()
         DnswlFirewall.apply(ipt)
         assertTrue(DnswlFirewall.isApplied(ipt))
-        assertEquals(DnswlFirewall.inputRules(flagOn = true), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
         assertEquals(DnswlFirewall.outputRules(), ipt.rules(Family.V4, DnswlFirewall.OUTPUT_CHAIN))
-        assertEquals(DnswlFirewall.inputRules(flagOn = true), ipt.rules(Family.V6, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES), ipt.rules(Family.V6, DnswlFirewall.INPUT_CHAIN))
     }
 
     /** 2. AFWall displacement: a foreign rule lands at position 1 → the
@@ -68,7 +68,7 @@ class DnswlFirewallTest {
         ipt.run(Family.V4, listOf("-F", "AFWALL_INPUT"))
         ipt.run(Family.V4, listOf("-I", "INPUT", "1", "-j", "AFWALL_INPUT"))
         assertEquals(
-            DnswlFirewall.inputRules(flagOn = true),
+            DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES),
             ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN),
         )
         DnswlFirewall.apply(ipt)
@@ -162,7 +162,7 @@ class DnswlFirewallTest {
                     DnswlFirewall.apply(ipt)
                     // daemon-side chains vary; the guard does not
                     assertEquals(
-                        DnswlFirewall.inputRules(flagOn = true),
+                        DnswlFirewall.inputRules(flagOn = true, dev.dnswhitelist.app.store.DeviceStore.DEFAULT_TETHER_INTERFACES),
                         ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN),
                     )
                     assertEquals(
@@ -227,6 +227,12 @@ class DnswlFirewallTest {
                 "-o" -> if (!ifaceMatch(p.outIf, t[i + 1])) return false
                 "-p" -> if (p.proto != t[i + 1]) return false
                 "--dport" -> if (p.dport != t[i + 1].toIntOrNull()) return false
+                // the conntrack ORIGINAL-port match: in the simulator's
+                // raw-packet model the client's pre-NAT dport IS the
+                // packet's dport — the ctorig match and the plain dport
+                // match coincide, which is what makes the DNAT'd-query
+                // rows testable at this layer
+                "--ctorigdstport" -> if (p.dport != t[i + 1].toIntOrNull()) return false
                 "--sport" -> if (p.sport != t[i + 1].toIntOrNull()) return false
                 "-d" -> if (p.dst.isNotEmpty() && !addrMatch(p.dst, t[i + 1])) return false
                 "-s" -> if (p.src.isNotEmpty() && !addrMatch(p.src, t[i + 1])) return false
@@ -356,21 +362,30 @@ class DnswlFirewallTest {
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", sport = 68, dport = 67)))
     }
 
-    /** OFF (the deliberate disable): the restore shape — netd's proxy
-     *  (:53) flows to the phone (the no-whitelist DNS), our dead
-     *  :5353 does not answer, and the phone's own NEW input still
-     *  dies. The lockdown is maintained: no tether-iface RETURNs. */
+    /** OFF (the deliberate disable): the restore shape — the clients'
+     *  DNS reaches netd's proxy. netd DNATs the clients' :53 to its own
+     *  local proxy port BEFORE INPUT (the post-NAT dport is an
+     *  ephemeral port a port-scoped rule can never match), so the
+     *  restore match is the CONNTRACK ORIGINAL port
+     *  (--ctorigdstport 53), per configured tether iface. The
+     *  lockdown is kept: the clients reach the phone for DNS/DHCP
+     *  only; the phone's other NEW input still dies. */
     @Test
     fun posture_off_netdDnsFlows_lockdownKept() {
         val ipt = systemIpt(daemonOn = false, afwall = false, flagOn = false)
-        // netd's proxied DNS (the client → the phone's :53) survives
+        // netd's proxied DNS (the client → the phone's :53, DNAT'd in
+        // PREROUTING to netd's local proxy port) survives — the
+        // ctorigdstport match sees the client's original :53
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 53, sport = 40000)))
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "tcp", dport = 53, sport = 40001)))
         // our dead :5353 gets nothing (the daemon's teardown is real)
         assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", dport = 5353, sport = 40000)))
         // the lockdown: the phone's other NEW input still dies
         assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "wlan0", proto = "tcp", dport = 22, ctstate = "NEW")))
         // DHCP survives
         assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "udp", sport = 68, dport = 67)))
+        // the lockdown is real: the tether's other ports to the phone die
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "eth0", proto = "tcp", dport = 8080, sport = 40000, ctstate = "NEW")))
     }
 
     /** CRASH with intent-ON: the SIGNED flag stays on → the STRICT

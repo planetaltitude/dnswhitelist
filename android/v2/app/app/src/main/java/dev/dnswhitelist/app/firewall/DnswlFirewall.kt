@@ -43,13 +43,17 @@ object DnswlFirewall {
      *  deliberate OFF flips to the restore shape):
      *  - flagOn (the daemon carries it): the strict — the clients' DNS
      *    = our :5353 resolver only; everything else NEW-dropped.
-     *  - !flagOn (the deliberate OFF): the restore — udp/tcp :53 RETURN
-     *    (netd's proxy: the unfiltered DNS), the NEW→DROP lockdown kept
-     *    (no tether-iface RETURNs: the clients reach the phone for
-     *    DNS/DHCP only, in both modes).
+     *  - !flagOn (the deliberate OFF): the restore — the clients' DNS
+     *    reaches netd's proxy. netd DNATs the clients' :53 to its own
+     *    local proxy port (an ephemeral port, re-bound per session), so
+     *    a post-NAT port match can never work — the match is on the
+     *    CONNTRACK ORIGINAL port (--ctorigdstport 53), per configured
+     *    tether interface. The NEW→DROP lockdown kept: no
+     *    tether-iface RETURNs — the clients reach the phone for
+     *    DNS/DHCP only, in both modes.
      *  The daemon-running case = flagOn by definition (the daemon only
      *  runs when enabled). */
-    fun inputRules(flagOn: Boolean): List<String> = buildList {
+    fun inputRules(flagOn: Boolean, configuredIfaces: List<String>): List<String> = buildList {
         add("-i lo -j RETURN")
         add("-m conntrack --ctstate ESTABLISHED,RELATED -j RETURN")
         add("-p udp --sport 67 --dport 68 -j RETURN")
@@ -61,10 +65,13 @@ object DnswlFirewall {
             add("-p udp --dport 5353 -j RETURN")
             add("-p tcp --dport 5353 -j RETURN")
         } else {
-            // the deliberate OFF: netd's proxy (the phone's upstream
-            // resolvers) — the no-whitelist DNS
-            add("-p udp --dport 53 -j RETURN")
-            add("-p tcp --dport 53 -j RETURN")
+            // the deliberate OFF: netd's proxy DNS. The clients' :53 is
+            // DNAT'd by netd to its local proxy port before INPUT — the
+            // match is the conntrack ORIGINAL port (the pre-NAT :53),
+            // scoped to each configured tether iface.
+            for (iface in configuredIfaces) {
+                add("-i $iface -m conntrack --ctorigdstport 53 -j RETURN")
+            }
         }
         add("-m conntrack --ctstate NEW -j DROP")
     }
@@ -157,7 +164,7 @@ object DnswlFirewall {
         for (chain in listOf(INPUT_CHAIN, OUTPUT_CHAIN, FWD_CONFINE_CHAIN)) {
             append(":$chain - [0:0]\n")
         }
-        for (r in inputRules(flagOn)) append("-A $INPUT_CHAIN $r\n")
+        for (r in inputRules(flagOn, configuredIfaces)) append("-A $INPUT_CHAIN $r\n")
         for (r in outputRules()) append("-A $OUTPUT_CHAIN $r\n")
         for (r in confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)) {
             append("-A $FWD_CONFINE_CHAIN $r\n")
@@ -332,7 +339,8 @@ object DnswlFirewall {
 
     /** The chain state exactly as `apply` would leave it — the tests'
      *  oracle. */
-    fun expectedInputRules(flagOn: Boolean): List<String> = inputRules(flagOn)
+    fun expectedInputRules(flagOn: Boolean, configuredIfaces: List<String>): List<String> =
+        inputRules(flagOn, configuredIfaces)
     fun expectedOutputRules(): List<String> = outputRules()
 
     /** Full removal: delete all jumps (marked, then the bare legacy
@@ -378,7 +386,7 @@ object DnswlFirewall {
                 .filter { it.startsWith("-A $chain ") }
                 .map { it.removePrefix("-A $chain ") }
 
-            if (ownedRules(INPUT_CHAIN) != inputRules(flagOn)) return false
+            if (ownedRules(INPUT_CHAIN) != inputRules(flagOn, configuredIfaces)) return false
             if (ownedRules(OUTPUT_CHAIN) != outputRules()) return false
             if (ownedRules(FWD_CONFINE_CHAIN) !=
                 confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)
