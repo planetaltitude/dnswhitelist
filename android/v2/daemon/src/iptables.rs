@@ -286,9 +286,17 @@ pub fn build_guard_stream_ops(cfg: &Config, is_v6: bool) -> Vec<String> {
         }
     };
     push_rules(GUARD_INPUT_CHAIN, &guard_input_rules());
-    let mut out_rules = guard_output_rules();
-    out_rules.extend(output_reply_rules(cfg));
-    push_rules(GUARD_OUTPUT_CHAIN, &out_rules);
+    // the reply-plane accepts are V4-ONLY: they carry the tether's
+    // detected IPv4 address — emitting them into the v6 stream makes
+    // ip6tables-restore reject the WHOLE table ("host/network not
+    // found"), which is the rc8 walk's v6-plane thrash
+    if !is_v6 {
+        let mut out_rules = guard_output_rules();
+        out_rules.extend(output_reply_rules(cfg));
+        push_rules(GUARD_OUTPUT_CHAIN, &out_rules);
+    } else {
+        push_rules(GUARD_OUTPUT_CHAIN, &guard_output_rules());
+    }
     push_rules(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
     // the built-in jumps: INPUT/OUTPUT at position 1 (emitted after the
     // daemon's own INPUT jump above — the later -I 1 wins position 1)
@@ -329,8 +337,13 @@ pub fn build_guard_commands(cfg: &Config) -> Vec<FamilyArgv> {
             }
         };
         push(GUARD_INPUT_CHAIN, &guard_input_rules());
+        // the reply-plane accepts are V4-ONLY (they carry the tether's
+        // detected IPv4 address; in the v6 stream they make
+        // ip6tables-restore reject the whole table)
         let mut out_rules = guard_output_rules();
-        out_rules.extend(output_reply_rules(cfg));
+        if family == "v4" {
+            out_rules.extend(output_reply_rules(cfg));
+        }
         push(GUARD_OUTPUT_CHAIN, &out_rules);
         push(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
         // the built-in jumps, marked like every shared-chain rule (the

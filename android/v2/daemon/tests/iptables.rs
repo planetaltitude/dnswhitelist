@@ -1581,3 +1581,37 @@ fn output_reply_rules_pin_the_exact_reply_pair() {
     cfg.tether_subnets = vec![];
     assert!(output_reply_rules(&cfg).is_empty());
 }
+
+/// The v6 stream must never carry the reply-plane accepts: they carry
+/// the tether's detected IPv4 address, and an IPv4 literal in the v6
+/// stream makes ip6tables-restore reject the WHOLE table ("host/network
+/// not found") — the rc8 walk's v6-plane thrash. The v4 stream carries
+/// them; the v6 stream carries the family-identical static rules only.
+#[test]
+fn guard_stream_keeps_reply_accepts_out_of_v6() {
+    let mut cfg = make_cfg();
+    cfg.tether_interfaces = vec!["eth0".into()];
+    cfg.tether_subnets = vec!["10.33.52.243/24".into()];
+    let v4 = build_guard_stream_ops(&cfg, false).join("\n");
+    let v6 = build_guard_stream_ops(&cfg, true).join("\n");
+    assert!(v4.contains("--sport 53 "), "v4 carries the reply accepts");
+    // token-precise: "--sport 53" is a substring of the static rows'
+    // "--sport 5353" — the check must not trip on the fallback pair
+    assert!(
+        !v6.contains("--sport 53 "),
+        "the v6 stream must not carry the v4-only reply accepts: {v6}"
+    );
+    assert!(
+        !v6.contains("10.33.52.243"),
+        "no IPv4 literals in the v6 stream: {v6}"
+    );
+    // the argv path (the per-call fallback and the watchdog replay):
+    // same contract, per family
+    let cmds = build_iptables_commands_with_ipsets(&cfg, &Ipsets::default(), false);
+    for (family, argv) in &cmds {
+        let line = argv.join(" ");
+        if line.contains("--sport 53") || line.contains("10.33.52.243") {
+            assert_eq!(*family, "v4", "the v4-only reply accepts leaked into {family}: {line}");
+        }
+    }
+}
