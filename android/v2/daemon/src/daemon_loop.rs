@@ -1814,6 +1814,21 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         std::thread::spawn(move || {
             let log = shared.log.clone();
             let mut sink = RuleInsertSink { shared: shared.clone() };
+            // The per-query diagnostic line (the rc8 walk instrument):
+            // the tuple the query arrived with + the pre-NAT original
+            // destination + the DNS transaction ID. The reply log below
+            // carries the SAME id — the pair makes the round-trip
+            // auditable line-against-line in daemon.log.
+            log(format!(
+                "query: ← {} orig-dst={} id={} len={}",
+                src,
+                _orig
+                    .as_ref()
+                    .map(|(ip, port)| format!("{ip}:{port}"))
+                    .unwrap_or_else(|| "none".into()),
+                dns_id(&data),
+                data.len(),
+            ));
             // The mislabel check: the REDIRECTed query's pre-NAT
             // destination must be one of OUR tether addresses. Anything
             // else reaching the resolver is a mislabeled/foreign packet
@@ -1853,25 +1868,49 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 // The per-query clone makes the per-reply set race-free.
                 // v6 clients / no match = unbound (the send-failure
                 // logging covers the outcome).
+                let mut anchor = String::from("UNBOUND");
                 if let std::net::IpAddr::V4(client) = src.ip() {
                     if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
                         if !crate::listeners::set_so_bindtodevice(&reply_sock, &iface) {
                             log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
                         }
+                        anchor = iface;
+                    } else {
+                        // LOUD (the rc8 walk's silent-loss candidate): no
+                        // anchor = the reply's route falls to the policy
+                        // default — the tunnel — where a successful send
+                        // blackholes it with NO error. Name it per-query.
+                        log(format!(
+                            "[!] reply: no tether anchor for {client} — sending UNBOUND (route = policy default)"
+                        ));
                     }
                 }
-                if let Err(e) = reply_sock.send_to(&r, src) {
-                    stats.reply_errors.fetch_add(1, Ordering::Relaxed);
-                    // full tuple + errno: distinguishes route (ENETUNREACH/
-                    // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
-                    // failure classes for the wlan1-reply bug
-                    log(format!(
-                        "[!] reply send failed: {} -> {} bytes: {} (errno {})",
-                        src,
-                        r.len(),
-                        e,
-                        e.raw_os_error().unwrap_or(-1),
-                    ));
+                match reply_sock.send_to(&r, src) {
+                    Ok(_) => {
+                        // the per-reply diagnostic line: the tuple we
+                        // handed the kernel + the id (pairs with the
+                        // query line above) + the anchor actually set
+                        log(format!(
+                            "reply: → {} id={} len={} anchor={}",
+                            src,
+                            dns_id(&r),
+                            r.len(),
+                            anchor,
+                        ));
+                    }
+                    Err(e) => {
+                        stats.reply_errors.fetch_add(1, Ordering::Relaxed);
+                        // full tuple + errno: distinguishes route (ENETUNREACH/
+                        // EHOSTUNREACH), policy (EPERM), and socket (EAGAIN)
+                        // failure classes for the wlan1-reply bug
+                        log(format!(
+                            "[!] reply send failed: {} -> {} bytes: {} (errno {})",
+                            src,
+                            r.len(),
+                            e,
+                            e.raw_os_error().unwrap_or(-1),
+                        ));
+                    }
                 }
             }
             shared.udp_workers.fetch_sub(1, Ordering::SeqCst);
@@ -1896,6 +1935,17 @@ pub fn tcp_cap_admits(n: usize, cap: usize) -> Option<usize> {
         Some(n + 1)
     } else {
         None
+    }
+}
+
+/// The DNS transaction ID of a wire message (bytes 0..2, big-endian) —
+/// the query/reply log lines' join key. Short/empty payloads read as
+/// "?" (never panic on a malformed datagram for a log line's sake).
+pub fn dns_id(data: &[u8]) -> String {
+    if data.len() >= 2 {
+        format!("{:#06x}", u16::from_be_bytes([data[0], data[1]]))
+    } else {
+        "?".to_string()
     }
 }
 
