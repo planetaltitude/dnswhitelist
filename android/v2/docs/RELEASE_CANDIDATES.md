@@ -69,7 +69,11 @@ Notes:
 - `publish` requires a clean tree, `gh` authed with write access, and
   pushes **the current branch** — for an RC that is the feature branch.
   It is resumable: an existing tag is reused as-is (`RELEASE_RETAG=1`
-  moves it to HEAD instead); completed steps are skipped.
+  moves it to HEAD instead — and the publish's push then carries `-f`
+  for both the tag and the branch: a retagged publish's remote tag and
+  amended branch history cannot fast-forward, so the knob's purpose is
+  exactly that re-point; the remote's old commits are orphaned, not
+  divergent work); completed steps are skipped.
 
 ## Re-building an RC (the field-findings loop)
 

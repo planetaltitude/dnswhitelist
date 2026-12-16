@@ -739,7 +739,14 @@ cmd_publish() {
         git tag -a "$MAIN_TAG" -m "dnswhitelist $MAIN_TAG"
       fi
     fi
-    git push origin HEAD "$MAIN_TAG" || die "push failed — fix git auth and re-run publish (it resumes)"
+    # The push: the branch + the tag. When RELEASE_RETAG=1 the knob has
+    # already moved the local tag to HEAD — the remote's old tag and the
+    # amended branch history both need the force, or every retagged
+    # publish rejects here (the rc7 field case). Without the knob the
+    # push stays fast-forward-only (the accidental-rewrite guard).
+    local push_flags=""
+    [ "${RELEASE_RETAG:-0}" = "1" ] && push_flags="-f"
+    git push $push_flags origin HEAD "$MAIN_TAG" || die "push failed — fix git auth and re-run publish (it resumes)"
     if command -v gh >/dev/null 2>&1; then
       if gh release view "$MAIN_TAG" >/dev/null 2>&1; then
         echo "release $MAIN_TAG exists — (re-)uploading artifacts"
@@ -749,6 +756,11 @@ cmd_publish() {
           "$RT_STAGE"/"$RT_PREFIX"-*.apk \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk.asc \
           "$MAIN_STAGE"/SHA256SUMS.txt "$MAIN_STAGE"/RELEASE_NOTES.md
+        # the release's body = the staged notes (the resume-path's
+        # refresh: the create's --notes-file ran once; the resumed
+        # publishes overwrite the assets but not the description)
+        gh release edit "$MAIN_TAG" --notes-file "$MAIN_STAGE/RELEASE_NOTES.md" \
+          || echo "note: the release body refresh failed (non-fatal — edit manually)"
       else
         # a pre-release version (a hyphen: 1.2.9-rc1) ships as a FORMAL
         # GitHub pre-release: the badge, the protected /releases/latest
