@@ -202,41 +202,70 @@ pub fn discover_iface_fwmark(iface: &str) -> Option<(u32, String, String)> {
     fwmark_for_tables(&String::from_utf8_lossy(&rules.stdout), &tables)
 }
 
-/// The reply mark for one client address: the match over the
-/// discovered (subnet, prefix-len, mark) map. The map is kept
-/// DISJOINT by [insert_reply_mark], so at most one entry can match;
-/// None = the client is outside every tracked subnet (its reply then
-/// goes out unmarked and follows the main table). Pure.
-pub fn mark_for_client(
-    marks: &[(std::net::Ipv4Addr, u8, u32)],
+/// The reply interface for one client address: the match over the
+/// discovered (subnet, prefix-len, fwmark, iface) map. The map is kept
+/// DISJOINT by [insert_iface_map], so at most one entry can match;
+/// None = the client is outside every tracked tether subnet. Pure.
+pub fn iface_for_client(
+    marks: &[(std::net::Ipv4Addr, u8, u32, String)],
     client: std::net::Ipv4Addr,
-) -> Option<u32> {
+) -> Option<String> {
     let c = u32::from(client);
-    for (net, len, mark) in marks {
+    for (net, len, _mark, iface) in marks {
         let n = u32::from(*net);
         let l = (*len).min(32);
         let mask = if l == 0 { 0 } else { u32::MAX << (32 - l) };
         if (n & mask) == (c & mask) {
-            return Some(*mark);
+            return Some(iface.clone());
         }
     }
     None
 }
 
-/// Insert into the reply-mark map under the tracking policy: BOUNDED
+/// SO_BINDTODEVICE (SOL_SOCKET, 25): pins the socket's egress to one
+/// interface — the reply's route then follows THAT interface's own
+/// routes (its connected route reaches the client), bypassing netd's
+/// fwmark policy tables entirely. This replaces marking the replies
+/// with the network's dispatch key: that key is netd's own dispatch
+/// value, and sending it from a non-netd process fails with EPERM
+/// (the rc5 field finding). Root-only option — the daemon is root.
+pub const SO_BINDTODEVICE: i32 = 25;
+
+pub fn set_so_bindtodevice<S: std::os::fd::AsRawFd>(sock: &S, iface: &str) -> bool {
+    let c_name = match std::ffi::CString::new(iface) {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    // SAFETY: `libc_setsockopt` pass-through (see its note) — fd is a
+    // live socket, optval points at the NUL-terminated interface name
+    // (SO_BINDTODEVICE's contract: the kernel copies up to IFNAMSIZ),
+    // optlen = name length + the NUL.
+    let rc = unsafe {
+        libc_setsockopt(
+            sock.as_raw_fd(),
+            SOL_SOCKET,
+            SO_BINDTODEVICE,
+            c_name.as_ptr() as *const core::ffi::c_void,
+            (iface.len() + 1) as u32,
+        )
+    };
+    rc == 0
+}
+
+/// Insert into the iface map under the tracking policy: BOUNDED
 /// (`cap`) and DISJOINT (two tracked subnets may never overlap — an
 /// overlapping pair would make the client's network ambiguous). On an
 /// overlap the entry is dropped (the already-tracked, earlier-configured
 /// subnet wins; the routing was ambiguous anyway); on the cap the entry
 /// is dropped. Returns false when dropped. Pure.
-pub fn insert_reply_mark(
-    map: &mut Vec<(std::net::Ipv4Addr, u8, u32)>,
-    entry: (std::net::Ipv4Addr, u8, u32),
+pub fn insert_iface_map(
+    map: &mut Vec<(std::net::Ipv4Addr, u8, u32, String)>,
+    entry: (std::net::Ipv4Addr, u8, u32, String),
     cap: usize,
 ) -> bool {
-    let (net, len, mark) = entry;
+    let (net, len, fwmark, iface) = entry;
     let l = len.min(32);
-    let overlaps = map.iter().any(|(e_net, e_len, _)| {
+    let overlaps = map.iter().any(|(e_net, e_len, _, _)| {
         let el = (*e_len).min(32);
         // the overlap test: the two prefixes share any bits — compare
         // both addresses under the SMALLER prefix's mask (a /16 and a
@@ -249,7 +278,7 @@ pub fn insert_reply_mark(
     if overlaps || map.len() >= cap {
         return false;
     }
-    map.push((net, l, mark));
+    map.push((net, l, fwmark, iface));
     true
 }
 
@@ -502,29 +531,29 @@ default dev tun0 table 1051";
     }
 
     #[test]
-    fn mark_for_client_matches_disjoint_subnets() {
+    fn iface_for_client_matches_disjoint_subnets() {
         let marks = vec![
-            (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000),
-            (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000),
+            (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000, "eth0".to_string()),
+            (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000, "ncm0".to_string()),
         ];
-        assert_eq!(mark_for_client(&marks, Ipv4Addr::new(10, 198, 228, 186)), Some(0x6a0000));
-        assert_eq!(mark_for_client(&marks, Ipv4Addr::new(10, 75, 139, 4)), Some(0x7b0000));
-        assert_eq!(mark_for_client(&marks, Ipv4Addr::new(192, 168, 1, 1)), None);
+        assert_eq!(iface_for_client(&marks, Ipv4Addr::new(10, 198, 228, 186)), Some("eth0".to_string()));
+        assert_eq!(iface_for_client(&marks, Ipv4Addr::new(10, 75, 139, 4)), Some("ncm0".to_string()));
+        assert_eq!(iface_for_client(&marks, Ipv4Addr::new(192, 168, 1, 1)), None);
     }
 
     #[test]
-    fn insert_reply_mark_rejects_overlaps_and_caps() {
-        let mut m: Vec<(Ipv4Addr, u8, u32)> = Vec::new();
-        assert!(insert_reply_mark(&mut m, (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000), 8));
+    fn insert_iface_map_rejects_overlaps_and_caps() {
+        let mut m: Vec<(Ipv4Addr, u8, u32, String)> = Vec::new();
+        assert!(insert_iface_map(&mut m, (Ipv4Addr::new(10, 198, 228, 89), 24, 0x6a0000, "eth0".into()), 8));
         // an overlapping subnet (contains or contained) is rejected
-        assert!(!insert_reply_mark(&mut m, (Ipv4Addr::new(10, 198, 228, 0), 16, 0x1), 8));
-        assert!(!insert_reply_mark(&mut m, (Ipv4Addr::new(10, 198, 228, 186), 32, 0x2), 8));
+        assert!(!insert_iface_map(&mut m, (Ipv4Addr::new(10, 198, 228, 0), 16, 0x1, "x".into()), 8));
+        assert!(!insert_iface_map(&mut m, (Ipv4Addr::new(10, 198, 228, 186), 32, 0x2, "y".into()), 8));
         // a disjoint subnet is accepted
-        assert!(insert_reply_mark(&mut m, (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000), 8));
+        assert!(insert_iface_map(&mut m, (Ipv4Addr::new(10, 75, 139, 8), 24, 0x7b0000, "ncm0".into()), 8));
         assert_eq!(m.len(), 2);
         // the cap bounds the map
         for i in 0..16u32 {
-            if !insert_reply_mark(&mut m, (Ipv4Addr::new(192, 168, i as u8, 1), 24, i), 8) {
+            if !insert_iface_map(&mut m, (Ipv4Addr::new(192, 168, i as u8, 1), 24, i, "z".into()), 8) {
                 break;
             }
         }
