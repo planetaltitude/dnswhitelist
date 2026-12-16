@@ -282,20 +282,38 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
 /// The local machine's own IPv4 addrs (one procfs read per cycle: the
 /// gateway's iface addrs move with vpnhotspot renumbering).
 fn local_iface_addrs() -> HashSet<String> {
+    std::fs::read_to_string("/proc/net/fib_trie")
+        .map(|t| local_addrs_from_trie(&t))
+        .unwrap_or_default()
+}
+
+/// Parse the fib_trie LOCAL table's host addresses. The trie prints
+/// each host address on its OWN line (after the tree-draw prefix) with
+/// the "/32 host LOCAL" marker on the FOLLOWING line — the previous
+/// draft read the ip token from the marker line itself (whose first
+/// token is "/32"), which parsed nothing and left the set EMPTY: the
+/// poller's dst-side self-addr exclusion never fired and the daemon's
+/// own flows logged as blocked candidates. Pure; testable without
+/// procfs.
+#[doc(hidden)]
+pub fn local_addrs_from_trie(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    if let Ok(text) = std::fs::read_to_string("/proc/net/fib_trie") {
-        // the fib_trie's LOCAL table hosts the iface addrs: the
-        // "x.x.x.x /32 host LOCAL" lines — parse the ip token
-        for line in text.lines() {
-            let l = line.trim();
-            if l.contains("/32 host LOCAL") {
-                if let Some(ip) = l.split_whitespace().next() {
-                    if ip.parse::<std::net::Ipv4Addr>().is_ok()
-                        && !ip.starts_with("127.")
-                    {
-                        out.insert(ip.to_string());
-                    }
+    let mut prev_ip: Option<String> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.contains("/32 host LOCAL") {
+            if let Some(ip) = &prev_ip {
+                if !ip.starts_with("127.") {
+                    out.insert(ip.clone());
                 }
+            }
+            prev_ip = None;
+        } else if let Some(tok) = l.split_whitespace().nth(1) {
+            // the address lines: "<draw> <ip>" — the tree-draw prefix
+            // ("|--") is token 0. Prefix lines ("x.x.x.x/24") fail the
+            // bare-IP parse and leave prev_ip untouched.
+            if tok.parse::<std::net::Ipv4Addr>().is_ok() {
+                prev_ip = Some(tok.to_string());
             }
         }
     }

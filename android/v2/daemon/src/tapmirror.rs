@@ -33,6 +33,9 @@ use std::time::{Duration, Instant};
 const ETH_P_IP: u16 = 0x0800;
 const AF_PACKET: i32 = 17;
 const SOCK_RAW: i32 = 3;
+/// The wire-capture mode's frame budget per tap (bounded log volume;
+/// the capture answers presence/absence, not forensics).
+const CAPTURE_CAP: usize = 400;
 
 /// Mirror sniffer interfaces: ALL configured tether interfaces (wlan1,
 /// eth0, ...). The TEE clones surface on the interface the clone routes
@@ -352,6 +355,12 @@ fn tap_loop(
     let mut buf = vec![0u8; 65535];
     let mut srclen: u32 = 0;
     let mut rebind_attempts: u32 = 0;
+    // the wire-capture mode: ALWAYS ON, bounded — every parsed frame's
+    // identity logged up to CAPTURE_CAP per tap, then silent (the
+    // stats-heartbeat continues). The window covers the walk's opening
+    // minutes: the client's queries AND the resolver's replies, seen
+    // from the wire, both directions.
+    let mut captured: usize = 0;
     // stage counters: the 30s heartbeat reveals WHERE frames die
     // (recv / parse / predicate / dedup) — the 2026-12-10 session's
     // silent-consumer debug instrument, kept as a permanent heartbeat
@@ -439,6 +448,25 @@ fn tap_loop(
             continue;
         };
         parsed += 1;
+        // the wire-capture: every parsed frame's identity, bounded —
+        // the walk-level instrument that answers "did the reply frames
+        // exist on the wire at all" (the tap sees BOTH directions of
+        // eth0 traffic; the tee clones are only the doomed FORWARD
+        // subset).
+        if captured < CAPTURE_CAP {
+            captured += 1;
+            (shared.log)(format!(
+                "tap: {}:{} -> {}:{} {}",
+                frame.src,
+                frame.sport,
+                frame.dst,
+                frame.dport,
+                proto_name(frame.proto),
+            ));
+            if captured == CAPTURE_CAP {
+                (shared.log)("[*] tap capture window closed (400 frames)".to_string());
+            }
+        }
         // predicate + dedup: log one line per (src,dst) per 60s
         let allow = allow_fn();
         // mirrored flows: the mark check doesn't apply (no connmark in

@@ -189,3 +189,28 @@ fn diff_emits_only_new_flows() {
     assert_eq!(new.len(), 1);
     assert_eq!(new[0].dst, "1.1.1.1");
 }
+
+/// The fib_trie LOCAL-table parse: the host ip lives on the line
+/// BEFORE its "/32 host LOCAL" marker — the previous draft read the
+/// marker line's first token ("/32"), parsed nothing, and the
+/// self-addr set came up EMPTY (the poller's dst-side exclusion never
+/// fired; the daemon's own flows logged as blocked candidates).
+#[test]
+fn local_addrs_from_trie_parses_the_preceding_line() {
+    let trie = "\
+Local:\n\
+  (lo)\n\
+    |-- 127.0.0.0\n\
+               /32 host LOCAL\n\
+    |-- 10.131.216.164\n\
+               /32 host LOCAL\n\
+  (eth0)\n\
+    |-- 10.131.216.0/24\n\
+    |-- 10.131.216.164\n\
+               /32 host LOCAL\n\
+";
+    let addrs = dns_whitelist_daemon::conntrack_poll::local_addrs_from_trie(trie);
+    assert!(addrs.contains("10.131.216.164"), "{addrs:?}");
+    assert!(!addrs.contains("127.0.0.1"), "loopback excluded: {addrs:?}");
+    assert_eq!(addrs.len(), 1, "{addrs:?}");
+}
