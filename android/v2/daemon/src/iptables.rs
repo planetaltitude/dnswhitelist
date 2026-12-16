@@ -166,31 +166,6 @@ pub fn guard_output_rules() -> Vec<Vec<String>> {
     ]
 }
 
-/// The reply-plane accepts for DNSWL_OUTPUT: the EXACT wire shape of
-/// the resolver's replies under the :53-sourced reply socket —
-/// src = (the tether iface's own address, port 53), dst = that iface's
-/// subnet. Not "any phone address with sport 53": the pair is pinned by
-/// the per-iface address extracted from the detected subnet string
-/// (`10.30.208.35/24` → src `10.30.208.35/32`). Config-dependent, so
-/// these sit AFTER the fixture-locked static rules and are NOT part of
-/// guard_mirror.spec's lock. v4-only: the tether is v4 by design and
-/// the v6 plane fails closed wholesale. ACCEPTed here, the replies
-/// never reach AFWall's jump — the structural independence the design
-/// promises.
-pub fn output_reply_rules(cfg: &Config) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    for (iface, sub) in cfg.tether_interfaces.iter().zip(cfg.tether_subnets.iter()) {
-        let _ = iface;
-        let addr = sub.split('/').next().unwrap_or(sub);
-        let src_spec = format!("{addr}/32");
-        for proto in ["udp", "tcp"] {
-            out.push(v(&[
-                "-s", &src_spec, "-p", proto, "--sport", "53", "-d", sub, "-j", "ACCEPT",
-            ]));
-        }
-    }
-    out
-}
 
 /// DNSWL_FWD_CONFINE's contents: the tethered clients may only egress
 /// via the VPN interface. The loose form (tether↔tether RETURNs for
@@ -286,9 +261,7 @@ pub fn build_guard_stream_ops(cfg: &Config, is_v6: bool) -> Vec<String> {
         }
     };
     push_rules(GUARD_INPUT_CHAIN, &guard_input_rules());
-    let mut out_rules = guard_output_rules();
-    out_rules.extend(output_reply_rules(cfg));
-    push_rules(GUARD_OUTPUT_CHAIN, &out_rules);
+    push_rules(GUARD_OUTPUT_CHAIN, &guard_output_rules());
     push_rules(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
     // the built-in jumps: INPUT/OUTPUT at position 1 (emitted after the
     // daemon's own INPUT jump above — the later -I 1 wins position 1)
@@ -329,9 +302,7 @@ pub fn build_guard_commands(cfg: &Config) -> Vec<FamilyArgv> {
             }
         };
         push(GUARD_INPUT_CHAIN, &guard_input_rules());
-        let mut out_rules = guard_output_rules();
-        out_rules.extend(output_reply_rules(cfg));
-        push(GUARD_OUTPUT_CHAIN, &out_rules);
+        push(GUARD_OUTPUT_CHAIN, &guard_output_rules());
         push(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
         // the built-in jumps, marked like every shared-chain rule (the
         // jump_line semantics — v4 and v6 render identically)

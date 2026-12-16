@@ -16,8 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub const IP_RECVORIGDSTADDR: i32 = 20; // linux/in.h IP_ORIGDSTADDR
-pub const IP_PKTINFO: i32 = 8; // linux/in.h
-pub const IP_TRANSPARENT: i32 = 19; // linux/in.h
 pub const SOL_IP: i32 = 0;
 pub const SOL_SOCKET: i32 = 1;
 const RECV_BUF: usize = 4096;
@@ -360,11 +358,6 @@ unsafe fn libc_setsockopt(
 // contract is upheld at the single call site below.
 unsafe extern "C" {
     fn recvmsg(fd: i32, msg: *mut Msghdr, flags: i32) -> isize;
-    fn sendmsg(fd: i32, msg: *const Msghdr, flags: i32) -> isize;
-    fn if_nametoindex(name: *const i8) -> u32;
-    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
-    fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
-    fn close(fd: i32) -> i32;
 }
 
 #[repr(C)]
@@ -436,186 +429,6 @@ pub fn recvmsg_udp(sock: &UdpSocket) -> std::io::Result<(Vec<u8>, SocketAddr, Op
     Ok((buf, src, orig_dst))
 }
 
-// ── the :53-sourced reply socket ──
-//
-// The resolver's replies must egress with src = (the client's intended
-// server-addr, port 53) — the tuple the client's DNS stack validates.
-// The listener replies sport :5353, and the project's field observation
-// (the python daemon's docstring, carried from 1.2.8) says the kernel
-// does NOT reverse-NAT listener-sourced replies for REDIRECT'd queries:
-// the clients drop them as martians ("DNS answered, page dead" — the
-// rc8 walk's exact symptom).
-//
-// The fix without the python's wedging rebound-socket: ONE persistent
-// socket bound to port 53 (IP_TRANSPARENT when something else holds the
-// port — netd's proxy — since we are root), IP_PKTINFO-enabled, and
-// SEND-ONLY (never read). Per reply: ONE sendmsg whose pktinfo cmsg
-// carries ipi_spec_dst (the source address = the client's intended
-// server-addr, i.e. the REDIRECT's target addr = the tether iface's
-// address) and ipi_ifindex (the client's tether interface — the
-// per-datagram equivalent of SO_BINDTODEVICE, with no per-reply
-// setsockopt and no shared-socket race). One syscall per reply, zero
-// per-query socket allocation.
-
-/// Create the :53-sourced reply socket. Send-only; never read.
-///
-/// The transparent path needs IP_TRANSPARENT set BEFORE the bind, and
-/// std's `UdpSocket::bind` is atomic (socket+bind in one) — so when
-/// port 53 is taken (netd's proxy / dnsmasq), the fallback uses the
-/// raw syscall path: socket() → setsockopt(IP_TRANSPARENT) → bind() →
-/// UdpSocket::from_raw_fd. Root daemon; the sockopt is denied to
-/// non-root, which surfaces as the bind error the caller logs.
-pub fn reply_socket() -> std::io::Result<UdpSocket> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let bind53 = || {
-        UdpSocket::bind(std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, 53)))
-    };
-    let sock = match bind53() {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-            // SAFETY: the raw UDPv4 socket lifecycle — socket() with the
-            // AF_INET/DGRAM args, setsockopt(IP_TRANSPARENT) with a live
-            // i32 optval (the same shim contract as the recv-side
-            // shims), bind() with one fully-initialized SockaddrIn of
-            // exactly its size, then from_raw_fd TAKES OWNERSHIP of the
-            // succeeded fd (the error paths close it explicitly below).
-            let fd = unsafe { socket(2 /* AF_INET */, 2 /* SOCK_DGRAM */, 0) };
-            if fd < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let one: i32 = 1;
-            let rc = unsafe {
-                libc_setsockopt(
-                    fd,
-                    SOL_IP,
-                    IP_TRANSPARENT,
-                    &one as *const i32 as *const core::ffi::c_void,
-                    4,
-                )
-            };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe { close(fd) };
-                return Err(err);
-            }
-            let sa = SockaddrIn {
-                family: 2, // AF_INET
-                port: 53u16.to_be(),
-                addr: [0, 0, 0, 0],
-                zero: [0; 8],
-            };
-            let rc = unsafe { bind(fd, &sa as *const SockaddrIn as *const core::ffi::c_void, std::mem::size_of::<SockaddrIn>() as u32) };
-            if rc != 0 {
-                let err = std::io::Error::last_os_error();
-                unsafe { close(fd) };
-                return Err(err);
-            }
-            unsafe { UdpSocket::from_raw_fd(fd) }
-        }
-        Err(e) => return Err(e),
-    };
-    // IP_PKTINFO on the socket: the send-path pktinfo cmsg is honored
-    // per-datagram; enabling the option keeps the socket's ancillary
-    // behavior uniform (and this socket's recv side is never used).
-    {
-        let one: i32 = 1;
-        // SAFETY: as above — live fd, live i32 optval, optlen 4.
-        unsafe {
-            libc_setsockopt(
-                sock.as_raw_fd(),
-                SOL_IP,
-                IP_PKTINFO,
-                &one as *const i32 as *const core::ffi::c_void,
-                4,
-            );
-        }
-    }
-    Ok(sock)
-}
-
-/// The interface index of `name` (IFNAMSIZ-bounded; None when the name
-/// is too long or the interface does not exist).
-pub fn ifindex_of(name: &str) -> Option<u32> {
-    let mut buf = [0u8; 16]; // IFNAMSIZ incl. NUL
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() >= 16 {
-        return None;
-    }
-    buf[..bytes.len()].copy_from_slice(bytes); // the zeroed tail = NUL
-    let idx = unsafe { if_nametoindex(buf.as_ptr() as *const i8) };
-    if idx == 0 {
-        None
-    } else {
-        Some(idx)
-    }
-}
-
-/// Send one reply with its source pinned per-datagram:
-/// src = (`src_ip`, port 53), out the interface `ifindex`.
-/// SAFETY: `sendmsg` per POSIX with one initialized iovec and one
-/// fully-initialized 28-byte control buffer (cmsghdr{28, SOL_IP,
-/// IP_PKTINFO} + in_pktinfo{ifindex, spec_dst, addr}); `msg_name`
-/// points at a live SockaddrIn and `msg_namelen` its size. sendmsg
-/// reads (never writes) the msghdr/iov/control, so the *const pointers
-/// are sound; the Msghdr/IoVec repr(C) layouts match the aarch64 ABI.
-pub fn send_reply_pktinfo(
-    sock: &UdpSocket,
-    buf: &[u8],
-    dst: SocketAddr,
-    ifindex: u32,
-    src_ip: Ipv4Addr,
-) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    if buf.len() > u16::MAX as usize {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "reply too long",
-        ));
-    }
-    // control: cmsghdr (len=28, level=SOL_IP, type=IP_PKTINFO)
-    //          + in_pktinfo { ifindex, spec_dst=src_ip, addr=src_ip }
-    let mut control = [0u8; 32];
-    control[0..8].copy_from_slice(&28u64.to_le_bytes());
-    control[8..12].copy_from_slice(&SOL_IP.to_ne_bytes());
-    control[12..16].copy_from_slice(&IP_PKTINFO.to_ne_bytes());
-    control[16..20].copy_from_slice(&ifindex.to_ne_bytes());
-    control[20..24].copy_from_slice(&src_ip.octets());
-    control[24..28].copy_from_slice(&src_ip.octets());
-
-    let mut sa = SockaddrIn {
-        family: 2, // AF_INET
-        port: dst.port().to_be(),
-        addr: match dst.ip() {
-            std::net::IpAddr::V4(a) => a.octets(),
-            std::net::IpAddr::V6(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "v6 reply to the pktinfo path",
-                ))
-            }
-        },
-        zero: [0; 8],
-    };
-    let mut iov = IoVec {
-        iov_base: buf.as_ptr() as *mut core::ffi::c_void,
-        iov_len: buf.len(),
-    };
-    let msg = Msghdr {
-        msg_name: &mut sa as *mut SockaddrIn as *mut core::ffi::c_void,
-        msg_namelen: std::mem::size_of::<SockaddrIn>() as u32,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: control.as_mut_ptr() as *mut core::ffi::c_void,
-        msg_controllen: 28,
-        msg_flags: 0,
-    };
-    let n = unsafe { sendmsg(sock.as_raw_fd(), &msg, 0) };
-    if n < 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
 
 /// TCP accept loop state. Thread-per-connection; the CONCURRENCY cap is
 /// the accept loop's CAS counter (shared.tcp_clients, wired from the

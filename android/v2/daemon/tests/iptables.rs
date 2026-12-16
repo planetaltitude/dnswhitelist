@@ -1550,34 +1550,3 @@ fn guard_builders_match_mirror_fixture() {
     );
 }
 
-/// The reply-plane accepts: the EXACT wire shape of the :53-sourced
-/// reply socket's output — src = (the tether iface's own address,
-/// port 53), dst = that iface's subnet. Pinned per-iface (the address
-/// extracted from the detected subnet string), NOT "any phone address
-/// with sport 53": the accept is the reply pair and nothing else.
-#[test]
-fn output_reply_rules_pin_the_exact_reply_pair() {
-    let mut cfg = make_cfg();
-    // the runtime-detected form: addr/prefix (NOT the zeroed base)
-    cfg.tether_interfaces = vec!["eth0".into()];
-    cfg.tether_subnets = vec!["10.30.208.35/24".into()];
-    let rules = output_reply_rules(&cfg);
-    assert_eq!(rules.len(), 2); // udp + tcp, one iface
-    for r in &rules {
-        assert_eq!(r[0], "-s");
-        assert_eq!(r[1], "10.30.208.35/32"); // the iface's own addr, /32
-        assert_eq!(r[2], "-p");
-        assert_eq!(r[4], "--sport");
-        assert_eq!(r[5], "53");
-        assert_eq!(r[6], "-d");
-        assert_eq!(r[7], "10.30.208.35/24");
-        assert!(r.ends_with(&["-j".to_string(), "ACCEPT".to_string()]));
-    }
-    assert!(rules[0].contains(&"udp".to_string()));
-    assert!(rules[1].contains(&"tcp".to_string()));
-    // an iface with no detected address contributes NO rule (the zip
-    // pairs ifaces with their subnets; a skipped iface has neither)
-    cfg.tether_interfaces = vec![];
-    cfg.tether_subnets = vec![];
-    assert!(output_reply_rules(&cfg).is_empty());
-}
