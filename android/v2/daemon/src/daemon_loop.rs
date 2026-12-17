@@ -2053,6 +2053,39 @@ static MISLABELED_WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static RATE_LIMITED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static RATE_LIMITED_WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The reply-path's pair-arm hold budget (ms): the bounded wait between
+/// queueing a NEW pair's kernel write and sending the DNS reply. The
+/// client's post-reply connect must not outrun the allow rule (the
+/// fail-closed tail would REJECT its first SYN — the
+/// reload-after-whitelisting symptom). One deadline across ALL of a
+/// reply's new pairs; exhaustion = send anyway (bounded degradation).
+/// 250ms ≈ a 50-op queue drain at observed per-op costs — far above the
+/// normal one-op case (~5ms), far below any DNS timeout.
+pub const PAIR_ARM_WAIT_MS: u64 = 250;
+
+static PAIR_ARM_TIMEOUT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Wait for the reply's pair arms to fire, against ONE shared deadline.
+/// Pure control flow (unit-tested): a fired arm (Ok), a dropped sender
+/// (Disconnected — the op was queue-dropped at cap or the worker died:
+/// either way the wait ends; the pair behaves as it does today), and a
+/// still-pending arm at deadline exhaustion (Timeout → counted) are the
+/// three outcomes. Returns the timed-out count for the rate-limited
+/// warning.
+pub fn wait_for_pair_arms(arms: Vec<std::sync::mpsc::Receiver<()>>, budget_ms: u64) -> usize {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
+    let mut timed_out = 0usize;
+    for rx in arms {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match std::sync::mpsc::Receiver::recv_timeout(&rx, remaining) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => timed_out += 1,
+        }
+    }
+    timed_out
+}
+
 /// Split-phase query execution for listener threads: validate under lock,
 /// fetch upstream UNLOCKED (the 5s x2 retry window must never block other
 /// clients' queries), pair-learn under lock, return the reply bytes.
@@ -2087,6 +2120,10 @@ pub fn run_query_split(
             match crate::upstream::query_upstream(upstream, query) {
                 Some(up) => {
                     let stripped = crate::dns_wire::strip_aaaa_answers(&up);
+                    // the reply's pair-arm handles: one per NEW pair this
+                    // answer learned (multi-IP answers collect several;
+                    // duplicates/self-pairs/invalid contribute nothing)
+                    let mut arms: Vec<std::sync::mpsc::Receiver<()>> = Vec::new();
                     if qtype == crate::dns_wire::TYPE_A
                         && client_ip != "127.0.0.1"
                         && client_ip != "::1"
@@ -2101,7 +2138,7 @@ pub fn run_query_split(
                                 qname, client_ip, resolved_ip
                             ));
                             match pipeline.allow_pair(sink, client_ip, &resolved_ip, &qname) {
-                                crate::pipeline::PairInsert::Inserted { evicted } => {
+                                crate::pipeline::PairInsert::Inserted { evicted, armed } => {
                                     // LRU eviction: drop the victim's
                                     // kernel rules (memory state already
                                     // freed inside allow_pair). A delete
@@ -2113,6 +2150,13 @@ pub fn run_query_split(
                                             "[.] Evicted pair (LRU cap): {} ↔ {}",
                                             vc, vr
                                         ));
+                                    }
+                                    // the reply gates on this pair's arm
+                                    // (multi-IP answers collect one per
+                                    // NEW pair; duplicates contribute
+                                    // nothing — their rules armed long ago)
+                                    if let Some(rx) = armed.take() {
+                                        arms.push(rx);
                                     }
                                 }
                                 // Duplicate stays silent (v1 parity): a
@@ -2147,6 +2191,27 @@ pub fn run_query_split(
                                 }
                             }
                         }
+                    }
+                    // THE GATE: the reply holds (bounded) until every NEW
+                    // pair this answer learned has its kernel rule armed —
+                    // the client's post-reply connect then always lands on
+                    // an allow rule instead of racing the fail-closed tail
+                    // (the reload-after-whitelisting symptom). Bounded:
+                    // PAIR_ARM_WAIT_MS across the WHOLE set (a shared
+                    // deadline, not per-pair — a 20-IP CDN answer holds
+                    // once, not twenty times); on exhaustion the reply
+                    // sends anyway (today's behavior — bounded
+                    // degradation, never an unbounded hold).
+                    let timed_out = wait_for_pair_arms(arms, PAIR_ARM_WAIT_MS);
+                    if timed_out > 0 {
+                        log_rate_limited(
+                            &PAIR_ARM_TIMEOUT_LOGGED,
+                            &shared.log,
+                            format!(
+                                "[!] pair-arm wait timed out for {} pair(s) — reply sent unguarded (the client's first connect may race the tail)",
+                                timed_out
+                            ),
+                        );
                     }
                     Some(stripped)
                 }
@@ -2188,10 +2253,16 @@ pub const PAIR_QUEUE_CAP: usize = 64;
 
 /// One queued kernel-write batch for the pair worker.
 pub enum PairOp {
-    /// fresh pair learned: the 6 marked inserts
+    /// fresh pair learned: the 6 marked inserts. `arm` is the reply
+    /// path's completion handle — the worker signals it after the
+    /// batch lands (success or failure), and the reply waits on it
+    /// (bounded, PAIR_ARM_WAIT_MS) so the client's post-reply connect
+    /// cannot outrun the allow rule (the new-pair race the async queue
+    /// used to expose: the pair armed ~100ms after the reply).
     Insert {
         client_ip: String,
         resolved_ip: String,
+        arm: Option<std::sync::mpsc::Sender<()>>,
     },
     /// LRU-evicted pair: the exact -D batch of the insert
     Delete {
@@ -2232,10 +2303,19 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
             PairOp::Insert {
                 client_ip,
                 resolved_ip,
+                arm,
             } => {
                 for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
                 {
                     ipt.run_gated(&("v4", cmd));
+                }
+                // the arm fires on completion — success OR failure: the
+                // reply's bounded wait ends either way (a failed insert
+                // sends the reply too; the connection REJECTs visibly,
+                // which is the diagnosable failure, vs DNS going dark
+                // for a broken firewall).
+                if let Some(arm) = arm {
+                    let _ = arm.send(());
                 }
                 (shared.log)(format!(
                     "[+] Rules inserted: {} ↔ {}",
@@ -2306,17 +2386,23 @@ struct RuleInsertSink {
 }
 
 impl crate::pipeline::PairSink for RuleInsertSink {
-    fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) {
+    fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) -> crate::pipeline::Arm {
         // ASYNC: state (dedup/LRU) was already decided synchronously in
-        // allow_pair; only the kernel writes move to the worker. The
-        // pair arms ~100ms later than the DNS reply instead of gating it.
+        // allow_pair; only the kernel writes move to the worker — WITH
+        // the completion handle now: the reply path gates on the arm
+        // (bounded) instead of racing it (the old "~100ms later than
+        // the DNS reply" window was exactly the client's first-SYN
+        // race against the fail-closed tail).
+        let (tx, rx) = std::sync::mpsc::channel();
         pair_queue_push(
             &self.shared,
             PairOp::Insert {
                 client_ip: client_ip.to_string(),
                 resolved_ip: resolved_ip.to_string(),
+                arm: Some(tx),
             },
         );
+        crate::pipeline::Arm(Some(rx))
     }
 
     /// LRU-evicted pair: delete the exact -D of the insert commands.

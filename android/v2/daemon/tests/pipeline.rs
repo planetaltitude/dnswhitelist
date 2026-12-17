@@ -5,7 +5,6 @@ use dns_whitelist_daemon::dns_wire::*;
 use dns_whitelist_daemon::pipeline::*;
 use std::collections::HashSet;
 
-
 fn encode_name(name: &str) -> Vec<u8> {
     let mut out = Vec::new();
     for label in name.trim_end_matches('.').split('.') {
@@ -65,8 +64,9 @@ struct RecordingSink {
 }
 
 impl PairSink for RecordingSink {
-    fn insert_pair(&mut self, client: &str, resolved: &str) {
+    fn insert_pair(&mut self, client: &str, resolved: &str) -> dns_whitelist_daemon::pipeline::Arm {
         self.pairs.push((client.to_string(), resolved.to_string()));
+        dns_whitelist_daemon::pipeline::Arm::none()
     }
 }
 
@@ -79,11 +79,18 @@ fn make_pipeline(whitelist: &[&str], max: usize) -> Pipeline {
 fn test_blocked_query_gets_zero_address() {
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
-    let out = p.handle_query(&wire_query("ads.example.com"), "192.168.43.50",
-                             &mut queue_fetch(vec![None]), &mut sink);
+    let out = p.handle_query(
+        &wire_query("ads.example.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
     match out {
         QueryOutcome::Blocked(r) => {
-            assert_eq!(r, build_blocked_response(0x1234, "ads.example.com", TYPE_A).unwrap());
+            assert_eq!(
+                r,
+                build_blocked_response(0x1234, "ads.example.com", TYPE_A).unwrap()
+            );
         }
         _ => panic!("expected blocked"),
     }
@@ -94,12 +101,19 @@ fn test_blocked_query_gets_zero_address() {
 fn test_upstream_error_gets_servfail_not_blocked() {
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
-    let out = p.handle_query(&wire_query("google.com"), "192.168.43.50",
-                             &mut queue_fetch(vec![None]), &mut sink);
+    let out = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
     match out {
         QueryOutcome::Servfail(r) => {
             assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 2);
-            assert_ne!(r, build_blocked_response(0x1234, "google.com", TYPE_A).unwrap());
+            assert_ne!(
+                r,
+                build_blocked_response(0x1234, "google.com", TYPE_A).unwrap()
+            );
         }
         _ => panic!("expected servfail"),
     }
@@ -110,14 +124,23 @@ fn test_forwarded_response_learns_pairs() {
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
     let upstream = upstream_a_response("google.com", [1, 2, 3, 4], 0x1234);
-    let out = p.handle_query(&wire_query("google.com"), "192.168.43.50",
-                             &mut queue_fetch(vec![Some(upstream.clone())]), &mut sink);
+    let out = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(upstream.clone())]),
+        &mut sink,
+    );
     match out {
         QueryOutcome::Forwarded(r) => assert_eq!(r, upstream),
         _ => panic!("expected forwarded"),
     }
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
-    assert_eq!(sink.pairs, vec![("192.168.43.50".to_string(), "1.2.3.4".to_string())]);
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
+    assert_eq!(
+        sink.pairs,
+        vec![("192.168.43.50".to_string(), "1.2.3.4".to_string())]
+    );
 }
 
 #[test]
@@ -127,8 +150,12 @@ fn test_duplicate_pair_not_reinserted() {
     let upstream = upstream_a_response("google.com", [1, 2, 3, 4], 0x1234);
     // same query twice: second pair must be a duplicate (no insert)
     let up2 = upstream.clone();
-    p.handle_query(&wire_query("google.com"), "192.168.43.50",
-                   &mut queue_fetch(vec![Some(up2), Some(upstream)]), &mut sink);
+    p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(up2), Some(upstream)]),
+        &mut sink,
+    );
     let up3 = upstream_a_response("google.com", [1, 2, 3, 4], 0x1234);
     let _ = up3;
     assert_eq!(sink.pairs.len(), 1);
@@ -139,22 +166,42 @@ fn test_max_entries_cap() {
     let mut p = make_pipeline(&["google.com"], 2);
     let mut sink = RecordingSink { pairs: vec![] };
     let upstream = upstream_a_response("google.com", [1, 1, 1, 1], 0x1234);
-    let u1 = upstream.clone(); let u2 = upstream.clone(); let u3 = upstream;
-    let r1 = p.handle_query(&wire_query("google.com"), "192.168.43.50",
-                   &mut queue_fetch(vec![Some(u1)]), &mut sink);
-    let r2 = p.handle_query(&wire_query("google.com"), "192.168.43.51",
-                   &mut queue_fetch(vec![Some(u2)]), &mut sink);
-    let r3 = p.handle_query(&wire_query("google.com"), "192.168.43.52",
-                   &mut queue_fetch(vec![Some(u3)]), &mut sink);
+    let u1 = upstream.clone();
+    let u2 = upstream.clone();
+    let u3 = upstream;
+    let r1 = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(u1)]),
+        &mut sink,
+    );
+    let r2 = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.51",
+        &mut queue_fetch(vec![Some(u2)]),
+        &mut sink,
+    );
+    let r3 = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.52",
+        &mut queue_fetch(vec![Some(u3)]),
+        &mut sink,
+    );
     for r in [r1, r2, r3] {
         assert!(matches!(r, QueryOutcome::Forwarded(_)));
     }
     // LRU: the third pair is INSERTED, evicting the least-recently-used
     // (43.50) — the cap no longer wedges the daemon (v1 wedged forever).
     assert_eq!(sink.pairs.len(), 3);
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.51".to_string(), "1.1.1.1".to_string())));
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
-    assert!(!p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.51".to_string(), "1.1.1.1".to_string())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
+    assert!(!p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
 }
 
 #[test]
@@ -165,16 +212,26 @@ fn test_lru_evicts_least_recently_used() {
     p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "");
     p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1", "");
     // touch A (Duplicate refreshes its recency)
-    assert_eq!(p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", ""), PairInsert::Duplicate);
+    assert_eq!(
+        p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", ""),
+        PairInsert::Duplicate
+    );
     // insert C: victim must be B (least recent), not A
     match p.allow_pair(&mut sink, "192.168.43.52", "1.1.1.1", "") {
-        PairInsert::Inserted { evicted } => {
-            assert_eq!(evicted, Some(("192.168.43.51".to_string(), "1.1.1.1".to_string())));
+        PairInsert::Inserted { evicted, .. } => {
+            assert_eq!(
+                evicted,
+                Some(("192.168.43.51".to_string(), "1.1.1.1".to_string()))
+            );
         }
         other => panic!("expected Inserted with eviction, got {:?}", other),
     }
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
 }
 
 #[test]
@@ -186,7 +243,9 @@ fn test_lru_eviction_carries_victim_for_caller_delete() {
         deleted: Vec<(String, String)>,
     }
     impl PairSink for DeleteSink {
-        fn insert_pair(&mut self, _c: &str, _r: &str) {}
+        fn insert_pair(&mut self, _c: &str, _r: &str) -> dns_whitelist_daemon::pipeline::Arm {
+            dns_whitelist_daemon::pipeline::Arm::none()
+        }
         fn delete_pair(&mut self, c: &str, r: &str) {
             self.deleted.push((c.to_string(), r.to_string()));
         }
@@ -195,14 +254,17 @@ fn test_lru_eviction_carries_victim_for_caller_delete() {
     let mut sink = DeleteSink { deleted: vec![] };
     p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "");
     let evicted = match p.allow_pair(&mut sink, "192.168.43.51", "1.1.1.1", "") {
-        PairInsert::Inserted { evicted } => evicted,
+        PairInsert::Inserted { evicted, .. } => evicted,
         other => panic!("expected Inserted with eviction, got {:?}", other),
     };
     // caller-side wiring (as in run_query_split): delete what was evicted
     if let Some((vc, vr)) = &evicted {
         sink.delete_pair(vc, vr);
     }
-    assert_eq!(sink.deleted, vec![("192.168.43.50".to_string(), "1.1.1.1".to_string())]);
+    assert_eq!(
+        sink.deleted,
+        vec![("192.168.43.50".to_string(), "1.1.1.1".to_string())]
+    );
     assert_eq!(p.dns_seen_v4.len(), 1);
 }
 
@@ -211,8 +273,12 @@ fn test_invalid_client_ip_dropped() {
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
     let upstream = upstream_a_response("google.com", [1, 1, 1, 1], 0x1234);
-    let out = p.handle_query(&wire_query("google.com"), "not-an-ip",
-                             &mut queue_fetch(vec![Some(upstream)]), &mut sink);
+    let out = p.handle_query(
+        &wire_query("google.com"),
+        "not-an-ip",
+        &mut queue_fetch(vec![Some(upstream)]),
+        &mut sink,
+    );
     assert!(matches!(out, QueryOutcome::Drop));
 }
 
@@ -237,7 +303,12 @@ fn test_malformed_qname_dropped() {
     bad.push(0);
     bad.extend_from_slice(&TYPE_A.to_be_bytes());
     bad.extend_from_slice(&1u16.to_be_bytes());
-    let out = p.handle_query(&bad, "192.168.43.50", &mut queue_fetch(vec![None]), &mut sink);
+    let out = p.handle_query(
+        &bad,
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
     assert!(matches!(out, QueryOutcome::Drop));
     let _ = q; // silence unused
 }
@@ -247,7 +318,12 @@ fn test_firewall_not_ready_drops() {
     let mut p = make_pipeline(&["google.com"], 100);
     p.firewall_ready = false;
     let mut sink = RecordingSink { pairs: vec![] };
-    let out = p.handle_query(&wire_query("google.com"), "192.168.43.50", &mut |_| None, &mut sink);
+    let out = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut |_| None,
+        &mut sink,
+    );
     assert!(matches!(out, QueryOutcome::Drop));
 }
 
@@ -256,8 +332,12 @@ fn test_loopback_learns_no_pairs() {
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
     let upstream = upstream_a_response("google.com", [1, 2, 3, 4], 0x1234);
-    let out = p.handle_query(&wire_query("google.com"), "127.0.0.1",
-                             &mut queue_fetch(vec![Some(upstream)]), &mut sink);
+    let out = p.handle_query(
+        &wire_query("google.com"),
+        "127.0.0.1",
+        &mut queue_fetch(vec![Some(upstream)]),
+        &mut sink,
+    );
     assert!(matches!(out, QueryOutcome::Forwarded(_)));
     assert!(sink.pairs.is_empty());
     assert!(p.dns_seen_v4.is_empty());
@@ -267,9 +347,18 @@ fn test_loopback_learns_no_pairs() {
 fn test_allow_pair_rejects_self_and_invalid() {
     let mut p = make_pipeline(&[], 100);
     let mut sink = RecordingSink { pairs: vec![] };
-    assert!(matches!(p.allow_pair(&mut sink, "1.2.3.4", "1.2.3.4", ""), PairInsert::SelfPair));
-    assert!(matches!(p.allow_pair(&mut sink, "garbage", "1.2.3.4", ""), PairInsert::InvalidIp(_)));
-    assert!(matches!(p.allow_pair(&mut sink, "1.2.3.4 -j ACCEPT", "5.6.7.8", ""), PairInsert::InvalidIp(_)));
+    assert!(matches!(
+        p.allow_pair(&mut sink, "1.2.3.4", "1.2.3.4", ""),
+        PairInsert::SelfPair
+    ));
+    assert!(matches!(
+        p.allow_pair(&mut sink, "garbage", "1.2.3.4", ""),
+        PairInsert::InvalidIp(_)
+    ));
+    assert!(matches!(
+        p.allow_pair(&mut sink, "1.2.3.4 -j ACCEPT", "5.6.7.8", ""),
+        PairInsert::InvalidIp(_)
+    ));
     assert!(sink.pairs.is_empty());
 }
 
@@ -288,11 +377,19 @@ fn test_multi_ip_response_learns_all_pairs() {
     // ancount = 2
     upstream[6] = 0;
     upstream[7] = 2;
-    p.handle_query(&wire_query("google.com"), "192.168.43.50",
-                   &mut queue_fetch(vec![Some(upstream)]), &mut sink);
+    p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(upstream)]),
+        &mut sink,
+    );
     assert_eq!(sink.pairs.len(), 2);
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".to_string(), "5.6.7.8".to_string())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.50".to_string(), "5.6.7.8".to_string())));
 }
 
 // ─── whitelist-swap pair retention (the cached-IP hole fix) ───
@@ -304,12 +401,17 @@ fn test_retention_keeps_fresh_still_whitelisted_pair() {
     let now = now_secs();
     assert_eq!(
         p.allow_pair(&mut sink, "192.168.43.50", "185.70.42.37", "mail.proton.me"),
-        PairInsert::Inserted { evicted: None }
+        PairInsert::Inserted {
+            evicted: None,
+            armed: dns_whitelist_daemon::pipeline::Arm::none()
+        }
     );
     // whitelist still lists proton.me; learn is fresh → keep
     let (kept, removed) = p.retention_sweep(now + 299);
     assert_eq!((kept, removed.len()), (1, 0));
-    assert!(p.dns_seen_v4.contains_key(&("192.168.43.50".into(), "185.70.42.37".into())));
+    assert!(p
+        .dns_seen_v4
+        .contains_key(&("192.168.43.50".into(), "185.70.42.37".into())));
 }
 
 #[test]
@@ -322,8 +424,14 @@ fn test_retention_deletes_pair_of_removed_domain() {
     p.whitelist = ["github.com".to_string()].into_iter().collect();
     let (kept, removed) = p.retention_sweep(now + 5);
     assert_eq!((kept, removed.len()), (0, 1));
-    assert_eq!(removed[0], ("192.168.43.50".to_string(), "185.70.42.37".to_string()));
-    assert!(p.dns_seen_v4.is_empty(), "removed pair must leave dedup state");
+    assert_eq!(
+        removed[0],
+        ("192.168.43.50".to_string(), "185.70.42.37".to_string())
+    );
+    assert!(
+        p.dns_seen_v4.is_empty(),
+        "removed pair must leave dedup state"
+    );
 }
 
 #[test]
@@ -606,7 +714,8 @@ fn cs_cname_chain_pair_granularity() {
     // chained egress filtering — a different product layer.
     let mut p = make_pipeline(&["origin.example"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
-    let upstream = upstream_cname_response("origin.example", "c2.host.example", [6, 6, 6, 6], 0x1234);
+    let upstream =
+        upstream_cname_response("origin.example", "c2.host.example", [6, 6, 6, 6], 0x1234);
     let out = p.handle_query(
         &wire_query("origin.example"),
         "192.168.43.50",
@@ -625,12 +734,14 @@ fn cs_cname_chain_pair_granularity() {
     // (no answer address → no pair → the transport stays dark)
     let mut p2 = make_pipeline(&["origin.example"], 100);
     let mut sink2 = RecordingSink { pairs: vec![] };
-    let mut bare = upstream_cname_response("origin.example", "dangling.example", [0, 0, 0, 0], 0x1234);
+    let mut bare =
+        upstream_cname_response("origin.example", "dangling.example", [0, 0, 0, 0], 0x1234);
     // rewrite RR2's rdlength to 0 (a dangling target: no A record data)
     // — simpler: build the chain with a 0.0.0.0 A, which the extractor
     // skips (the zero-address rule)
     let _ = &mut bare;
-    let upstream2 = upstream_cname_response("origin.example", "dangling.example", [0, 0, 0, 0], 0x1234);
+    let upstream2 =
+        upstream_cname_response("origin.example", "dangling.example", [0, 0, 0, 0], 0x1234);
     let out = p2.handle_query(
         &wire_query("origin.example"),
         "192.168.43.50",
@@ -666,4 +777,56 @@ fn cs_forged_upstream_answer_learns_pair() {
         vec![("192.168.43.50".to_string(), "6.6.6.6".to_string())],
         "the trusted upstream's answer IS the whitelist's truth"
     );
+}
+
+// === the pair-arm handle flows through allow_pair ===
+
+#[test]
+fn inserted_pair_carries_a_live_arm() {
+    struct ArmingSink;
+    impl PairSink for ArmingSink {
+        fn insert_pair(&mut self, _c: &str, _r: &str) -> Arm {
+            let (tx, rx) = std::sync::mpsc::channel();
+            // the "pair worker": completes the write 20ms later
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                let _ = tx.send(());
+            });
+            Arm::armed(rx)
+        }
+    }
+    let mut p = make_pipeline(&["google.com"], 8);
+    let rx = match p.allow_pair(&mut ArmingSink, "192.168.43.50", "1.1.1.1", "") {
+        PairInsert::Inserted { armed, .. } => armed.take().expect("a real sink arms its pairs"),
+        other => panic!("expected Inserted, got {:?}", other),
+    };
+    // the reply path's gate: the receiver fires when the write completes
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok());
+}
+
+#[test]
+fn duplicate_pair_returns_duplicate_without_reaching_the_sink() {
+    // the 99% case: a hot pair's rule armed long ago — allow_pair
+    // short-circuits to Duplicate BEFORE the sink is ever called, so
+    // the reply path has nothing to wait on (zero added latency), and
+    // the Duplicate variant carries no arm field by construction.
+    struct ArmingSink;
+    impl PairSink for ArmingSink {
+        fn insert_pair(&mut self, _c: &str, _r: &str) -> Arm {
+            let (tx, rx) = std::sync::mpsc::channel();
+            Arm::armed(rx)
+        }
+    }
+    let mut p = make_pipeline(&["google.com"], 8);
+    let mut sink = ArmingSink;
+    match p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "") {
+        PairInsert::Inserted { armed, .. } => {
+            armed.take().expect("the first learn arms");
+        }
+        other => panic!("expected Inserted, got {:?}", other),
+    }
+    match p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "") {
+        PairInsert::Duplicate => {}
+        other => panic!("expected Duplicate, got {:?}", other),
+    }
 }

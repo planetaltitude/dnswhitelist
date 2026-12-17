@@ -27,11 +27,47 @@ pub fn now_secs() -> u64 {
 
 /// What the caller does for each learned pair / inserted rule.
 pub trait PairSink {
-    fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str);
+    /// Queue the kernel-side pair insert. Returns the pair's ARM handle:
+    /// the kernel write runs on the async pair worker, and the reply
+    /// path may WAIT on the handle (bounded) so the client's post-reply
+    /// connect cannot outrun the allow rule — the new-pair race. `None`
+    /// inside the Arm = nothing to wait for (memory-only sinks in
+    /// tests); a None Arm return never happens from the real sink.
+    fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) -> Arm;
     /// Kernel-side delete for an LRU-evicted pair (default: no-op —
     /// memory-only sinks in tests). I/O stays out of pipeline; the
     /// caller runs this on PairInsert::Inserted { evicted: Some }.
     fn delete_pair(&mut self, _client_ip: &str, _resolved_ip: &str) {}
+}
+
+/// The pair-arm completion handle (see PairSink::insert_pair). Opaque
+/// on purpose: the caller may only WAIT on it (bounded), never inspect
+/// it. PartialEq compares presence only (test assertions on
+/// PairInsert::Inserted stay shape-based, not channel-identity-based).
+#[derive(Debug)]
+pub struct Arm(pub(crate) Option<std::sync::mpsc::Receiver<()>>);
+
+impl PartialEq for Arm {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.is_some() == other.0.is_some()
+    }
+}
+
+impl Arm {
+    /// Take the receiver out for the reply path's bounded wait.
+    pub fn take(self) -> Option<std::sync::mpsc::Receiver<()>> {
+        self.0
+    }
+
+    /// The armed handle (the real sink and the tests construct here).
+    pub fn armed(rx: std::sync::mpsc::Receiver<()>) -> Arm {
+        Arm(Some(rx))
+    }
+
+    /// The nothing-to-wait-for handle (tests, non-kernel sinks).
+    pub fn none() -> Arm {
+        Arm(None)
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -82,8 +118,12 @@ pub enum PairInsert {
     /// New pair learned. `evicted` carries the LRU-victim pair when the
     /// cap forced one out (None = under cap). The CALLER owns the
     /// kernel-side delete of the victim — pipeline stays I/O-free.
+    /// `armed` is the pair's arm handle: the kernel write is queued to
+    /// the async pair worker, and the reply path gates on it (bounded)
+    /// so the client's post-reply connect cannot outrun the allow rule.
     Inserted {
         evicted: Option<(String, String)>,
+        armed: Arm,
     },
     Duplicate,
     CapReached(String),
@@ -165,8 +205,8 @@ impl Pipeline {
             self.pair_provenance
                 .insert(key, (base.clone(), crate::pipeline::now_secs()));
         }
-        sink.insert_pair(client_ip, resolved_ip);
-        PairInsert::Inserted { evicted }
+        let armed = sink.insert_pair(client_ip, resolved_ip);
+        PairInsert::Inserted { evicted, armed }
     }
 
     /// WHITELIST-SWAP RETENTION SWEEP (the cached-IP hole fix): the

@@ -209,7 +209,11 @@ exit 0
             let state = root.join("state");
             std::fs::write(&state, "").unwrap();
             std::env::set_var("FAKE_STATE", &state);
-            FakeEnv { root, state, _env_guard: env_guard }
+            FakeEnv {
+                root,
+                state,
+                _env_guard: env_guard,
+            }
         }
 
         pub fn state(&self) -> String {
@@ -274,10 +278,7 @@ exit 0
         }
     }
 
-    pub fn log_sink() -> (
-        Arc<dyn Fn(String) + Send + Sync>,
-        Arc<Mutex<Vec<String>>>,
-    ) {
+    pub fn log_sink() -> (Arc<dyn Fn(String) + Send + Sync>, Arc<Mutex<Vec<String>>>) {
         let lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = lines.clone();
         let f: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |m: String| {
@@ -297,15 +298,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    fn empty_ipsets()
-    -> std::sync::Arc<std::sync::Mutex<Ipsets>> {
+    fn empty_ipsets() -> std::sync::Arc<std::sync::Mutex<Ipsets>> {
         Arc::new(std::sync::Mutex::new(Ipsets::empty()))
     }
-
-
-
-
-
 
     fn bring_up(env: &FakeEnv) {
         // mirror the real startup: init via the atomic bring-up path
@@ -394,7 +389,14 @@ mod tests {
         env.flush_all();
         let stop = StopFlag::new();
         stop.set();
-        assert!(!wait_for_firewall_ready(&mut sup, &ipt, &cfg, &stop, &log, &empty_ipsets()));
+        assert!(!wait_for_firewall_ready(
+            &mut sup,
+            &ipt,
+            &cfg,
+            &stop,
+            &log,
+            &empty_ipsets()
+        ));
     }
 
     /// 3. The per-query gate reads the shared readiness flag: queries are
@@ -479,7 +481,9 @@ mod tests {
 
     struct NoopSink;
     impl dns_whitelist_daemon::pipeline::PairSink for NoopSink {
-        fn insert_pair(&mut self, _client: &str, _ip: &str) {}
+        fn insert_pair(&mut self, _client: &str, _ip: &str) -> dns_whitelist_daemon::pipeline::Arm {
+            dns_whitelist_daemon::pipeline::Arm::none()
+        }
     }
 }
 
@@ -508,8 +512,16 @@ mod flush_repair {
         inserts: Arc<Mutex<Vec<(String, String)>>>,
     }
     impl dns_whitelist_daemon::pipeline::PairSink for CountingSink {
-        fn insert_pair(&mut self, client_ip: &str, resolved_ip: &str) {
-            self.inserts.lock().unwrap().push((client_ip.into(), resolved_ip.into()));
+        fn insert_pair(
+            &mut self,
+            client_ip: &str,
+            resolved_ip: &str,
+        ) -> dns_whitelist_daemon::pipeline::Arm {
+            self.inserts
+                .lock()
+                .unwrap()
+                .push((client_ip.into(), resolved_ip.into()));
+            dns_whitelist_daemon::pipeline::Arm::none()
         }
     }
 
@@ -518,9 +530,6 @@ mod flush_repair {
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
         init_firewall(&ipt, cfg, &Ipsets::empty());
     }
-
-
-
 
     /// Full flush with learned pairs: after the watchdog cycle repairs
     /// the baseline, handle_flush_repair must clear dns_seen_v4.
@@ -546,9 +555,23 @@ mod flush_repair {
         let mut pipeline = Pipeline::new(HashSet::new(), 500);
         let inserts = Arc::new(Mutex::new(Vec::new()));
         {
-            let mut sink = CountingSink { inserts: inserts.clone() };
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""), PairInsert::Inserted { evicted: None });
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "5.6.7.8", ""), PairInsert::Inserted { evicted: None });
+            let mut sink = CountingSink {
+                inserts: inserts.clone(),
+            };
+            assert_eq!(
+                pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""),
+                PairInsert::Inserted {
+                    evicted: None,
+                    armed: dns_whitelist_daemon::pipeline::Arm::none()
+                }
+            );
+            assert_eq!(
+                pipeline.allow_pair(&mut sink, "192.168.43.9", "5.6.7.8", ""),
+                PairInsert::Inserted {
+                    evicted: None,
+                    armed: dns_whitelist_daemon::pipeline::Arm::none()
+                }
+            );
         }
         assert_eq!(pipeline.dns_seen_v4.len(), 2);
         assert_eq!(inserts.lock().unwrap().len(), 2);
@@ -556,7 +579,10 @@ mod flush_repair {
         // AFWall-style full flush
         env.flush_all();
         assert!(!sup.watchdog_cycle(), "gate fails right after flush");
-        assert!(sup.flush_detected, "baseline-missing transition = flush signal");
+        assert!(
+            sup.flush_detected,
+            "baseline-missing transition = flush signal"
+        );
 
         // the repair: sweep kernel rules + clear the learned set
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
@@ -569,7 +595,11 @@ mod flush_repair {
         assert!(!state.contains("1.2.3.4"), "pair rule residue: {}", state);
         assert!(!state.contains("5.6.7.8"), "pair rule residue: {}", state);
         let joined = lines.lock().unwrap().join("\n");
-        assert!(joined.contains("flush detected"), "repair not logged: {}", joined);
+        assert!(
+            joined.contains("flush detected"),
+            "repair not logged: {}",
+            joined
+        );
         let _ = &inserts;
     }
 
@@ -601,14 +631,30 @@ mod flush_repair {
         let mut pipeline = Pipeline::new(HashSet::new(), 500);
         let inserts = Arc::new(Mutex::new(Vec::new()));
         {
-            let mut sink = CountingSink { inserts: inserts.clone() };
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""), PairInsert::Inserted { evicted: None });
+            let mut sink = CountingSink {
+                inserts: inserts.clone(),
+            };
+            assert_eq!(
+                pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""),
+                PairInsert::Inserted {
+                    evicted: None,
+                    armed: dns_whitelist_daemon::pipeline::Arm::none()
+                }
+            );
         }
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
         assert!(pipeline.dns_seen_v4.is_empty());
         {
-            let mut sink = CountingSink { inserts: inserts.clone() };
-            assert_eq!(pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""), PairInsert::Inserted { evicted: None });
+            let mut sink = CountingSink {
+                inserts: inserts.clone(),
+            };
+            assert_eq!(
+                pipeline.allow_pair(&mut sink, "192.168.43.9", "1.2.3.4", ""),
+                PairInsert::Inserted {
+                    evicted: None,
+                    armed: dns_whitelist_daemon::pipeline::Arm::none()
+                }
+            );
         }
         assert_eq!(pipeline.dns_seen_v4.len(), 1);
         assert_eq!(inserts.lock().unwrap().len(), 2, "re-learn re-inserted");
@@ -662,7 +708,9 @@ mod midrun_recovery {
         assert!(!sup.flush_detected);
 
         let mut pipeline = Pipeline::new(HashSet::new(), 500);
-        pipeline.dns_seen_v4.insert(("192.168.43.9".into(), "1.2.3.4".into()), 0);
+        pipeline
+            .dns_seen_v4
+            .insert(("192.168.43.9".into(), "1.2.3.4".into()), 0);
 
         // AFWall full flush (dedicated chains emptied)
         env.flush_all();
@@ -682,11 +730,16 @@ mod midrun_recovery {
         let drop_ok = ipt.run_gated(&(
             "v4",
             vec![
-                "-C".into(), "WHITELIST_IN".into(),
-                "-i".into(), "wlan1".into(),
-                "-j".into(), "DROP".into(),
-                "-m".into(), "comment".into(),
-                "--comment".into(), "dnswhitelist".into(),
+                "-C".into(),
+                "WHITELIST_IN".into(),
+                "-i".into(),
+                "wlan1".into(),
+                "-j".into(),
+                "DROP".into(),
+                "-m".into(),
+                "comment".into(),
+                "--comment".into(),
+                "dnswhitelist".into(),
             ],
         ));
         assert!(drop_ok, "WHITELIST_IN baseline rebuilt");
@@ -866,14 +919,33 @@ mod war {
                 .filter(|(t, c, tok)| t == "filter" && c == chain && tok == toks)
                 .count()
         };
-        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "DNSWL_INPUT"])), "v4 guard INPUT jump");
-        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "WHITELIST_IN"])), "v4 WHITELIST_IN jump");
-        assert_eq!(1, count("OUTPUT", &sorted_tokens(&["-j", "DNSWL_OUTPUT"])), "v4 guard OUTPUT jump");
-        assert_eq!(1, count("FORWARD", &sorted_tokens(&["-j", "WHITELIST"])), "v4 whitelist FORWARD jump");
+        assert_eq!(
+            1,
+            count("INPUT", &sorted_tokens(&["-j", "DNSWL_INPUT"])),
+            "v4 guard INPUT jump"
+        );
+        assert_eq!(
+            1,
+            count("INPUT", &sorted_tokens(&["-j", "WHITELIST_IN"])),
+            "v4 WHITELIST_IN jump"
+        );
+        assert_eq!(
+            1,
+            count("OUTPUT", &sorted_tokens(&["-j", "DNSWL_OUTPUT"])),
+            "v4 guard OUTPUT jump"
+        );
+        assert_eq!(
+            1,
+            count("FORWARD", &sorted_tokens(&["-j", "WHITELIST"])),
+            "v4 whitelist FORWARD jump"
+        );
         for iface in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"] {
             assert_eq!(
                 1,
-                count("FORWARD", &sorted_tokens(&["-i", iface, "-j", "DNSWL_FWD_CONFINE"])),
+                count(
+                    "FORWARD",
+                    &sorted_tokens(&["-i", iface, "-j", "DNSWL_FWD_CONFINE"])
+                ),
                 "v4 confinement jump for {iface}",
             );
         }
@@ -892,13 +964,28 @@ mod war {
                 .filter(|(t, c, tok)| t == "6filter" && c == chain && tok == toks)
                 .count()
         };
-        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "DNSWL_INPUT"])), "v6 guard INPUT jump");
-        assert_eq!(1, count("INPUT", &sorted_tokens(&["-j", "WHITELIST_IN"])), "v6 WHITELIST_IN jump");
-        assert_eq!(1, count("OUTPUT", &sorted_tokens(&["-j", "DNSWL_OUTPUT"])), "v6 guard OUTPUT jump");
+        assert_eq!(
+            1,
+            count("INPUT", &sorted_tokens(&["-j", "DNSWL_INPUT"])),
+            "v6 guard INPUT jump"
+        );
+        assert_eq!(
+            1,
+            count("INPUT", &sorted_tokens(&["-j", "WHITELIST_IN"])),
+            "v6 WHITELIST_IN jump"
+        );
+        assert_eq!(
+            1,
+            count("OUTPUT", &sorted_tokens(&["-j", "DNSWL_OUTPUT"])),
+            "v6 guard OUTPUT jump"
+        );
         for iface in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"] {
             assert_eq!(
                 1,
-                count("FORWARD", &sorted_tokens(&["-i", iface, "-j", "DNSWL_FWD_CONFINE"])),
+                count(
+                    "FORWARD",
+                    &sorted_tokens(&["-i", iface, "-j", "DNSWL_FWD_CONFINE"])
+                ),
                 "v6 confinement jump for {iface}",
             );
         }
@@ -930,16 +1017,27 @@ mod war {
             .iter()
             .position(|t| *t == sorted_tokens(&["-j", "WHITELIST_IN"]))
             .expect("WHITELIST_IN jump present");
-        assert!(guard < wl_in, "the guard's INPUT jump must sit above WHITELIST_IN");
+        assert!(
+            guard < wl_in,
+            "the guard's INPUT jump must sit above WHITELIST_IN"
+        );
         assert_v4_layout(&env);
         assert_v6_bringup_layout(&env);
 
         // WAR DETECTION: further cycles must not move a single rule
         let settled = env.state();
         assert!(sup.watchdog_cycle());
-        assert_eq!(settled, env.state(), "watchdog cycle 2 changed the rules — a re-assert war");
+        assert_eq!(
+            settled,
+            env.state(),
+            "watchdog cycle 2 changed the rules — a re-assert war"
+        );
         assert!(sup.watchdog_cycle());
-        assert_eq!(settled, env.state(), "watchdog cycle 3 changed the rules — a re-assert war");
+        assert_eq!(
+            settled,
+            env.state(),
+            "watchdog cycle 3 changed the rules — a re-assert war"
+        );
     }
 
     #[test]
@@ -957,7 +1055,13 @@ mod war {
         env.flush_builtin_chains();
         ipt.run_gated(&(
             "v4",
-            vec!["-I".into(), "INPUT".into(), "1".into(), "-j".into(), "ACCEPT".into()],
+            vec![
+                "-I".into(),
+                "INPUT".into(),
+                "1".into(),
+                "-j".into(),
+                "ACCEPT".into(),
+            ],
         ));
 
         assert!(sup.watchdog_cycle(), "one cycle must recover the layout");
@@ -968,7 +1072,9 @@ mod war {
             1,
             rules
                 .iter()
-                .filter(|(t, c, tok)| t == "filter" && c == "INPUT" && tok == &sorted_tokens(&["-j", "ACCEPT"]))
+                .filter(|(t, c, tok)| t == "filter"
+                    && c == "INPUT"
+                    && tok == &sorted_tokens(&["-j", "ACCEPT"]))
                 .count(),
             "the foreign INPUT rule must survive the recovery",
         );
@@ -983,4 +1089,3 @@ mod war {
         );
     }
 }
-
