@@ -77,9 +77,13 @@ impl SigAlgo {
     pub fn hardware_required_note(&self) -> &'static str {
         match self {
             #[cfg(feature = "mldsa")]
-            SigAlgo::MlDsa87 => "KeyMint 4+ hardware key (post-quantum, mandatory ML-DSA-87 variant)",
+            SigAlgo::MlDsa87 => {
+                "KeyMint 4+ hardware key (post-quantum, mandatory ML-DSA-87 variant)"
+            }
             #[cfg(feature = "rsa4096")]
-            SigAlgo::Rsa2048Pss => "Keystore RSA-2048 (StrongBox-mandated size), RSASSA-PSS/SHA-384",
+            SigAlgo::Rsa2048Pss => {
+                "Keystore RSA-2048 (StrongBox-mandated size), RSASSA-PSS/SHA-384"
+            }
             #[cfg(feature = "rsa4096")]
             SigAlgo::Rsa4096Pss => "Keystore RSA-4096, RSASSA-PSS/SHA-384",
             SigAlgo::EcdsaP256 => "legacy (KeyMint < 4 device): ECDSA P-256",
@@ -128,10 +132,10 @@ impl PinnedKey {
     fn verify(&self, message: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
         match self {
             PinnedKey::EcdsaP256(vk) => {
-                let sig = Signature::from_der(sig_bytes)
-                    .map_err(|e| format!("DER: {}", e))?;
+                let sig = Signature::from_der(sig_bytes).map_err(|e| format!("DER: {}", e))?;
                 use p256::ecdsa::signature::Verifier;
-                vk.verify(message, &sig).map_err(|e| format!("ECDSA: {}", e))
+                vk.verify(message, &sig)
+                    .map_err(|e| format!("ECDSA: {}", e))
             }
             #[cfg(feature = "rsa4096")]
             PinnedKey::Rsa2048Pss(vk) | PinnedKey::Rsa4096Pss(vk) => {
@@ -142,7 +146,8 @@ impl PinnedKey {
                 let sig = rsa::pss::Signature::try_from(sig_bytes)
                     .map_err(|e| format!("PSS sig: {}", e))?;
                 let vk = VerifyingKey::<rsa::sha2::Sha384>::new(vk.clone());
-                vk.verify(message, &sig).map_err(|e| format!("RSA-PSS: {}", e))
+                vk.verify(message, &sig)
+                    .map_err(|e| format!("RSA-PSS: {}", e))
             }
             #[cfg(feature = "mldsa")]
             PinnedKey::MlDsa87(vk) => {
@@ -152,7 +157,8 @@ impl PinnedKey {
                 let sig = Signature::<ml_dsa::MlDsa87>::try_from(sig_bytes)
                     .map_err(|_| format!("sig len {} != ML-DSA-87 sig len", sig_bytes.len()))?;
                 use ml_dsa::Verifier;
-                vk.verify(message, &sig).map_err(|e| format!("mldsa: {}", e))
+                vk.verify(message, &sig)
+                    .map_err(|e| format!("mldsa: {}", e))
             }
         }
     }
@@ -248,7 +254,11 @@ pub fn b64_encode(data: &[u8]) -> String {
 }
 
 impl Poller {
-    pub fn new(handoff_dir: PathBuf, state_dir: PathBuf, log: Arc<dyn Fn(String) + Send + Sync>) -> Self {
+    pub fn new(
+        handoff_dir: PathBuf,
+        state_dir: PathBuf,
+        log: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Self {
         let poller = Poller {
             handoff_dir,
             state_dir,
@@ -337,7 +347,10 @@ impl Poller {
         let content = match std::fs::read(&content_path) {
             Ok(c) => c,
             Err(e) => {
-                return (LoadOutcome::Rejected(format!("{} unreadable: {}", base, e)), None)
+                return (
+                    LoadOutcome::Rejected(format!("{} unreadable: {}", base, e)),
+                    None,
+                )
             }
         };
         let sig_raw = match std::fs::read(&sig_path) {
@@ -351,20 +364,35 @@ impl Poller {
         let sig_b64 = String::from_utf8_lossy(&sig_raw);
         let sig_bytes = match b64_decode(sig_b64.trim()) {
             Some(b) => b,
-            None => return (LoadOutcome::Rejected(format!("{}.sig not base64", base)), None),
+            None => {
+                return (
+                    LoadOutcome::Rejected(format!("{}.sig not base64", base)),
+                    None,
+                )
+            }
         };
         // version = first 8 bytes LE
         if content.len() < 8 {
-            return (LoadOutcome::Rejected(format!("{} too short for version", base)), None);
+            return (
+                LoadOutcome::Rejected(format!("{} too short for version", base)),
+                None,
+            );
         }
         let version = u64::from_le_bytes(content[..8].try_into().unwrap());
         if let Err(e) = key.verify(&content, &sig_bytes) {
-            return (LoadOutcome::Rejected(format!("{} bad signature: {}", base, e)), None);
+            return (
+                LoadOutcome::Rejected(format!("{} bad signature: {}", base, e)),
+                None,
+            );
         }
         let body = &content[8..];
         // version monotonicity (rollback protection) — per-file counter,
         // floored at the persisted counter (survives daemon restarts)
-        let floor = state.as_ref().map(|s| s.version).unwrap_or(0).max(self.persisted_version(base));
+        let floor = state
+            .as_ref()
+            .map(|s| s.version)
+            .unwrap_or(0)
+            .max(self.persisted_version(base));
         if version < floor {
             (self.log)(format!(
                 "[-] rejected {}: version {} < loaded {} (rollback)",
@@ -387,7 +415,12 @@ impl Poller {
             content: content.clone(),
             size,
         });
-        (self.log)(format!("[+] {} verified: version {} ({} entries)", base, version, lines.len()));
+        (self.log)(format!(
+            "[+] {} verified: version {} ({} entries)",
+            base,
+            version,
+            lines.len()
+        ));
         (LoadOutcome::Loaded, Some((version, lines)))
     }
 
@@ -456,10 +489,14 @@ pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
         return match algo {
             SigAlgo::EcdsaP256 => Some((PinnedKey::EcdsaP256(parse_pubkey(&key)?), key)),
             #[cfg(feature = "rsa4096")]
-            SigAlgo::Rsa2048Pss | SigAlgo::Rsa4096Pss => Some((PinnedKey::new_rsa(
-                algo,
-                <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&key).ok()?,
-            ), key)),
+            SigAlgo::Rsa2048Pss | SigAlgo::Rsa4096Pss => Some((
+                PinnedKey::new_rsa(
+                    algo,
+                    <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&key)
+                        .ok()?,
+                ),
+                key,
+            )),
             #[cfg(feature = "mldsa")]
             SigAlgo::MlDsa87 => {
                 use ml_dsa::{EncodedVerifyingKey, MlDsa87, VerifyingKey};
@@ -477,11 +514,13 @@ pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
                 };
                 // ml-dsa 0.1.x API: VerifyingKey::decode(&EncodedVerifyingKey);
                 // the encoded vk for MlDsa87 is exactly 2592 bytes (FIPS 204).
-                let enc = <EncodedVerifyingKey<MlDsa87> as TryFrom<&[u8]>>::try_from(
-                    raw_bits.as_slice(),
-                )
-                .ok()?;
-                Some((PinnedKey::MlDsa87(VerifyingKey::<MlDsa87>::decode(&enc)), raw_bits))
+                let enc =
+                    <EncodedVerifyingKey<MlDsa87> as TryFrom<&[u8]>>::try_from(raw_bits.as_slice())
+                        .ok()?;
+                Some((
+                    PinnedKey::MlDsa87(VerifyingKey::<MlDsa87>::decode(&enc)),
+                    raw_bits,
+                ))
             }
         };
     }
@@ -519,25 +558,43 @@ fn find_sec1_point(raw: &[u8]) -> Option<Vec<u8>> {
 /// raw key bits): SEQUENCE { SEQUENCE {algid}, BITSTRING }.
 fn spki_raw_key(spki: &[u8]) -> Option<Vec<u8>> {
     fn read_len(data: &[u8], off: &mut usize) -> Option<usize> {
-        let first = *data.get(*off)?; *off += 1;
-        if first & 0x80 == 0 { return Some(first as usize); }
+        let first = *data.get(*off)?;
+        *off += 1;
+        if first & 0x80 == 0 {
+            return Some(first as usize);
+        }
         let n = (first & 0x7F) as usize;
-        if n == 0 || n > 4 { return None; }
+        if n == 0 || n > 4 {
+            return None;
+        }
         let mut len = 0usize;
         for _ in 0..n {
-            len = (len << 8) | *data.get(*off)? as usize; *off += 1;
+            len = (len << 8) | *data.get(*off)? as usize;
+            *off += 1;
         }
         Some(len)
     }
     let mut o = 0usize;
-    if spki.get(o)? != &0x30 { return None; } o += 1;
+    if spki.get(o)? != &0x30 {
+        return None;
+    }
+    o += 1;
     let _seq_len = read_len(spki, &mut o)?;
-    if spki.get(o)? != &0x30 { return None; } o += 1;
+    if spki.get(o)? != &0x30 {
+        return None;
+    }
+    o += 1;
     let alg_len = read_len(spki, &mut o)?;
     o += alg_len;
-    if spki.get(o)? != &0x03 { return None; } o += 1;
+    if spki.get(o)? != &0x03 {
+        return None;
+    }
+    o += 1;
     let bit_len = read_len(spki, &mut o)?;
-    if bit_len == 0 || *spki.get(o)? != 0 { return None; } o += 1;
+    if bit_len == 0 || *spki.get(o)? != 0 {
+        return None;
+    }
+    o += 1;
     let bits = bit_len.saturating_sub(1);
     Some(spki.get(o..o + bits)?.to_vec())
 }

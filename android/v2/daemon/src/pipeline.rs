@@ -82,7 +82,9 @@ pub enum PairInsert {
     /// New pair learned. `evicted` carries the LRU-victim pair when the
     /// cap forced one out (None = under cap). The CALLER owns the
     /// kernel-side delete of the victim — pipeline stays I/O-free.
-    Inserted { evicted: Option<(String, String)> },
+    Inserted {
+        evicted: Option<(String, String)>,
+    },
     Duplicate,
     CapReached(String),
     InvalidIp(String),
@@ -113,7 +115,13 @@ impl Pipeline {
     /// (I/O stays out of pipeline).
     /// `qname`: the queried domain (provenance for the retention sweep —
     /// the whitelist BASE covering it decides keep/delete on a swap).
-    pub fn allow_pair(&mut self, sink: &mut dyn PairSink, client_ip: &str, resolved_ip: &str, qname: &str) -> PairInsert {
+    pub fn allow_pair(
+        &mut self,
+        sink: &mut dyn PairSink,
+        client_ip: &str,
+        resolved_ip: &str,
+        qname: &str,
+    ) -> PairInsert {
         if client_ip == resolved_ip {
             return PairInsert::SelfPair;
         }
@@ -130,7 +138,8 @@ impl Pipeline {
             let stamp = self.lru_clock;
             self.dns_seen_v4.insert(key.clone(), stamp);
             if let Some(base) = crate::grammar::whitelist_base_of(qname, &self.whitelist) {
-                self.pair_provenance.insert(key, (base.clone(), crate::pipeline::now_secs()));
+                self.pair_provenance
+                    .insert(key, (base.clone(), crate::pipeline::now_secs()));
             }
             return PairInsert::Duplicate;
         }
@@ -178,7 +187,8 @@ impl Pipeline {
         for key in old {
             let keep = match self.pair_provenance.get(&key) {
                 Some((base, learned_at)) => {
-                    self.whitelist.contains(base) && now.saturating_sub(*learned_at) < PAIR_RETENTION_SECS
+                    self.whitelist.contains(base)
+                        && now.saturating_sub(*learned_at) < PAIR_RETENTION_SECS
                 }
                 None => false,
             };
@@ -242,11 +252,7 @@ impl Pipeline {
         self._begin_query(query_bytes, client_ip)
     }
 
-    fn _begin_query(
-        &mut self,
-        query_bytes: &[u8],
-        client_ip: &str,
-    ) -> QueryDecision {
+    fn _begin_query(&mut self, query_bytes: &[u8], client_ip: &str) -> QueryDecision {
         if !self.firewall_ready {
             return QueryDecision::Drop;
         }

@@ -189,16 +189,14 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
             return vec![];
         }
         let rr_type = u16::from_be_bytes([data[after_name], data[after_name + 1]]);
-        let rdlength =
-            u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
+        let rdlength = u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
         let rdata_off = after_name + 10;
         if rdata_off + rdlength > data.len() {
             return vec![];
         }
         if rr_type == TYPE_CNAME {
             if let Some((target, _)) = read_name(data, rdata_off) {
-                cname_targets
-                    .insert(target.trim_end_matches('.').to_lowercase());
+                cname_targets.insert(target.trim_end_matches('.').to_lowercase());
             }
         } else if rr_type == TYPE_A && rdlength == 4 {
             let mut ip = [0u8; 4];
@@ -250,14 +248,7 @@ pub fn build_blocked_response(query_id: u16, qname: &str, qtype: u16) -> Option<
         });
     }
     let answer = rr(qname, TYPE_A, 0, &[0, 0, 0, 0])?;
-    let mut out = header(
-        query_id,
-        FLAG_RESPONSE | FLAG_RD | FLAG_RA,
-        1,
-        1,
-        0,
-        0,
-    );
+    let mut out = header(query_id, FLAG_RESPONSE | FLAG_RD | FLAG_RA, 1, 1, 0, 0);
     out.extend_from_slice(&encoded);
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
@@ -331,8 +322,7 @@ pub fn strip_aaaa_answers(data: &[u8]) -> Vec<u8> {
             return data.to_vec();
         }
         let rr_type = u16::from_be_bytes([data[after_name], data[after_name + 1]]);
-        let rdlength =
-            u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
+        let rdlength = u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
         let rr_end = after_name + 10 + rdlength;
         if rr_end > data.len() {
             return data.to_vec();

@@ -43,7 +43,12 @@ pub use crate::config::COMMENT_MARK;
 /// the unique-shape matching in the sweep's legacy pass.
 pub fn comment_args(cfg: &Config) -> Vec<String> {
     if cfg.comment_mark {
-        vec!["-m".into(), "comment".into(), "--comment".into(), COMMENT_MARK.into()]
+        vec![
+            "-m".into(),
+            "comment".into(),
+            "--comment".into(),
+            COMMENT_MARK.into(),
+        ]
     } else {
         vec![]
     }
@@ -55,7 +60,10 @@ pub fn comment_args(cfg: &Config) -> Vec<String> {
 /// chain names, so a foreign rule can never match regardless.
 pub fn jump_line(cfg: &Config, from_chain: &str, to_chain: &str) -> String {
     if cfg.comment_mark {
-        format!("-I {} 1 -m comment --comment {} -j {}", from_chain, COMMENT_MARK, to_chain)
+        format!(
+            "-I {} 1 -m comment --comment {} -j {}",
+            from_chain, COMMENT_MARK, to_chain
+        )
     } else {
         format!("-I {} 1 -j {}", from_chain, to_chain)
     }
@@ -64,7 +72,10 @@ pub fn jump_line(cfg: &Config, from_chain: &str, to_chain: &str) -> String {
 /// v6 variant (ip6tables-restore stream).
 pub fn jump_line_v6(cfg: &Config, from_chain: &str, to_chain: &str) -> String {
     if cfg.comment_mark {
-        format!("-I {} 1 -m comment --comment {} -j {}", from_chain, COMMENT_MARK, to_chain)
+        format!(
+            "-I {} 1 -m comment --comment {} -j {}",
+            from_chain, COMMENT_MARK, to_chain
+        )
     } else {
         format!("-I {} 1 -j {}", from_chain, to_chain)
     }
@@ -73,7 +84,10 @@ pub fn jump_line_v6(cfg: &Config, from_chain: &str, to_chain: &str) -> String {
 /// Restore-stream AFWall RETURN line (shared AFWall chain), marked.
 pub fn afwall_return_line(cfg: &Config, chain: &str) -> String {
     if cfg.comment_mark {
-        format!("-I {} 1 -m comment --comment {} -m owner --uid-owner 0 -j RETURN", chain, COMMENT_MARK)
+        format!(
+            "-I {} 1 -m comment --comment {} -m owner --uid-owner 0 -j RETURN",
+            chain, COMMENT_MARK
+        )
     } else {
         format!("-I {} 1 -m owner --uid-owner 0 -j RETURN", chain)
     }
@@ -99,8 +113,11 @@ pub const GUARD_FWD_CONFINE_CHAIN: &str = "DNSWL_FWD_CONFINE";
 /// carry our marker: the guard is the supervisor's surface — the
 /// daemon's teardown leaves it standing (the supervisor reshapes it
 /// for the daemon-down posture).
-pub const GUARD_CHAINS: [&str; 3] =
-    [GUARD_INPUT_CHAIN, GUARD_OUTPUT_CHAIN, GUARD_FWD_CONFINE_CHAIN];
+pub const GUARD_CHAINS: [&str; 3] = [
+    GUARD_INPUT_CHAIN,
+    GUARD_OUTPUT_CHAIN,
+    GUARD_FWD_CONFINE_CHAIN,
+];
 
 /// The confinement-jump iface set: EVERY tether-capable candidate,
 /// toggle-independent (row E of the firewall matrix — an
@@ -132,11 +149,26 @@ pub const TETHER_CANDIDATES: [&str; 5] = ["wlan1", "eth0", "usb0", "rndis0", "nc
 pub fn guard_input_rules() -> Vec<Vec<String>> {
     vec![
         v(&["-i", "lo", "-j", "RETURN"]),
-        v(&["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "RETURN"]),
-        v(&["-p", "udp", "--sport", "67", "--dport", "68", "-j", "RETURN"]),
-        v(&["-p", "udp", "--sport", "68", "--dport", "67", "-j", "RETURN"]),
-        v(&["-p", "udp", "--sport", "546", "--dport", "547", "-j", "RETURN"]),
-        v(&["-p", "udp", "--sport", "547", "--dport", "546", "-j", "RETURN"]),
+        v(&[
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-j",
+            "RETURN",
+        ]),
+        v(&[
+            "-p", "udp", "--sport", "67", "--dport", "68", "-j", "RETURN",
+        ]),
+        v(&[
+            "-p", "udp", "--sport", "68", "--dport", "67", "-j", "RETURN",
+        ]),
+        v(&[
+            "-p", "udp", "--sport", "546", "--dport", "547", "-j", "RETURN",
+        ]),
+        v(&[
+            "-p", "udp", "--sport", "547", "--dport", "546", "-j", "RETURN",
+        ]),
         v(&["-p", "udp", "--dport", "5353", "-j", "RETURN"]),
         v(&["-p", "tcp", "--dport", "5353", "-j", "RETURN"]),
         v(&["-m", "conntrack", "--ctorigdstport", "53", "-j", "RETURN"]),
@@ -165,8 +197,6 @@ pub fn guard_output_rules() -> Vec<Vec<String>> {
         v(&["-p", "tcp", "--sport", "5353", "-j", "ACCEPT"]),
     ]
 }
-
-
 
 /// DNSWL_FWD_CONFINE's contents: the tethered clients may only egress
 /// via the VPN interface. The loose form (tether↔tether RETURNs for
@@ -276,8 +306,13 @@ pub fn build_guard_stream_ops(cfg: &Config, is_v6: bool) -> Vec<String> {
     // the confinement jumps: directly below the whitelist jump
     for (i, iface) in TETHER_CANDIDATES.iter().enumerate() {
         let mut a: Vec<String> = vec![
-            "-I".into(), cfg.main_chain.clone(), (i as u32 + 2).to_string(),
-            "-i".into(), iface.to_string(), "-j".into(), GUARD_FWD_CONFINE_CHAIN.into(),
+            "-I".into(),
+            cfg.main_chain.clone(),
+            (i as u32 + 2).to_string(),
+            "-i".into(),
+            iface.to_string(),
+            "-j".into(),
+            GUARD_FWD_CONFINE_CHAIN.into(),
         ];
         a.extend(comment_args(cfg));
         ops.push(a.join(" "));
@@ -315,8 +350,13 @@ pub fn build_guard_commands(cfg: &Config) -> Vec<FamilyArgv> {
         }
         for (i, iface) in TETHER_CANDIDATES.iter().enumerate() {
             let mut a: Vec<String> = vec![
-                "-I".into(), cfg.main_chain.clone(), (i as u32 + 2).to_string(),
-                "-i".into(), iface.to_string(), "-j".into(), GUARD_FWD_CONFINE_CHAIN.into(),
+                "-I".into(),
+                cfg.main_chain.clone(),
+                (i as u32 + 2).to_string(),
+                "-i".into(),
+                iface.to_string(),
+                "-j".into(),
+                GUARD_FWD_CONFINE_CHAIN.into(),
             ];
             a.extend(comment_args(cfg));
             out.push((family, a));
@@ -335,17 +375,29 @@ pub fn build_ipv6_block_commands(cfg: &Config) -> Vec<FamilyArgv> {
         for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")] {
             cmds.push((
                 "v6",
-                v(&["-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]),
+                v(&[
+                    "-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT",
+                ]),
             ));
             cmds.push((
                 "v6",
-                v(&["-I", "OUTPUT", "1", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]),
+                v(&[
+                    "-I", "OUTPUT", "1", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT",
+                ]),
             ));
         }
         // v6 forwarding: REJECT everything leaving a tether client via v6
         for proto in ["udp", "tcp", "icmp", "ipv6-icmp", "sctp"] {
-            cmds.push(("v6", v(&["-C", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"])));
-            cmds.push(("v6", v(&["-I", "FORWARD", "1", "-i", iface, "-p", proto, "-j", "REJECT"])));
+            cmds.push((
+                "v6",
+                v(&["-C", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"]),
+            ));
+            cmds.push((
+                "v6",
+                v(&[
+                    "-I", "FORWARD", "1", "-i", iface, "-p", proto, "-j", "REJECT",
+                ]),
+            ));
         }
     }
     cmds
@@ -357,11 +409,16 @@ pub fn build_ipv6_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
         for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")] {
             cmds.push((
                 "v6",
-                v(&["-D", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT"]),
+                v(&[
+                    "-D", "OUTPUT", "-o", iface, "-p", proto, "--dport", port, "-j", "REJECT",
+                ]),
             ));
         }
         for proto in ["udp", "tcp", "icmp", "ipv6-icmp", "sctp"] {
-            cmds.push(("v6", v(&["-D", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"])));
+            cmds.push((
+                "v6",
+                v(&["-D", "FORWARD", "-i", iface, "-p", proto, "-j", "REJECT"]),
+            ));
         }
     }
     cmds
@@ -380,7 +437,13 @@ pub const NFLOG_PREFIX_TAIL: &str = "tail";
 fn nflog_tail_args(prefix: &str) -> Vec<String> {
     let mut t = v(&["-m", "limit", "--limit", NFLOG_RATE_LIMIT, "--limit-burst"]);
     t.push(NFLOG_RATE_BURST.to_string());
-    t.extend(v(&["-j", "NFLOG", "--nflog-prefix", prefix, "--nflog-size"]));
+    t.extend(v(&[
+        "-j",
+        "NFLOG",
+        "--nflog-prefix",
+        prefix,
+        "--nflog-size",
+    ]));
     t
 }
 
@@ -407,7 +470,13 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
             nflog.push("--nflog-group".into());
             nflog.push(NFLOG_GROUP.to_string());
             cmds.push((family, nflog));
-            let mut nflog_i = vec!["-I".to_string(), "INPUT".into(), "1".into(), "-i".into(), iface.clone()];
+            let mut nflog_i = vec![
+                "-I".to_string(),
+                "INPUT".into(),
+                "1".into(),
+                "-i".into(),
+                iface.clone(),
+            ];
             nflog_i.extend(comment_args(cfg));
             nflog_i.extend(nflog_tail_args("in"));
             nflog_i.push(NFLOG_SNAPLEN.to_string());
@@ -415,10 +484,16 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
             nflog_i.push(NFLOG_GROUP.to_string());
             cmds.push((family, nflog_i));
         }
-        let mut dhcp = v(&["-I", "INPUT", "1", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]);
+        let mut dhcp = v(&[
+            "-I", "INPUT", "1", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j",
+            "ACCEPT",
+        ]);
         dhcp.extend(comment_args(cfg));
         // marked check (audit F2): matches the marked insert exactly
-        let mut dhcp_check = v(&["-C", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]);
+        let mut dhcp_check = v(&[
+            "-C", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j",
+            "ACCEPT",
+        ]);
         dhcp_check.extend(comment_args(cfg));
         cmds.push(("v4", dhcp_check));
         cmds.push(("v4", dhcp));
@@ -426,21 +501,43 @@ pub fn build_inbound_baseline_commands(cfg: &Config) -> Vec<FamilyArgv> {
     cmds
 }
 
-
 pub fn build_input_rules(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
     let port = cfg.proxy_listen_port.to_string();
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
             let mut check = v(&[
-                "-C", "INPUT", "-i", iface,
-                "-m", "conntrack", "--ctstate", "DNAT",
-                "-p", proto, "--dport", &port, "-j", "ACCEPT",
+                "-C",
+                "INPUT",
+                "-i",
+                iface,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "DNAT",
+                "-p",
+                proto,
+                "--dport",
+                &port,
+                "-j",
+                "ACCEPT",
             ]);
             let mut insert = v(&[
-                "-I", "INPUT", "1", "-i", iface,
-                "-m", "conntrack", "--ctstate", "DNAT",
-                "-p", proto, "--dport", &port, "-j", "ACCEPT",
+                "-I",
+                "INPUT",
+                "1",
+                "-i",
+                iface,
+                "-m",
+                "conntrack",
+                "--ctstate",
+                "DNAT",
+                "-p",
+                proto,
+                "--dport",
+                &port,
+                "-j",
+                "ACCEPT",
             ]);
             check.extend(comment_args(cfg));
             insert.extend(comment_args(cfg));
@@ -466,13 +563,30 @@ pub fn build_ap_isolate_commands(cfg: &Config) -> Vec<FamilyArgv> {
     }
     for iface in &cfg.tether_interfaces {
         let mut check = v(&[
-            "-C", &cfg.main_chain, "-i", iface, "-o", iface,
-            "-j", "REJECT", "--reject-with", "icmp-port-unreachable",
+            "-C",
+            &cfg.main_chain,
+            "-i",
+            iface,
+            "-o",
+            iface,
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "icmp-port-unreachable",
         ]);
         check.extend(comment_args(cfg));
         let mut insert = v(&[
-            "-I", &cfg.main_chain, "2", "-i", iface, "-o", iface,
-            "-j", "REJECT", "--reject-with", "icmp-port-unreachable",
+            "-I",
+            &cfg.main_chain,
+            "2",
+            "-i",
+            iface,
+            "-o",
+            iface,
+            "-j",
+            "REJECT",
+            "--reject-with",
+            "icmp-port-unreachable",
         ]);
         insert.extend(comment_args(cfg));
         cmds.push(("v4", check));
@@ -489,13 +603,23 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
         let gw = gateway_from_subnet(subnet);
         for proto in ["udp", "tcp"] {
             let mut base = vec![
-                "-i".to_string(), iface.clone(),
-                "-p".to_string(), proto.to_string(),
-                "--dport".to_string(), "53".to_string(),
-                "!".to_string(), "-d".to_string(), gw.clone(),
+                "-i".to_string(),
+                iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+                "!".to_string(),
+                "-d".to_string(),
+                gw.clone(),
             ];
             base.extend(comment_args(cfg));
-            let mut nflog_c = vec!["-t".to_string(), "raw".into(), "-C".to_string(), "PREROUTING".into()];
+            let mut nflog_c = vec![
+                "-t".to_string(),
+                "raw".into(),
+                "-C".to_string(),
+                "PREROUTING".into(),
+            ];
             nflog_c.extend(base.clone());
             nflog_c.extend(nflog_tail_args("raw53"));
             nflog_c.push(NFLOG_SNAPLEN.to_string());
@@ -503,7 +627,13 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
             nflog_c.push(NFLOG_GROUP.to_string());
             cmds.push(("v4", nflog_c));
 
-            let mut nflog_i = vec!["-t".to_string(), "raw".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+            let mut nflog_i = vec![
+                "-t".to_string(),
+                "raw".into(),
+                "-I".to_string(),
+                "PREROUTING".into(),
+                "1".into(),
+            ];
             nflog_i.extend(base.clone());
             nflog_i.extend(nflog_tail_args("raw53"));
             nflog_i.push(NFLOG_SNAPLEN.to_string());
@@ -511,13 +641,24 @@ pub fn build_resolver_destination_rules(cfg: &Config) -> Vec<FamilyArgv> {
             nflog_i.push(NFLOG_GROUP.to_string());
             cmds.push(("v4", nflog_i));
 
-            let mut drop_c = vec!["-t".to_string(), "raw".into(), "-C".to_string(), "PREROUTING".into()];
+            let mut drop_c = vec![
+                "-t".to_string(),
+                "raw".into(),
+                "-C".to_string(),
+                "PREROUTING".into(),
+            ];
             drop_c.extend(base.clone());
             drop_c.push("-j".into());
             drop_c.push("DROP".into());
             cmds.push(("v4", drop_c));
 
-            let mut drop_i = vec!["-t".to_string(), "raw".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+            let mut drop_i = vec![
+                "-t".to_string(),
+                "raw".into(),
+                "-I".to_string(),
+                "PREROUTING".into(),
+                "1".into(),
+            ];
             drop_i.extend(base);
             drop_i.push("-j".into());
             drop_i.push("DROP".into());
@@ -544,10 +685,54 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
     let chain = &cfg.whitelist_chain;
     let mut cmds = Vec::new();
     for spec in [
-        vec!["-s", client_ip, "-d", resolved_ip, "-p", "tcp", "-m", "multiport", "--dports", ALLOWED_PORTS_TCP],
-        vec!["-s", resolved_ip, "-d", client_ip, "-p", "tcp", "-m", "multiport", "--sports", ALLOWED_PORTS_TCP],
-        vec!["-s", client_ip, "-d", resolved_ip, "-p", "udp", "-m", "multiport", "--dports", ALLOWED_PORTS_UDP],
-        vec!["-s", resolved_ip, "-d", client_ip, "-p", "udp", "-m", "multiport", "--sports", ALLOWED_PORTS_UDP],
+        vec![
+            "-s",
+            client_ip,
+            "-d",
+            resolved_ip,
+            "-p",
+            "tcp",
+            "-m",
+            "multiport",
+            "--dports",
+            ALLOWED_PORTS_TCP,
+        ],
+        vec![
+            "-s",
+            resolved_ip,
+            "-d",
+            client_ip,
+            "-p",
+            "tcp",
+            "-m",
+            "multiport",
+            "--sports",
+            ALLOWED_PORTS_TCP,
+        ],
+        vec![
+            "-s",
+            client_ip,
+            "-d",
+            resolved_ip,
+            "-p",
+            "udp",
+            "-m",
+            "multiport",
+            "--dports",
+            ALLOWED_PORTS_UDP,
+        ],
+        vec![
+            "-s",
+            resolved_ip,
+            "-d",
+            client_ip,
+            "-p",
+            "udp",
+            "-m",
+            "multiport",
+            "--sports",
+            ALLOWED_PORTS_UDP,
+        ],
         vec!["-s", client_ip, "-d", resolved_ip, "-p", "icmp"],
         vec!["-s", resolved_ip, "-d", client_ip, "-p", "icmp"],
     ] {
@@ -570,7 +755,11 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
 /// fails the -C harmlessly — "No chain/target/match" -D failures are
 /// explicitly tolerated (executor.rs). Marked, so any delete we issue
 /// is provably-ours by construction.
-pub fn build_pair_delete_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> Vec<Vec<String>> {
+pub fn build_pair_delete_commands(
+    cfg: &Config,
+    client_ip: &str,
+    resolved_ip: &str,
+) -> Vec<Vec<String>> {
     build_pair_commands(cfg, client_ip, resolved_ip)
         .into_iter()
         .map(|mut cmd| {
@@ -605,10 +794,36 @@ impl Ipsets {
 /// watchdog cycle (-C check + -I 2 re-assert). Parity: the Python
 /// daemon's build_ipset_commands spec tuple.
 pub fn ipset_rule_specs(network: &str, proto: &str) -> Vec<Vec<String>> {
-    let ports = if proto == "tcp" { ALLOWED_PORTS_TCP } else { ALLOWED_PORTS_UDP };
+    let ports = if proto == "tcp" {
+        ALLOWED_PORTS_TCP
+    } else {
+        ALLOWED_PORTS_UDP
+    };
     vec![
-        v(&["-s", network, "-p", proto, "-m", "multiport", "--dports", ports, "-j", CONNMARK_OK_CHAIN]),
-        v(&["-p", proto, "-m", "multiport", "--sports", ports, "-d", network, "-j", CONNMARK_OK_CHAIN]),
+        v(&[
+            "-s",
+            network,
+            "-p",
+            proto,
+            "-m",
+            "multiport",
+            "--dports",
+            ports,
+            "-j",
+            CONNMARK_OK_CHAIN,
+        ]),
+        v(&[
+            "-p",
+            proto,
+            "-m",
+            "multiport",
+            "--sports",
+            ports,
+            "-d",
+            network,
+            "-j",
+            CONNMARK_OK_CHAIN,
+        ]),
     ]
 }
 
@@ -658,8 +873,16 @@ pub fn build_ipset_reassert_commands(cfg: &Config, ipsets: &Ipsets) -> Vec<Famil
 /// `redirect_spec_marked`.
 pub fn redirect_spec(iface: &str, proto: &str, port: &str) -> Vec<String> {
     v(&[
-        "-i", iface, "-p", proto, "--dport", "53",
-        "-j", "REDIRECT", "--to-ports", port,
+        "-i",
+        iface,
+        "-p",
+        proto,
+        "--dport",
+        "53",
+        "-j",
+        "REDIRECT",
+        "--to-ports",
+        port,
     ])
 }
 
@@ -730,8 +953,14 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
     // layout); the jump from INPUT comes first (position 1 = topmost)
     filter_ops.push(jump_line_v6(cfg, "INPUT", in_chain));
     for (family, cmd) in build_inbound_baseline_commands(cfg) {
-        if family != "v6" { continue; }
-        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if family != "v6" {
+            continue;
+        }
+        let stripped: Vec<String> = cmd
+            .iter()
+            .skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A")
+            .cloned()
+            .collect();
         if let Some(line) = restore_op_line(&stripped) {
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
             a[0] = "-A".to_string();
@@ -740,8 +969,14 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
         }
     }
     for (family, cmd) in build_ipv6_block_commands(cfg) {
-        if family != "v6" { continue; }
-        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        if family != "v6" {
+            continue;
+        }
+        let stripped: Vec<String> = cmd
+            .iter()
+            .skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A")
+            .cloned()
+            .collect();
         if let Some(line) = restore_op_line(&stripped) {
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
             a[0] = "-A".to_string();
@@ -768,14 +1003,24 @@ pub fn build_setup_stream(cfg: &Config) -> String {
 }
 
 pub fn build_setup_stream_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes_armed: bool) -> String {
-    build_setup_stream_gen(cfg, ipsets, planes_armed, crate::iptables::current_generation())
+    build_setup_stream_gen(
+        cfg,
+        ipsets,
+        planes_armed,
+        crate::iptables::current_generation(),
+    )
 }
 
 /// `gen`-parameterized form: `gen` = the connmark generation for this
 /// bring-up (see connmark_fastpath_rule). The plain form reads the
 /// process-global CURRENT gen (set by init_firewall just before the
 /// stream builds).
-pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool, gen: u32) -> String {
+pub fn build_setup_stream_gen(
+    cfg: &Config,
+    ipsets: &Ipsets,
+    planes_armed: bool,
+    gen: u32,
+) -> String {
     let mut nat_ops: Vec<String> = Vec::new();
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
@@ -814,7 +1059,9 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
     // the jump (streams append in order → they land at FORWARD 2+,
     // below the jump — same relative position the per-call -I 2 gives)
     for (family, cmd) in build_ap_isolate_commands(cfg) {
-        if family != "v4" { continue; }
+        if family != "v4" {
+            continue;
+        }
         if let Some(line) = restore_op_line(&cmd) {
             // force -A: the builder emits -C checks and -I 2 pairs
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
@@ -830,9 +1077,15 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
     }
 
     for (family, cmd) in build_resolver_destination_rules(cfg) {
-        if family != "v4" { continue; }
+        if family != "v4" {
+            continue;
+        }
         // strip the leading "-t raw" pair; target the RAW chain
-        let stripped: Vec<String> = cmd.iter().skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A").cloned().collect();
+        let stripped: Vec<String> = cmd
+            .iter()
+            .skip_while(|a| *a != "-C" && *a != "-I" && *a != "-A")
+            .cloned()
+            .collect();
         if let Some(line) = restore_op_line(&stripped) {
             // force -A (the builder emits -C checks and -I 1 pairs)
             let mut a: Vec<String> = line.split_whitespace().map(|s| s.to_string()).collect();
@@ -863,18 +1116,35 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
         for proto in ["tcp", "udp"] {
             ops.push(format!(
                 "-A {} -i {} -m conntrack --ctstate DNAT -p {} --dport {} -j ACCEPT{}",
-                in_chain, iface, proto, port,
-                if mark.is_empty() { String::new() } else { format!(" {}", mark) },
+                in_chain,
+                iface,
+                proto,
+                port,
+                if mark.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", mark)
+                },
             ));
         }
         // DHCP accept
         ops.push(format!(
             "-A {} -i {} -p udp --sport 68 --dport 67 -j ACCEPT{}",
-            in_chain, iface,
-            if mark.is_empty() { String::new() } else { format!(" {}", mark) },
+            in_chain,
+            iface,
+            if mark.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", mark)
+            },
         ));
         // NFLOG tap
-        let mut nflog = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
+        let mut nflog = vec![
+            "-A".to_string(),
+            in_chain.into(),
+            "-i".into(),
+            iface.clone(),
+        ];
         nflog.extend(comment_args(cfg));
         nflog.extend(nflog_tail_args("in"));
         nflog.push(NFLOG_SNAPLEN.to_string());
@@ -882,7 +1152,12 @@ pub fn build_setup_stream_gen(cfg: &Config, ipsets: &Ipsets, planes_armed: bool,
         nflog.push(NFLOG_GROUP.to_string());
         ops.push(restore_op_line(&nflog).unwrap());
         // DROP last (bottom)
-        let mut drop = vec!["-A".to_string(), in_chain.into(), "-i".into(), iface.clone()];
+        let mut drop = vec![
+            "-A".to_string(),
+            in_chain.into(),
+            "-i".into(),
+            iface.clone(),
+        ];
         drop.extend(comment_args(cfg));
         drop.extend(vec!["-j".into(), "DROP".into()]);
         ops.push(restore_op_line(&drop).unwrap());
@@ -1029,7 +1304,12 @@ impl RuleSpec {
         let mut d: Vec<String> = if self.table == "filter" {
             vec!["-D".into(), self.chain.clone()]
         } else {
-            vec!["-t".into(), self.table.into(), "-D".into(), self.chain.clone()]
+            vec![
+                "-t".into(),
+                self.table.into(),
+                "-D".into(),
+                self.chain.clone(),
+            ]
         };
         d.extend(self.spec.iter().cloned());
         d
@@ -1062,7 +1342,8 @@ impl RuleSpec {
             // address '-d 1.2.3.4' is listed as '-d 1.2.3.4/32' — strip
             // the /32 suffix from -S tokens before comparing
             let tok = tok.strip_suffix("/32").unwrap_or(tok);
-            norm.iter().any(|n| n.strip_suffix("/32").unwrap_or(n) == tok)
+            norm.iter()
+                .any(|n| n.strip_suffix("/32").unwrap_or(n) == tok)
         })
     }
 }
@@ -1087,10 +1368,15 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
         let gw = gateway_from_subnet(&cfg.tether_subnets[idx]);
         for proto in ["udp", "tcp"] {
             let mut nflog = vec![
-                "-i".into(), iface.clone(),
-                "-p".into(), proto.into(),
-                "--dport".into(), "53".into(),
-                "!".into(), "-d".into(), gw.clone(),
+                "-i".into(),
+                iface.clone(),
+                "-p".into(),
+                proto.into(),
+                "--dport".into(),
+                "53".into(),
+                "!".into(),
+                "-d".into(),
+                gw.clone(),
             ];
             nflog.extend(nflog_tail_args("raw53"));
             nflog.push(NFLOG_SNAPLEN.to_string());
@@ -1102,16 +1388,26 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
             if let Some(pos) = nflog.iter().position(|t| t == "--limit-burst") {
                 nflog.drain(pos..=pos + 1);
             }
-            out.push(RuleSpec { table: "raw", chain: "PREROUTING".into(), spec: nflog });
+            out.push(RuleSpec {
+                table: "raw",
+                chain: "PREROUTING".into(),
+                spec: nflog,
+            });
             out.push(RuleSpec {
                 table: "raw",
                 chain: "PREROUTING".into(),
                 spec: vec![
-                    "-i".into(), iface.clone(),
-                    "-p".into(), proto.into(),
-                    "--dport".into(), "53".into(),
-                    "!".into(), "-d".into(), gw.clone(),
-                    "-j".into(), "DROP".into(),
+                    "-i".into(),
+                    iface.clone(),
+                    "-p".into(),
+                    proto.into(),
+                    "--dport".into(),
+                    "53".into(),
+                    "!".into(),
+                    "-d".into(),
+                    gw.clone(),
+                    "-j".into(),
+                    "DROP".into(),
                 ],
             });
         }
@@ -1157,10 +1453,14 @@ pub fn owned_rule_specs(cfg: &Config) -> Vec<RuleSpec> {
                 table: "filter",
                 chain: cfg.main_chain.clone(),
                 spec: vec![
-                    "-i".into(), iface.clone(),
-                    "-o".into(), iface.clone(),
-                    "-j".into(), "REJECT".into(),
-                    "--reject-with".into(), "icmp-port-unreachable".into(),
+                    "-i".into(),
+                    iface.clone(),
+                    "-o".into(),
+                    iface.clone(),
+                    "-j".into(),
+                    "REJECT".into(),
+                    "--reject-with".into(),
+                    "icmp-port-unreachable".into(),
                 ],
             });
         }
@@ -1211,8 +1511,10 @@ pub fn forward_jump_owner(rules: &[&str], whitelist_chain: &str) -> bool {
     match rules.first() {
         // `-A FORWARD -j WHITELIST` (suffix may carry counters in -L form;
         // -S form ends with the chain name)
-        Some(first) => first.contains(&format!("-j {} ", whitelist_chain))
-            || first.ends_with(&format!("-j {}", whitelist_chain)),
+        Some(first) => {
+            first.contains(&format!("-j {} ", whitelist_chain))
+                || first.ends_with(&format!("-j {}", whitelist_chain))
+        }
         None => true, // empty chain: nothing to displace (setup will add)
     }
 }
@@ -1237,7 +1539,9 @@ pub fn stale_inline_deletes(
     let mut out = Vec::new();
     for line in lines {
         let line = line.trim();
-        let Some(rest) = line.strip_prefix(&prefix) else { continue };
+        let Some(rest) = line.strip_prefix(&prefix) else {
+            continue;
+        };
         if !rest.contains(COMMENT_MARK) {
             continue; // not ours
         }
@@ -1335,7 +1639,13 @@ mod stale_inline_deletes_tests {
             "-A INPUT -i eth0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
             "-A INPUT -i usb0 -p udp --dport 53 -j ACCEPT", // unmarked: not ours
         ]);
-        assert!(stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string(), "usb0".to_string()]).is_empty());
+        assert!(stale_inline_deletes(
+            "filter",
+            "INPUT",
+            &input,
+            &vec!["eth0".to_string(), "usb0".to_string()]
+        )
+        .is_empty());
     }
 
     #[test]
@@ -1345,7 +1655,9 @@ mod stale_inline_deletes_tests {
             "-A FORWARD -j WHITELIST -m comment --comment dnswhitelist",
             "-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN -m comment --comment dnswhitelist",
         ]);
-        assert!(stale_inline_deletes("filter", "FORWARD", &input, &vec!["eth0".to_string()]).is_empty());
+        assert!(
+            stale_inline_deletes("filter", "FORWARD", &input, &vec!["eth0".to_string()]).is_empty()
+        );
         assert!(stale_inline_deletes("filter", "INPUT", &input, &Vec::<String>::new()).is_empty());
     }
 
@@ -1356,7 +1668,10 @@ mod stale_inline_deletes_tests {
         ]);
         let dels = stale_inline_deletes("nat", "PREROUTING", &input, &vec!["eth0".to_string()]);
         assert_eq!(dels.len(), 1);
-        assert_eq!(&dels[0][0..3], &["-t".to_string(), "nat".to_string(), "-D".to_string()]);
+        assert_eq!(
+            &dels[0][0..3],
+            &["-t".to_string(), "nat".to_string(), "-D".to_string()]
+        );
         assert_eq!(dels[0][3], "PREROUTING");
     }
 
@@ -1376,7 +1691,10 @@ mod stale_inline_deletes_tests {
             "-A INPUT -i usb0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
             "-A INPUT -i usb0 -p udp --dport 5353 -j RETURN -m comment --comment dnswhitelist",
         ]);
-        assert_eq!(stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]).len(), 2);
+        assert_eq!(
+            stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]).len(),
+            2
+        );
     }
 
     #[test]
@@ -1393,15 +1711,37 @@ mod stale_inline_deletes_tests {
         let input = lines(&[
             "-A INPUT -m comment --comment dnswhitelist -i usb0 -p udp --dport 5353 -j RETURN",
         ]);
-        assert_eq!(stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]).len(), 1);
+        assert_eq!(
+            stale_inline_deletes("filter", "INPUT", &input, &vec!["eth0".to_string()]).len(),
+            1
+        );
     }
 }
 
-
 pub fn subnet_dns_rules(subnet: &str) -> Vec<Vec<String>> {
     vec![
-        v(&["-s", subnet, "-d", subnet, "-p", "udp", "--dport", "53", "-j", CONNMARK_OK_CHAIN]),
-        v(&["-d", subnet, "-p", "udp", "--sport", "53", "-j", CONNMARK_OK_CHAIN]),
+        v(&[
+            "-s",
+            subnet,
+            "-d",
+            subnet,
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            CONNMARK_OK_CHAIN,
+        ]),
+        v(&[
+            "-d",
+            subnet,
+            "-p",
+            "udp",
+            "--sport",
+            "53",
+            "-j",
+            CONNMARK_OK_CHAIN,
+        ]),
     ]
 }
 
@@ -1410,8 +1750,12 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
     let mut out = Vec::new();
     for proto in ["tcp", "udp"] {
         let mut nflog = vec![
-            "-s".to_string(), subnet.to_string(), "-p".to_string(), proto.to_string(),
-            "--dport".to_string(), "853".to_string(),
+            "-s".to_string(),
+            subnet.to_string(),
+            "-p".to_string(),
+            proto.to_string(),
+            "--dport".to_string(),
+            "853".to_string(),
         ];
         nflog.extend(nflog_tail_args("dot853"));
         nflog.push(NFLOG_SNAPLEN.to_string());
@@ -1419,8 +1763,14 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
         nflog.push(NFLOG_GROUP.to_string());
         out.push(nflog);
         out.push(vec![
-            "-s".to_string(), subnet.to_string(), "-p".to_string(), proto.to_string(),
-            "--dport".to_string(), "853".to_string(), "-j".to_string(), "REJECT".to_string(),
+            "-s".to_string(),
+            subnet.to_string(),
+            "-p".to_string(),
+            proto.to_string(),
+            "--dport".to_string(),
+            "853".to_string(),
+            "-j".to_string(),
+            "REJECT".to_string(),
         ]);
     }
     out
@@ -1477,9 +1827,16 @@ pub fn current_generation() -> u32 {
 /// conns consult the mark (NEW conns always walk the rules).
 pub fn connmark_fastpath_rule(g: u32) -> Vec<String> {
     v(&[
-        "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED",
-        "-m", "connmark", "--mark", &format!("{}/{}", g << 26, CONNMARK_GEN_MASK),
-        "-j", "ACCEPT",
+        "-m",
+        "conntrack",
+        "--ctstate",
+        "ESTABLISHED,RELATED",
+        "-m",
+        "connmark",
+        "--mark",
+        &format!("{}/{}", g << 26, CONNMARK_GEN_MASK),
+        "-j",
+        "ACCEPT",
     ])
 }
 
@@ -1494,7 +1851,12 @@ pub fn connmark_fastpath_rule(g: u32) -> Vec<String> {
 /// chain bodies).
 pub fn connmark_ok_rules(g: u32) -> Vec<Vec<String>> {
     vec![
-        v(&["-j", "CONNMARK", "--set-xmark", &format!("{}/{}", g << 26, CONNMARK_GEN_MASK)]),
+        v(&[
+            "-j",
+            "CONNMARK",
+            "--set-xmark",
+            &format!("{}/{}", g << 26, CONNMARK_GEN_MASK),
+        ]),
         v(&["-j", "ACCEPT"]),
     ]
 }
@@ -1574,7 +1936,18 @@ fn tail_rules(cfg: &Config, include_conntrack: bool, include_tee: bool) -> Vec<V
     // no mirror pile-up when the sniffer is dead; NOT a security gate —
     // the REJECT below blocks regardless).
     if include_tee {
-        let tee = v(&["-j", "TEE", "--gateway", "127.0.0.1", "-m", "limit", "--limit", "30/min", "--limit-burst", "30"]);
+        let tee = v(&[
+            "-j",
+            "TEE",
+            "--gateway",
+            "127.0.0.1",
+            "-m",
+            "limit",
+            "--limit",
+            "30/min",
+            "--limit-burst",
+            "30",
+        ]);
         if cfg.comment_mark {
             let mut marked = comment_args(cfg);
             marked.extend(tee);
@@ -1656,8 +2029,6 @@ pub fn build_restart_window_removal(cfg: &Config) -> Vec<(Vec<String>, Vec<Strin
         .collect()
 }
 
-
-
 /// All iptables invocations as (family, argv) tuples. Order matters.
 /// Parity: build_iptables_commands.
 pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
@@ -1669,7 +2040,11 @@ pub fn build_iptables_commands(cfg: &Config) -> Vec<FamilyArgv> {
 /// -C/-I 2 re-assert pair so the watchdog cycle both inserts missing
 /// grants (bring-up ordering, AFWall-flush self-heal) and no-ops when
 /// they are already present.
-pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes_armed: bool) -> Vec<FamilyArgv> {
+pub fn build_iptables_commands_with_ipsets(
+    cfg: &Config,
+    ipsets: &Ipsets,
+    planes_armed: bool,
+) -> Vec<FamilyArgv> {
     let main_chain = &cfg.main_chain;
     let chain = &cfg.whitelist_chain;
     let mut cmds: Vec<FamilyArgv> = Vec::new();
@@ -1681,12 +2056,23 @@ pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes
             // duplicate them
             let spec = redirect_spec_marked(cfg, iface, proto, &cfg.proxy_listen_port.to_string());
             cmds.push(("v4", {
-                let mut c = vec!["-t".to_string(), "nat".into(), "-C".to_string(), "PREROUTING".into()];
+                let mut c = vec![
+                    "-t".to_string(),
+                    "nat".into(),
+                    "-C".to_string(),
+                    "PREROUTING".into(),
+                ];
                 c.extend(spec.clone());
                 c
             }));
             cmds.push(("v4", {
-                let mut c = vec!["-t".to_string(), "nat".into(), "-I".to_string(), "PREROUTING".into(), "1".into()];
+                let mut c = vec![
+                    "-t".to_string(),
+                    "nat".into(),
+                    "-I".to_string(),
+                    "PREROUTING".into(),
+                    "1".into(),
+                ];
                 c.extend(spec);
                 c
             }));
@@ -1721,11 +2107,18 @@ pub fn build_iptables_commands_with_ipsets(cfg: &Config, ipsets: &Ipsets, planes
     // runs -S right before the insert and drops the insert when the
     // count is nonzero (RETURN_SNAPSHOT sentinel below).
     for afwall_chain in &cfg.afwall_return_chains {
-        cmds.push((
-            "v4",
-            v(&["-S", afwall_chain]),
-        ));
-        let mut insert = v(&["-I", afwall_chain, "1", "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]);
+        cmds.push(("v4", v(&["-S", afwall_chain])));
+        let mut insert = v(&[
+            "-I",
+            afwall_chain,
+            "1",
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-j",
+            "RETURN",
+        ]);
         insert.extend(comment_args(cfg));
         cmds.push(("v4", insert));
     }
@@ -1781,7 +2174,12 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
         for proto in ["udp", "tcp"] {
             let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());
             cmds.push(("v4", {
-                let mut c = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
+                let mut c = vec![
+                    "-t".to_string(),
+                    "nat".into(),
+                    "-D".to_string(),
+                    "PREROUTING".into(),
+                ];
                 c.extend(spec);
                 c
             }));
@@ -1790,11 +2188,17 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
         let gw = gateway_from_subnet(&cfg.tether_subnets[idx]);
         for proto in ["udp", "tcp"] {
             let base = vec![
-                "-D".to_string(), "PREROUTING".into(),
-                "-i".to_string(), iface.clone(),
-                "-p".to_string(), proto.to_string(),
-                "--dport".to_string(), "53".to_string(),
-                "!".to_string(), "-d".to_string(), gw.clone(),
+                "-D".to_string(),
+                "PREROUTING".into(),
+                "-i".to_string(),
+                iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+                "!".to_string(),
+                "-d".to_string(),
+                gw.clone(),
             ];
             let mut nflog = vec!["-t".to_string(), "raw".into()];
             nflog.extend(base.clone());
@@ -1821,7 +2225,16 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     for afwall_chain in &cfg.afwall_return_chains {
         cmds.push((
             "v4",
-            v(&["-D", afwall_chain, "-m", "owner", "--uid-owner", "0", "-j", "RETURN"]),
+            v(&[
+                "-D",
+                afwall_chain,
+                "-m",
+                "owner",
+                "--uid-owner",
+                "0",
+                "-j",
+                "RETURN",
+            ]),
         ));
     }
     // INPUT baseline teardown (+ legacy shapes)
@@ -1838,26 +2251,45 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
         }
         cmds.push((
             "v4",
-            v(&["-D", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j", "ACCEPT"]),
+            v(&[
+                "-D", "INPUT", "-i", iface, "-p", "udp", "--sport", "68", "--dport", "67", "-j",
+                "ACCEPT",
+            ]),
         ));
         for proto in ["udp", "tcp"] {
             cmds.push((
                 "v4",
                 v(&[
-                    "-D", "INPUT", "-i", iface,
-                    "-m", "conntrack", "--ctstate", "DNAT",
-                    "-p", proto, "--dport", &port, "-j", "ACCEPT",
+                    "-D",
+                    "INPUT",
+                    "-i",
+                    iface,
+                    "-m",
+                    "conntrack",
+                    "--ctstate",
+                    "DNAT",
+                    "-p",
+                    proto,
+                    "--dport",
+                    &port,
+                    "-j",
+                    "ACCEPT",
                 ]),
             ));
             for subnet in &cfg.tether_subnets {
                 cmds.push((
                     "v4",
-                    v(&["-D", "INPUT", "-i", iface, "-s", subnet, "-p", proto, "--dport", &port, "-j", "ACCEPT"]),
+                    v(&[
+                        "-D", "INPUT", "-i", iface, "-s", subnet, "-p", proto, "--dport", &port,
+                        "-j", "ACCEPT",
+                    ]),
                 ));
             }
             cmds.push((
                 "v4",
-                v(&["-D", "INPUT", "-i", iface, "-p", proto, "--dport", &port, "-j", "DROP"]),
+                v(&[
+                    "-D", "INPUT", "-i", iface, "-p", proto, "--dport", &port, "-j", "DROP",
+                ]),
             ));
         }
     }
@@ -1947,7 +2379,13 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     }
     let body = s.splitn(3, ' ').nth(2).unwrap_or("").to_string();
     for foreign in [
-        "-j LOG", "--log-prefix", "-j DNAT", "-j SNAT", "-j MARK", "-m mark", "-j RETURN",
+        "-j LOG",
+        "--log-prefix",
+        "-j DNAT",
+        "-j SNAT",
+        "-j MARK",
+        "-m mark",
+        "-j RETURN",
     ] {
         if body.contains(foreign) {
             return false;
@@ -1955,7 +2393,10 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     }
     let body = body
         .replace(" --reject-with icmp-port-unreachable", "")
-        .replace("--ctstate RELATED,ESTABLISHED", "--ctstate ESTABLISHED,RELATED");
+        .replace(
+            "--ctstate RELATED,ESTABLISHED",
+            "--ctstate ESTABLISHED,RELATED",
+        );
     // GEN-GATED fastpath shapes (position-1 + tail copy): connmark
     // match between the ctstate and the target — the plain ctstate
     // ACCEPT no longer exists in our emissions (kept for legacy
@@ -1972,7 +2413,9 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     // the gen-bearing allow chain's own ops (-N/-F/its set+accept rules
     // ride inside WHITELIST_OK, not here — but the -S listing of the
     // chain header counts as ours)
-    if body == "-j CONNMARK --set-xmark" || body.contains("-j CONNMARK") && body.contains("--set-xmark") {
+    if body == "-j CONNMARK --set-xmark"
+        || body.contains("-j CONNMARK") && body.contains("--set-xmark")
+    {
         return true;
     }
     if body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)) {
@@ -2042,8 +2485,7 @@ pub fn whitelisted_chain_rule(line: &str, _cfg: &Config) -> bool {
     }
     // DoT REJECTs (+ their NFLOGs) per subnet/proto
     if body.contains("--dport 853")
-        && (body.ends_with("-j REJECT")
-            || (body.contains("-j NFLOG") && body.contains("-m limit")))
+        && (body.ends_with("-j REJECT") || (body.contains("-j NFLOG") && body.contains("-m limit")))
     {
         return true;
     }
@@ -2140,7 +2582,8 @@ pub fn legacy_sweep_delete(line: &str, port: &str, ifaces: &[String]) -> Option<
         out
     };
     // FORWARD jump to OUR chain: unique by chain name, no iface needed
-    if chain == "FORWARD" && norm.last().map(|t| t == "WHITELIST").unwrap_or(false)
+    if chain == "FORWARD"
+        && norm.last().map(|t| t == "WHITELIST").unwrap_or(false)
         && norm.windows(2).any(|w| w[0] == "-j")
     {
         return Some(d(norm[1..].to_vec()));
@@ -2167,11 +2610,19 @@ pub fn legacy_sweep_delete(line: &str, port: &str, ifaces: &[String]) -> Option<
         if has("--nflog-group") && norm.iter().any(|n| n == "1") {
             return Some(d(norm[1..].to_vec()));
         }
-        if has("-j") && norm.last().map(|t| t == "DROP" || t == "REJECT").unwrap_or(false) {
+        if has("-j")
+            && norm
+                .last()
+                .map(|t| t == "DROP" || t == "REJECT")
+                .unwrap_or(false)
+        {
             return Some(d(norm[1..].to_vec()));
         }
         // nat REDIRECT to OUR port: --to-ports 5353 (unique: only we bind)
-        if norm.windows(2).any(|w| w[0] == "--to-ports" && w[1] == port) {
+        if norm
+            .windows(2)
+            .any(|w| w[0] == "--to-ports" && w[1] == port)
+        {
             return Some(d(norm[1..].to_vec()));
         }
     }
@@ -2309,14 +2760,12 @@ fn is_pair_rule_line(line: &str) -> bool {
             || body.contains(&udp)
             || body.contains(&udp_s));
     if multiport_pair
-        && (body.ends_with("-j ACCEPT")
-            || body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)))
+        && (body.ends_with("-j ACCEPT") || body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)))
     {
         return true;
     }
     if body.contains("-p icmp")
-        && (body.ends_with("-j ACCEPT")
-            || body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)))
+        && (body.ends_with("-j ACCEPT") || body.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)))
         && !has_foreign_match_module(&body)
     {
         return true;
@@ -2338,7 +2787,8 @@ mod afwall_return_tests {
 
     #[test]
     fn matches_insert_order_shape() {
-        let snap = "-A afwall-tether -m owner --uid-owner 0 -m comment --comment dnswhitelist -j RETURN";
+        let snap =
+            "-A afwall-tether -m owner --uid-owner 0 -m comment --comment dnswhitelist -j RETURN";
         assert!(afwall_uid0_return_present(snap));
     }
 
@@ -2359,7 +2809,9 @@ mod afwall_return_tests {
     #[test]
     fn rejects_empty_and_foreign() {
         assert!(!afwall_uid0_return_present(""));
-        assert!(!afwall_uid0_return_present("-A afwall-x -m owner --uid-owner 1014 -j RETURN"));
+        assert!(!afwall_uid0_return_present(
+            "-A afwall-x -m owner --uid-owner 1014 -j RETURN"
+        ));
         // -j RETURN not terminal → not our shape
         assert!(!afwall_uid0_return_present(
             "-A afwall-x -m owner --uid-owner 0 -j RETURN -m comment --comment x"

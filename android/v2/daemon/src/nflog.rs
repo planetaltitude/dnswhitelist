@@ -29,7 +29,11 @@ fn nla_walk(buf: &[u8]) -> Vec<(u16, bool, &[u8])> {
         if alen < 4 || alen > buf.len() - off {
             return out;
         }
-        out.push((atype & 0x3FFF, atype & 0x8000 != 0, &buf[off + 4..off + alen]));
+        out.push((
+            atype & 0x3FFF,
+            atype & 0x8000 != 0,
+            &buf[off + 4..off + alen],
+        ));
         off += (alen + 3) & !3;
     }
     out

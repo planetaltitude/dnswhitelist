@@ -48,10 +48,7 @@ impl Iptables {
     /// system ones. The fake keeps a state file and answers like real
     /// iptables (rc 0 = rule present / applied, rc 1 = absent), which makes
     /// the supervisor's re-assert cycle unit-testable.
-    pub fn with_binary_dir(
-        log: Arc<dyn Fn(String) + Send + Sync>,
-        root: &std::path::Path,
-    ) -> Self {
+    pub fn with_binary_dir(log: Arc<dyn Fn(String) + Send + Sync>, root: &std::path::Path) -> Self {
         Iptables {
             log,
             failed_once: Mutex::new(HashSet::new()),
@@ -99,16 +96,13 @@ impl Iptables {
             }
             Ok(r) => {
                 if r.rc == 0 {
-                    self.failed_once.lock().unwrap().remove(&(family.to_string(), args.clone()));
+                    self.failed_once
+                        .lock()
+                        .unwrap()
+                        .remove(&(family.to_string(), args.clone()));
                     return true;
                 }
-                let stderr_last = r
-                    .stderr
-                    .lines()
-                    .last()
-                    .unwrap_or("rc=?")
-                    .trim()
-                    .to_string();
+                let stderr_last = r.stderr.lines().last().unwrap_or("rc=?").trim().to_string();
                 if stderr_last.contains("Chain already exists") {
                     return true; // idempotent -N on restart
                 }
@@ -169,7 +163,11 @@ impl Iptables {
     pub fn run_restore(&self, stream: &str, v6: bool) -> bool {
         use std::io::Write;
         use std::process::{Command, Stdio};
-        let binary = if v6 { "ip6tables-restore" } else { "iptables-restore" };
+        let binary = if v6 {
+            "ip6tables-restore"
+        } else {
+            "iptables-restore"
+        };
         // the test seam must cover the restore path too: init_firewall's
         // atomic bring-up is the only writer of the dedicated chains
         let program = match &self.binary_dir {
@@ -235,8 +233,9 @@ pub fn prerouting_dns_owner(list_rules: &[&str], ifaces: &[&str], proxy_port: &s
         match first_rule.get(iface) {
             None => return true, // iface has no dns rules: nothing to displace
             Some(rule) => {
-                if !rule.contains("REDIRECT") || !rule.contains(&format!("--to-ports {} ", proxy_port))
-                    && !rule.contains(&format!("--to-ports {}", proxy_port))
+                if !rule.contains("REDIRECT")
+                    || !rule.contains(&format!("--to-ports {} ", proxy_port))
+                        && !rule.contains(&format!("--to-ports {}", proxy_port))
                 {
                     return false; // something else (vpnhotspot DNAT) sits above ours
                 }
@@ -301,7 +300,8 @@ impl<'a> Supervisor<'a> {
         self.reassert_prerouting_position();
     }
 
-    pub fn watchdog_cycle(&mut self) -> bool {        // fresh read every cycle: a startup load racing the first tick, a
+    pub fn watchdog_cycle(&mut self) -> bool {
+        // fresh read every cycle: a startup load racing the first tick, a
         // signed-file change mid-run — the cycle re-asserts whatever the
         // CURRENT grant state says (missing rules inserted, extras left
         // to the restart path — there is no hot-swap by design)
@@ -312,11 +312,11 @@ impl<'a> Supervisor<'a> {
         // pending afwall RETURN -S snapshots (the "-S <chain>" sentinel
         // followed by the -I insert — see build_iptables_commands)
         let mut afwall_snapshot: Option<String> = None;
-        for (family, cmd) in
-            crate::iptables::build_iptables_commands_with_ipsets(
-                self.cfg, &ipsets, crate::tapmirror::tap_armed(),
-            )
-        {
+        for (family, cmd) in crate::iptables::build_iptables_commands_with_ipsets(
+            self.cfg,
+            &ipsets,
+            crate::tapmirror::tap_armed(),
+        ) {
             let op = cmd_op(&cmd);
             if op == "-N" || op == "-F" {
                 continue;
@@ -325,7 +325,9 @@ impl<'a> Supervisor<'a> {
                 afwall_snapshot = Some(self.ipt.run_capture(&(family, cmd.clone())));
                 continue;
             }
-            if op == "-I" && cmd.len() >= 7 && cmd[1].starts_with("afwall-")
+            if op == "-I"
+                && cmd.len() >= 7
+                && cmd[1].starts_with("afwall-")
                 && cmd.windows(2).any(|w| w[0] == "-j" && w[1] == "RETURN")
             {
                 // insert only when NO uid-0 RETURN (any token order,
@@ -344,7 +346,10 @@ impl<'a> Supervisor<'a> {
             }
             if op == "-C" {
                 check_failed = !self.ipt.run_gated(&(family, cmd.clone()));
-                if check_failed && cmd.len() >= 6 && cmd[1] == "INPUT" && cmd[2] == "-i"
+                if check_failed
+                    && cmd.len() >= 6
+                    && cmd[1] == "INPUT"
+                    && cmd[2] == "-i"
                     && cmd.windows(2).any(|w| w[0] == "-j" && w[1] == "DROP")
                     && !cmd.join(" ").contains("--dport")
                 {
@@ -389,7 +394,7 @@ impl<'a> Supervisor<'a> {
             .run_capture(&("v4", vec!["-S".into(), self.cfg.whitelist_chain.clone()]));
         if !wl_rules.is_empty() {
             self.detect_selective_flush(
-                wl_rules.lines().filter(|l| l.starts_with("-A ")).count() as u32,
+                wl_rules.lines().filter(|l| l.starts_with("-A ")).count() as u32
             );
         }
         let _ = transition;
@@ -413,20 +418,22 @@ impl<'a> Supervisor<'a> {
         if !self.cfg.ap_isolate || self.cfg.tether_interfaces.is_empty() {
             return;
         }
-        let out = self.ipt.run_capture(&(
-            "v4",
-            vec!["-S".into(), self.cfg.main_chain.clone()],
-        ));
+        let out = self
+            .ipt
+            .run_capture(&("v4", vec!["-S".into(), self.cfg.main_chain.clone()]));
         if out.is_empty() {
             return; // capture failed: skip this cycle
         }
         let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
-        let is_guard = |l: &str| -> bool {
-            l.contains("-j REJECT")
-                && l.contains("--reject-with icmp-port-unreachable")
-                && l.contains("conntrack") == false
-                && self.cfg.tether_interfaces.iter().any(|i| l.contains(&format!("-i {} ", i)) && l.contains(&format!("-o {} ", i)))
-        };
+        let is_guard =
+            |l: &str| -> bool {
+                l.contains("-j REJECT")
+                    && l.contains("--reject-with icmp-port-unreachable")
+                    && l.contains("conntrack") == false
+                    && self.cfg.tether_interfaces.iter().any(|i| {
+                        l.contains(&format!("-i {} ", i)) && l.contains(&format!("-o {} ", i))
+                    })
+            };
         // expected: 1 = our jump, 2..=the confinement jumps, then the
         // guards (the confinement re-assert ran earlier this cycle, so
         // the seat is deterministic)
@@ -509,7 +516,9 @@ impl<'a> Supervisor<'a> {
             return;
         }
         let chain = &self.cfg.whitelist_chain;
-        let out = self.ipt.run_capture(&("v4", vec!["-S".into(), chain.clone()]));
+        let out = self
+            .ipt
+            .run_capture(&("v4", vec!["-S".into(), chain.clone()]));
         if out.is_empty() {
             return; // capture failed: skip this cycle
         }
@@ -519,8 +528,10 @@ impl<'a> Supervisor<'a> {
         // our marker (the gen-gated fastpath shape — the plain ctstate
         // rule no longer exists in our emissions)
         let is_fastpath = |l: &str| -> bool {
-            l.contains("--comment") && l.contains(marked)
-                && l.contains("conntrack") && l.contains("connmark")
+            l.contains("--comment")
+                && l.contains(marked)
+                && l.contains("conntrack")
+                && l.contains("connmark")
                 && l.ends_with("-j ACCEPT")
         };
         match rules.first() {
@@ -544,7 +555,9 @@ impl<'a> Supervisor<'a> {
             }
         }
         let mut i = vec!["-I".into(), chain.clone(), "1".into()];
-        i.extend(crate::iptables::connmark_fastpath_rule(crate::iptables::current_generation()));
+        i.extend(crate::iptables::connmark_fastpath_rule(
+            crate::iptables::current_generation(),
+        ));
         i.extend(crate::iptables::comment_args(self.cfg));
         self.ipt.run_gated(&("v4", i));
     }
@@ -598,7 +611,9 @@ impl<'a> Supervisor<'a> {
             ("OUTPUT", crate::iptables::GUARD_OUTPUT_CHAIN, None),
         ];
         for (builtin, guard_chain, below) in layouts {
-            let out = self.ipt.run_capture(&("v4", vec!["-S".into(), builtin.into()]));
+            let out = self
+                .ipt
+                .run_capture(&("v4", vec!["-S".into(), builtin.into()]));
             if out.is_empty() {
                 continue; // capture failed: skip this chain this cycle
             }
@@ -645,8 +660,13 @@ impl<'a> Supervisor<'a> {
                 }
             }
             let insert_at = |self_: &mut Self, pos: u32, target: &str| {
-                let mut i: Vec<String> =
-                    vec!["-I".into(), builtin.into(), pos.to_string(), "-j".into(), target.into()];
+                let mut i: Vec<String> = vec![
+                    "-I".into(),
+                    builtin.into(),
+                    pos.to_string(),
+                    "-j".into(),
+                    target.into(),
+                ];
                 i.extend(crate::iptables::comment_args(self_.cfg));
                 self_.ipt.run_gated(&("v4", i));
             };
@@ -666,11 +686,17 @@ impl<'a> Supervisor<'a> {
     /// in its restore; the SEAT is re-asserted here like every other
     /// jump ownership.
     fn reassert_confinement_jumps(&mut self) {
-        let out = self.ipt.run_capture(&("v4", vec!["-S".into(), self.cfg.main_chain.clone()]));
+        let out = self
+            .ipt
+            .run_capture(&("v4", vec!["-S".into(), self.cfg.main_chain.clone()]));
         if out.is_empty() {
             return; // capture failed: skip this cycle
         }
-        let rules: Vec<String> = out.lines().filter(|l| l.starts_with("-A ")).map(String::from).collect();
+        let rules: Vec<String> = out
+            .lines()
+            .filter(|l| l.starts_with("-A "))
+            .map(String::from)
+            .collect();
         // the seat decision is PURE (unit-tested): the runtime half is
         // delete-all + re-seat at the planned positions
         let plan = match crate::iptables::confinement_seat(
@@ -724,7 +750,12 @@ impl<'a> Supervisor<'a> {
         let (_, nat_chain, raw_chain) = crate::iptables::chain_names();
         let tether_up = !self.cfg.tether_interfaces.is_empty();
         let targets: [(String, &str, &str, bool); 3] = [
-            (self.cfg.main_chain.clone(), "filter", &self.cfg.whitelist_chain.clone(), true),
+            (
+                self.cfg.main_chain.clone(),
+                "filter",
+                &self.cfg.whitelist_chain.clone(),
+                true,
+            ),
             ("PREROUTING".into(), "nat", nat_chain, tether_up),
             ("PREROUTING".into(), "raw", raw_chain, tether_up),
         ];
@@ -745,10 +776,7 @@ impl<'a> Supervisor<'a> {
             if crate::iptables::forward_jump_owner(&rules, to_chain) {
                 continue; // we own position 1
             }
-            (self.ipt.log)(format!(
-                "[*] Re-asserting {} jump (displaced)",
-                to_chain
-            ));
+            (self.ipt.log)(format!("[*] Re-asserting {} jump (displaced)", to_chain));
             // deletes: marked FIRST (current generations insert marked;
             // bare -D against a marked rule silently no-ops — stall #3
             // class, audit F3), then bare fallback (pre-marker legacy
@@ -777,7 +805,13 @@ impl<'a> Supervisor<'a> {
             let mut i_cmd: Vec<String> = if table == "filter" {
                 vec!["-I".into(), from_chain.clone(), "1".into()]
             } else {
-                vec!["-t".into(), table.into(), "-I".into(), from_chain.clone(), "1".into()]
+                vec![
+                    "-t".into(),
+                    table.into(),
+                    "-I".into(),
+                    from_chain.clone(),
+                    "1".into(),
+                ]
             };
             i_cmd.push("-j".into());
             i_cmd.push(to_chain.into());
@@ -807,7 +841,12 @@ impl<'a> Supervisor<'a> {
         if crate::iptables::forward_jump_owner(&rules, &crate::iptables::chain_names().1) {
             return; // we own nat position 1: the path is ours
         }
-        let iface_refs: Vec<&str> = self.cfg.tether_interfaces.iter().map(|s| s.as_str()).collect();
+        let iface_refs: Vec<&str> = self
+            .cfg
+            .tether_interfaces
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
         let port_str = self.cfg.proxy_listen_port.to_string();
         if prerouting_dns_owner(&rules, &iface_refs, &port_str) {
             return; // inline REDIRECTs own every tether iface's :53
@@ -825,13 +864,24 @@ impl<'a> Supervisor<'a> {
                 let mut marked = bare.clone();
                 marked.extend(crate::iptables::comment_args(self.cfg));
                 for spec in [&marked, &bare] {
-                    let mut d_cmd = vec!["-t".to_string(), "nat".into(), "-D".to_string(), "PREROUTING".into()];
+                    let mut d_cmd = vec![
+                        "-t".to_string(),
+                        "nat".into(),
+                        "-D".to_string(),
+                        "PREROUTING".into(),
+                    ];
                     d_cmd.extend(spec.clone());
                     if !self.ipt.run_gated(&("v4", d_cmd)) {
                         break;
                     }
                 }
-                let mut i_cmd = vec!["-t".into(), "nat".into(), "-I".into(), "PREROUTING".into(), "1".into()];
+                let mut i_cmd = vec![
+                    "-t".into(),
+                    "nat".into(),
+                    "-I".into(),
+                    "PREROUTING".into(),
+                    "1".into(),
+                ];
                 i_cmd.extend(marked);
                 self.ipt.run_gated(&("v4", i_cmd));
             }
@@ -853,10 +903,25 @@ impl<'a> Supervisor<'a> {
         // there (Stage 5: tether-down stall — the old per-iface REDIRECT
         // check vacuously passed; keep that semantic).
         let jump_checks: [(String, &str, &str, bool); 4] = [
-            (self.cfg.main_chain.clone(), "filter", &self.cfg.whitelist_chain.clone(), true),
+            (
+                self.cfg.main_chain.clone(),
+                "filter",
+                &self.cfg.whitelist_chain.clone(),
+                true,
+            ),
             ("INPUT".into(), "filter", in_chain, true),
-            ("PREROUTING".into(), "nat", nat_chain, !self.cfg.tether_interfaces.is_empty()),
-            ("PREROUTING".into(), "raw", raw_chain, !self.cfg.tether_interfaces.is_empty()),
+            (
+                "PREROUTING".into(),
+                "nat",
+                nat_chain,
+                !self.cfg.tether_interfaces.is_empty(),
+            ),
+            (
+                "PREROUTING".into(),
+                "raw",
+                raw_chain,
+                !self.cfg.tether_interfaces.is_empty(),
+            ),
         ];
         for (from_chain, table, to_chain, required) in jump_checks {
             let mut cmd: Vec<String> = if table == "filter" {

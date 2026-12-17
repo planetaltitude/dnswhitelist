@@ -134,7 +134,11 @@ impl AllowState {
         };
         let a = u32::from(addr);
         self.tether_subnets.iter().any(|(net, plen)| {
-            let mask = if *plen == 0 { 0 } else { u32::MAX << (32 - plen) };
+            let mask = if *plen == 0 {
+                0
+            } else {
+                u32::MAX << (32 - plen)
+            };
             a & mask == u32::from(*net) & mask
         })
     }
@@ -202,7 +206,10 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
             Ok(t) => t,
             Err(_) => {
                 // procfs unavailable (fastpath seccomp? ns?): degrade to 10s
-                (shared.log)("[!] conntrack poller: procfs read failed; degrading to 10s cadence".to_string());
+                (shared.log)(
+                    "[!] conntrack poller: procfs read failed; degrading to 10s cadence"
+                        .to_string(),
+                );
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 continue;
             }
@@ -216,9 +223,7 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
                 ));
                 warned_oversize = true;
             }
-            std::thread::sleep(std::time::Duration::from_secs(
-                CADENCE_BACKOFF_SECS,
-            ));
+            std::thread::sleep(std::time::Duration::from_secs(CADENCE_BACKOFF_SECS));
             continue;
         }
         warned_oversize = false;
@@ -246,9 +251,7 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
             .map(|e| (e.src.clone(), e.dst.clone(), e.proto.clone()))
             .collect();
 
-        std::thread::sleep(std::time::Duration::from_secs(cadence_secs(
-            entries.len(),
-        )));
+        std::thread::sleep(std::time::Duration::from_secs(cadence_secs(entries.len())));
     }
 }
 
@@ -270,11 +273,7 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
         tether_subnets,
         ipsets_tcp: ipsets.tcp,
         ipsets_udp: ipsets.udp,
-        dns_pairs: pipeline
-            .dns_seen_v4
-            .keys()
-            .cloned()
-            .collect(),
+        dns_pairs: pipeline.dns_seen_v4.keys().cloned().collect(),
         self_addrs: local_iface_addrs(),
     }
 }
@@ -335,7 +334,10 @@ pub fn cycle_cost_check(text: &str, budget: std::time::Duration) -> bool {
         dns_pairs: HashSet::new(),
         self_addrs: HashSet::new(),
     };
-    let n_blocked = entries.iter().filter(|e| is_blocked_candidate(e, &allow)).count();
+    let n_blocked = entries
+        .iter()
+        .filter(|e| is_blocked_candidate(e, &allow))
+        .count();
     let _ = n_blocked;
     start.elapsed() < budget
 }
