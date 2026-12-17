@@ -408,6 +408,26 @@ pub fn detect_iface_addresses(iface: &str) -> Vec<String> {
 /// working set (no rules generated for a down iface; iface/subnet
 /// lists stay parallel). Returns the subnets in effect, for logging.
 /// Config-provided subnets are never overwritten.
+
+/// The interface carrying the IPv4 default route — the phone's
+/// upstream-side (the WAN face toward the internet, whatever it is:
+/// rmnet for cellular, wlan0 for a wifi upstream, eth0 for a USB
+/// tether upstream). Parsed from /proc/net/route: the destination
+/// 00000000 rows are the default routes; the first one's iface wins.
+/// None when nothing has a default route (the phone is offline or
+/// the routing tables are bare). Pure procfs — no shell, no root.
+pub fn detect_upstream_iface() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT
+        if f.len() >= 8 && f[1] == "00000000" {
+            return Some(f[0].to_string());
+        }
+    }
+    None
+}
+
 pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     // explicit-config check reads the parse-time fact (subnets_
     // explicit), NOT tether_subnets: in auto-detect mode the fill
@@ -427,7 +447,26 @@ pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     }
     let mut ifaces = Vec::new();
     let mut subnets = Vec::new();
+    // the upstream iface: the default route's device. When a tether
+    // candidate IS the upstream (the role inversion — the phone
+    // tethered upstream over the same iface class it tethers
+    // downstream on), it must be excluded from the tether set: the
+    // tether-plane rules (the REDIRECT, the confinement, the
+    // INPUT block-tails) are downstream-scoped by design, and aiming
+    // them at the uplink blackholes the phone's own DNS replies (the
+    // rc8 walk's client-mode failure).
+    let upstream = detect_upstream_iface();
+    if let Some(up) = &upstream {
+        (log)(format!("[*] upstream iface: {} (the default route's device)", up));
+    }
     for iface in &cfg.all_tether_interfaces.clone() {
+        if upstream.as_deref() == Some(iface.as_str()) {
+            (log)(format!(
+                "[*] {} is the upstream iface — excluded from the tether set (the client-side role)",
+                iface
+            ));
+            continue;
+        }
         let addrs = detect_iface_addresses(iface);
         match addrs.first() {
             Some(sub) => {
