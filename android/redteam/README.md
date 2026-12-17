@@ -6,7 +6,10 @@ firewall from the least-privileged position: the client side. No root, one
 permission (`INTERNET` + the normal install-time `ACCESS_NETWORK_STATE`
 for gateway auto-detection from the OS IP config).
 
-122 probes in seven groups. **Probe parity with `linux/redteam/redteam.py`
+122 probes in seven groups (the shape registry: `suite_parity.spec` —
+both twins' shape tests parse it; adding a probe = one id line there,
+a new family = one section + the groups/prefixes lines). **Probe parity
+with `linux/redteam/redteam.py`
 has drifted** — the Linux suite is at 146 (the newer probes never got
 ported; see the alignment section below). The probe *semantics* remain
 1:1 (same probe ids, same expected-vs-observed semantics): 19 app-parity
