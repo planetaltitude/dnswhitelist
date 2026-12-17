@@ -1084,22 +1084,22 @@ pub fn wait_for_firewall_ready(
 /// config is the signed handoff file (`config` + `config.sig`, verified
 /// against the TOFU-pinned key) — falling back to
 /// [`crate::config::embedded`] defaults when unpaired/rejected.
-// The startup lock: an exclusive flock on <state_dir>/daemon.lock —
+// The startup lock: an exclusive flock(2) on <state_dir>/daemon.lock —
 // kernel-managed, released automatically on process death (no stale
-// locks, no pidfile staleness). The hand-rolled declaration matches
-// this crate's FFI style (listeners.rs et al — no libc crate; the
-// dependency list stays at four).
-const LOCK_EX_NB: i32 = 6; // LOCK_EX(2) | LOCK_NB(4)
-
-unsafe extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
-}
+// locks, no pidfile staleness). FLOCK — not fcntl — because the
+// semantics differ exactly where it matters: flock locks are per
+// OPEN FILE DESCRIPTION (a same-process second open must FAIL its
+// non-blocking acquire — the double-spawn race's second branch), while
+// fcntl record locks are per-process (a re-acquire SUCCEEDS —
+// tests/startup_lock.rs pins this). The inverse constraint pins the
+// handoff lock below to fcntl. Both via nix's typed wrappers.
+const FLOCK_WAIT: &str =
+    "another live daemon holds the startup lock — this instance exits; the supervisor's ladder will retry";
 
 /// Acquire the exclusive startup lock. Ok = this process owns it (the
 /// File is deliberately leaked — the lock must outlive the function and
 /// release on process death). Err = another live daemon holds it.
 pub fn acquire_startup_lock(state_dir: &str, log: &dyn Fn(String)) -> Result<(), String> {
-    use std::os::unix::io::AsRawFd;
     let path = std::path::Path::new(state_dir).join("daemon.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -1107,25 +1107,26 @@ pub fn acquire_startup_lock(state_dir: &str, log: &dyn Fn(String)) -> Result<(),
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("the startup lock file unopenable ({}): {e}", path.display()))?;
-    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) };
-    if rc != 0 {
-        return Err(
-            "another live daemon holds the startup lock — this instance exits; the supervisor's ladder will retry"
-                .to_string(),
-        );
-    }
+    let locked = match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+        Ok(guard) => guard,
+        Err(_) => return Err(FLOCK_WAIT.to_string()),
+    };
     // hold the File open for the process lifetime (the flock dies with
-    // the fd's owner; forgetting the value keeps it alive deliberately)
-    std::mem::forget(file);
+    // the fd's owner; forgetting the guard keeps it alive deliberately —
+    // Flock's Drop would unlock, so this forget is load-bearing)
+    std::mem::forget(locked);
     (log)("[*] startup lock acquired (this instance owns the daemon role)".to_string());
     Ok(())
 }
 
-// The handoff lock: an exclusive FCNTL record lock (F_SETLKW) on
+// The handoff lock: an exclusive fcntl record lock (F_SETLK) on
 // <handoff_dir>/.handoff.lock, held across the bring-up's signed-file
 // reads. FCNTL — not flock — because the OTHER side is the app, whose
 // java.nio FileLock is fcntl-based; the two mechanisms do not
-// interoperate. The lock makes the app's signed write-batches atomic
+// interoperate (and the startup lock's constraint runs the other way —
+// see its comment: flock's per-open-file-description semantics are
+// what the double-spawn race needs there). The lock makes the app's
+// signed write-batches atomic
 // to our reads: each file is written via temp+rename (individually
 // atomic), but a config+config.sig PAIR spans two renames — a read
 // between them verifies a mismatched pair and fail-closes to embedded
@@ -1149,23 +1150,6 @@ pub fn acquire_startup_lock(state_dir: &str, log: &dyn Fn(String)) -> Result<(),
 // codebase deletes the lock file — deleting it while held swaps the
 // inode and silently breaks mutual exclusion (a directory-wide cleanup
 // must always exclude `.handoff.lock`).
-const F_SETLK: i32 = 6;
-const F_WRLCK: i16 = 1;
-const SEEK_SET: i16 = 0;
-
-#[repr(C)]
-struct FlockArg {
-    l_type: i16,
-    l_whence: i16,
-    l_start: i64,
-    l_len: i64,
-    l_pid: i32,
-}
-
-unsafe extern "C" {
-    fn fcntl(fd: i32, cmd: i32, arg: *mut FlockArg) -> i32;
-}
-
 /// Acquire the handoff lock with a bounded non-blocking wait: try
 /// `F_SETLK` for up to 2s (the app's write window is milliseconds);
 /// a HELD lock is a hard bring-up failure — the caller logs the Err
@@ -1177,7 +1161,7 @@ unsafe extern "C" {
 /// lock-contention test (tests/handoff_lock.rs) and the CLI's
 /// --dev-hold-handoff-lock seam.
 pub fn acquire_handoff_lock(handoff_dir: &std::path::Path) -> Result<std::fs::File, String> {
-    use std::os::unix::io::AsRawFd;
+    use nix::fcntl::{fcntl, FcntlArg};
     use std::time::{Duration, Instant};
     let path = handoff_dir.join(".handoff.lock");
     let file = std::fs::OpenOptions::new()
@@ -1186,17 +1170,21 @@ pub fn acquire_handoff_lock(handoff_dir: &std::path::Path) -> Result<std::fs::Fi
         .truncate(false)
         .open(&path)
         .map_err(|e| format!("the handoff lock file unopenable ({}): {e}", path.display()))?;
-    let mut fl = FlockArg {
-        l_type: F_WRLCK,
-        l_whence: SEEK_SET,
-        l_start: 0,
-        l_len: 0, // 0 = to end-of-file (whole file)
-        l_pid: 0,
-    };
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        let rc = unsafe { fcntl(file.as_raw_fd(), F_SETLK, &mut fl) };
-        if rc == 0 {
+        // fcntl — not flock — see the handoff-lock comment above: the
+        // app's java.nio FileLock is an fcntl record lock and the two
+        // mechanisms do not interoperate. Per-process semantics are
+        // exactly right here (the reader and the app writer are
+        // different processes; a same-process re-acquire cannot occur).
+        let fl = nix::libc::flock {
+            l_type: nix::libc::F_WRLCK as i16,
+            l_whence: nix::libc::SEEK_SET as i16,
+            l_start: 0,
+            l_len: 0, // 0 = to end-of-file (whole file)
+            l_pid: 0,
+        };
+        if fcntl(&file, FcntlArg::F_SETLK(&fl)).is_ok() {
             return Ok(file);
         }
         if Instant::now() >= deadline {
@@ -2465,32 +2453,38 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
     }
 }
 
-// SAFETY (declaration): signal() — void (*)(int) handler semantics,
-// stable across bionic/glibc. The installed handler below is
-// async-signal-safe (one atomic store).
-unsafe extern "C" {
-    fn signal(signum: i32, handler: usize) -> usize;
-}
-
 static SHARED_STOP: std::sync::OnceLock<StopFlag> = std::sync::OnceLock::new();
 
 extern "C" fn on_signal(_sig: i32) {
-    // async-signal-safe: only set an atomic
+    // async-signal-safe: only set an atomic (nix's SigHandler::Handler
+    // carries the raw C int — the Signal newtype is not required to
+    // store the flag)
     if let Some(flag) = SHARED_STOP.get() {
         flag.set();
     }
 }
 
 fn install_signal_handlers(stop: &StopFlag, log: Arc<dyn Fn(String) + Send + Sync>) {
+    use nix::sys::signal::{sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
     if SHARED_STOP.set(stop.clone()).is_ok() {
-        // SAFETY: signal() with a handler of the exact C shape
-        // (`extern "C" fn(i32)` coerced through its address) —
-        // `on_signal` only sets an atomic (async-signal-safe), runs
-        // once per process (the OnceLock guard above), and the call
-        // happens at bring-up before the worker threads spawn.
+        // SAFETY: sigaction installs `on_signal` for SIGTERM/SIGINT —
+        // the handler is async-signal-safe (one atomic store), the
+        // install runs once per process (the OnceLock guard above) at
+        // bring-up before the worker threads spawn, and nix's typed
+        // SigHandler/SigSet/SaFlags uphold the sigaction(2) contract.
+        // SA_RESTART matches the BSD semantics bionic's signal(3)
+        // provided (the previous hand-rolled behavior — interrupted
+        // syscalls auto-restart, which the blocking reads here rely
+        // on). The returned prior action is discarded: no recovery
+        // path exists or is wanted — the install is one-way.
         unsafe {
-            signal(15, on_signal as *const () as usize); // SIGTERM
-            signal(2, on_signal as *const () as usize); // SIGINT
+            let action = SigAction::new(
+                SigHandler::Handler(on_signal),
+                SaFlags::SA_RESTART,
+                SigSet::empty(),
+            );
+            let _ = sigaction(Signal::SIGTERM, &action); // 15
+            let _ = sigaction(Signal::SIGINT, &action); // 2
         }
     } else {
         (log)("[!] signal handlers already installed".to_string());

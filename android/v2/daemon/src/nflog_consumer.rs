@@ -18,41 +18,10 @@ const RECV_BUF: usize = 65535;
 const DEDUP_WINDOW_SECS: f64 = 60.0;
 const DEDUP_CAP: usize = 256;
 
-// netlink socket syscalls (extern decls — no libc crate)
-// SAFETY (declaration): netlink + socket syscall declarations —
-// socket/bind/sendto/recvfrom/close per POSIX/linux, stable on
-// bionic; contracts upheld at the call sites below (bind_nflog,
-// open_ctnetlink, sendto_kernel, recv_ack, recv_nflog, run_consumer).
-unsafe extern "C" {
-    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
-    fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
-    fn sendto(
-        fd: i32,
-        buf: *const core::ffi::c_void,
-        len: usize,
-        flags: i32,
-        dest: *const core::ffi::c_void,
-        addrlen: u32,
-    ) -> isize;
-    fn recvfrom(
-        fd: i32,
-        buf: *mut core::ffi::c_void,
-        len: usize,
-        flags: i32,
-        src: *mut core::ffi::c_void,
-        addrlen: *mut u32,
-    ) -> isize;
-    fn close(fd: i32) -> i32;
-}
-
-/// sockaddr_nl: nl_family(2) nl_pad(2) nl_pid(4) nl_groups(4)
-#[repr(C)]
-pub struct SockaddrNl {
-    pub family: u16,
-    pub pad: u16,
-    pub pid: u32,
-    pub groups: u32,
-}
+// netlink socket syscalls — nix's typed API (NetlinkAddr, SockProtocol::
+// NetlinkNetFilter, the ReceiveTimeout sockopt, unistd::close). No hand
+// declarations, no hand sockaddr: the coverage rationale lives in
+// Cargo.toml and lib.rs.
 
 /// Bind an NFLOG netlink socket for `group`, then CONFIGURE the group
 /// instance (copy packets, 64K range). Returns the raw fd or None
@@ -70,57 +39,39 @@ pub struct SockaddrNl {
 /// config would steal delivery again — the watchdog's bind-check will
 /// surface it as (?) regression).
 pub fn bind_nflog(group: u32) -> Option<i32> {
-    // SAFETY: one syscall sequence over locals — `socket(NETLINK_NETFILTER)`,
-    // `bind` with a fully-initialized `SockaddrNl` of exactly its own
-    // `size_of` (matches sockaddr_nl: 2×u16 + 2×u32), `sendto` of the
-    // `build_mode_config` vector (length = its own len()) to the
-    // kernel peer. The config-send failure is deliberately tolerated
+    use nix::sys::socket::{
+        bind, sendto, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
+    };
+    use std::os::fd::IntoRawFd;
+    // nix's typed calls — every failure path closes the fd before
+    // returning. The config-send failure is deliberately tolerated
     // (see the comment inside — the (?) canary catches the degraded
-    // shape). Every early-exit path closes the fd before returning.
-    unsafe {
-        let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
-        if fd < 0 {
-            return None;
-        }
-        let addr = SockaddrNl {
-            family: AF_NETLINK as u16,
-            pad: 0,
-            pid: 0, // kernel assigns
-            groups: 1 << (group - 1),
-        };
-        if bind(
-            fd,
-            &addr as *const SockaddrNl as *const core::ffi::c_void,
-            std::mem::size_of::<SockaddrNl>() as u32,
-        ) < 0
-        {
-            close(fd);
-            return None;
-        }
-        // claim the instance peer + copy mode: NFULNL_CFG_CMD_MODE
-        let msg = build_mode_config(group, COPY_MODE_PACKET, COPY_RANGE);
-        let send_addr = SockaddrNl {
-            family: AF_NETLINK as u16,
-            pad: 0,
-            pid: 0, // kernel
-            groups: 0,
-        };
-        if sendto(
-            fd,
-            msg.as_ptr() as *const core::ffi::c_void,
-            msg.len(),
-            0,
-            &send_addr as *const SockaddrNl as *const core::ffi::c_void,
-            std::mem::size_of::<SockaddrNl>() as u32,
-        ) < 0
-        {
-            // config rejected: the bind alone may still work if a peer
-            // with a sane config exists — degrade, don't fail the bind
-            // (pre-H6 behavior). The (?) canary in harness_live.sh
-            // catches the degraded shape.
-        }
-        Some(fd)
+    // shape).
+    let fd = nix::sys::socket::socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::empty(),
+        Some(SockProtocol::NetlinkNetFilter),
+    )
+    .ok()? // the daemon's fd model: plain i32, closed via unistd::close
+    .into_raw_fd();
+    let addr = NetlinkAddr::new(
+        0, // kernel assigns
+        1 << (group - 1),
+    );
+    if bind(fd, &addr).is_err() {
+        nix::unistd::close(fd).ok();
+        return None;
     }
+    // claim the instance peer + copy mode: NFULNL_CFG_CMD_MODE
+    let msg = build_mode_config(group, COPY_MODE_PACKET, COPY_RANGE);
+    if sendto(fd, &msg, &NetlinkAddr::new(0, 0), MsgFlags::empty()).is_err() {
+        // config rejected: the bind alone may still work if a peer
+        // with a sane config exists — degrade, don't fail the bind
+        // (pre-H6 behavior). The (?) canary in harness_live.sh
+        // catches the degraded shape.
+    }
+    Some(fd)
 }
 
 pub const NFULNL_COPY_NONE: u8 = 0;
@@ -130,58 +81,28 @@ pub const NFULNL_COPY_PACKET: u8 = 2;
 /// Open a plain ctnetlink socket (no group subscription — we only SEND
 /// CT-DELETE and read ACKs). Returns the raw fd or None on failure.
 pub fn open_ctnetlink() -> Option<i32> {
-    // SAFETY: `socket(NETLINK_NETFILTER)` + `bind` of a fully-
-    // initialized `SockaddrNl` of exactly its own `size_of`; the
-    // failure path closes the fd. Read/write access to the fd happens
-    // only through the annotated helpers below.
-    unsafe {
-        let fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER);
-        if fd < 0 {
-            return None;
-        }
-        let addr = SockaddrNl {
-            family: AF_NETLINK as u16,
-            pad: 0,
-            pid: 0,
-            groups: 0,
-        };
-        if bind(
-            fd,
-            &addr as *const SockaddrNl as *const core::ffi::c_void,
-            std::mem::size_of::<SockaddrNl>() as u32,
-        ) < 0
-        {
-            close(fd);
-            return None;
-        }
-        Some(fd)
+    use nix::sys::socket::{bind, AddressFamily, NetlinkAddr, SockFlag, SockProtocol, SockType};
+    use std::os::fd::IntoRawFd;
+    let fd = nix::sys::socket::socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::empty(),
+        Some(SockProtocol::NetlinkNetFilter),
+    )
+    .ok()? // the daemon's fd model: plain i32, closed via unistd::close
+    .into_raw_fd();
+    if bind(fd, &NetlinkAddr::new(0, 0)).is_err() {
+        nix::unistd::close(fd).ok();
+        return None;
     }
+    Some(fd)
 }
 
 /// sendto a prebuilt netlink message to the kernel (portid 0).
 pub fn sendto_kernel(fd: i32, msg: &[u8]) -> Result<(), String> {
-    let addr = SockaddrNl {
-        family: AF_NETLINK as u16,
-        pad: 0,
-        pid: 0,
-        groups: 0,
-    };
-    // SAFETY: `sendto` per POSIX — msg's pointer+len describe a live
-    // read-only buffer, dest is a fully-initialized `SockaddrNl` of
-    // exactly its own `size_of`.
-    let n = unsafe {
-        sendto(
-            fd,
-            msg.as_ptr() as *const core::ffi::c_void,
-            msg.len(),
-            0,
-            &addr as *const SockaddrNl as *const core::ffi::c_void,
-            std::mem::size_of::<SockaddrNl>() as u32,
-        )
-    };
-    if n < 0 {
-        return Err(format!("{}", std::io::Error::last_os_error()));
-    }
+    use nix::sys::socket::{MsgFlags, NetlinkAddr};
+    nix::sys::socket::sendto(fd, msg, &NetlinkAddr::new(0, 0), MsgFlags::empty())
+        .map_err(|e| format!("{}", std::io::Error::from(e)))?;
     Ok(())
 }
 
@@ -189,79 +110,42 @@ pub fn sendto_kernel(fd: i32, msg: &[u8]) -> Result<(), String> {
 /// Ok(errno) for NLMSG_ERROR (0 = ack, >0 = the positive errno), Err on
 /// timeout/socket failure.
 pub fn recv_ack(fd: i32, timeout_ms: u32) -> Result<i32, String> {
-    #[repr(C)]
-    struct Timeval {
-        secs: i64,
-        usecs: i64,
+    use nix::sys::socket::{sockopt, NetlinkAddr};
+    use std::os::fd::BorrowedFd;
+    let sock = unsafe { BorrowedFd::borrow_raw(fd) };
+    // SAFETY: `BorrowedFd::borrow_raw` — `fd` is a live open socket
+    // descriptor owned by the caller's consumer loop for the duration
+    // of this call; the borrow wraps it without taking ownership and
+    // no alias is created.
+    nix::sys::socket::setsockopt(
+        &sock,
+        sockopt::ReceiveTimeout,
+        &nix::sys::time::TimeVal::new(
+            (timeout_ms / 1000) as i64,
+            ((timeout_ms % 1000) * 1000) as i64,
+        ),
+    )
+    .map_err(|e| format!("{}", std::io::Error::from(e)))?;
+    let mut buf = vec![0u8; 256];
+    let (n, _) = nix::sys::socket::recvfrom::<NetlinkAddr>(fd, &mut buf)
+        .map_err(|e| format!("{}", std::io::Error::from(e)))?;
+    if n < 20 {
+        return Err("short reply".to_string());
     }
-    // SAFETY (declaration): setsockopt — BSD sockets ABI (same shape
-    // as listeners.rs's declaration); contract upheld at the call site.
-    unsafe extern "C" {
-        fn setsockopt(
-            fd: i32,
-            level: i32,
-            optname: i32,
-            optval: *const core::ffi::c_void,
-            optlen: u32,
-        ) -> i32;
+    let nlmsg_type = u16::from_le_bytes([buf[4], buf[5]]);
+    if nlmsg_type == 2 {
+        // NLMSG_ERROR: payload = i32 errno (0 = ack)
+        let err = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+        return Ok(err);
     }
-    const SOL_SOCKET: i32 = 1;
-    const SO_RCVTIMEO: i32 = 20;
-    let tv = Timeval {
-        secs: (timeout_ms / 1000) as i64,
-        usecs: ((timeout_ms % 1000) * 1000) as i64,
-    };
-    // SAFETY: setsockopt with a live fd + a live, exactly-sized
-    // Timeval; then recvfrom into a 256-byte Vec (the kernel writes at
-    // most buf.len() bytes) whose fixed-offset reads at 4, 5 and
-    // 16..20 are guarded by the `n >= 20` check on the returned count
-    // — every index stays inside the buffer.
-    unsafe {
-        if setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            &tv as *const Timeval as *const core::ffi::c_void,
-            std::mem::size_of::<Timeval>() as u32,
-        ) != 0
-        {
-            return Err(format!("{}", std::io::Error::last_os_error()));
-        }
-        let mut buf = vec![0u8; 256];
-        let mut srclen: u32 = 0;
-        let n = recvfrom(
-            fd,
-            buf.as_mut_ptr() as *mut _,
-            buf.len(),
-            0,
-            std::ptr::null_mut(),
-            &mut srclen,
-        );
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            // EAGAIN = timeout — treated as no-ack (best-effort callers)
-            return Err(format!("{}", err));
-        }
-        if (n as usize) < 20 {
-            return Err("short reply".to_string());
-        }
-        let nlmsg_type = u16::from_le_bytes([buf[4], buf[5]]);
-        if nlmsg_type == 2 {
-            // NLMSG_ERROR: payload = i32 errno (0 = ack)
-            let err = i32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
-            return Ok(err);
-        }
-        Ok(0) // any other reply = the op happened
-    }
+    Ok(0) // any other reply = the op happened
 }
 
 /// Close a raw fd (the daemon's consumers own their sockets).
 pub fn close_fd(fd: i32) {
-    // SAFETY: close(2) on an fd this daemon opened and owns; no alias
-    // (each consumer's fd is single-owner by construction).
-    unsafe {
-        close(fd);
-    }
+    // nix's typed close — the fd is single-owner by construction (each
+    // consumer's socket is owned by its loop).
+    nix::unistd::close(fd).ok();
 }
 const COPY_MODE_PACKET: u8 = NFULNL_COPY_PACKET;
 /// 64KB — the full NFQUEUE/NFLOG copy ceiling; frames are capped by the
@@ -322,60 +206,38 @@ pub fn build_mode_config(group: u32, copy_mode: u8, copy_range: u32) -> Vec<u8> 
 /// One receive with timeout. Returns Ok(Some(bytes)), Ok(None) on timeout
 /// (poll continues), Err on fatal socket error (loop breaks).
 pub fn recv_nflog(fd: i32, timeout_secs: f64) -> Result<Option<Vec<u8>>, std::io::Error> {
-    // SO_RCVTIMEO: timeval { secs, usecs }
-    #[repr(C)]
-    struct Timeval {
-        secs: i64,
-        usecs: i64,
-    }
-    // SAFETY (declaration): setsockopt — BSD sockets ABI (same shape
-    // as listeners.rs's declaration); contract upheld at the call site.
-    unsafe extern "C" {
-        fn setsockopt(
-            fd: i32,
-            level: i32,
-            optname: i32,
-            optval: *const core::ffi::c_void,
-            optlen: u32,
-        ) -> i32;
-    }
-    const SOL_SOCKET: i32 = 1;
-    const SO_RCVTIMEO: i32 = 20;
-    let tv = Timeval {
-        secs: timeout_secs as i64,
-        usecs: ((timeout_secs - timeout_secs.floor()) * 1_000_000.0) as i64,
-    };
-    // SAFETY: setsockopt with a live fd + a live, exactly-sized
-    // Timeval; then recvfrom into a RECV_BUF-sized Vec — the kernel
-    // writes at most buf.len() bytes, so the `truncate(n)` below is
-    // in-bounds (the same bound as listeners.rs's recvmsg).
-    unsafe {
-        if setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            &tv as *const Timeval as *const core::ffi::c_void,
-            std::mem::size_of::<Timeval>() as u32,
-        ) != 0
-        {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut buf = vec![0u8; RECV_BUF];
-        let mut srclen: u32 = 0;
-        let n = recvfrom(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0, std::ptr::null_mut(), &mut srclen);
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            // timeout (EAGAIN/EWOULDBLOCK) → continue polling
-            if err.raw_os_error() == Some(11) || err.raw_os_error() == Some(4) {
+    use nix::sys::socket::{sockopt, NetlinkAddr};
+    use std::os::fd::BorrowedFd;
+    let sock = unsafe { BorrowedFd::borrow_raw(fd) };
+    // SAFETY: `BorrowedFd::borrow_raw` — `fd` is a live open socket
+    // descriptor owned by the consumer loop for the duration of this
+    // call; the borrow wraps it without taking ownership and no alias
+    // is created.
+    nix::sys::socket::setsockopt(
+        &sock,
+        sockopt::ReceiveTimeout,
+        &nix::sys::time::TimeVal::new(
+            timeout_secs as i64,
+            ((timeout_secs - timeout_secs.floor()) * 1_000_000.0) as i64,
+        ),
+    )?;
+    let mut buf = vec![0u8; RECV_BUF];
+    match nix::sys::socket::recvfrom::<NetlinkAddr>(fd, &mut buf) {
+        Ok((n, _)) => {
+            if n == 0 {
                 return Ok(None);
             }
-            return Err(err);
+            buf.truncate(n);
+            Ok(Some(buf))
         }
-        if n == 0 {
-            return Ok(None);
+        Err(e) => {
+            // timeout (EAGAIN) / EINTR → continue polling (the
+            // consumer loop's contract: Ok(None) = keep polling)
+            if e == nix::errno::Errno::EAGAIN || e == nix::errno::Errno::EINTR {
+                return Ok(None);
+            }
+            Err(std::io::Error::from(e))
         }
-        buf.truncate(n as usize);
-        Ok(Some(buf))
     }
 }
 
@@ -472,7 +334,10 @@ pub fn proto_name_num(p: u8) -> &'static str {
 /// (the client's DNS to the daemon, whitelisted-domain conns); the
 /// app's isRawBlockLine excludes them from the IPs page.
 pub fn format_flow_line(src: &str, dst: &str, dport: u16, proto: &str) -> String {
-    format!("[.] Flow (conntrack): {} -> {}:{} ({})", src, dst, dport, proto)
+    format!(
+        "[.] Flow (conntrack): {} -> {}:{} ({})",
+        src, dst, dport, proto
+    )
 }
 
 /// Is this datagram a CTNETLINK event (subsys 1)? The device's
@@ -565,11 +430,7 @@ pub fn parse_ct_event(raw: &[u8]) -> Option<(String, String, u8, u16)> {
 /// into daemon.log. This is the on-device instrument for the TLV/prefix
 /// questions (the 2026-12-10 session's step-4 tool, shipped in the binary
 /// instead of a debug rebuild).
-pub fn run_consumer(
-    fd: i32,
-    stop: Arc<AtomicBool>,
-    mut log_raw_block: impl FnMut(String),
-) {
+pub fn run_consumer(fd: i32, stop: Arc<AtomicBool>, mut log_raw_block: impl FnMut(String)) {
     let debug = std::env::var_os("DNSWHITELIST_NFLOG_DEBUG").is_some();
     let mut dedup = DedupCache::default();
     while !stop.load(Ordering::Relaxed) {
@@ -632,10 +493,8 @@ pub fn run_consumer(
             Err(_) => break,      // fatal socket error
         }
     }
-    // SAFETY: closing the NFLOG fd this consumer opened and owns.
-    unsafe {
-        close(fd);
-    }
+    // closing the NFLOG fd this consumer opened and owns.
+    nix::unistd::close(fd).ok();
 }
 
 /// Lowercase hex of the first `max` bytes (bounded debug dumps).

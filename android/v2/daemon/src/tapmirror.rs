@@ -31,8 +31,6 @@ use std::time::{Duration, Instant};
 
 /// ETH_P_IP — the kernel-side filter: only IPv4 frames hit the buffer.
 const ETH_P_IP: u16 = 0x0800;
-const AF_PACKET: i32 = 17;
-const SOCK_RAW: i32 = 3;
 /// The wire-capture mode's frame budget per tap (bounded log volume;
 /// the capture answers presence/absence, not forensics).
 const CAPTURE_CAP: usize = 400;
@@ -61,8 +59,7 @@ pub const MIRROR_IFACE_FALLBACK: &str = "eth0";
 /// tap-bind step BEFORE init_firewall; not re-evaluated mid-run (a
 /// mid-run tap death leaves the rule in place — harmless: the mirror
 /// goes unread, the REJECT blocks regardless).
-pub static TAP_ARMED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub static TAP_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn tap_armed() -> bool {
     TAP_ARMED.load(std::sync::atomic::Ordering::Relaxed)
@@ -148,110 +145,81 @@ pub fn format_tee_line(f: &MirrorFrame) -> String {
 }
 
 // ---------------------------------------------------------------- //
-// socket + loop (syscall style mirrors nflog_consumer)             //
+// socket + loop (nix-typed where the crate has coverage; the two    //
+// un-typable AF_PACKET syscalls ride libc's own structs — see the   //
+// SAFETY note)                                                      //
 // ---------------------------------------------------------------- //
 
-#[repr(C)]
-struct SockaddrLl {
-    family: u16,
-    protocol: u16,
-    ifindex: i32,
-    hatype: u16,
-    pkttype: u8,
-    halen: u8,
-    addr: [u8; 8],
-}
-
-// SAFETY (declaration): AF_PACKET socket syscall declarations —
-// socket/bind/recvfrom/setsockopt/close/if_nametoindex per POSIX/linux,
-// stable on bionic; the contracts are upheld at the call sites below
-// (open_tap + the tap recv loop).
-unsafe extern "C" {
-    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
-    fn bind(fd: i32, addr: *const core::ffi::c_void, len: u32) -> i32;
-    fn recvfrom(
-        fd: i32,
-        buf: *mut core::ffi::c_void,
-        len: usize,
-        flags: i32,
-        src: *mut core::ffi::c_void,
-        addrlen: *mut u32,
-    ) -> isize;
-    fn setsockopt(
-        fd: i32,
-        level: i32,
-        optname: i32,
-        optval: *const core::ffi::c_void,
-        optlen: u32,
-    ) -> i32;
-    fn close(fd: i32) -> i32;
-    fn if_nametoindex(name: *const i8) -> u32;
-}
+// SAFETY (declaration): the two AF_PACKET syscalls nix cannot type —
+// `socket(AF_PACKET, SOCK_RAW, htons(ETH_P_IP))` (SockProtocol is a
+// closed enum without an ETH_P variant) and the `bind` of a
+// `libc::sockaddr_ll` (nix models LinkAddr read-only: its sockaddr_ll
+// field is pub-in-crate, so there is no safe constructor). The ABI is
+// stable across bionic/linux; libc owns the struct and const
+// definitions, the call sites keep every pointer live + sized.
 
 fn open_tap(iface: &str) -> Option<i32> {
+    use nix::sys::socket::sockopt;
+    use std::os::fd::BorrowedFd;
     // SAFETY: one syscall sequence over locals — `socket(AF_PACKET,
-    // SOCK_RAW, htons(ETH_P_IP))`, `if_nametoindex` on a NUL-terminated
-    // copy of the iface name (its pointer stays live through the call),
-    // `bind` with a fully-initialized `SockaddrLl` of exactly its own
-    // `size_of` (matches sockaddr_ll: u16+u16+int+u16+u8+u8+8B addr),
-    // `setsockopt(SO_RCVTIMEO)` with a live `Timeval`. Every failure
-    // path closes the fd before returning.
-    unsafe {
-        // the socket-level protocol filter is also network order
-        let fd = socket(AF_PACKET, SOCK_RAW, ETH_P_IP.swap_bytes() as i32);
-        if fd < 0 {
-            return None;
-        }
-        let cname: Vec<i8> = iface
-            .bytes()
-            .chain(std::iter::once(0))
-            .map(|b| b as i8)
-            .collect();
-        let ifidx = if_nametoindex(cname.as_ptr());
-        if ifidx == 0 {
-            close(fd);
-            return None;
-        }
-        let addr = SockaddrLl {
-            family: AF_PACKET as u16,
-            // sll_protocol is __be16 (network order): htons(0x0800) —
-            // on LE the field must hold the byte-swapped value (0x0008
-            // native). The unswapped 0x0800 filters EVERYTHING out
-            // (the silent-tap bug: the socket matched no frames).
-            protocol: ETH_P_IP.swap_bytes(),
-            ifindex: ifidx as i32,
-            hatype: 0,
-            pkttype: 0,
-            halen: 0,
-            addr: [0; 8],
-        };
-        if bind(
-            fd,
-            &addr as *const SockaddrLl as *const core::ffi::c_void,
-            std::mem::size_of::<SockaddrLl>() as u32,
-        ) < 0
-        {
-            close(fd);
-            return None;
-        }
-        // 1s poll timeout (SO_RCVTIMEO)
-        #[repr(C)]
-        struct Timeval {
-            secs: i64,
-            usecs: i64,
-        }
-        const SOL_SOCKET: i32 = 1;
-        const SO_RCVTIMEO: i32 = 20;
-        let tv = Timeval { secs: 1, usecs: 0 };
-        setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_RCVTIMEO,
-            &tv as *const Timeval as *const core::ffi::c_void,
-            std::mem::size_of::<Timeval>() as u32,
-        );
-        Some(fd)
+    // SOCK_RAW, htons(ETH_P_IP))` with libc's typed AF_PACKET/SOCK_RAW
+    // consts; every failure path closes the fd before returning.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW,
+            (ETH_P_IP as u16).to_be() as libc::c_int,
+        )
+    };
+    if fd < 0 {
+        return None;
     }
+    let ifidx = match nix::net::if_::if_nametoindex(iface) {
+        Ok(idx) => idx,
+        Err(_) => {
+            nix::unistd::close(fd).ok();
+            return None;
+        }
+    };
+    let addr = libc::sockaddr_ll {
+        sll_family: libc::AF_PACKET as u16,
+        // sll_protocol is __be16 (network order): htons(0x0800) —
+        // on LE the field must hold the byte-swapped value (0x0008
+        // native). The unswapped 0x0800 filters EVERYTHING out
+        // (the silent-tap bug: the socket matched no frames).
+        sll_protocol: ETH_P_IP.to_be(),
+        sll_ifindex: ifidx as libc::c_int,
+        sll_hatype: 0,
+        sll_pkttype: 0,
+        sll_halen: 0,
+        sll_addr: [0; 8],
+    };
+    // SAFETY: `bind` with a fully-initialized `libc::sockaddr_ll` of
+    // exactly its own `size_of` — the live fd from the socket call
+    // above.
+    let bound = unsafe {
+        libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_ll).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    };
+    if bound < 0 {
+        nix::unistd::close(fd).ok();
+        return None;
+    }
+    // 1s poll timeout (SO_RCVTIMEO) — nix's typed sockopt; the borrow
+    // wraps the fd this function created (live through the call).
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    // SAFETY: `BorrowedFd::borrow_raw` — `fd` is the live socket this
+    // function just created and owns until it returns; the borrow does
+    // not take ownership and no alias exists.
+    let _ = nix::sys::socket::setsockopt(
+        &borrowed,
+        sockopt::ReceiveTimeout,
+        &nix::sys::time::TimeVal::new(1, 0),
+    );
+    Some(fd)
 }
 
 /// Open taps on ALL tether interfaces (one thread per tap — clones
@@ -261,10 +229,7 @@ fn open_tap(iface: &str) -> Option<i32> {
 /// Bind the taps UP FRONT (the daemon loop calls this BEFORE
 /// init_firewall so the TEE rule's emission can consult TAP_ARMED).
 /// Returns the bound (iface, fd) pairs.
-pub fn bind_taps(
-    ifaces: &[String],
-    log: &Arc<dyn Fn(String) + Send + Sync>,
-) -> Vec<(String, i32)> {
+pub fn bind_taps(ifaces: &[String], log: &Arc<dyn Fn(String) + Send + Sync>) -> Vec<(String, i32)> {
     let mut bound = Vec::new();
     for iface in ifaces {
         if let Some(fd) = open_tap(iface) {
@@ -336,7 +301,9 @@ pub fn tap_death_action(err: i32, attempts_used: u32) -> TapAction {
     // succeed until it returns; still retry (bounded) in case it's a
     // vpnhotspot renumber blip, then escalate
     if attempts_used < 3 {
-        return TapAction::Rebind { attempt: attempts_used + 1 };
+        return TapAction::Rebind {
+            attempt: attempts_used + 1,
+        };
     }
     TapAction::Escalate
 }
@@ -353,7 +320,6 @@ fn tap_loop(
 ) {
     let mut dedup: HashMap<(String, String), Instant> = HashMap::new();
     let mut buf = vec![0u8; 65535];
-    let mut srclen: u32 = 0;
     let mut rebind_attempts: u32 = 0;
     // the wire-capture mode: ALWAYS ON, bounded — every parsed frame's
     // identity logged up to CAPTURE_CAP per tap, then silent (the
@@ -372,76 +338,65 @@ fn tap_loop(
             (shared.log)(format!(
                 "[*] tapmirror[{iface}]: stop flag — tap closing (clean) [seen={seen} parsed={parsed} pass={pass} dup={dup} logged={logged}]"
             ));
-            // SAFETY: fd is this thread's live AF_PACKET tap; close
-            // (a valid fd) is unconditionally sound.
-            unsafe { close(fd) };
+            // closing the tap fd this loop owns.
+            nix::unistd::close(fd).ok();
             return;
         }
-        // SAFETY: recvfrom per POSIX — buf is a live `len`-sized
-        // local; src_addr is NULL (Linux ignores addrlen then; the
-        // mirror frame's identity comes from the packet payload, not
-        // the peer — srclen stays 0). The kernel writes at most
-        // buf.len() bytes; `n ≤ buf.len()` bounds every later slice.
-        let n = unsafe {
-            recvfrom(
-                fd,
-                buf.as_mut_ptr() as *mut core::ffi::c_void,
-                buf.len(),
-                0,
-                std::ptr::null_mut(),
-                &mut srclen,
-            )
-        };
-        if n <= 0 {
-            let err = if n < 0 {
-                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-            } else {
+        // nix's typed recvfrom — the kernel writes at most buf.len()
+        // bytes; the peer's link-layer address is received and dropped
+        // (the mirror frame's identity comes from the packet payload,
+        // not the peer — the old NULL src_addr read nothing either).
+        // A timeout surfaces as Err(AGAIN) via the SO_RCVTIMEO above.
+        let n = match nix::sys::socket::recvfrom::<nix::sys::socket::LinkAddr>(fd, &mut buf) {
+            Ok((0, _)) => {
                 // recv returned 0 on a raw socket: treat as transient
                 continue;
-            };
-            match tap_death_action(err, rebind_attempts) {
-                TapAction::Retry => continue,
-                TapAction::Rebind { attempt } => {
-                    (shared.log)(format!(
-                        "[!] tapmirror[{iface}]: recv error {err} — rebind attempt {attempt}/3"
-                    ));
-                    // SAFETY: closing the tap fd this loop owns (see
-                    // the recvfrom note — valid-fd close is sound).
-                    unsafe { close(fd) };
-                    std::thread::sleep(Duration::from_secs(5));
-                    match open_tap(&iface) {
-                        Some(new_fd) => {
-                            (shared.log)(format!(
-                                "[+] tapmirror[{iface}]: rebind OK (attempt {attempt}) — mirror resumed"
-                            ));
-                            fd = new_fd;
-                            rebind_attempts = 0;
+            }
+            Ok((n, _)) => n,
+            Err(e) => {
+                let err = std::io::Error::from(e).raw_os_error().unwrap_or(0);
+                match tap_death_action(err, rebind_attempts) {
+                    TapAction::Retry => continue,
+                    TapAction::Rebind { attempt } => {
+                        (shared.log)(format!(
+                            "[!] tapmirror[{iface}]: recv error {err} — rebind attempt {attempt}/3"
+                        ));
+                        // closing the tap fd this loop owns.
+                        nix::unistd::close(fd).ok();
+                        std::thread::sleep(Duration::from_secs(5));
+                        match open_tap(&iface) {
+                            Some(new_fd) => {
+                                (shared.log)(format!(
+                                    "[+] tapmirror[{iface}]: rebind OK (attempt {attempt}) — mirror resumed"
+                                ));
+                                fd = new_fd;
+                                rebind_attempts = 0;
+                            }
+                            None => {
+                                rebind_attempts = attempt;
+                                (shared.log)(format!(
+                                    "[!] tapmirror[{iface}]: rebind {attempt}/3 failed (iface down?)"
+                                ));
+                            }
                         }
-                        None => {
-                            rebind_attempts = attempt;
-                            (shared.log)(format!(
-                                "[!] tapmirror[{iface}]: rebind {attempt}/3 failed (iface down?)"
-                            ));
-                        }
+                        continue;
                     }
-                    continue;
-                }
-                TapAction::Escalate => {
-                    (shared.log)(format!(
-                        "[!] tapmirror[{iface}]: rebind failed 3x — FAIL-CLOSED RESTART: tearing down and exiting for supervisor respawn"
-                    ));
-                    // SAFETY: closing the tap fd this loop owns (see
-                    // the recvfrom note — valid-fd close is sound).
-                    unsafe { close(fd) };
-                    // the daemon's clean-stop path: stop flag → the main
-                    // loop exits → teardown_firewall → process exit →
-                    // the supervisor's pid-watch respawns fresh (re-binds,
-                    // re-arms, re-inits)
-                    shared.stop.set();
-                    return;
+                    TapAction::Escalate => {
+                        (shared.log)(format!(
+                            "[!] tapmirror[{iface}]: rebind failed 3x — FAIL-CLOSED RESTART: tearing down and exiting for supervisor respawn"
+                        ));
+                        // closing the tap fd this loop owns.
+                        nix::unistd::close(fd).ok();
+                        // the daemon's clean-stop path: stop flag → the main
+                        // loop exits → teardown_firewall → process exit →
+                        // the supervisor's pid-watch respawns fresh (re-binds,
+                        // re-arms, re-inits)
+                        shared.stop.set();
+                        return;
+                    }
                 }
             }
-        }
+        };
         rebind_attempts = 0; // healthy recv: the rebind counter resets
         seen += 1;
         let Some(frame) = parse_frame(&buf[..n as usize]) else {
@@ -474,7 +429,9 @@ fn tap_loop(
         // checks only
         let is_candidate = allow.in_tether(&frame.src)
             && !allow.ipset_granted(proto_name(frame.proto), &frame.dst)
-            && !allow.dns_pairs.contains(&(frame.src.clone(), frame.dst.clone()));
+            && !allow
+                .dns_pairs
+                .contains(&(frame.src.clone(), frame.dst.clone()));
         let key = (frame.src.clone(), frame.dst.clone());
         let now = Instant::now();
         let fresh = dedup
