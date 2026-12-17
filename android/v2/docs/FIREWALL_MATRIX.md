@@ -23,8 +23,10 @@ one of them is a bug — fix both.
 | ON (intended) | DNS → the daemon (:5353) | answered | the daemon's listener (INPUT RETURN) |
 | ON | the VPN tunnel, whitelisted (pair/cidr) | forwards | the whitelist jump → pairs → `WHITELIST_OK` ACCEPT |
 | ON | the VPN tunnel, not whitelisted | REJECT | the fail-closed tail |
+| ON | hardcoded-IP DoT (:853) from a tether subnet | REJECT (NFLOG `dot853`) — rejected **above** the tail, in-chain | the whitelist chain's `dot_rules` |
+| ON | any query while the firewall is unverified (a mid-run AFWall flush until the watchdog re-asserts) | DROPPED (fail-closed — never served unguarded) | the per-query `firewall_ready` gate (`begin_query`) |
 | ON | direct egress (rmnet0/wlan0 — bypassing the VPN) | DROP | `DNSWL_FWD_CONFINE` |
-| ON | another tethered client (P2P) | ACCEPT **only if** AP-isolate OFF **and** an explicit static-IP holepunch; otherwise REJECT | the `DNSWL_P2P` gate at the top of the whitelist chain |
+| ON | another tethered client (P2P) | AP-isolate OFF → **flows** (plain passthrough — the whitelist's early-RETURNs + the confinement's tether↔tether RETURNs compose it; no whitelist policy for local addresses); AP-isolate ON → REJECT | the P2P early-RETURNs (AP-isolate-gated) + the FORWARD-2 AP-isolate guard + the confinement's tether↔tether RETURN — one posture, three rules, one toggle |
 | OFF (deliberate toggle) | the VPN tunnel | forwards **unfiltered** (the toggle's promise; Mullvad's egress policy governs at the exit) | the confinement's tun RETURN; no whitelist judging |
 | OFF | direct egress | DROP | the confinement (identical on/off — the invariant) |
 | OFF | another tethered client | AP-isolate OFF → **flows** (strictly the toggle); AP-isolate ON → DROP | the confinement's contents follow the signed flag + the AP-isolate pref |
@@ -197,3 +199,26 @@ port still reads `:53`). No netd fall-open.
 - The fail-safe: an intended-ON daemon death = fail-closed + visible;
   a deliberate OFF = tunnel-only tethering. Neither state leaks the
   tether past the tunnel.
+
+## G. The IPv6 plane (every daemon state, both toggle positions)
+
+v6 is not supported for tethered clients — the entire plane is
+fail-closed by construction (`build_ipv6_block_commands`), in BOTH
+toggle states. This section was missing from the matrix until the
+rc8 audit found it (the blocks always existed in code; the spec
+didn't document them).
+
+| packet | verdict | enforced by |
+|---|---|---|
+| tether client's forwarded v6 (udp/tcp/icmp/ipv6-icmp/sctp) | **REJECT** — top of v6 FORWARD, per tether iface | `build_ipv6_block_commands` (`-I FORWARD 1 -i <iface> -p <proto> -j REJECT`); the v6 confinement jumps sit below — inert for tether v6, the REJECT is the plane |
+| tether-facing v6 DNS/DoT egress (:53 udp/tcp, :853 udp/tcp) | **REJECT** — kills hardcoded-v6 resolvers fast (no v6 escape from the whitelist) | the same builder (`-I OUTPUT 1 -o <iface> ...`) |
+| DHCPv6 546↔547 | RETURN | the static `DNSWL_INPUT` baseline (both families carry the same shapes — fixture-locked) |
+| tether client's v6 DNS queries to the resolver | n/a — the resolver's listener is v4; the client's v6 :53 dies at the REDIRECT's absence + the OUTPUT REJECTs above | — |
+
+Design intent: a v6-enabled tether client must never find a path the
+whitelist doesn't judge. Killing v6 outright (REJECT, not DROP — fast
+failure, no hang) keeps every client on the v4 whitelist plane. The
+client-side consequence is the documented IPv4-VPN edge case
+(troubleshooting: a client VPN whose endpoint resolves AAAA dies at
+this plane when the daemon is OFF, since the tunnel carries no v6
+route — set that client's VPN to IPv4 only).
