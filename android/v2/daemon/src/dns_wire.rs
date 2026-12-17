@@ -151,15 +151,26 @@ fn rr(name: &str, rr_type: u16, ttl: u32, rdata: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Return A-record IPs from a DNS response, honoring CNAME chains.
-/// Parity with `extract_valid_ips_from_wire` (never panics).
-pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
+/// The shared answer-record walk behind the A and AAAA extractors:
+/// header/question validation, then the ANSWER section walked
+/// record-by-record (CNAME chains collected, the qname owner
+/// remembered). Returns (owner, rdata) pairs of EXACTLY `want_type`
+/// records with EXACTLY `want_len` rdata bytes, filtered to the CNAME
+/// chain's membership (or everything when the answer carries no CNAME —
+/// the plain-A case). Malformed input → None (the callers return empty
+/// — never panic). Parity with the original inline A walk, byte for
+/// byte.
+fn answer_records_of_type(
+    data: &[u8],
+    want_type: u16,
+    want_len: usize,
+) -> Option<Vec<(String, Vec<u8>)>> {
     if data.len() < 12 {
-        return vec![];
+        return None;
     }
     let flags = u16::from_be_bytes([data[2], data[3]]);
     if flags & FLAG_RESPONSE == 0 {
-        return vec![];
+        return None;
     }
     let qdcount = u16::from_be_bytes([data[4], data[5]]) as usize;
     let ancount = u16::from_be_bytes([data[6], data[7]]) as usize;
@@ -167,7 +178,7 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
     for _ in 0..qdcount {
         match skip_question(data, offset) {
             Some(next) => offset = next,
-            None => return vec![],
+            None => return None,
         }
     }
     let mut cname_targets: std::collections::HashSet<String> = Default::default();
@@ -179,45 +190,77 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
     if let Some((qname, _)) = read_name(data, 12) {
         qname_owner = Some(qname.trim_end_matches('.').to_lowercase());
     }
-    let mut records: Vec<(String, [u8; 4])> = Vec::new();
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
     for _ in 0..ancount {
         let (name, after_name) = match read_name(data, offset) {
             Some(v) => v,
-            None => return vec![],
+            None => return None,
         };
         if after_name + 10 > data.len() {
-            return vec![];
+            return None;
         }
         let rr_type = u16::from_be_bytes([data[after_name], data[after_name + 1]]);
         let rdlength = u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
         let rdata_off = after_name + 10;
         if rdata_off + rdlength > data.len() {
-            return vec![];
+            return None;
         }
         if rr_type == TYPE_CNAME {
             if let Some((target, _)) = read_name(data, rdata_off) {
                 cname_targets.insert(target.trim_end_matches('.').to_lowercase());
             }
-        } else if rr_type == TYPE_A && rdlength == 4 {
-            let mut ip = [0u8; 4];
-            ip.copy_from_slice(&data[rdata_off..rdata_off + 4]);
-            records.push((name.trim_end_matches('.').to_lowercase(), ip));
+        } else if rr_type == want_type && rdlength == want_len {
+            records.push((
+                name.trim_end_matches('.').to_lowercase(),
+                data[rdata_off..rdata_off + want_len].to_vec(),
+            ));
         }
         offset = rdata_off + rdlength;
     }
-    let mut ips = Vec::new();
-    for (owner, rdata) in records {
-        let ip = format!("{}.{}.{}.{}", rdata[0], rdata[1], rdata[2], rdata[3]);
-        if ip == "0.0.0.0" {
-            continue;
-        }
-        let at_qname = qname_owner.as_deref() == Some(owner.as_str());
-        if !cname_targets.is_empty() && !(cname_targets.contains(&owner) || at_qname) {
-            continue;
-        }
-        ips.push(ip);
+    let filtered: Vec<(String, Vec<u8>)> = records
+        .into_iter()
+        .filter(|(owner, _)| {
+            cname_targets.is_empty()
+                || cname_targets.contains(owner)
+                || qname_owner.as_deref() == Some(owner.as_str())
+        })
+        .collect();
+    Some(filtered)
+}
+
+/// Return A-record IPs from a DNS response, honoring CNAME chains.
+/// Parity with the original inline walk (never panics).
+pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
+    match answer_records_of_type(data, TYPE_A, 4) {
+        None => vec![],
+        Some(records) => records
+            .into_iter()
+            .filter_map(|(owner, rdata)| {
+                let ip = format!("{}.{}.{}.{}", rdata[0], rdata[1], rdata[2], rdata[3]);
+                (ip != "0.0.0.0").then_some(ip)
+            })
+            .collect(),
     }
-    ips
+}
+
+/// Return AAAA-record IPv6 addresses from a DNS response, honoring
+/// CNAME chains — the v6 plane's pair-learning feed (stage 2: unwired;
+/// stage 3 wires it into the v6 pair learn behind the capability
+/// ladder). The unspecified address (::) is skipped — the v6 cousin of
+/// the 0.0.0.0 sinkhole. Parity with `extract_valid_ips_from_wire`
+/// (never panics; canonical lowercase compressed form).
+pub fn extract_valid_ipv6s_from_wire(data: &[u8]) -> Vec<String> {
+    match answer_records_of_type(data, TYPE_AAAA, 16) {
+        None => vec![],
+        Some(records) => records
+            .into_iter()
+            .filter_map(|(_owner, rdata)| {
+                let octets: [u8; 16] = rdata.as_slice().try_into().ok()?;
+                let ip = std::net::Ipv6Addr::from(octets).to_string();
+                (ip != "::").then_some(ip)
+            })
+            .collect(),
+    }
 }
 
 /// Build a reply for a BLOCKED domain. The block shape follows the

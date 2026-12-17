@@ -470,3 +470,106 @@ fn test_response_matches_query_wrong_question() {
     r2[1] = 0x34;
     assert!(!response_matches_query(&r2, 0x1234, &q));
 }
+
+// === the AAAA extractor (the IPv6 spec's stage 2) ===
+
+fn aaaa_bytes(s: &str) -> Vec<u8> {
+    use std::net::Ipv6Addr;
+    s.parse::<Ipv6Addr>().unwrap().octets().to_vec()
+}
+
+#[test]
+fn extract_valid_ipv6s_reads_aaaa_records() {
+    let response = response(
+        &[
+            rr("example.com.", TYPE_AAAA, &aaaa_bytes("2001:db8::1")),
+            rr(
+                "example.com.",
+                TYPE_AAAA,
+                &aaaa_bytes("2606:4700::6810:85e5"),
+            ),
+        ],
+        "example.com",
+        TYPE_AAAA,
+    );
+    assert_eq!(
+        extract_valid_ipv6s_from_wire(&response),
+        vec!["2001:db8::1", "2606:4700::6810:85e5"]
+    );
+}
+
+#[test]
+fn extract_valid_ipv6s_skips_the_unspecified_address() {
+    // the v6 cousin of the 0.0.0.0 sinkhole
+    let response = response(
+        &[
+            rr("example.com.", TYPE_AAAA, &aaaa_bytes("::")),
+            rr("example.com.", TYPE_AAAA, &aaaa_bytes("2001:db8::2")),
+        ],
+        "example.com",
+        TYPE_AAAA,
+    );
+    assert_eq!(
+        extract_valid_ipv6s_from_wire(&response),
+        vec!["2001:db8::2"]
+    );
+}
+
+#[test]
+fn extract_valid_ipv6s_honors_the_cname_chain() {
+    // the CNAME target's AAAA passes
+    let response = response(
+        &[
+            rr(
+                "example.com.",
+                TYPE_CNAME,
+                &encode_name("target.example.com."),
+            ),
+            rr("target.example.com.", TYPE_AAAA, &aaaa_bytes("2001:db8::9")),
+        ],
+        "example.com",
+        TYPE_AAAA,
+    );
+    assert_eq!(
+        extract_valid_ipv6s_from_wire(&response),
+        vec!["2001:db8::9"]
+    );
+}
+
+#[test]
+fn extract_valid_ipv6s_drops_unrelated_owners_under_cname() {
+    // the qname relaxation must not open the floodgates (v4 parity)
+    let response = response(
+        &[
+            rr(
+                "example.com.",
+                TYPE_CNAME,
+                &encode_name("target.example.com."),
+            ),
+            rr("unrelated.example.", TYPE_AAAA, &aaaa_bytes("2001:db8::9")),
+        ],
+        "example.com",
+        TYPE_AAAA,
+    );
+    assert!(extract_valid_ipv6s_from_wire(&response).is_empty());
+}
+
+#[test]
+fn extract_valid_ipv6s_never_panics_on_garbage() {
+    // rdlength != 16 is skipped by the walk; truncated rdata kills the
+    // walk safely; empty input is empty
+    let bad_rdlen = response(
+        &[rr("example.com.", TYPE_AAAA, &[0u8; 4])],
+        "example.com",
+        TYPE_AAAA,
+    );
+    assert!(extract_valid_ipv6s_from_wire(&bad_rdlen).is_empty());
+    let mut truncated = response(
+        &[rr("example.com.", TYPE_AAAA, &aaaa_bytes("2001:db8::1"))],
+        "example.com",
+        TYPE_AAAA,
+    );
+    truncated.truncate(truncated.len() - 2);
+    assert!(extract_valid_ipv6s_from_wire(&truncated).is_empty());
+    assert!(extract_valid_ipv6s_from_wire(&[]).is_empty());
+}

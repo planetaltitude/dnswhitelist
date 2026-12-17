@@ -61,6 +61,60 @@ pub fn qname_is_safe(qname: &str) -> bool {
     true
 }
 
+/// Strict canonical v6 check for anything entering an ip6tables command.
+/// Parity: valid_ipv6 — `str(IPv6Address(v)) == v` semantics: the parsed
+/// canonical form must equal the input (rejects uppercase "2001:DB8::1",
+/// leading zeros "2001:0db8::1", scoped "fe80::1%eth0", and bare v4).
+/// Both languages keep the RFC5952 v4-mapped dotted form
+/// ("::ffff:1.2.3.4" roundtrips ✓).
+pub fn valid_ipv6(value: &str) -> bool {
+    match value.parse::<std::net::Ipv6Addr>() {
+        Ok(a) => a.to_string() == value,
+        Err(_) => false,
+    }
+}
+
+/// Single v6 IP or CIDR; normalizes to the exact string ip6tables
+/// expects. Parity: valid_ipv6_or_cidr — `str(ip_network(v,
+/// strict=False))`. Returns the canonical network string ("::1/128"
+/// for hosts, host bits masked for prefixes).
+pub fn valid_ipv6_or_cidr(value: &str) -> Option<String> {
+    let (addr_part, prefix_part) = match value.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (value, None),
+    };
+    if !valid_ipv6(addr_part) {
+        return None;
+    }
+    let prefix = match prefix_part {
+        None => 128,
+        Some(p) => {
+            // python ip_network accepts only int prefixes 0..128
+            match p.parse::<u8>() {
+                Ok(n) if n <= 128 => n,
+                _ => return None,
+            }
+        }
+    };
+    let addr: std::net::Ipv6Addr = addr_part.parse().unwrap();
+    let bits = u128::from_be_bytes(addr.octets());
+    let mask = if prefix == 0 {
+        0u128
+    } else {
+        u128::MAX << (128 - prefix as u32)
+    };
+    let net = std::net::Ipv6Addr::from((bits & mask).to_be_bytes());
+    Some(format!(
+        "{}{}",
+        net,
+        if prefix_part.is_none() {
+            "/128".to_string()
+        } else {
+            format!("/{}", prefix)
+        }
+    ))
+}
+
 /// Strict dotted-quad check for anything entering an iptables command.
 /// Parity: valid_ipv4 — `str(IPv4Address(v)) == v` semantics: the parsed
 /// canonical form must equal the input (rejects "0x7f.0.0.1",

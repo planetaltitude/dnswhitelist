@@ -189,3 +189,59 @@ fn test_gateway_from_subnet() {
     assert_eq!(gateway_from_subnet("10.231.221.198/24"), "10.231.221.198");
     assert_eq!(gateway_from_subnet("10.0.0.1"), "10.0.0.1");
 }
+
+// === the v6 grammar (the IPv6 spec's stage 2) ===
+
+#[test]
+fn valid_ipv6_accepts_canonical_forms() {
+    assert!(valid_ipv6("::1"));
+    assert!(valid_ipv6("2001:db8::1"));
+    assert!(valid_ipv6("fe80::1"));
+    // both languages keep the RFC5952 v4-mapped dotted form
+    assert!(valid_ipv6("::ffff:1.2.3.4"));
+    assert!(valid_ipv6("::"));
+}
+
+#[test]
+fn valid_ipv6_rejects_non_canonical_and_foreign_shapes() {
+    // uppercase: the canonical form is lowercase — roundtrip fails
+    assert!(!valid_ipv6("2001:DB8::1"));
+    // leading zeros: canonical drops them
+    assert!(!valid_ipv6("2001:0db8::1"));
+    // scoped addresses: python's IPv6Address rejects them too
+    assert!(!valid_ipv6("fe80::1%eth0"));
+    // bare v4 is not a v6 address
+    assert!(!valid_ipv6("1.2.3.4"));
+    assert!(!valid_ipv6(""));
+    assert!(!valid_ipv6("2001:db8:::1"));
+}
+
+#[test]
+fn valid_ipv6_or_cidr_masks_host_bits() {
+    assert_eq!(
+        valid_ipv6_or_cidr("2001:db8::1/64"),
+        Some("2001:db8::/64".to_string())
+    );
+    // already-canonical network passes through
+    assert_eq!(
+        valid_ipv6_or_cidr("2001:db8::/64"),
+        Some("2001:db8::/64".to_string())
+    );
+    // hosts get /128 (the /32-for-hosts v4 convention)
+    assert_eq!(valid_ipv6_or_cidr("::1"), Some("::1/128".to_string()));
+    assert_eq!(valid_ipv6_or_cidr("::1/128"), Some("::1/128".to_string()));
+    // the /0 network
+    assert_eq!(
+        valid_ipv6_or_cidr("2001:db8::1/0"),
+        Some("::/0".to_string())
+    );
+}
+
+#[test]
+fn valid_ipv6_or_cidr_rejects_garbage() {
+    assert!(valid_ipv6_or_cidr("2001:db8::1/129").is_none());
+    assert!(valid_ipv6_or_cidr("2001:DB8::1/64").is_none());
+    assert!(valid_ipv6_or_cidr("1.2.3.4/64").is_none());
+    assert!(valid_ipv6_or_cidr("").is_none());
+    assert!(valid_ipv6_or_cidr("2001:db8::1/-1").is_none());
+}
