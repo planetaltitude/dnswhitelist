@@ -33,6 +33,14 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 ## Requirements
 
 - Rooted device (Magisk). Grant the root prompt on first run.
+- IPv6 is **partially** supported: the tether's whitelist-OFF forwarding
+  and the daemon are IPv4 paths. One edge case to know: **a client
+  phone running its own VPN while the daemon is OFF must use an IPv4
+  VPN** — an endpoint that resolves an AAAA (Mullvad's auto-v6) dies at
+  the tether confinement's v6 direct-egress drop, because the tunnel
+  carries no v6 route for it (set that client VPN's Mullvad to IPv4
+  only instead of auto). The VPN on the SAME phone as the app has no
+  such restriction.
 - FLOSS [vpnhotspot](https://github.com/Mygod/VPNHotspot) for tethering
   (USB `eth0` / Wi-Fi `wlan1`). Interfaces are fixed by the app's config
   (`TETHER_INTERFACES`); subnets are always
@@ -205,7 +213,7 @@ Not in the stock search — the repo must be added once.
 | Clients have no connectivity | Is the app running (foreground-service notification)? Whitelist imported? `whitelist not loaded` in the log = unpaired/rejected. |
 | Domain doesn't resolve | Is it in the whitelist (Domains page)? Check the Logs page for `[-] Blocked:` — use the inline whitelist button. |
 | "Daemon keeps exiting" notification | Open the app to retry; check Logs for the failure. |
-| VPN on a client | Whitelist ON: blocked — a client-side VPN's endpoint is not whitelisted, so the fail-closed tail rejects it (expected). Whitelist OFF: forwards unfiltered through the tunnel (the toggle's promise). Keep the client VPN off for whitelist-ON use. |
+| VPN on a client | Whitelist ON: blocked — a client-side VPN's endpoint is not whitelisted, so the fail-closed tail rejects it (expected). Whitelist OFF: forwards unfiltered through the tunnel (the toggle's promise) — but the client's VPN must be an **IPv4** VPN: an endpoint that resolves an AAAA (Mullvad's auto-v6) dies at the confinement's v6 direct-egress drop, since the tunnel carries no v6 route for it — set that client's Mullvad to IPv4 only instead of auto (edge case; the VPN on the same phone as the app has no such restriction). Keep the client VPN off for whitelist-ON use. |
 | New fingerprint enrolled | Expected freeze (see Security model); re-pair to recover. |
 | Tether subnet changed (vpnhotspot) | Automatic — detected at daemon start. |
 
