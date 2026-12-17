@@ -16,7 +16,10 @@ fn second_acquisition_fails() {
     let log: std::sync::Arc<dyn Fn(String) + Send + Sync> = std::sync::Arc::new(|_| {});
 
     let first = acquire_startup_lock(state.to_str().unwrap(), log.as_ref());
-    assert!(first.is_ok(), "the first acquisition must succeed: {first:?}");
+    assert!(
+        first.is_ok(),
+        "the first acquisition must succeed: {first:?}"
+    );
 
     let second = acquire_startup_lock(state.to_str().unwrap(), log.as_ref());
     assert!(

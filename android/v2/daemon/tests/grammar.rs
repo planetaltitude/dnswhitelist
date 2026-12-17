@@ -62,7 +62,13 @@ fn test_length_bound() {
     // 253 total chars across valid (<=63) labels is fine
     // 253 total chars across valid (<=63) labels: ".".join(["x"*63]*3)
     // + "." + "x"*(253-63*3-3-1)
-    let name_py = format!("{}.{}.{}.{}", "x".repeat(63), "x".repeat(63), "x".repeat(63), "x".repeat(253 - 63 * 3 - 3 - 1));
+    let name_py = format!(
+        "{}.{}.{}.{}",
+        "x".repeat(63),
+        "x".repeat(63),
+        "x".repeat(63),
+        "x".repeat(253 - 63 * 3 - 3 - 1)
+    );
     assert_eq!(name_py.chars().count(), 252);
     assert!(qname_is_safe(&name_py));
     assert!(!qname_is_safe(&"x".repeat(254)));
@@ -97,10 +103,19 @@ fn test_rejects_injection_and_garbage() {
 
 #[test]
 fn test_cidr_normalization() {
-    assert_eq!(valid_ipv4_or_cidr("192.0.2.10"), Some("192.0.2.10/32".to_string()));
-    assert_eq!(valid_ipv4_or_cidr("198.51.100.0/24"), Some("198.51.100.0/24".to_string()));
+    assert_eq!(
+        valid_ipv4_or_cidr("192.0.2.10"),
+        Some("192.0.2.10/32".to_string())
+    );
+    assert_eq!(
+        valid_ipv4_or_cidr("198.51.100.0/24"),
+        Some("198.51.100.0/24".to_string())
+    );
     // host bits masked (strict=False)
-    assert_eq!(valid_ipv4_or_cidr("198.51.100.77/24"), Some("198.51.100.0/24".to_string()));
+    assert_eq!(
+        valid_ipv4_or_cidr("198.51.100.77/24"),
+        Some("198.51.100.0/24".to_string())
+    );
     assert_eq!(valid_ipv4_or_cidr("garbage"), None);
     assert_eq!(valid_ipv4_or_cidr("1.2.3.4/33"), None);
     assert_eq!(valid_ipv4_or_cidr("1.2.3.4 -j ACCEPT"), None);

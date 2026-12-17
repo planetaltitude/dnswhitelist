@@ -41,8 +41,10 @@ pub fn run(args: &[String]) -> Result<(), ExitCode> {
             eprintln!("dev-hold-handoff-lock: acquire failed: {e}");
             ExitCode::FAILURE
         })?;
-        std::fs::write(path.join(".held"), "1")
-            .map_err(|e| { eprintln!("dev-hold-handoff-lock: marker failed: {e}"); ExitCode::FAILURE })?;
+        std::fs::write(path.join(".held"), "1").map_err(|e| {
+            eprintln!("dev-hold-handoff-lock: marker failed: {e}");
+            ExitCode::FAILURE
+        })?;
         std::thread::sleep(std::time::Duration::from_secs(secs));
         drop(_file); // release (also implicit on exit)
         return Ok(());
@@ -81,7 +83,11 @@ pub fn run(args: &[String]) -> Result<(), ExitCode> {
     for (family, cmd) in iptables::build_iptables_commands(&cfg) {
         println!(
             "{} {}",
-            if family == "v6" { "ip6tables -w 5" } else { "iptables -w 5" },
+            if family == "v6" {
+                "ip6tables -w 5"
+            } else {
+                "iptables -w 5"
+            },
             cmd.join(" ")
         );
     }
@@ -93,7 +99,11 @@ pub fn run(args: &[String]) -> Result<(), ExitCode> {
     for (family, cmd) in iptables::build_teardown_commands(&cfg) {
         println!(
             "{} {}",
-            if family == "v6" { "ip6tables -w 5" } else { "iptables -w 5" },
+            if family == "v6" {
+                "ip6tables -w 5"
+            } else {
+                "iptables -w 5"
+            },
             cmd.join(" ")
         );
     }

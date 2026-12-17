@@ -31,11 +31,7 @@ fn handoff_lock_uncontended_ok_contended_err_then_ok() {
     // 2. contended: the child holds the lock; the parent's acquire must
     //    fail hard within the ~2s budget (not block, not proceed)
     let mut child = std::process::Command::new(exe)
-        .args([
-            "--dev-hold-handoff-lock",
-            dir.to_str().unwrap(),
-            "4",
-        ])
+        .args(["--dev-hold-handoff-lock", dir.to_str().unwrap(), "4"])
         .spawn()
         .expect("the holder child must spawn");
     let marker = dir.join(".held");

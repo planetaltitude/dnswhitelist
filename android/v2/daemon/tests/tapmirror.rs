@@ -74,14 +74,7 @@ fn parse_skips_non_ipv4() {
 
 #[test]
 fn icmp_frames_have_no_ports() {
-    let f = parse_frame(&eth_frame(
-        [172, 18, 175, 128],
-        [151, 101, 3, 42],
-        1,
-        0,
-        0,
-    ))
-    .unwrap();
+    let f = parse_frame(&eth_frame([172, 18, 175, 128], [151, 101, 3, 42], 1, 0, 0)).unwrap();
     assert_eq!(f.proto, 1);
     assert_eq!(f.sport, 0);
     assert_eq!(f.dport, 0);
@@ -115,10 +108,7 @@ fn candidate_filter_uses_shared_predicate() {
     // learned pair (mirror frames carry no connmark — judged by the
     // pair/ipset/subnet checks only)
     let allow = AllowState {
-        tether_subnets: vec![(
-            std::net::Ipv4Addr::new(172, 18, 175, 0),
-            24,
-        )],
+        tether_subnets: vec![(std::net::Ipv4Addr::new(172, 18, 175, 0), 24)],
         ipsets_tcp: std::collections::HashSet::new(),
         ipsets_udp: std::collections::HashSet::new(),
         dns_pairs: [("172.18.175.128".to_string(), "40.89.244.232".to_string())]

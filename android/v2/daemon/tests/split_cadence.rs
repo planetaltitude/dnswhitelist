@@ -109,7 +109,11 @@ fn reload_never_fires_without_mtime_change_regardless_of_tick() {
     for _ in 0..100 {
         assert!(!poller.any_mtime_changed());
     }
-    assert_eq!(0, calls.load(Ordering::SeqCst), "no verify lines in 100 ticks");
+    assert_eq!(
+        0,
+        calls.load(Ordering::SeqCst),
+        "no verify lines in 100 ticks"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

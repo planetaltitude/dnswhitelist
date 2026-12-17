@@ -63,7 +63,9 @@ fn test_udp_bind_and_roundtrip() {
     assert_eq!(src.ip().to_string(), "127.0.0.1");
     // reply from the listener socket (the reply-path contract)
     server.sock.send_to(b"pong", src).unwrap();
-    client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
     let mut buf = [0u8; 16];
     let (n, _) = client.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..n], b"pong");

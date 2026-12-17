@@ -142,7 +142,9 @@ fn test_fuzz_never_panics() {
     // python: 3000 deterministic random frames must never raise
     let mut state: u64 = 42;
     let mut next = || {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (state >> 33) as u8
     };
     for _ in 0..3000 {

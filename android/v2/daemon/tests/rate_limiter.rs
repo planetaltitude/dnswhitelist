@@ -121,7 +121,10 @@ fn test_prune_keeps_active_buckets() {
         }
     }
     assert_eq!(ok, 10, "active client keeps its full burst");
-    assert!(!rl.allow_at("10.0.0.9", at(301.0)), "then the limiter bites");
+    assert!(
+        !rl.allow_at("10.0.0.9", at(301.0)),
+        "then the limiter bites"
+    );
 }
 
 // ── the red-team: the adversarial rate patterns ──
@@ -171,7 +174,10 @@ fn redteam_reflected_dns_combined_rate_capped_recovery_after() {
         "the flood's pass-through is capped at burst + qps×window (≤{ceiling}), got {flood_allowed}"
     );
     // the other clients are unaffected (the per-src keys)
-    assert!(rl.allow_at("other-client", at(4.005)), "the other clients are unaffected");
+    assert!(
+        rl.allow_at("other-client", at(4.005)),
+        "the other clients are unaffected"
+    );
     // the flood stops → the refill recovers the victim's bucket
     assert!(
         rl.allow_at("victim", at(5.0)),
@@ -203,6 +209,9 @@ fn redteam_sustained_flood_capped_at_qps_never_more() {
     );
     // the healthy client: the full burst at the same moments
     for i in 0..10 {
-        assert!(rl.allow_at("healthy", at(i as f64 * 0.01)), "the healthy client gets its full burst");
+        assert!(
+            rl.allow_at("healthy", at(i as f64 * 0.01)),
+            "the healthy client gets its full burst"
+        );
     }
 }

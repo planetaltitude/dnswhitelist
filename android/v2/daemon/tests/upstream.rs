@@ -102,5 +102,8 @@ fn test_retries_exhausted_returns_none() {
 fn test_short_query_rejected_locally() {
     let (_, _) = serve_once(vec![]);
     // query shorter than a header: no network access should occur
-    assert_eq!(query_upstream("127.0.0.1:9".parse().unwrap(), &b"ab".to_vec()), None);
+    assert_eq!(
+        query_upstream("127.0.0.1:9".parse().unwrap(), &b"ab".to_vec()),
+        None
+    );
 }

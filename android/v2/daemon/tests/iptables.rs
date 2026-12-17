@@ -1,9 +1,9 @@
 //! Parity tests for iptables builders — transcribed from
 //! android/test_daemon_logic.py IptablesCommandTests (+ IpSetTests shapes).
 
-use dns_whitelist_daemon::iptables::*;
 use dns_whitelist_daemon::executor::prerouting_dns_owner;
 use dns_whitelist_daemon::iptables::forward_jump_owner;
+use dns_whitelist_daemon::iptables::*;
 
 fn make_cfg() -> Config {
     use std::str::FromStr;
@@ -45,21 +45,31 @@ fn test_setup_commands() {
     // forward jump inserted at position 1
     assert!(joined.iter().any(|c| c == "-I FORWARD 1 -j WHITELIST"));
     // DoT rejected
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT"));
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT"));
+    assert!(joined
+        .iter()
+        .any(|c| c == "-A WHITELIST -s 192.168.43.0/24 -p tcp --dport 853 -j REJECT"));
+    assert!(joined
+        .iter()
+        .any(|c| c == "-A WHITELIST -s 192.168.42.0/24 -p udp --dport 853 -j REJECT"));
     // chain tail — NO conntrack copy in the per-call builder: the
     // marked fast-path is stream-only (position 1); its exact-shape -C
     // loses to kernel ctstate-order normalization → dupe per cycle.
     // Mid-run existence is the fast-path re-assert's job.
-    assert!(!joined.iter().any(|c| c.contains("ESTABLISHED,RELATED") && c.starts_with("-A WHITELIST")));
+    assert!(!joined
+        .iter()
+        .any(|c| c.contains("ESTABLISHED,RELATED") && c.starts_with("-A WHITELIST")));
     // DISARMED tail (planes_armed=false): REJECT only — the NFLOG tail
     // tap + NFQUEUE handoff are REMOVED (dead on this kernel: no
     // NF_LOG_IPV4 backend; queue-create blocked), the TEE mirror is
     // tap-gated (absent when the planes aren't armed).
-    assert!(!joined.iter().any(|c| c.contains("-j NFLOG --nflog-prefix tail")));
+    assert!(!joined
+        .iter()
+        .any(|c| c.contains("-j NFLOG --nflog-prefix tail")));
     assert!(!joined.iter().any(|c| c.contains("-j NFQUEUE")));
     assert!(!joined.iter().any(|c| c.contains("-j TEE")));
-    assert!(joined.iter().any(|c| c == "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable"));
+    assert!(joined
+        .iter()
+        .any(|c| c == "-A WHITELIST -j REJECT --reject-with icmp-port-unreachable"));
 }
 
 #[test]
@@ -76,17 +86,25 @@ fn test_setup_commands_armed_tee_tail() {
         .expect("armed tail must carry the TEE mirror rule");
     let pos_rej = joined
         .iter()
-        .position(|c| c.starts_with("-A WHITELIST") && c.contains("-j REJECT --reject-with icmp-port-unreachable"))
+        .position(|c| {
+            c.starts_with("-A WHITELIST")
+                && c.contains("-j REJECT --reject-with icmp-port-unreachable")
+        })
         .expect("armed tail must carry the terminal REJECT");
     assert!(pos_tee < pos_rej, "TEE must precede the in-chain REJECT");
     // no NFLOG tail tap, no NFQUEUE in the trimmed tail
-    assert!(!joined.iter().any(|c| c.contains("-j NFLOG --nflog-prefix tail")));
+    assert!(!joined
+        .iter()
+        .any(|c| c.contains("-j NFLOG --nflog-prefix tail")));
     assert!(!joined.iter().any(|c| c.contains("-j NFQUEUE")));
     // the TEE rule is marked + rate-limited (the mirror discipline)
     let tee = &joined[pos_tee];
     assert!(tee.contains("--comment dnswhitelist"), "marked: {tee}");
     assert!(tee.contains("--limit 30/min"), "rate-limited: {tee}");
-    assert!(tee.contains("--gateway 127.0.0.1"), "loopback gateway: {tee}");
+    assert!(
+        tee.contains("--gateway 127.0.0.1"),
+        "loopback gateway: {tee}"
+    );
 }
 
 #[test]
@@ -103,13 +121,16 @@ fn test_dot_blocks_nflog_logged() {
             assert!(joined.contains(&nflog), "{}", nflog);
             assert!(joined.contains(&reject), "{}", reject);
             // NFLOG rule is appended before the REJECT (chain order)
-            assert!(joined.iter().position(|c| *c == nflog).unwrap()
-                < joined.iter().position(|c| *c == reject).unwrap());
+            assert!(
+                joined.iter().position(|c| *c == nflog).unwrap()
+                    < joined.iter().position(|c| *c == reject).unwrap()
+            );
         }
     }
     // idempotent: every -A has a matching -C check emitted first
     for (f, c) in &tagged {
-        if c.len() > 2 && c[0] == "-A" && c[1] == "WHITELIST" && c.join(" ").contains("--dport 853") {
+        if c.len() > 2 && c[0] == "-A" && c[1] == "WHITELIST" && c.join(" ").contains("--dport 853")
+        {
             let check = {
                 let mut v = vec!["-C".to_string()];
                 v.extend(c[1..].iter().cloned());
@@ -133,8 +154,12 @@ fn test_pair_commands() {
     assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p tcp -m multiport --sports 22,80,123,443,1025:65535 -j WHITELIST_OK"));
     assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p udp -m multiport --dports 123,443,1025:65535 -j WHITELIST_OK"));
     assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p udp -m multiport --sports 123,443,1025:65535 -j WHITELIST_OK"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p icmp -j WHITELIST_OK"));
-    assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p icmp -j WHITELIST_OK"));
+    assert!(joined
+        .iter()
+        .any(|c| c == "-I WHITELIST 2 -s 192.168.43.50 -d 1.2.3.4 -p icmp -j WHITELIST_OK"));
+    assert!(joined
+        .iter()
+        .any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p icmp -j WHITELIST_OK"));
     assert_eq!(cmds.len(), 6);
 }
 
@@ -143,15 +168,21 @@ fn test_ssh_port_in_pair_rules() {
     // 22/SSH must stay in the TCP pair list for whitelisted pairs.
     let cfg = make_cfg();
     let joined: Vec<String> = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4")
-        .iter().map(|c| c.join(" ")).collect();
-    assert!(joined.iter().any(|c| c.contains("--dports 22,") && c.contains("-p tcp")));
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("--dports 22,") && c.contains("-p tcp")));
 }
 
 #[test]
 fn test_no_ssh_in_udp_pair_rules() {
     let cfg = make_cfg();
     let joined: Vec<String> = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4")
-        .iter().map(|c| c.join(" ")).collect();
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
     let udp_specs: Vec<&String> = joined.iter().filter(|c| c.contains("-p udp")).collect();
     assert!(!udp_specs.is_empty());
     assert!(!udp_specs.iter().any(|c| c.contains("22,")));
@@ -162,7 +193,9 @@ fn test_853_never_in_pair_rules() {
     // :853 (DoT) must stay out of whitelisted-pair ports.
     let cfg = make_cfg();
     let joined: Vec<String> = build_pair_commands(&cfg, "192.168.43.50", "1.2.3.4")
-        .iter().map(|c| c.join(" ")).collect();
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
     assert!(!joined.iter().any(|c| c.contains("853")));
 }
 
@@ -171,7 +204,9 @@ fn test_teardown_removes_redirect_and_jump() {
     let cfg = make_cfg();
     let cmds = build_teardown_commands(&cfg);
     let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
-    assert!(joined.iter().any(|c| c == "-t nat -D PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+    assert!(joined.iter().any(
+        |c| c == "-t nat -D PREROUTING -i wlan1 -p udp --dport 53 -j REDIRECT --to-ports 5353"
+    ));
     assert!(joined.iter().any(|c| c == "-D FORWARD -j WHITELIST"));
 }
 
@@ -179,28 +214,52 @@ fn test_teardown_removes_redirect_and_jump() {
 fn test_afwall_return_rules_emitted_when_configured() {
     let mut cfg = make_cfg();
     cfg.afwall_return_chains = vec!["afwall-wifi-lan".into(), "afwall-tether".into()];
-    let joined: Vec<String> = build_iptables_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    let joined: Vec<String> = build_iptables_commands(&cfg)
+        .iter()
+        .map(|(_, c)| c.join(" "))
+        .collect();
     for chain in ["afwall-wifi-lan", "afwall-tether"] {
         // gate is now the -S snapshot sentinel + -I insert pair (the
         // exact -C lost to kernel module-order normalization → dupes)
         assert!(joined.iter().any(|c| c == &format!("-S {chain}")));
-        assert!(joined.iter().any(|c| c == &format!("-I {chain} 1 -m owner --uid-owner 0 -j RETURN")));
+        assert!(joined
+            .iter()
+            .any(|c| c == &format!("-I {chain} 1 -m owner --uid-owner 0 -j RETURN")));
     }
     // snapshot precedes add (watchdog gating contract)
-    let c_pos = joined.iter().position(|c| c == "-S afwall-wifi-lan").unwrap();
-    let i_pos = joined.iter().position(|c| c == "-I afwall-wifi-lan 1 -m owner --uid-owner 0 -j RETURN").unwrap();
+    let c_pos = joined
+        .iter()
+        .position(|c| c == "-S afwall-wifi-lan")
+        .unwrap();
+    let i_pos = joined
+        .iter()
+        .position(|c| c == "-I afwall-wifi-lan 1 -m owner --uid-owner 0 -j RETURN")
+        .unwrap();
     assert!(c_pos < i_pos);
-    let tjoined: Vec<String> = build_teardown_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
-    assert!(tjoined.iter().any(|c| c == "-D afwall-wifi-lan -m owner --uid-owner 0 -j RETURN"));
-    assert!(tjoined.iter().any(|c| c == "-D afwall-tether -m owner --uid-owner 0 -j RETURN"));
+    let tjoined: Vec<String> = build_teardown_commands(&cfg)
+        .iter()
+        .map(|(_, c)| c.join(" "))
+        .collect();
+    assert!(tjoined
+        .iter()
+        .any(|c| c == "-D afwall-wifi-lan -m owner --uid-owner 0 -j RETURN"));
+    assert!(tjoined
+        .iter()
+        .any(|c| c == "-D afwall-tether -m owner --uid-owner 0 -j RETURN"));
 }
 
 #[test]
 fn test_afwall_return_rules_absent_by_default() {
     let cfg = make_cfg();
-    let joined: Vec<String> = build_iptables_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    let joined: Vec<String> = build_iptables_commands(&cfg)
+        .iter()
+        .map(|(_, c)| c.join(" "))
+        .collect();
     assert!(!joined.iter().any(|c| c.contains("afwall")));
-    let tjoined: Vec<String> = build_teardown_commands(&cfg).iter().map(|(_, c)| c.join(" ")).collect();
+    let tjoined: Vec<String> = build_teardown_commands(&cfg)
+        .iter()
+        .map(|(_, c)| c.join(" "))
+        .collect();
     assert!(!tjoined.iter().any(|c| c.contains("afwall")));
 }
 
@@ -223,11 +282,19 @@ fn test_ipset_commands_proto_scoped() {
     // A tcp-file entry never creates udp rules (linux organization).
     let cfg = make_cfg();
     let tcp_cmds: Vec<String> = build_ipset_commands(&cfg, "192.0.2.0/24", "tcp")
-        .iter().map(|c| c.join(" ")).collect();
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
     let udp_cmds: Vec<String> = build_ipset_commands(&cfg, "192.0.2.0/24", "udp")
-        .iter().map(|c| c.join(" ")).collect();
-    assert!(tcp_cmds.iter().any(|c| c.contains("-p tcp") && c.contains("22,80,123,443,1025:65535")));
-    assert!(udp_cmds.iter().any(|c| c.contains("-p udp") && c.contains("123,443,1025:65535")));
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
+    assert!(tcp_cmds
+        .iter()
+        .any(|c| c.contains("-p tcp") && c.contains("22,80,123,443,1025:65535")));
+    assert!(udp_cmds
+        .iter()
+        .any(|c| c.contains("-p udp") && c.contains("123,443,1025:65535")));
     assert!(!tcp_cmds.iter().any(|c| c.contains("-p udp")));
     assert!(!udp_cmds.iter().any(|c| c.contains("-p tcp")));
 }
@@ -236,7 +303,9 @@ fn test_ipset_commands_proto_scoped() {
 fn test_ipset_commands_cidr() {
     let cfg = make_cfg();
     let cmds: Vec<String> = build_ipset_commands(&cfg, "198.51.100.0/24", "tcp")
-        .iter().map(|c| c.join(" ")).collect();
+        .iter()
+        .map(|c| c.join(" "))
+        .collect();
     assert!(cmds.iter().any(|c| c.contains("-s 198.51.100.0/24")));
     assert!(cmds.iter().any(|c| c.contains("-d 198.51.100.0/24")));
 }
@@ -262,7 +331,9 @@ fn test_ipset_reassert_pairs_in_full_command_list() {
     // udp net: proto-scoped port list
     assert!(joined.iter().any(|c| c == "-I WHITELIST 2 -p udp -m multiport --sports 123,443,1025:65535 -d 192.0.2.10/32 -j WHITELIST_OK"));
     // no cross-proto leakage
-    assert!(!joined.iter().any(|c| c.contains("-s 198.51.100.0/24") && c.contains("-p udp")));
+    assert!(!joined
+        .iter()
+        .any(|c| c.contains("-s 198.51.100.0/24") && c.contains("-p udp")));
     // empty sets -> no ipset ops at all (multiport ACCEPT ops in the
     // WHITELIST chain are exclusively the static grants)
     let none = build_iptables_commands_with_ipsets(&cfg, &Ipsets::empty(), false);
@@ -289,14 +360,34 @@ fn test_setup_stream_places_ipset_accepts_above_tail() {
     ipsets.tcp.insert("198.51.100.0/24".to_string());
     let stream = build_setup_stream_with_ipsets(&cfg, &ipsets, false);
     let lines: Vec<&str> = stream.lines().collect();
-    let fastpath = lines.iter().position(|l| l.contains("WHITELIST") && l.contains("conntrack") && l.contains("ESTABLISHED,RELATED")).expect("fastpath line");
-    let grant = lines.iter().position(|l| l.contains("-A WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports")).expect("grant line");
-    let tail_reject = lines.iter().position(|l| l.contains("-A WHITELIST") && l.ends_with("-j REJECT")).expect("tail reject");
-    let subnet = lines.iter().position(|l| l.contains("-A WHITELIST") && l.contains("-s 192.168.43.0/24")).expect("subnet rule");
+    let fastpath = lines
+        .iter()
+        .position(|l| {
+            l.contains("WHITELIST") && l.contains("conntrack") && l.contains("ESTABLISHED,RELATED")
+        })
+        .expect("fastpath line");
+    let grant = lines
+        .iter()
+        .position(|l| l.contains("-A WHITELIST -s 198.51.100.0/24 -p tcp -m multiport --dports"))
+        .expect("grant line");
+    let tail_reject = lines
+        .iter()
+        .position(|l| l.contains("-A WHITELIST") && l.ends_with("-j REJECT"))
+        .expect("tail reject");
+    let subnet = lines
+        .iter()
+        .position(|l| l.contains("-A WHITELIST") && l.contains("-s 192.168.43.0/24"))
+        .expect("subnet rule");
     assert!(grant > fastpath, "grants below the fastpath");
-    assert!(grant < subnet && grant < tail_reject, "grants above subnet + tail rules");
+    assert!(
+        grant < subnet && grant < tail_reject,
+        "grants above subnet + tail rules"
+    );
     // empty sets -> stream byte-identical to the wrapper
-    assert_eq!(build_setup_stream(&cfg), build_setup_stream_with_ipsets(&cfg, &Ipsets::empty(), false));
+    assert_eq!(
+        build_setup_stream(&cfg),
+        build_setup_stream_with_ipsets(&cfg, &Ipsets::empty(), false)
+    );
 }
 
 // --- raw-table drops (RawTableDropTests in test_daemon_security.py) ---
@@ -309,10 +400,14 @@ fn test_raw_table_drops_shape() {
     for (iface, subnet) in cfg.tether_interfaces.iter().zip(cfg.tether_subnets.iter()) {
         let gw = subnet.split('/').next().unwrap();
         for proto in ["udp", "tcp"] {
-            assert!(joined.iter().any(|c| c == &format!(
-                "-t raw -I PREROUTING 1 -i {iface} -p {proto} --dport 53 ! -d {gw} -j DROP")));
-            assert!(joined.iter().any(|c| c == &format!(
-                "-t raw -C PREROUTING -i {iface} -p {proto} --dport 53 ! -d {gw} -j DROP")));
+            assert!(joined.iter().any(|c| c
+                == &format!(
+                    "-t raw -I PREROUTING 1 -i {iface} -p {proto} --dport 53 ! -d {gw} -j DROP"
+                )));
+            assert!(joined.iter().any(|c| c
+                == &format!(
+                    "-t raw -C PREROUTING -i {iface} -p {proto} --dport 53 ! -d {gw} -j DROP"
+                )));
         }
     }
 }
@@ -326,9 +421,18 @@ fn test_baseline_insertion_order() {
     let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
     // per iface the DROP is emitted first, NFLOG second, DHCP last — so at
     // -I 1 the final stack is DHCP > NFLOG > DROP
-    let drop_pos = joined.iter().position(|c| c == "-I INPUT 1 -i wlan1 -j DROP").unwrap();
-    let nflog_pos = joined.iter().position(|c| c.starts_with("-I INPUT 1 -i wlan1 -m limit")).unwrap();
-    let dhcp_pos = joined.iter().position(|c| c == "-I INPUT 1 -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT").unwrap();
+    let drop_pos = joined
+        .iter()
+        .position(|c| c == "-I INPUT 1 -i wlan1 -j DROP")
+        .unwrap();
+    let nflog_pos = joined
+        .iter()
+        .position(|c| c.starts_with("-I INPUT 1 -i wlan1 -m limit"))
+        .unwrap();
+    let dhcp_pos = joined
+        .iter()
+        .position(|c| c == "-I INPUT 1 -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT")
+        .unwrap();
     assert!(drop_pos < nflog_pos && nflog_pos < dhcp_pos);
 }
 
@@ -338,22 +442,35 @@ fn test_baseline_insertion_order() {
 fn test_ipv6_block_and_teardown_symmetric() {
     let cfg = make_cfg();
     let block: Vec<String> = build_ipv6_block_commands(&cfg)
-        .iter().filter(|(f, _)| *f == "v6")
+        .iter()
+        .filter(|(f, _)| *f == "v6")
         .map(|(_, c)| c.join(" "))
         .collect();
     let teardown: Vec<String> = build_ipv6_teardown_commands(&cfg)
-        .iter().filter(|(f, _)| *f == "v6")
+        .iter()
+        .filter(|(f, _)| *f == "v6")
         .map(|(_, c)| {
             let mut c = c.clone();
             c[0] = "-I".to_string(); // -D -> -I for shape comparison
-            if c.len() > 2 && c[2] == "1" { c.remove(2); c.remove(1); }
+            if c.len() > 2 && c[2] == "1" {
+                c.remove(2);
+                c.remove(1);
+            }
             c.join(" ")
         })
         .collect();
     for t in &teardown {
         // each teardown -D shape has a matching -C/-I add shape
-        let t_norm = t.replace("-I OUTPUT ", "-C OUTPUT ").replace("-I FORWARD ", "-C FORWARD ");
-        assert!(block.iter().any(|b| *b == t_norm || b.contains(&t_norm[3..])), "{}", t);
+        let t_norm = t
+            .replace("-I OUTPUT ", "-C OUTPUT ")
+            .replace("-I FORWARD ", "-C FORWARD ");
+        assert!(
+            block
+                .iter()
+                .any(|b| *b == t_norm || b.contains(&t_norm[3..])),
+            "{}",
+            t
+        );
     }
 }
 
@@ -368,14 +485,29 @@ fn test_restore_block_shape() {
 #[test]
 fn test_restore_op_line_strips_table_and_position() {
     // per-call argv: ["-t","nat","-I","PREROUTING","1","-i","eth0",...]
-    let argv: Vec<String> = ["-t", "nat", "-I", "PREROUTING", "1", "-i", "eth0", "-p", "udp"]
-        .iter().map(|s| s.to_string()).collect();
+    let argv: Vec<String> = [
+        "-t",
+        "nat",
+        "-I",
+        "PREROUTING",
+        "1",
+        "-i",
+        "eth0",
+        "-p",
+        "udp",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
     // restore_op_line takes the argv WITHOUT the -t pair (caller strips)
     let stripped: Vec<String> = argv.iter().skip(2).cloned().collect();
     let line = restore_op_line(&stripped).unwrap();
     assert_eq!(line, "-I PREROUTING -i eth0 -p udp");
     // a position-less -I keeps everything
-    let no_pos: Vec<String> = ["-I", "PREROUTING", "-i", "eth0"].iter().map(|s| s.to_string()).collect();
+    let no_pos: Vec<String> = ["-I", "PREROUTING", "-i", "eth0"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
     assert_eq!(restore_op_line(&no_pos).unwrap(), "-I PREROUTING -i eth0");
     // unsupported ops rejected
     let bad: Vec<String> = ["-Z", "FOO"].iter().map(|s| s.to_string()).collect();
@@ -392,7 +524,9 @@ fn test_setup_stream_tables_and_contents() {
     assert!(stream.contains("*filter\n"));
     assert_eq!(stream.matches("COMMIT").count(), 3);
     // nat block: REDIRECTs target WHITELIST_NAT (the dedicated chain)
-    assert!(stream.contains("-A WHITELIST_NAT -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5353"));
+    assert!(
+        stream.contains("-A WHITELIST_NAT -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5353")
+    );
     // filter block: both jumps (FORWARD→WHITELIST, INPUT→WHITELIST_IN)
     assert!(stream.contains("-I FORWARD 1 -j WHITELIST"));
     assert!(stream.contains("-I INPUT 1 -j WHITELIST_IN"));
@@ -401,7 +535,9 @@ fn test_setup_stream_tables_and_contents() {
     // INPUT-baseline rules live in WHITELIST_IN with the fixed ordering
     assert!(stream.contains("-A WHITELIST_IN -i wlan1 -j DROP"));
     assert!(stream.contains("-A WHITELIST_IN -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT"));
-    assert!(stream.contains("-A WHITELIST_IN -i wlan1 -m conntrack --ctstate DNAT -p tcp --dport 5353 -j ACCEPT"));
+    assert!(stream.contains(
+        "-A WHITELIST_IN -i wlan1 -m conntrack --ctstate DNAT -p tcp --dport 5353 -j ACCEPT"
+    ));
     // ordering invariant inside WHITELIST_IN: DROP < DHCP < DNAT (append
     // order = final layout order)
     let in_lines: Vec<usize> = stream
@@ -421,7 +557,9 @@ fn test_setup_stream_tables_and_contents() {
     let dnat_i = find(&|l: &&str| l.contains("DNAT"));
     assert!(dnat_i < dhcp_i && dhcp_i < drop_i);
     // raw block: :53 DROP fail-closed shapes target WHITELIST_RAW
-    assert!(stream.contains("-A WHITELIST_RAW -i wlan1 -p udp --dport 53 ! -d 192.168.43.0 -j DROP"));
+    assert!(
+        stream.contains("-A WHITELIST_RAW -i wlan1 -p udp --dport 53 ! -d 192.168.43.0 -j DROP")
+    );
     // no -X/-C lines in a restore stream (unsupported). The gen-bearing
     // allow chain's -N rides the stream (init's -N/-F precondition ops
     // cannot cover it — WHITELIST_OK is stream-created; the kernel
@@ -442,7 +580,10 @@ fn test_teardown_flush_stream() {
 #[test]
 fn test_delete_argv_shape() {
     let spec = vec!["-j".to_string(), "WHITELIST".to_string()];
-    assert_eq!(delete_argv(&spec), vec!["-D".to_string(), "-j".to_string(), "WHITELIST".to_string()]);
+    assert_eq!(
+        delete_argv(&spec),
+        vec!["-D".to_string(), "-j".to_string(), "WHITELIST".to_string()]
+    );
 }
 
 // === RuleSpec sweep tests (Stage 5 thrash fixes) ===
@@ -454,14 +595,30 @@ fn test_delete_argv_carries_table_and_chain() {
     // nat REDIRECT: -t nat -D PREROUTING <spec>
     let nat = specs.iter().find(|s| s.table == "nat").unwrap();
     let d = nat.delete_argv();
-    assert_eq!(d[..4], ["-t".to_string(), "nat".to_string(), "-D".to_string(), "PREROUTING".to_string()]);
+    assert_eq!(
+        d[..4],
+        [
+            "-t".to_string(),
+            "nat".to_string(),
+            "-D".to_string(),
+            "PREROUTING".to_string()
+        ]
+    );
     assert!(d.contains(&"--dport".to_string()) && d.contains(&"53".to_string()));
     // filter FORWARD jump: -D FORWARD -j WHITELIST (no -t for filter)
     let jump = specs
         .iter()
         .find(|s| s.table == "filter" && s.spec == vec!["-j".to_string(), "WHITELIST".to_string()])
         .unwrap();
-    assert_eq!(jump.delete_argv(), vec!["-D".to_string(), "FORWARD".to_string(), "-j".to_string(), "WHITELIST".to_string()]);
+    assert_eq!(
+        jump.delete_argv(),
+        vec![
+            "-D".to_string(),
+            "FORWARD".to_string(),
+            "-j".to_string(),
+            "WHITELIST".to_string()
+        ]
+    );
 }
 
 #[test]
@@ -477,7 +634,10 @@ fn test_owned_specs_cover_all_shapes() {
     // chain always present (the thrash bug: chainless -D)
     for s in &specs {
         assert!(!s.chain.is_empty(), "{}", s.chain);
-        assert_eq!(s.delete_argv()[if s.table == "filter" { 1 } else { 3 }], s.chain);
+        assert_eq!(
+            s.delete_argv()[if s.table == "filter" { 1 } else { 3 }],
+            s.chain
+        );
     }
 }
 
@@ -500,9 +660,7 @@ fn test_raw_drop_spec_matches_live_shape() {
     let cfg = make_cfg();
     let raw_drop = owned_rule_specs(&cfg)
         .into_iter()
-        .find(|s| {
-            s.table == "raw" && s.spec.ends_with(&["-j".to_string(), "DROP".to_string()])
-        })
+        .find(|s| s.table == "raw" && s.spec.ends_with(&["-j".to_string(), "DROP".to_string()]))
         .unwrap();
     // the LIVE on-device -S shape: kernel normalizes host addresses with
     // a /32 suffix (observed live) — matches() must tolerate it
@@ -550,7 +708,10 @@ fn test_stream_input_ordering_matches_stacked_layout() {
         assert!(
             dnat_i < dhcp_i && dhcp_i < drop_i,
             "iface {} append order: dnat {} dhcp {} drop {}",
-            iface, dnat_i, dhcp_i, drop_i
+            iface,
+            dnat_i,
+            dhcp_i,
+            drop_i
         );
     }
     // FORWARD jump exists exactly once (iface DROPs in FORWARD are
@@ -563,7 +724,9 @@ fn test_stream_input_ordering_matches_stacked_layout() {
         1,
     );
     assert!(
-        !filter.iter().any(|l| l.contains("-A FORWARD -i ") && l.contains("-j DROP")),
+        !filter
+            .iter()
+            .any(|l| l.contains("-A FORWARD -i ") && l.contains("-j DROP")),
         "stream must not emit FORWARD iface DROPs (foreign rules)",
     );
 }
@@ -664,7 +827,25 @@ fn marked_lines_swept_exactly() {
     assert_eq!(out.len(), 1, "only the marked line swept: {:?}", out);
     assert_eq!(
         out[0].1,
-        vec!["-D", "PREROUTING", "-i", "wlan1", "-p", "udp", "--dport", "53", "!", "-d", "10.0.0.1", "-j", "DROP", "-m", "comment", "--comment", "dnswhitelist"]
+        vec![
+            "-D",
+            "PREROUTING",
+            "-i",
+            "wlan1",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "!",
+            "-d",
+            "10.0.0.1",
+            "-j",
+            "DROP",
+            "-m",
+            "comment",
+            "--comment",
+            "dnswhitelist"
+        ]
     );
 }
 
@@ -689,21 +870,57 @@ fn legacy_shapes_swept_by_unique_tokens() {
     let out = build_fail_open_sweep(&snapshots, port, &ifaces);
     let joined: Vec<String> = out.iter().map(|(_, a)| a.join(" ")).collect();
     // raw DROP swept (dport 53 + tether iface)
-    assert!(joined.iter().any(|c| c.contains("-D PREROUTING -i eth0 -p udp --dport 53") && c.ends_with("-j DROP")), "{:?}", joined);
+    assert!(
+        joined.iter().any(
+            |c| c.contains("-D PREROUTING -i eth0 -p udp --dport 53") && c.ends_with("-j DROP")
+        ),
+        "{:?}",
+        joined
+    );
     // raw NFLOG swept (nflog-group 1)
-    assert!(joined.iter().any(|c| c.contains("--nflog-group 1")), "{:?}", joined);
+    assert!(
+        joined.iter().any(|c| c.contains("--nflog-group 1")),
+        "{:?}",
+        joined
+    );
     // nat REDIRECT to OUR port swept
-    assert!(joined.iter().any(|c| c.contains("REDIRECT --to-ports 5353")), "{:?}", joined);
+    assert!(
+        joined
+            .iter()
+            .any(|c| c.contains("REDIRECT --to-ports 5353")),
+        "{:?}",
+        joined
+    );
     // FORWARD jump to OUR chain swept
-    assert!(joined.iter().any(|c| c == "-D FORWARD -j WHITELIST"), "{:?}", joined);
+    assert!(
+        joined.iter().any(|c| c == "-D FORWARD -j WHITELIST"),
+        "{:?}",
+        joined
+    );
     // INPUT :5353 delivery shape swept
-    assert!(joined.iter().any(|c| c.contains("--dport 5353")), "{:?}", joined);
+    assert!(
+        joined.iter().any(|c| c.contains("--dport 5353")),
+        "{:?}",
+        joined
+    );
     // NOT swept: foreign DNAT target, foreign FORWARD jump, bare INPUT DROP
     // (--ctstate DNAT is a MATCH condition on our delivery rule — fine;
     // only `-j DNAT` as a TARGET is foreign)
-    assert!(!joined.iter().any(|c| c.contains("-j DNAT")), "{:?}", joined);
-    assert!(!joined.iter().any(|c| c.contains("vpnhotspot")), "{:?}", joined);
-    assert!(!joined.iter().any(|c| c == "-D INPUT -i eth0 -j DROP"), "{:?}", joined);
+    assert!(
+        !joined.iter().any(|c| c.contains("-j DNAT")),
+        "{:?}",
+        joined
+    );
+    assert!(
+        !joined.iter().any(|c| c.contains("vpnhotspot")),
+        "{:?}",
+        joined
+    );
+    assert!(
+        !joined.iter().any(|c| c == "-D INPUT -i eth0 -j DROP"),
+        "{:?}",
+        joined
+    );
     assert_eq!(out.len(), 5, "{:?}", joined);
 }
 
@@ -729,11 +946,7 @@ fn sweep_bounded_by_cap() {
             i % 254
         ));
     }
-    let out = build_fail_open_sweep(
-        &[("raw:PREROUTING".to_string(), snap)],
-        port,
-        &ifaces,
-    );
+    let out = build_fail_open_sweep(&[("raw:PREROUTING".to_string(), snap)], port, &ifaces);
     assert_eq!(out.len(), 64);
 }
 
@@ -766,7 +979,10 @@ fn baseline_builder_checks_match_marked_inserts() {
     let mut cfg = make_cfg();
     cfg.comment_mark = true;
     let cmds = build_inbound_baseline_commands(&cfg);
-    let joined: Vec<String> = cmds.iter().map(|(f, c)| format!("{f} {}", c.join(" "))).collect();
+    let joined: Vec<String> = cmds
+        .iter()
+        .map(|(f, c)| format!("{f} {}", c.join(" ")))
+        .collect();
     for iface in ["wlan1", "eth0"] {
         // DROP check: marked, -j DROP NOT last (marker follows it — the
         // watchdog detector keys on the "-j DROP" pair now)
@@ -782,7 +998,9 @@ fn baseline_builder_checks_match_marked_inserts() {
     let cmds = build_inbound_baseline_commands(&cfg);
     let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
     assert!(joined.contains(&"-C INPUT -i wlan1 -j DROP".to_string()));
-    assert!(joined.contains(&"-C INPUT -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT".to_string()));
+    assert!(
+        joined.contains(&"-C INPUT -i wlan1 -p udp --sport 68 --dport 67 -j ACCEPT".to_string())
+    );
     assert!(joined.iter().all(|c| !c.contains("--comment")));
 }
 
@@ -799,8 +1017,18 @@ fn rulespec_delete_covers_marked_generations() {
     assert_eq!(spec.delete_argv(), vec!["-D", "FORWARD", "-j", "WHITELIST"]);
     assert_eq!(
         spec.delete_argv_marked(&cfg),
-        vec!["-D", "FORWARD", "-j", "WHITELIST", "-m", "comment", "--comment", "dnswhitelist"]
-    );}
+        vec![
+            "-D",
+            "FORWARD",
+            "-j",
+            "WHITELIST",
+            "-m",
+            "comment",
+            "--comment",
+            "dnswhitelist"
+        ]
+    );
+}
 
 #[test]
 fn unmarked_mode_emits_no_comments() {
@@ -940,15 +1168,21 @@ fn test_ap_isolate_rules_emitted_and_gated() {
     let mut cfg = make_cfg();
     // ON: one marked same-iface REJECT per tether iface, at FORWARD 2
     let joined: Vec<String> = dns_whitelist_daemon::iptables::build_ap_isolate_commands(&cfg)
-        .iter().map(|(_, c)| c.join(" ")).collect();
+        .iter()
+        .map(|(_, c)| c.join(" "))
+        .collect();
     assert_eq!(joined.len(), 4, "2 ifaces x (check+insert): {:?}", joined);
     for iface in ["wlan1", "eth0"] {
-        assert!(joined.iter().any(|c| *c == format!(
-            "-C {} -i {} -o {} -j REJECT --reject-with icmp-port-unreachable",
-            cfg.main_chain, iface, iface)));
-        assert!(joined.iter().any(|c| *c == format!(
-            "-I {} 2 -i {} -o {} -j REJECT --reject-with icmp-port-unreachable",
-            cfg.main_chain, iface, iface)));
+        assert!(joined.iter().any(|c| *c
+            == format!(
+                "-C {} -i {} -o {} -j REJECT --reject-with icmp-port-unreachable",
+                cfg.main_chain, iface, iface
+            )));
+        assert!(joined.iter().any(|c| *c
+            == format!(
+                "-I {} 2 -i {} -o {} -j REJECT --reject-with icmp-port-unreachable",
+                cfg.main_chain, iface, iface
+            )));
     }
     // OFF: nothing emitted
     cfg.ap_isolate = false;
@@ -968,8 +1202,8 @@ fn test_ap_isolate_stream_wiring() {
     let cfg = make_cfg();
     let stream = dns_whitelist_daemon::iptables::build_setup_stream(&cfg);
     let wl_jumps = stream.matches("-j WHITELIST").count();
-    let guards = stream.matches("-o wlan1 -j REJECT").count()
-        + stream.matches("-o eth0 -j REJECT").count();
+    let guards =
+        stream.matches("-o wlan1 -j REJECT").count() + stream.matches("-o eth0 -j REJECT").count();
     assert_eq!(guards, 2, "one guard per iface in the stream");
     // guards must come AFTER the jump line (append order → below it)
     let jump_pos = stream.find("-j WHITELIST").unwrap();
@@ -1063,13 +1297,24 @@ fn test_pair_sweep_deletes_marked_pairs_only() {
     for d in &deletes {
         assert_eq!(d[0], "-D");
         assert_eq!(d[1], "WHITELIST");
-        assert!(d.iter().any(|t| t == "dnswhitelist"), "marked delete: {:?}", d);
+        assert!(
+            d.iter().any(|t| t == "dnswhitelist"),
+            "marked delete: {:?}",
+            d
+        );
     }
-    let joined = deletes.iter().map(|d| d.join(" ")).collect::<Vec<_>>().join("\n");
+    let joined = deletes
+        .iter()
+        .map(|d| d.join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(joined.contains("--dports 22,80,123,443,1025:65535"));
     assert!(joined.contains("--sports 22,80,123,443,1025:65535"));
     assert!(joined.contains("-p icmp"));
-    assert!(!joined.contains("--sport 53"), "subnet DNS rule must not be swept");
+    assert!(
+        !joined.contains("--sport 53"),
+        "subnet DNS rule must not be swept"
+    );
     assert!(!joined.contains("REJECT"), "tail must not be swept");
     assert!(!joined.contains("NFLOG"), "nflog tail must not be swept");
 }
@@ -1124,7 +1369,11 @@ fn test_setup_stream_gen_carries_whitelist_ok_and_gated_fastpath() {
     // "line 2 failed" live)
     assert!(!stream.contains("-N WHITELIST_OK"));
     assert!(stream.contains("-F WHITELIST_OK"));
-    assert!(stream.contains(&format!("-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}", 7 << 26, CONNMARK_GEN_MASK)));
+    assert!(stream.contains(&format!(
+        "-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}",
+        7 << 26,
+        CONNMARK_GEN_MASK
+    )));
     assert!(stream.contains("-A WHITELIST_OK -j ACCEPT"));
     // the fastpath carries the gen mark
     assert!(stream.contains(&format!("--mark {}/{}", 7 << 26, CONNMARK_GEN_MASK)));
@@ -1134,7 +1383,9 @@ fn test_setup_stream_gen_carries_whitelist_ok_and_gated_fastpath() {
         if !line.starts_with("-A WHITELIST ") {
             continue;
         }
-        if line.contains("-m multiport") || (line.contains("-p udp") && line.contains("53") && !line.contains("853")) {
+        if line.contains("-m multiport")
+            || (line.contains("-p udp") && line.contains("53") && !line.contains("853"))
+        {
             assert!(
                 line.ends_with(&format!("-j {}", CONNMARK_OK_CHAIN)),
                 "allow rule must target the gen chain: {}",
@@ -1194,19 +1445,32 @@ fn test_whitelisted_chain_rule_matches_gen_shapes() {
     ));
     // icmp pair to gen chain
     assert!(whitelisted_chain_rule(
-        &format!("-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p icmp -m comment --comment dnswhitelist -j {}", CONNMARK_OK_CHAIN),
+        &format!(
+            "-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p icmp -m comment --comment dnswhitelist -j {}",
+            CONNMARK_OK_CHAIN
+        ),
         &cfg
     ));
     // CONNMARK set rule (in WHITELIST_OK; foreign MARK rejected)
     assert!(whitelisted_chain_rule(
-        &format!("-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}", 7u32 << 26, CONNMARK_GEN_MASK),
+        &format!(
+            "-A WHITELIST_OK -j CONNMARK --set-xmark {}/{}",
+            7u32 << 26,
+            CONNMARK_GEN_MASK
+        ),
         &cfg
     ));
     // foreign MARK still rejected
-    assert!(!whitelisted_chain_rule("-A FORWARD -j MARK --set-xmark 1", &cfg));
+    assert!(!whitelisted_chain_rule(
+        "-A FORWARD -j MARK --set-xmark 1",
+        &cfg
+    ));
     // a multiport rule to an unknown chain: NOT ours
     assert!(!whitelisted_chain_rule(
-        &format!("-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports {} -j FOREIGN_CHAIN", ALLOWED_PORTS_TCP),
+        &format!(
+            "-A WHITELIST -s 10.0.0.9 -d 1.2.3.4 -p tcp -m multiport --dports {} -j FOREIGN_CHAIN",
+            ALLOWED_PORTS_TCP
+        ),
         &cfg
     ));
 }
@@ -1257,7 +1521,9 @@ fn test_restart_window_shapes_marked_inline() {
         // kernel-canonical order: comment BEFORE the target (validated
         // live — comment-after-target -C/-D never match their inserts;
         // the anti-spoof rules accumulated 59 copies through this bug)
-        let marker = j.find("--comment dnswhitelist").expect("window must be marked");
+        let marker = j
+            .find("--comment dnswhitelist")
+            .expect("window must be marked");
         let target = j.rfind("-j DROP").unwrap();
         assert!(marker < target, "comment before target: {}", j);
     }
@@ -1273,7 +1539,9 @@ fn test_restart_window_shapes_marked_inline() {
         let j = del.join(" ");
         assert!(j.starts_with("-D FORWARD -s 192.168.4"), "shape: {}", j);
         assert!(j.ends_with("-j DROP"), "target terminal: {}", j);
-        let marker = j.find("--comment dnswhitelist").expect("removal must be marked");
+        let marker = j
+            .find("--comment dnswhitelist")
+            .expect("removal must be marked");
         let target = j.rfind("-j DROP").unwrap();
         assert!(marker < target, "comment before target (exact -D): {}", j);
     }
@@ -1313,8 +1581,13 @@ fn guard_input_jump_emitted_after_whitelist_in() {
     let cfg = make_cfg();
     let s = build_setup_stream(&cfg);
     let guard_jump = s.find("-j DNSWL_INPUT").expect("guard INPUT jump present");
-    let wl_in = s.find("-j WHITELIST_IN").expect("WHITELIST_IN jump present");
-    assert!(guard_jump > wl_in, "guard jump must follow the WHITELIST_IN jump in stream order");
+    let wl_in = s
+        .find("-j WHITELIST_IN")
+        .expect("WHITELIST_IN jump present");
+    assert!(
+        guard_jump > wl_in,
+        "guard jump must follow the WHITELIST_IN jump in stream order"
+    );
 }
 
 #[test]
@@ -1324,7 +1597,10 @@ fn guard_confinement_jumps_are_constant_candidates() {
     // never unruled (row E)
     let cfg = make_cfg();
     let s = build_setup_stream(&cfg);
-    for (i, iface) in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"].iter().enumerate() {
+    for (i, iface) in ["wlan1", "eth0", "usb0", "rndis0", "ncm0"]
+        .iter()
+        .enumerate()
+    {
         let expect = format!("-I FORWARD {} -i {} -j DNSWL_FWD_CONFINE", i + 2, iface);
         assert!(s.contains(&expect), "missing confinement jump: {}", expect);
     }
@@ -1383,7 +1659,16 @@ fn confinement_seat_ok_when_below_the_whitelist_jump() {
         "-i rndis0 -j DNSWL_FWD_CONFINE",
         "-i ncm0 -j DNSWL_FWD_CONFINE",
     ]);
-    assert!(confinement_seat(&rules, "WHITELIST", TETHER_CANDIDATES.iter().copied().collect::<Vec<_>>().as_slice()).is_ok());
+    assert!(confinement_seat(
+        &rules,
+        "WHITELIST",
+        TETHER_CANDIDATES
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .as_slice()
+    )
+    .is_ok());
 }
 
 #[test]
@@ -1415,7 +1700,13 @@ fn confinement_seat_err_plans_reseat_when_displaced() {
     ]);
     let plan = confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).expect_err("displaced");
     assert_eq!(
-        vec![(2, "wlan1".to_string()), (3, "eth0".into()), (4, "usb0".into()), (5, "rndis0".into()), (6, "ncm0".into())],
+        vec![
+            (2, "wlan1".to_string()),
+            (3, "eth0".into()),
+            (4, "usb0".into()),
+            (5, "rndis0".into()),
+            (6, "ncm0".into())
+        ],
         plan,
         "the re-seat plan: 1-based positions right below the whitelist jump",
     );
@@ -1436,7 +1727,10 @@ fn confinement_seat_err_when_missing_or_duplicated() {
         "-i usb0 -j DNSWL_FWD_CONFINE",
         "-i rndis0 -j DNSWL_FWD_CONFINE",
     ]);
-    assert!(confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).is_err(), "a duplicate breaks the order");
+    assert!(
+        confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).is_err(),
+        "a duplicate breaks the order"
+    );
 }
 
 #[test]
@@ -1449,13 +1743,24 @@ fn confinement_seat_err_when_excess_jumps() {
     let mut specs: Vec<&str> = vec!["-j WHITELIST"];
     for _ in 0..2 {
         for iface in TETHER_CANDIDATES {
-            specs.push(Box::leak(format!("-i {iface} -j DNSWL_FWD_CONFINE").into_boxed_str()));
+            specs.push(Box::leak(
+                format!("-i {iface} -j DNSWL_FWD_CONFINE").into_boxed_str(),
+            ));
         }
     }
     let rules = seat_rules(&specs);
-    let plan = confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).expect_err("excess must re-seat");
-    assert_eq!(plan.len(), TETHER_CANDIDATES.len(), "the collapse plans exactly one insert per candidate");
-    assert_eq!(plan[0], (2, "wlan1".to_string()), "the re-seat starts right below the whitelist jump");
+    let plan =
+        confinement_seat(&rules, "WHITELIST", &TETHER_CANDIDATES).expect_err("excess must re-seat");
+    assert_eq!(
+        plan.len(),
+        TETHER_CANDIDATES.len(),
+        "the collapse plans exactly one insert per candidate"
+    );
+    assert_eq!(
+        plan[0],
+        (2, "wlan1".to_string()),
+        "the re-seat starts right below the whitelist jump"
+    );
     assert_eq!(plan[4], (6, "ncm0".to_string()));
 }
 
@@ -1487,9 +1792,16 @@ fn iface_map_renumbering_old_client_misses_new_hits() {
         0x10067,
         "eth0".to_string(),
     ));
-    assert_eq!(dns_whitelist_daemon::listeners::iface_for_client(&m, client_old), None, "the old client's subnet is gone from the map — no stale anchoring");
     assert_eq!(
-        dns_whitelist_daemon::listeners::iface_for_client(&m, std::net::Ipv4Addr::new(10, 89, 164, 186)),
+        dns_whitelist_daemon::listeners::iface_for_client(&m, client_old),
+        None,
+        "the old client's subnet is gone from the map — no stale anchoring"
+    );
+    assert_eq!(
+        dns_whitelist_daemon::listeners::iface_for_client(
+            &m,
+            std::net::Ipv4Addr::new(10, 89, 164, 186)
+        ),
         Some("eth0".to_string())
     );
 }
@@ -1537,10 +1849,7 @@ fn guard_builders_match_mirror_fixture() {
          update the builder AND the fixture together, never one alone"
     );
 
-    let candidates: Vec<String> = sections["candidates"]
-        .iter()
-        .map(|v| v.join(" "))
-        .collect();
+    let candidates: Vec<String> = sections["candidates"].iter().map(|v| v.join(" ")).collect();
     assert_eq!(
         TETHER_CANDIDATES.to_vec(),
         candidates,
@@ -1549,9 +1858,6 @@ fn guard_builders_match_mirror_fixture() {
          never one alone (the app's DeviceStore must stay in lockstep)"
     );
 }
-
-
-
 
 #[test]
 fn cs_port53_c2_intercepted_by_redirect_both_protos() {
@@ -1564,7 +1870,11 @@ fn cs_port53_c2_intercepted_by_redirect_both_protos() {
     // loudly if a builder ever drops one of the two protos.
     let cfg = dns_whitelist_daemon::config::test_cfg(); // tether ifaces: wlan1, eth0
     let port = cfg.proxy_listen_port.to_string();
-    assert_eq!(cfg.tether_interfaces.len(), 2, "the fixture must cover both ifaces");
+    assert_eq!(
+        cfg.tether_interfaces.len(),
+        2,
+        "the fixture must cover both ifaces"
+    );
     for iface in &cfg.tether_interfaces {
         for proto in ["udp", "tcp"] {
             let spec = redirect_spec_marked(&cfg, iface, proto, &port);

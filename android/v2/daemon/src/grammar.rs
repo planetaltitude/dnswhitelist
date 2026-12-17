@@ -105,7 +105,10 @@ pub fn valid_ipv4_or_cidr(value: &str) -> Option<String> {
     };
     // canonical host form: python str() prints the network address with
     // /prefix; for strict=False the host bits are masked off.
-    let octets: Vec<u8> = addr_part.split('.').map(|o| o.parse::<u8>().unwrap()).collect();
+    let octets: Vec<u8> = addr_part
+        .split('.')
+        .map(|o| o.parse::<u8>().unwrap())
+        .collect();
     let addr = u32::from_be_bytes([octets[0], octets[1], octets[2], octets[3]]);
     let mask = if prefix == 0 {
         0u32
@@ -114,7 +117,18 @@ pub fn valid_ipv4_or_cidr(value: &str) -> Option<String> {
     };
     let net = addr & mask;
     let b = net.to_be_bytes();
-    Some(format!("{}.{}.{}.{}{}", b[0], b[1], b[2], b[3], if prefix_part.is_none() { "/32".to_string() } else { format!("/{}", prefix) }))
+    Some(format!(
+        "{}.{}.{}.{}{}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        if prefix_part.is_none() {
+            "/32".to_string()
+        } else {
+            format!("/{}", prefix)
+        }
+    ))
 }
 
 /// Load a per-proto IP whitelist file (linux organization). Every entry

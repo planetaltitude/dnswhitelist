@@ -87,7 +87,11 @@ fn test_truncated_query_invalid() {
 
 #[test]
 fn test_response_is_not_a_query() {
-    let resp = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    let resp = response(
+        &[rr("example.com", TYPE_A, &a("1.2.3.4"))],
+        "example.com",
+        TYPE_A,
+    );
     assert!(parse_query(&resp).is_none());
 }
 
@@ -97,7 +101,11 @@ fn test_response_is_not_a_query() {
 fn test_accepts_cname_target_ips() {
     let response = response(
         &[
-            rr("alias.example.", TYPE_CNAME, &encode_name("target.example.")),
+            rr(
+                "alias.example.",
+                TYPE_CNAME,
+                &encode_name("target.example."),
+            ),
             rr("target.example.", TYPE_A, &a("1.2.3.4")),
             rr("other.example.", TYPE_A, &a("5.6.7.8")),
         ],
@@ -128,7 +136,11 @@ fn test_includes_non_zero_as_without_cname() {
 fn test_zero_address_skipped_in_cname_chain() {
     let response = response(
         &[
-            rr("alias.example.", TYPE_CNAME, &encode_name("target.example.")),
+            rr(
+                "alias.example.",
+                TYPE_CNAME,
+                &encode_name("target.example."),
+            ),
             rr("target.example.", TYPE_A, &a("0.0.0.0")),
         ],
         "example.com",
@@ -161,16 +173,17 @@ fn test_a_at_qname_owner_alongside_cname_accepted() {
     // nothing in the logs (the media-amazon.com symptom).
     let response = response(
         &[
-            rr("media-amazon.com.", TYPE_CNAME, &encode_name("cdn.example.")),
+            rr(
+                "media-amazon.com.",
+                TYPE_CNAME,
+                &encode_name("cdn.example."),
+            ),
             rr("media-amazon.com.", TYPE_A, &a("9.10.11.12")),
         ],
         "media-amazon.com",
         TYPE_A,
     );
-    assert_eq!(
-        extract_valid_ips_from_wire(&response),
-        vec!["9.10.11.12"]
-    );
+    assert_eq!(extract_valid_ips_from_wire(&response), vec!["9.10.11.12"]);
 }
 
 #[test]
@@ -180,7 +193,11 @@ fn test_unrelated_owner_still_rejected_under_cname() {
     // is still dropped.
     let response = response(
         &[
-            rr("media-amazon.com.", TYPE_CNAME, &encode_name("cdn.example.")),
+            rr(
+                "media-amazon.com.",
+                TYPE_CNAME,
+                &encode_name("cdn.example."),
+            ),
             rr("unrelated.example.", TYPE_A, &a("5.6.7.8")),
         ],
         "media-amazon.com",
@@ -212,7 +229,11 @@ fn test_query_is_not_a_response() {
 
 #[test]
 fn test_truncated_response_returns_empty() {
-    let resp = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    let resp = response(
+        &[rr("example.com", TYPE_A, &a("1.2.3.4"))],
+        "example.com",
+        TYPE_A,
+    );
     for cut in [0usize, 8, 15, resp.len() - 1] {
         assert!(extract_valid_ips_from_wire(&resp[..cut]).is_empty());
     }
@@ -283,8 +304,7 @@ fn test_blocked_response_echoes_query_id() {
 
 #[test]
 fn test_blocked_response_invalid_name() {
-    assert!(build_blocked_response(1, &format!("{}.example", "a".repeat(64)), TYPE_A)
-        .is_none());
+    assert!(build_blocked_response(1, &format!("{}.example", "a".repeat(64)), TYPE_A).is_none());
 }
 
 /// Non-A blocked query → NODATA (NOERROR, an=0, question echoed):
@@ -320,11 +340,12 @@ fn test_blocked_response_aaaa_question_is_nodata() {
 
 #[test]
 fn test_blocked_response_non_address_question_is_nodata() {
-    for qtype in [16u16, 15, 255] { // TXT, MX, ANY
+    for qtype in [16u16, 15, 255] {
+        // TXT, MX, ANY
         let response = build_blocked_response(0x1234, "blocked.example", qtype).unwrap();
         assert_eq!(be16_at(&response, 6), 0); // ancount 0
         assert_eq!(be16_at(&response, 2) & 0xF, 0); // NOERROR
-        // the question echoes the original qtype
+                                                    // the question echoes the original qtype
         let qtype_off = 12 + (1 + 7 + 1 + 7 + 1);
         assert_eq!(be16_at(&response, qtype_off), qtype);
     }
@@ -350,7 +371,11 @@ fn test_aaaa_removed_a_kept() {
     let resp = response(
         &[
             rr("example.com", TYPE_A, &a("1.2.3.4")),
-            rr("example.com", TYPE_AAAA, &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            rr(
+                "example.com",
+                TYPE_AAAA,
+                &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
         ],
         "example.com",
         TYPE_A,
@@ -363,7 +388,11 @@ fn test_aaaa_removed_a_kept() {
 #[test]
 fn test_all_aaaa_leaves_zero_answers() {
     let resp = response(
-        &[rr("example.com", TYPE_AAAA, &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])],
+        &[rr(
+            "example.com",
+            TYPE_AAAA,
+            &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        )],
         "example.com",
         TYPE_A,
     );
@@ -388,7 +417,11 @@ fn test_garbage_passthrough() {
 fn test_stripped_response_still_relatable_to_query() {
     let resp = response(
         &[
-            rr("example.com", TYPE_AAAA, &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            rr(
+                "example.com",
+                TYPE_AAAA,
+                &vec![0x20, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
             rr("example.com", TYPE_A, &a("8.8.4.4")),
         ],
         "example.com",
@@ -403,7 +436,11 @@ fn test_stripped_response_still_relatable_to_query() {
 #[test]
 fn test_response_matches_query_positive() {
     let q = query("example.com", TYPE_A);
-    let mut r = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    let mut r = response(
+        &[rr("example.com", TYPE_A, &a("1.2.3.4"))],
+        "example.com",
+        TYPE_A,
+    );
     r[0] = q[0];
     r[1] = q[1];
     assert!(response_matches_query(&r, 0x1234, &q));
@@ -412,14 +449,22 @@ fn test_response_matches_query_positive() {
 #[test]
 fn test_response_matches_query_wrong_id() {
     let q = query("example.com", TYPE_A);
-    let r = response(&[rr("example.com", TYPE_A, &a("1.2.3.4"))], "example.com", TYPE_A);
+    let r = response(
+        &[rr("example.com", TYPE_A, &a("1.2.3.4"))],
+        "example.com",
+        TYPE_A,
+    );
     assert!(!response_matches_query(&r, 0x9999, &q));
 }
 
 #[test]
 fn test_response_matches_query_wrong_question() {
     let q = query("example.com", TYPE_A);
-    let r = response(&[rr("other.example", TYPE_A, &a("1.2.3.4"))], "other.example", TYPE_A);
+    let r = response(
+        &[rr("other.example", TYPE_A, &a("1.2.3.4"))],
+        "other.example",
+        TYPE_A,
+    );
     let mut r2 = r;
     r2[0] = 0x12;
     r2[1] = 0x34;
