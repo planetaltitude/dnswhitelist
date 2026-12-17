@@ -601,6 +601,22 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
+            "Note: the tether client's network icon showing \"!\" " +
+                "(\"connected, no internet\") is expected while the " +
+                "whitelist is ON — the OS's connectivity-check probe " +
+                "isn't whitelisted, so the firewall blocks it; the icon " +
+                "is the filtering working (often a feature, not a " +
+                "fault). To silence it, whitelist the client OS's " +
+                "connectivity-check domain (Android: " +
+                "connectivitycheck.gstatic.com) — on a dual-network " +
+                "client that also keeps it from silently routing around " +
+                "the tether instead of using the whitelist. The DNS " +
+                "redteam app (android/redteam) can verify what the " +
+                "tether actually passes.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
             "5. Turn the whitelist off with the Settings toggle " +
                 "(biometric-gated): the daemon pauses, tether clients " +
                 "switch to this phone's own DNS resolvers (unfiltered " +

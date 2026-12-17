@@ -201,6 +201,7 @@ Not in the stock search — the repo must be added once.
 
 | Symptom | Check |
 |---|---|
+| Client shows "!" ("no internet") | Expected while the whitelist is ON — the OS's connectivity-check probe isn't whitelisted, so the firewall blocks it (often a feature, not a fault). Silence: whitelist the client OS's check domain (Android: `connectivitycheck.gstatic.com`); on a dual-network client that also prevents silent route-around. Verify what the tether passes with the DNS redteam app (`android/redteam`). |
 | Clients have no connectivity | Is the app running (foreground-service notification)? Whitelist imported? `whitelist not loaded` in the log = unpaired/rejected. |
 | Domain doesn't resolve | Is it in the whitelist (Domains page)? Check the Logs page for `[-] Blocked:` — use the inline whitelist button. |
 | "Daemon keeps exiting" notification | Open the app to retry; check Logs for the failure. |
