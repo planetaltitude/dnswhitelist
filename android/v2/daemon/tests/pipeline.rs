@@ -373,3 +373,297 @@ fn test_duplicate_touch_refreshes_retention() {
     let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS - 1);
     assert_eq!((kept, removed.len()), (1, 0));
 }
+
+// === Cobalt-Strike-style C2 channels — the DNS gate's unit pins ===
+//
+// The whitelist's L3/L4 model: the resolver answers ONLY whitelisted
+// domains, and a forward pair is learned ONLY from an A answer — so a
+// beacon's data channel (TXT/NULL) never authorizes a transport
+// channel. These tests pin that split, plus the documented
+// granularity limits (CNAME chains, the trusted upstream).
+
+/// wire_query with an explicit qtype — CS beacons ride TXT(16)/NULL(10),
+/// not just A.
+fn wire_query_qtype(qname: &str, qtype: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for label in qname.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out
+}
+
+/// An upstream TXT answer (one length-prefixed character-string).
+fn upstream_txt_response(qname: &str, payload: &[u8], query_id: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&query_id.to_be_bytes());
+    out.extend_from_slice(&0x8180u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&encode_name(qname));
+    out.extend_from_slice(&16u16.to_be_bytes()); // TYPE_TXT
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&encode_name(qname));
+    out.extend_from_slice(&16u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&((payload.len() + 1) as u16).to_be_bytes());
+    out.push(payload.len() as u8);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// An upstream CNAME-chain answer: qname CNAMEs to `target`, which
+/// carries an A for `ip`.
+fn upstream_cname_response(qname: &str, target: &str, ip: [u8; 4], query_id: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&query_id.to_be_bytes());
+    out.extend_from_slice(&0x8180u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&2u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&encode_name(qname));
+    out.extend_from_slice(&TYPE_A.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    // RR1: the CNAME
+    let target_enc = encode_name(target);
+    out.extend_from_slice(&encode_name(qname));
+    out.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&(target_enc.len() as u16).to_be_bytes());
+    out.extend_from_slice(&target_enc);
+    // RR2: the chain's A
+    out.extend_from_slice(&target_enc);
+    out.extend_from_slice(&TYPE_A.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&60u32.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip);
+    out
+}
+
+#[test]
+fn cs_txt_beacon_learns_no_transport_pair() {
+    // THE anti-CS-DNS pin: a whitelisted domain's TXT beacon channel is
+    // FORWARDED (the whitelist is domain-granular, not qtype-granular)
+    // but the pair-learning gate (qtype == A only) never fires — the
+    // beacon's TXT data channel authorizes NO transport channel: its
+    // TCP/UDP to the C2 stays fail-closed REJECT.
+    let mut p = make_pipeline(&["c2.evil.example"], 100);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let upstream = upstream_txt_response("data.c2.evil.example", b"beacon-metadata", 0x1234);
+    let out = p.handle_query(
+        &wire_query_qtype("data.c2.evil.example", 16),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(upstream.clone())]),
+        &mut sink,
+    );
+    match out {
+        QueryOutcome::Forwarded(r) => assert_eq!(r, upstream),
+        _ => panic!("the whitelisted domain's TXT is forwarded (documented domain granularity)"),
+    }
+    // NO pair, NO dns_seen entry: the TXT channel is data-flow-only.
+    assert!(sink.pairs.is_empty(), "TXT answers must never learn pairs");
+    assert!(
+        !p.dns_seen_v4
+            .contains_key(&("192.168.43.50".to_string(), "6.6.6.6".to_string())),
+        "no dns_seen provenance from a TXT answer"
+    );
+    // the contrast: the SAME domain via an A query learns the pair —
+    // the gate is the qtype, not the domain
+    let a_out = p.handle_query(
+        &wire_query_qtype("data.c2.evil.example", TYPE_A),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(upstream_a_response(
+            "data.c2.evil.example",
+            [6, 6, 6, 6],
+            0x1234,
+        ))]),
+        &mut sink,
+    );
+    assert!(matches!(a_out, QueryOutcome::Forwarded(_)));
+    assert_eq!(
+        sink.pairs,
+        vec![("192.168.43.50".to_string(), "6.6.6.6".to_string())]
+    );
+}
+
+#[test]
+fn cs_beacon_qtype_matrix_blocked() {
+    // every qtype a CS DNS beacon cycle uses, against a NON-whitelisted
+    // domain: A → the classic sinkhole (one A 0.0.0.0); everything else
+    // → NODATA (NOERROR, empty answer) — the beacon's data channel
+    // reads empty and dies. No panic, no record, no exception.
+    let mut p = make_pipeline(&["google.com"], 100);
+    let mut sink = RecordingSink { pairs: vec![] };
+    for qtype in [TYPE_A, 16u16, 10u16, TYPE_AAAA, TYPE_CNAME] {
+        let out = p.handle_query(
+            &wire_query_qtype("c2.evil.example", qtype),
+            "192.168.43.50",
+            &mut queue_fetch(vec![None]),
+            &mut sink,
+        );
+        match out {
+            QueryOutcome::Blocked(r) => {
+                let expected = build_blocked_response(0x1234, "c2.evil.example", qtype).unwrap();
+                assert_eq!(r, expected, "qtype {qtype}");
+                // non-A: NOERROR with an EMPTY answer section (NODATA —
+                // the beacon reads "no records", not an error)
+                if qtype != TYPE_A {
+                    assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 0, "qtype {qtype}");
+                    assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0, "qtype {qtype}");
+                }
+            }
+            _ => panic!("qtype {qtype} must be blocked for a non-whitelisted domain"),
+        }
+    }
+    assert!(sink.pairs.is_empty());
+}
+
+#[test]
+fn cs_beacon_subdomain_shapes() {
+    // subdomain-encoded beacon queries: judged on the BASE domain
+    // (suffix match), the qname lowercased (0x20 randomization), the
+    // length bounds enforced without panic.
+    let mut p = make_pipeline(&["evil.example"], 100);
+    let mut sink = RecordingSink { pairs: vec![] };
+    // a 63-char base32 label under a whitelisted base → forwarded
+    let b32 = "abcdefghijklmnopqrstuvwxyz234567";
+    let label: String = b32.repeat(3).chars().take(63).collect();
+    assert_eq!(label.len(), 63);
+    let beacon_q = format!("{label}.data.evil.example");
+    let out = p.handle_query(
+        &wire_query_qtype(&beacon_q, 16),
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
+    // whitelisted base + a failed upstream = SERVFAIL (the JUDGMENT
+    // forwarded the beacon query — Blocked would mean the base match
+    // failed); the subdomain rides the base's whitelist entry
+    assert!(matches!(out, QueryOutcome::Servfail(_)));
+    // 0x20 case randomization (beacons random-case the qname): the
+    // query wire carries MiXeD case; the parse lowercases → matched
+    let mut mixed = wire_query_qtype("DaTa.Evil.Example", 16);
+    // overwrite the qname labels' case in the wire bytes (offset 12)
+    for b in mixed.iter_mut().skip(12) {
+        if b.is_ascii_alphabetic() {
+            *b ^= 0x20;
+        }
+    }
+    let out = p.handle_query(
+        &mixed,
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
+    assert!(matches!(out, QueryOutcome::Servfail(_)));
+    // the same shapes against a NON-whitelisted base → blocked (the
+    // encoded payload changes nothing)
+    let out = p.handle_query(
+        &wire_query_qtype(&format!("{label}.data.other.example"), 16),
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
+    assert!(matches!(out, QueryOutcome::Blocked(_)));
+    // an over-long beacon name stack (the 253-char grammar bound) →
+    // dropped, never a panic
+    let mut huge = String::new();
+    while huge.len() < 260 {
+        huge.push_str("abcdefgh.");
+    }
+    let out = p.handle_query(
+        &wire_query_qtype(huge.trim_end_matches('.'), 16),
+        "192.168.43.50",
+        &mut queue_fetch(vec![None]),
+        &mut sink,
+    );
+    assert!(matches!(out, QueryOutcome::Drop));
+    assert!(sink.pairs.is_empty());
+}
+
+#[test]
+fn cs_cname_chain_pair_granularity() {
+    // the documented granularity limit, consciously pinned: a
+    // whitelisted origin whose answer is a CNAME chain to a
+    // non-whitelisted C2 host — the CHAIN-RESOLVED A is learned (the
+    // whitelist is name-granular, the pair is IP-granular), so the C2
+    // behind a legit origin's CNAME forwards. Closing it means name-
+    // chained egress filtering — a different product layer.
+    let mut p = make_pipeline(&["origin.example"], 100);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let upstream = upstream_cname_response("origin.example", "c2.host.example", [6, 6, 6, 6], 0x1234);
+    let out = p.handle_query(
+        &wire_query("origin.example"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(upstream.clone())]),
+        &mut sink,
+    );
+    match out {
+        QueryOutcome::Forwarded(r) => assert_eq!(r, upstream),
+        _ => panic!("expected forwarded"),
+    }
+    assert_eq!(
+        sink.pairs,
+        vec![("192.168.43.50".to_string(), "6.6.6.6".to_string())]
+    );
+    // the counter: a CNAME chain with NO terminating A learns nothing
+    // (no answer address → no pair → the transport stays dark)
+    let mut p2 = make_pipeline(&["origin.example"], 100);
+    let mut sink2 = RecordingSink { pairs: vec![] };
+    let mut bare = upstream_cname_response("origin.example", "dangling.example", [0, 0, 0, 0], 0x1234);
+    // rewrite RR2's rdlength to 0 (a dangling target: no A record data)
+    // — simpler: build the chain with a 0.0.0.0 A, which the extractor
+    // skips (the zero-address rule)
+    let _ = &mut bare;
+    let upstream2 = upstream_cname_response("origin.example", "dangling.example", [0, 0, 0, 0], 0x1234);
+    let out = p2.handle_query(
+        &wire_query("origin.example"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(upstream2)]),
+        &mut sink2,
+    );
+    assert!(matches!(out, QueryOutcome::Forwarded(_)));
+    assert!(sink2.pairs.is_empty(), "a 0.0.0.0 chain learns no pair");
+}
+
+#[test]
+fn cs_forged_upstream_answer_learns_pair() {
+    // THE TRUST BOUNDARY, made explicit: the configured DoT upstream is
+    // trusted. A hostile/spoofing upstream answering a WHITELISTED
+    // domain with the C2's IP creates a REAL pair — nothing at this
+    // layer can distinguish it (the whitelist's authority IS the
+    // upstream's answers). The counterweights: the upstream is the
+    // user's own DoT choice over an authenticated channel, and the
+    // pair dies with the whitelist entry (retention). Pinning the
+    // model so a future "hardening" is a conscious design change.
+    let mut p = make_pipeline(&["google.com"], 100);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let forged = upstream_a_response("google.com", [6, 6, 6, 6], 0x1234);
+    let out = p.handle_query(
+        &wire_query("google.com"),
+        "192.168.43.50",
+        &mut queue_fetch(vec![Some(forged)]),
+        &mut sink,
+    );
+    assert!(matches!(out, QueryOutcome::Forwarded(_)));
+    assert_eq!(
+        sink.pairs,
+        vec![("192.168.43.50".to_string(), "6.6.6.6".to_string())],
+        "the trusted upstream's answer IS the whitelist's truth"
+    );
+}

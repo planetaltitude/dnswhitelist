@@ -245,6 +245,11 @@ class DnswlFirewallTest {
                 "-o" -> if (!ifaceMatch(p.outIf, t[i + 1])) return false
                 "-p" -> if (p.proto != t[i + 1]) return false
                 "--dport" -> if (p.dport != t[i + 1].toIntOrNull()) return false
+                // the pair grammar's port lists (ALLOWED_PORTS_TCP/UDP):
+                // "22,80,123,443,1025:65535" — comma-separated, each
+                // item a port or a low:high inclusive range
+                "--dports" -> if (!portListMatch(p.dport, t[i + 1])) return false
+                "--sports" -> if (!portListMatch(p.sport, t[i + 1])) return false
                 // the conntrack ORIGINAL-port match: in the simulator's
                 // raw-packet model the client's pre-NAT dport IS the
                 // packet's dport — the ctorig match and the plain dport
@@ -269,7 +274,7 @@ class DnswlFirewallTest {
                 "-m", "-j", "-g" -> { /* module/target: handled by caller */ }
             }
             i += when (t[i]) {
-                "-i", "-o", "-p", "--dport", "--sport", "-d", "-s", "--ctstate",
+                "-i", "-o", "-p", "--dport", "--dports", "--sport", "--sports", "-d", "-s", "--ctstate",
                 "--ctorigdstport",
                 "--mark", "--reject-with", "--comment", "--to-ports" -> 2
                 else -> 1
@@ -281,6 +286,20 @@ class DnswlFirewallTest {
     private fun ifaceMatch(actual: String, pattern: String): Boolean =
         if (pattern.endsWith("+")) actual.startsWith(pattern.removeSuffix("+"))
         else actual == pattern
+
+    /** The pair grammar's port list: "22,80,123,443,1025:65535" —
+     *  comma-separated ports and low:high inclusive ranges. */
+    private fun portListMatch(port: Int, list: String): Boolean =
+        list.split(",").any { item ->
+            val range = item.split(":")
+            if (range.size == 2) {
+                val lo = range[0].toIntOrNull() ?: return false
+                val hi = range[1].toIntOrNull() ?: return false
+                port in lo..hi
+            } else {
+                port == item.toIntOrNull()
+            }
+        }
 
     /** CIDR match for -s/-d values that carry a prefix (the P2P gate's
      *  `-s 10.36.1.0/24 -d 10.36.1.0/24` jumps): v4 dotted-quad, the
@@ -350,10 +369,16 @@ class DnswlFirewallTest {
         }
         if (daemonOn) {
             // the daemon's whitelist shape (mirrors the Rust builders'
-            // output — keep these fixtures in lockstep with iptables.rs)
+            // output — keep these fixtures in lockstep with iptables.rs:
+            // the pair grammar is PORT-SCOPED — ALLOWED_PORTS_TCP
+            // "22,80,123,443,1025:65535", ALLOWED_PORTS_UDP
+            // "123,443,1025:65535", both directions, plus icmp)
             ipt.run(Family.V4, listOf("-N", "WHITELIST"))
             ipt.run(Family.V4, listOf("-I", "FORWARD", "1", "-j", "WHITELIST"))
-            ipt.run(Family.V4, listOf("-A", "WHITELIST", "-d", "1.2.3.4", "-j", "ACCEPT"))
+            ipt.run(Family.V4, listOf("-A", "WHITELIST", "-s", "192.168.43.50", "-d", "1.2.3.4", "-p", "tcp", "-m", "multiport", "--dports", "22,80,123,443,1025:65535", "-j", "ACCEPT"))
+            ipt.run(Family.V4, listOf("-A", "WHITELIST", "-s", "1.2.3.4", "-d", "192.168.43.50", "-p", "tcp", "-m", "multiport", "--sports", "22,80,123,443,1025:65535", "-j", "ACCEPT"))
+            ipt.run(Family.V4, listOf("-A", "WHITELIST", "-s", "192.168.43.50", "-d", "1.2.3.4", "-p", "udp", "-m", "multiport", "--dports", "123,443,1025:65535", "-j", "ACCEPT"))
+            ipt.run(Family.V4, listOf("-A", "WHITELIST", "-s", "1.2.3.4", "-d", "192.168.43.50", "-p", "udp", "-m", "multiport", "--sports", "123,443,1025:65535", "-j", "ACCEPT"))
             ipt.run(Family.V4, listOf("-A", "WHITELIST", "-j", "REJECT"))
             // the v6 fail-closed inline REJECTs (build_ipv6_block_commands'
             // shape: every tether proto REJECTed inline in v6 FORWARD —
@@ -1112,6 +1137,62 @@ class DnswlFirewallTest {
         val ipt = systemIpt(daemonOn = true, afwall = false)
         assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 853, dst = "45.83.223.209", sport = 40000)))
         assertFalse(verdict(ipt, Family.V6, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 853, sport = 40000)))
+    }
+
+    /** RT6 — the CS default listener: the beacon's :4444 (and any
+     *  malleable high port) to a NON-learned destination — the port
+     *  grammar is irrelevant outside a pair: no DNS, no pair, the tail
+     *  REJECTs regardless of the port (the "no query, no pair"
+     *  invariant — a hardcoded-IP C2 gains nothing from port choice).
+     *  The DOCUMENTED L4 PERMISSIVENESS, consciously pinned: :4444 to
+     *  a LEARNED pair ACCEPTs (4444 ∈ 1025:65535) — the pair grammar
+     *  is port-scoped but wide; tightening it is a deliberate
+     *  grammar change, not a bug fix. */
+    @Test
+    fun redteam_csDefaultListener_portScoping() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // hardcoded-IP C2 on the default listener: no query was ever
+        // resolved, no pair exists — the port is irrelevant, the tail
+        // rejects
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 4444, dst = "6.6.6.6", sport = 40000)))
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "udp", dport = 4444, dst = "6.6.6.6", sport = 40000)))
+        // the DOCUMENTED LIMIT: :4444 to the LEARNED pair rides the
+        // 1025:65535 hole
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 4444, dst = "1.2.3.4", sport = 40000)))
+        // the grammar's edges are exact: 1024 is OUTSIDE 1025:65535 —
+        // a learned pair does NOT open it
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 1024, dst = "1.2.3.4", sport = 40000)))
+        // 1025 — the range's first port — is IN
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "eth0", outIf = "tun0", proto = "tcp", dport = 1025, dst = "1.2.3.4", sport = 40000)))
+    }
+
+    /** RT9 — the CS pivot callbacks: the C2 dialing BACK through the
+     *  tunnel. Three truths, pinned separately: (1) the C2 behind a
+     *  LEARNED pair can dial the tether client's own address — the
+     *  pair's return-direction rule accepts it (the same bidirectional-
+     *  pair L4 permissiveness as RT6 — documented, not a surprise);
+     *  (2) the same dial from a NON-paired source dies at the tail;
+     *  (3) the C2 dialing the PHONE itself — the INPUT baseline's
+     *  terminal DROP: the phone is never addressable from the tunnel
+     *  side beyond DNS/DHCP. */
+    @Test
+    fun redteam_csPivotCallbacks_pairScoped() {
+        val ipt = systemIpt(daemonOn = true, afwall = false)
+        // (1) the paired C2's pivot dial to the client's tether address:
+        // the pair's return-direction rule (-s 1.2.3.4 -d the client,
+        // --sports the grammar) accepts it — the DOCUMENTED
+        // bidirectional-pair limit
+        assertTrue(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "tun0", outIf = "eth0", proto = "tcp", src = "1.2.3.4", dst = "192.168.43.50", sport = 4444, dport = 445)))
+        // (2) the same dial from a NON-paired source: the tail rejects
+        assertFalse(verdict(ipt, Family.V4, "FORWARD", Packet(inIf = "tun0", outIf = "eth0", proto = "tcp", src = "9.9.9.9", dst = "192.168.43.50", dport = 445, sport = 4444)))
+        // (3) the C2 dialing the PHONE itself: the INPUT baseline's
+        // terminal DROP (the phone answers DNS/DHCP only)
+        assertFalse(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "tun0", proto = "tcp", dport = 445, sport = 4444, ctstate = "NEW")))
+        // the distinction that matters: the CLIENT's own established
+        // pair-flow's return leg is conntrack-ESTABLISHED — the INPUT
+        // baseline RETURNs it (that is the client's own connection,
+        // not a C2 dial)
+        assertTrue(verdict(ipt, Family.V4, "INPUT", Packet(inIf = "tun0", proto = "tcp", dport = 40000, sport = 443, ctstate = "ESTABLISHED")))
     }
 
     /** The mirror lock: the app's static guard builders must equal the

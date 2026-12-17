@@ -1552,3 +1552,33 @@ fn guard_builders_match_mirror_fixture() {
 
 
 
+
+#[test]
+fn cs_port53_c2_intercepted_by_redirect_both_protos() {
+    // RT7's daemon-side pin: an external :53 C2 (iodine-style) is
+    // unreachable BY CONSTRUCTION — the REDIRECT owns udp AND tcp :53
+    // on EVERY tether iface, so the client's :53 always lands on OUR
+    // resolver, which refuses non-whitelisted domains (the blocked
+    // qtype matrix's NODATA). A tcp-only or udp-only gap in the
+    // redirect set = an unintercepted C2 channel; this test fails
+    // loudly if a builder ever drops one of the two protos.
+    let cfg = dns_whitelist_daemon::config::test_cfg(); // tether ifaces: wlan1, eth0
+    let port = cfg.proxy_listen_port.to_string();
+    assert_eq!(cfg.tether_interfaces.len(), 2, "the fixture must cover both ifaces");
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            let spec = redirect_spec_marked(&cfg, iface, proto, &port);
+            let joined = spec.join(" ");
+            assert!(
+                joined.contains(&format!("-i {}", iface))
+                    && joined.contains(&format!("-p {}", proto))
+                    && joined.contains("--dport 53")
+                    && joined.contains(&format!("--to-ports {}", port)),
+                "the {} :53 REDIRECT must exist for iface {}: [{}]",
+                proto,
+                iface,
+                joined
+            );
+        }
+    }
+}
