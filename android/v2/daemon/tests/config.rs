@@ -671,3 +671,123 @@ fn v6_plane_verdict_requires_both_legs() {
     assert!(!v6_plane_verdict(false, true));
     assert!(!v6_plane_verdict(false, false));
 }
+
+// === the wlan0/wlan1 topology: the route table decides the roles, never the name ===
+
+#[test]
+fn topology_wlan0_upstream_wlan1_tether() {
+    // the canonical two-wlan topology: wlan0 = the station (the default
+    // route), wlan1 = the AP (the tether). The code never assumes
+    // 0=upstream/1=tether — the route table decides.
+    let mut cfg = test_cfg(); // all_tether_interfaces = [wlan1, eth0]
+    cfg.subnets_explicit = false;
+    cfg.tether_subnets = vec![];
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let l2 = lines.clone();
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("wlan0"),
+        &["wlan0".to_string()],
+        &|i| {
+            if i == "wlan1" {
+                vec!["192.168.43.1/24".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        &move |m: String| l2.borrow_mut().push(m),
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.1/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(joined.contains("wlan1 = TETHER"), "{}", joined);
+    // wlan0 is not a candidate → no per-iface verdict line for it; the
+    // upstream determination logs through the header line instead.
+    assert!(joined.contains("upstream iface: wlan0"), "{}", joined);
+    assert!(!joined.contains("wlan0 = TETHER"), "{}", joined);
+}
+
+#[test]
+fn topology_config_listed_upstream_still_excluded() {
+    // the reversal case: a config that LISTS wlan0 as a tether iface
+    // (a single-radio device where wlan0 doubles as the AP). The route
+    // table wins: wlan0 is the upstream → excluded despite the config.
+    let mut cfg = test_cfg();
+    cfg.all_tether_interfaces = vec!["wlan0".into(), "wlan1".into()];
+    cfg.subnets_explicit = false;
+    cfg.tether_subnets = vec![];
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let l2 = lines.clone();
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("wlan0"),
+        &["wlan0".to_string()],
+        &|i| {
+            if i == "wlan1" {
+                vec!["192.168.43.1/24".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        &move |m: String| l2.borrow_mut().push(m),
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    let joined = lines.borrow().join("\n");
+    assert!(joined.contains("wlan0 = UPSTREAM"), "{}", joined);
+}
+
+#[test]
+fn topology_numbering_inverted_roles_follow_the_route() {
+    // the numbering INVERTED: wlan1 is the upstream (the default route)
+    // and wlan0 is the AP. If any code assumed 0=upstream/1=tether this
+    // would misbehave — assert the roles follow the route, not the name.
+    let mut cfg = test_cfg();
+    cfg.all_tether_interfaces = vec!["wlan0".into(), "wlan1".into()];
+    cfg.subnets_explicit = false;
+    cfg.tether_subnets = vec![];
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let l2 = lines.clone();
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("wlan1"),
+        &["wlan1".to_string()],
+        &|i| {
+            if i == "wlan0" {
+                vec!["192.168.43.1/24".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        &move |m: String| l2.borrow_mut().push(m),
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan0"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.1/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(joined.contains("wlan1 = UPSTREAM"), "{}", joined);
+    assert!(joined.contains("wlan0 = TETHER"), "{}", joined);
+}
+
+#[test]
+fn topology_explicit_config_wlan0_upstream_excluded() {
+    // the c766964 regression, re-pinned for this topology: explicit
+    // subnets + a config-listed wlan0 + wlan0 IS the default route →
+    // the role exclusion still fires (the both-ends fix).
+    let mut cfg = test_cfg();
+    cfg.all_tether_interfaces = vec!["wlan0".into(), "wlan1".into()];
+    cfg.tether_interfaces = vec!["wlan0".into(), "wlan1".into()];
+    cfg.tether_subnets = vec!["192.168.42.1/24".into(), "192.168.43.1/24".into()];
+    cfg.subnets_explicit = true;
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let l2 = lines.clone();
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("wlan0"),
+        &["wlan0".to_string()],
+        &|_i| Vec::new(),
+        &move |m: String| l2.borrow_mut().push(m),
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.1/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(joined.contains("wlan0 = UPSTREAM"), "{}", joined);
+}

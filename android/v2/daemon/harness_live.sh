@@ -42,6 +42,22 @@ setsid nohup su -c "$BIN $D/harness_config.json" >/data/local/tmp/harness.log 2>
 sleep 4
 grep -E "listening|whitelist|unpaired|FORWARD" /data/local/tmp/harness.log | tr -d '\0' | head -6
 
+echo "--- topology assertions (the route table decides the roles, never the name) ---"
+UP_IFACE=$(ip route show default 2>/dev/null | head -1 | awk '{print $5}')
+echo "upstream iface (default route): ${UP_IFACE:-NONE}"
+for t in wlan1 eth0 usb0 rndis0 ncm0; do
+  if [ "$UP_IFACE" = "$t" ]; then
+    echo "[!] $UP_IFACE is BOTH the default route AND a tether candidate — the role"
+    echo "    exclusion drops it from the tether set (the client-side role; c766964)."
+  fi
+done
+ip link show wlan1 >/dev/null 2>&1 || \
+  echo "[!] no wlan1 on this device — if the AP is named differently (ap0/swlan0), add the name to the signed config's TETHER_INTERFACES (it is outside the candidate set: no confinement, no REDIRECT)"
+ip -6 addr show 2>/dev/null | grep inet6 | grep -v fe80 >/dev/null 2>&1 && \
+  echo "v6: a global v6 address exists on some iface (see the per-iface verdicts below)" || \
+  echo "v6: no global v6 anywhere — the v6 plane stays disabled (the fail-closed REJECT posture)"
+grep -E "upstream iface|iface verdict|v6 plane|final tether config|iface families" /data/local/tmp/harness.log | tr -d '\0' || true
+
 echo "--- now resolve from the tether client (should FAIL: unpaired/empty) ---"
 echo "--- then: harness stage 2 signs a whitelist (needs the app; for now use)
 --- kill the daemon and check teardown:"

@@ -157,3 +157,32 @@ fixture-locked (`guard_mirror.spec [candidates]`).
 The invariant that cuts across every row: **neither state leaks the
 tether past the tunnel**, and the phone's INPUT stays locked down in
 every state (the static baseline keys on nothing).
+
+## The topology note: the route table decides the roles, never the name
+
+The diagrams say "wlan1 (the AP)" and "rmnet0/wlan0 (the uplink)" —
+those numbers are the test device's fact, not the code's assumption.
+The code decides upstream-vs-tether from the routing table
+(`detect_upstream_iface` = the default route's device) and excludes
+that iface from the tether set in BOTH config modes — explicit
+subnets included (`c766964`; the unit tests pin it as
+`topology_*` in `tests/config.rs`, and `tests/iptables.rs` asserts
+the emitted tether-plane commands never name the uplink).
+
+Consequences worth pinning:
+
+- The canonical two-wlan topology (wlan0 = the station, wlan1 = the
+  AP) works because wlan0 is the default route, not because of its
+  name — the inverted numbering (wlan1 upstream, wlan0 AP) resolves
+  the same way.
+- A wired variant (a USB-ethernet dongle as eth0 upstream, an eth1
+  tether) reverses eth0's config classification by construction: the
+  route check removes eth0 from the tether set despite its config
+  membership, and **eth1 must be added** to the signed config's
+  `TETHER_INTERFACES` — and, for the row-E lockdown, to the candidate
+  set (`guard_mirror.spec [candidates]`, both sides) — otherwise an
+  eth1 tether client has no confinement (a fail-open hole in the OFF
+  posture).
+- Devices whose AP iface is named outside the candidate set (`ap0`,
+  `swlan0`) need the name added to the config; the live harness
+  (`harness_live.sh`) fails loudly with that guidance.

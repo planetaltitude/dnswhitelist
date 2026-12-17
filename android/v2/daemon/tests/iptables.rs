@@ -1892,3 +1892,55 @@ fn cs_port53_c2_intercepted_by_redirect_both_protos() {
         }
     }
 }
+
+// === the wlan0/wlan1 topology: nothing aims at the uplink ===
+
+#[test]
+fn topology_wlan0_upstream_no_tether_plane_on_the_uplink() {
+    use dns_whitelist_daemon::config::{resolve_tether_subnets_core, test_cfg};
+
+    // resolve exactly like the daemon does: config [wlan1, eth0],
+    // the default route on wlan0 (the station), wlan1 carries the AP.
+    let mut cfg = test_cfg();
+    cfg.subnets_explicit = false;
+    cfg.tether_subnets = vec![];
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("wlan0"),
+        &["wlan0".to_string()],
+        &|i| {
+            if i == "wlan1" {
+                vec!["192.168.43.1/24".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        &|_m| {},
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+
+    // every tether-plane builder iterates tether_interfaces — assert the
+    // emitted commands carry wlan1 and NEVER the uplink.
+    let cmds = build_inbound_baseline_commands(&cfg);
+    let joined: String = cmds
+        .iter()
+        .flat_map(|(_f, a)| a.iter().cloned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        joined.contains("wlan1"),
+        "the tether iface's rules must exist: {joined}"
+    );
+    assert!(
+        !joined.contains("wlan0"),
+        "tether-plane rules must never aim at the uplink: {joined}"
+    );
+
+    // the REDIRECT specs are per-iface: the tether iface only.
+    for iface in &cfg.tether_interfaces {
+        let spec = redirect_spec_marked(&cfg, iface, "udp", "5353");
+        let joined = spec.join(" ");
+        assert!(joined.contains(&format!("-i {iface}")), "{joined}");
+        assert!(!joined.contains("wlan0"), "{joined}");
+    }
+}
