@@ -674,6 +674,10 @@ pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     // resolves AAAA, the tunnel carries no v6, the v6 egress dies at the
     // confinement tail) are only explicable with this fact in the log.
     log_iface_families(upstream.as_deref(), log);
+    // the v6 plane's capability verdict, per tether iface (logging only
+    // in this stage — the fail-closed REJECT plane governs until the v6
+    // stages land)
+    log_v6_plane(cfg, log);
 }
 
 /// The interface names from /proc/net/dev — the kernel's live iface
@@ -696,7 +700,17 @@ pub fn list_ifaces() -> Vec<String> {
 /// nothing branches on it.
 pub fn iface_families(iface: &str) -> (bool, bool) {
     let v4 = !detect_iface_addresses(iface).is_empty();
-    let v6 = match std::process::Command::new("ip")
+    let v6 = iface_has_global_v6(iface);
+    (v4, v6)
+}
+
+/// Whether ONE iface carries a non-link-local v6 address. The v6
+/// plane's per-iface capability signal (`ip -6 addr show dev`): a
+/// global/ULA address means the tether handed this iface a prefix the
+/// plane could serve. Link-local `fe80::` is present on every up iface
+/// and answers nothing — never counted.
+pub fn iface_has_global_v6(iface: &str) -> bool {
+    match std::process::Command::new("ip")
         .args(["-6", "addr", "show", "dev", iface])
         .output()
     {
@@ -704,8 +718,85 @@ pub fn iface_families(iface: &str) -> (bool, bool) {
             .lines()
             .any(|l| l.contains("inet6") && !l.contains("fe80")),
         _ => false,
-    };
-    (v4, v6)
+    }
+}
+
+/// The /proc/net/ipv6_route parse core (unit-testable): the ifaces of
+/// every DEFAULT v6 route (destination = all-zeros /0), in table order,
+/// deduped. The v6 plane's tunnel-leg signal: a default route on a
+/// NON-tether iface means the phone can route v6 somewhere upstream
+/// (wlan0/rmnet0/tailscale0 — the name is not assumed to be `tun*`).
+pub fn parse_default_v6_route_ifaces(text: &str) -> Vec<String> {
+    const ZERO_DEST: &str = "00000000000000000000000000000000";
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // dst(32hex) dstlen src srclen nexthop metric refcnt use flags dev
+        if f.len() >= 10 && f[0] == ZERO_DEST && f[1] == "00" {
+            let iface = f[9].to_string();
+            if !out.contains(&iface) {
+                out.push(iface);
+            }
+        }
+    }
+    out
+}
+
+pub fn v6_default_route_ifaces() -> Vec<String> {
+    match std::fs::read_to_string("/proc/net/ipv6_route") {
+        Ok(text) => parse_default_v6_route_ifaces(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The v6 plane's verdict for ONE tether iface (pure — the shell reads
+/// live above it). Both legs must hold: the tether iface carries a v6
+/// prefix the client can source from, AND the phone can route v6
+/// upstream (a default v6 route on a non-tether iface). Either leg
+/// missing → the fail-closed REJECT plane stays for that iface.
+pub fn v6_plane_verdict(tether_v6: bool, upstream_v6: bool) -> bool {
+    tether_v6 && upstream_v6
+}
+
+/// The bring-up v6-plane verdict line, per DETECTED tether iface (down
+/// ifaces are already skipped by the subnet resolver — they have no v6
+/// to serve either). Stage 1: LOGGING ONLY — no iptables behavior
+/// changes; the verdict becomes a control input in the v6 stages.
+pub fn log_v6_plane(cfg: &Config, log: &dyn Fn(String)) {
+    let routes = v6_default_route_ifaces();
+    let tether_set: std::collections::HashSet<&String> = cfg.tether_interfaces.iter().collect();
+    let upstream_v6 = routes.iter().any(|i| !tether_set.contains(i));
+    (log)(format!(
+        "[*] v6 upstream: {}",
+        if routes.is_empty() {
+            "none (no default v6 route)".to_string()
+        } else {
+            format!("default route via {}", routes.join(", "))
+        }
+    ));
+    let mut enabled: Vec<String> = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        let iface_v6 = iface_has_global_v6(iface);
+        let verdict = v6_plane_verdict(iface_v6, upstream_v6);
+        if verdict {
+            enabled.push(iface.clone());
+        }
+        (log)(format!(
+            "[*] v6 plane: {} {} (tunnel/upstream v6 {}, iface v6 {})",
+            iface,
+            if verdict { "ENABLED" } else { "disabled" },
+            if upstream_v6 { "✓" } else { "✗" },
+            if iface_v6 { "✓" } else { "✗" },
+        ));
+    }
+    (log)(format!(
+        "[*] v6 plane summary: {} (logging only — the fail-closed REJECT plane governs)",
+        if enabled.is_empty() {
+            "no iface enabled".to_string()
+        } else {
+            format!("enabled on {}", enabled.join(", "))
+        }
+    ));
 }
 
 /// The bring-up family-visibility line: every `tun*` iface plus the

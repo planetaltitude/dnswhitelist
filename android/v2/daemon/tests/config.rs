@@ -630,3 +630,44 @@ fn test_ap_isolate_parse() {
     // RESOURCE_LIMITS)
     assert!(from_slice(body("\"false\"").as_bytes()).unwrap().ap_isolate);
 }
+
+// === the v6 plane's capability signals (stage 1: detection + logging) ===
+
+use dns_whitelist_daemon::config::{parse_default_v6_route_ifaces, v6_plane_verdict};
+
+#[test]
+fn parse_v6_default_routes_dedupes_in_order() {
+    // /proc/net/ipv6_route: dst(32) dstlen src srclen nexthop metric
+    // refcnt use flags dev — the default route = all-zero dst /00
+    let text = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 000003e8 00000000 00000000 00000002 wlan0
+fe800000000000000000000000000000 40 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 00000102 00000000 00000000 00000000 wlan1
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+fe80000000000000000000000000020a 000003e8 00000000 00000000 00000003 rmnet0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 000003e8 00000000 00000000 00000002 wlan0
+";
+    // the two default routes, deduped (wlan0's second row), in order;
+    // the fe80 subnets and the link route are NOT defaults
+    assert_eq!(parse_default_v6_route_ifaces(text), vec!["wlan0", "rmnet0"]);
+}
+
+#[test]
+fn parse_v6_default_routes_empty_on_bare_table() {
+    let text = "\
+fe800000000000000000000000000000 40 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 00000102 00000000 00000000 00000000 wlan1
+";
+    assert!(parse_default_v6_route_ifaces(text).is_empty());
+}
+
+#[test]
+fn v6_plane_verdict_requires_both_legs() {
+    // the ladder's core: BOTH legs or the fail-closed REJECT plane
+    assert!(v6_plane_verdict(true, true));
+    assert!(!v6_plane_verdict(true, false));
+    assert!(!v6_plane_verdict(false, true));
+    assert!(!v6_plane_verdict(false, false));
+}
