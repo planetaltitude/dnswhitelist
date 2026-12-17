@@ -84,8 +84,13 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 Text("Daemon", style = MaterialTheme.typography.titleMedium)
                 Text(
                     if (daemonEnabled) "Running (keeps running when the app closes)." +
-                        " Disabling removes the firewall (whitelist enforcement off)."
-                    else "DISABLED — no whitelist enforcement. Enabling restarts the firewall.",
+                        " Disabling turns off whitelist enforcement — tether" +
+                        " clients keep flowing through the VPN unfiltered" +
+                        " (tunnel-only tethering)."
+                    else "DISABLED — no whitelist enforcement (tunnel-only" +
+                        " tethering: tunnel-bound traffic flows unfiltered," +
+                        " direct egress stays blocked). Enabling restores the" +
+                        " whitelist and restarts the firewall.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -223,8 +228,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text("USB tethering", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Cover USB client interfaces (usb0, or rndis0 on " +
-                        "Samsung/Qualcomm) with the firewall. Default " +
+                    "Cover USB client interfaces (usb0, rndis0 on " +
+                        "Samsung/Qualcomm, or ncm0) with the firewall. Default " +
                         "off — prefer ethernet (or Wi-Fi) tethering; USB " +
                         "network drivers have a weaker security record, " +
                         "and a malicious cable or accessory can present " +
@@ -232,7 +237,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "The app manages the usb0/rndis0 firewall rules " +
+                    "The app manages the usb0/rndis0/ncm0 firewall rules " +
                         "itself — no AFWall+ custom-script changes needed.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.tertiary,
@@ -579,9 +584,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "tethering (VPN Hotspot) — or via USB tethering if you " +
                 "enabled it in Settings (not recommended; see that " +
                 "toggle's warning). Disable any VPN on the CLIENT " +
-                "device — this phone provides the VPN for all tethered " +
-                "clients; a client-side VPN would route its traffic " +
-                "outside the firewall and the shared tunnel.",
+                "device while the whitelist is ON — this phone provides " +
+                "the VPN for all tethered clients, and a client-side " +
+                "VPN's endpoint is not whitelisted, so the firewall " +
+                "blocks it (the whitelist is OFF: a client-side VPN " +
+                "flows unfiltered through the tunnel instead).",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))

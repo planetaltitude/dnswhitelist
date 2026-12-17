@@ -64,18 +64,21 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   normal mode (root intact) → reinstall → tick/untick the
   startup-script option once, which triggers AFWall+'s own
   startup-script cleanup path.
-- **A phone in this setup is the tether SERVER only.** Do not also use
-  a phone running this app as a tether *client*: the app's INPUT
-  baseline (its default-deny, kept armed whenever the app is open)
-  blocks the tether's DNS replies from being received on that phone —
-  queries transmit fine, answers are silently dropped ("DNS answered,
-  page dead"), and the symptom reads exactly like a server-side fault.
-  If you must flip a phone between the server and client roles:
-  **restart it and leave DNS Whitelist closed on the client side.**
-  Diagnosed the long way on 2026-12-16: the server's walk-instrument
-  showed perfectly-formed replies (raw socket, `src=<iface>:53`)
-  leaving the phone while the client's 1.2.8-era firewall ate every
-  one of them.
+- **Running this app on the tether CLIENT phone: fixed in 1.2.9-rc8.**
+  The 1.2.8-era failure — the client phone's own firewall aimed its
+  tether-plane rules at its UPSTREAM iface, whose inline INPUT
+  block-drop sits directly below the static chain's
+  ESTABLISHED,RELATED RETURN and ate the phone's own inbound DNS
+  replies (queries transmit fine, answers are silently dropped — "DNS
+  answered, page dead" — and the symptom reads exactly like a
+  server-side fault; diagnosed the long way on 2026-12-16: the
+  server's walk-instrument showed perfectly-formed replies, raw
+  socket `src=<iface>:53`, leaving the phone while the client's
+  firewall ate every one of them) — is closed: the role exclusion
+  (the default-route iface never enters the tether set) now runs in
+  BOTH config modes, explicit subnets included, so the client's
+  upstream gets zero tether-plane rules. **On 1.2.8-era builds**:
+  restart the phone and leave DNS Whitelist closed on the client side.
 
 ## Install
 
@@ -201,7 +204,7 @@ Not in the stock search — the repo must be added once.
 | Clients have no connectivity | Is the app running (foreground-service notification)? Whitelist imported? `whitelist not loaded` in the log = unpaired/rejected. |
 | Domain doesn't resolve | Is it in the whitelist (Domains page)? Check the Logs page for `[-] Blocked:` — use the inline whitelist button. |
 | "Daemon keeps exiting" notification | Open the app to retry; check Logs for the failure. |
-| VPN on a client | Unsupported — clients must use plain DNS + HTTP(S). |
+| VPN on a client | Whitelist ON: blocked — a client-side VPN's endpoint is not whitelisted, so the fail-closed tail rejects it (expected). Whitelist OFF: forwards unfiltered through the tunnel (the toggle's promise). Keep the client VPN off for whitelist-ON use. |
 | New fingerprint enrolled | Expected freeze (see Security model); re-pair to recover. |
 | Tether subnet changed (vpnhotspot) | Automatic — detected at daemon start. |
 
