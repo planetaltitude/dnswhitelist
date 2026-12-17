@@ -13,7 +13,7 @@ one of them is a bug — fix both.
 |---|---|---|
 | AFWall+ (optional) | per-app OUTPUT policy for the phone's traffic (its UI, no custom script) | its own apply cycle |
 | **VPN Hotspot** | **the tether→VPN masquerade and routing** (`-s <subnet> -o tun0 MASQUERADE` + its FORWARD accepts) — the whitelist stack assumes its service is ARMED; without it no tether client reaches the internet through the tunnel, in any daemon state | its own service lifecycle |
-| the supervisor (app, root) | the process lifecycle: the spawn/stop/the handoff lock — plus **ONE narrow fail-safe write**: at the daemon-down moments (the death-hook, the give-up ladder, ACTION_STOP) the guard chains are rewritten with the daemon-down confinement form (the tight fail-safe when the flag is ON — the respawn-gap window would otherwise be fail-open for client↔client when AP-isolate is off). The disable paths apply NOTHING (the daemon's leave-behind is already the OFF posture). Never a write while the daemon runs — the daemon is the single writer while up | the process lifecycle + the fail-safe write |
+| the supervisor (app, root) | the process lifecycle: the spawn/stop/the handoff lock — plus **ONE narrow fail-safe write**: at the daemon-down moments (the death-hook, the give-up ladder, ACTION_STOP) the guard chains are rewritten with the daemon-down confinement form (the tight fail-safe when the flag is ON — the respawn-gap window would otherwise be fail-open for client↔client when AP-isolate is off). The disable path applies NO guard write (the daemon's leave-behind is already the OFF posture) but DOES run the **disable-residue sweep**: an unclean daemon death on the disable transition would otherwise leave the daemon's marked inline rules live — the per-tether-iface INPUT block-drop among them, which eats the phone's own inbound DNS replies (the both-ends interaction, section F). Never a write while the daemon runs — the daemon is the single writer while up | the process lifecycle + the fail-safe write + the disable-residue sweep |
 | the daemon (root) | EVERYTHING iptables: the whitelist machinery (the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring), the confinement, **and the static INPUT/OUTPUT rulesets** (`DNSWL_INPUT` with both DNS RETURNs, `DNSWL_OUTPUT` with the tunnel exemptions and the sport-5353 LAN-reply ACCEPTs) + the reply anchoring (`SO_BINDTODEVICE` per reply) — the single writer, always | its own lifecycle (signed config = ground truth) |
 
 ## A. The tethered clients (FORWARD)
@@ -151,12 +151,35 @@ port still reads `:53`). No netd fall-open.
   tether (its OS marks the tether unvalidated and prefers its own
   radios) — bitten twice (rc2, rc6-era). Check the client's network
   status before blaming the stack.
-- The client phone must not be running this app's firewall: its INPUT
-  baseline blocks the tether's DNS replies (the both-ends interaction —
-  the README's Requirements note). Server-side walks: rule out the
-  client's app state before touching the server's rules. Revisit the
-  client-side use once 1.2.9-rc8 is confirmed working (which would
-  allow disable on the client).
+- The client phone running this app's firewall: the both-ends
+  interaction. The constraint was "must not run at all"; the rc8-walk's
+  trace narrowed it to its real mechanism — the daemon's inline
+  per-tether-iface INPUT rules (`-i <iface> -j DROP`, the
+  `build_inbound_baseline_commands` block-drop) sit directly below the
+  static chain's ESTABLISHED,RELATED RETURN, so a phone whose UPSTREAM
+  iface got tether-classified ate its own inbound DNS replies (server
+  sent, client's conntrack even showed the flow established — conntrack
+  attaches pre-INPUT — while the socket never saw the reply). The fix:
+  the role exclusion (the default-route iface never enters the tether
+  set) runs in BOTH config modes — the explicit-config early-return
+  used to bypass it — so a client-mode phone with an explicit signed
+  config no longer tether-classifies its upstream. The bring-up log
+  now carries the determination per iface (`iface verdict:` lines) and
+  the consolidated `final tether config:` line (with the teardown
+  companion), which is what makes a recurrence walk-diagnosable.
+  Server-side walks: rule out the client's app state before touching
+  the server's rules.
+- The disable-residue sweep: the daemon's own fail_open teardown is the
+  normal disable path, but an unclean daemon death on the disable
+  transition (the give-up KILL, a wedged teardown) leaves its marked
+  inline rules behind — the upstream block-drop among them, with the
+  both-ends failure above as the symptom. The supervisor's
+  ACTION_DISABLE now runs the marker sweep (filter shared chains, both
+  families, guard jumps spared) once the daemon is confirmed down —
+  and ONLY there: the crash/death-hook paths deliberately PERSIST the
+  fail-closed whitelist judging for the respawn gap. The crash-vs-off
+  distinction is the sweep's whole point: sweeping at the death-hook
+  would be a fail-open write.
 - The disable completes via the daemon's own fail_open teardown plus
   the bounded exit-wait; the INPUT shape is STATIC (the ctorig `:53`
   RETURN is part of the always-on ruleset), so no apply is needed at

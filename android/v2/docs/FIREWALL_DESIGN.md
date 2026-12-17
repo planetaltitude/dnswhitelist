@@ -29,8 +29,12 @@ The firewall collapses to:
    all removed. What REMAINS is one narrow fail-safe write: at the
    daemon-down moments (the death-hook, the give-up ladder, ACTION_STOP)
    the supervisor rewrites the three guard chains with the daemon-down
-   confinement form — the tightening the respawn gap needs (below). The
-   disable paths apply nothing (the leave-behind is already correct).
+   confinement form — the tightening the respawn gap needs (below) —
+   plus the disable-residue sweep (a marker pass over the filter shared
+   chains at ACTION_DISABLE only: an unclean daemon death on the disable
+   transition must leave no marked inline rule behind; the crash paths
+   persist the fail-closed judging deliberately). The disable paths
+   apply no guard write (the leave-behind is already correct).
 
 The net code change is expected to be negative: the pass, the shape
 logic, and the disable-wait/apply flow all go away.
@@ -218,11 +222,16 @@ posture). What remains is the daemon-down fail-safe apply: at the
 death-hook, the give-up ladder's end, and ACTION_STOP, the supervisor
 rewrites the three guard chains with the daemon-down confinement form
 (the tight fail-safe when the flag is ON) and re-seats the jumps for
-the respawn gap. The disable paths apply nothing. The daemon stays the
-single writer WHILE RUNNING — the fail-safe write happens only while
-it is DOWN, so the two writers can never interleave (the xtables-lock
-contention stays dead). The supervisor owns: the spawn, the stop, the
-handoff lock, the toggle gates, and that one write.
+the respawn gap. The disable paths apply no guard write — but the
+disable transition DOES carry the residue sweep (the marker pass over
+the filter shared chains, run once the daemon is confirmed down: an
+unclean kill must leave no daemon-owned inline rule behind — the
+both-ends note in `FIREWALL_MATRIX.md` section F). The daemon stays the
+single writer WHILE RUNNING — the fail-safe write and the sweep happen
+only while it is DOWN, so the two writers can never interleave (the
+xtables-lock contention stays dead). The supervisor owns: the spawn,
+the stop, the handoff lock, the toggle gates, that one write, and the
+disable sweep.
 
 ## The DNS routing paths (both modes)
 

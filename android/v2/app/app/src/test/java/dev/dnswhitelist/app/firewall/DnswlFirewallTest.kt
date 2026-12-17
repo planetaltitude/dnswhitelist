@@ -1174,4 +1174,60 @@ class DnswlFirewallTest {
                 "the mirror lock fixture is missing from the checkout"
         )
     }
+
+    /** The disable-residue sweep: the daemon's marked inline rules (the
+     *  per-iface INPUT block-drop, the DHCP/DNAT accepts, the FORWARD
+     *  whitelist jump) die on the disable path; the guard jumps and the
+     *  guard chains' contents survive; unmarked foreign rules are
+     *  untouched. The client-mode killer this closes: the inline
+     *  `-i <upstream-iface> -j DROP` surviving an unclean daemon death
+     *  sits directly below the static chain's ESTABLISHED,RELATED
+     *  RETURN and eats the phone's own inbound DNS replies. */
+    @Test
+    fun disableResidueSweep_sparedAndCollected() {
+        val ipt = ipt()
+        DnswlFirewall.apply(ipt)
+        // the daemon's marked inline residue (the daemon-down leave-behind
+        // of an unclean kill)
+        ipt.run(
+            Family.V4,
+            listOf("-I", "INPUT", "1", "-i", "usb0", "-j", "DROP",
+                "-m", "comment", "--comment", "dnswhitelist"),
+        )
+        ipt.run(
+            Family.V4,
+            listOf("-I", "INPUT", "2", "-i", "usb0", "-p", "udp",
+                "--sport", "68", "--dport", "67", "-j", "ACCEPT",
+                "-m", "comment", "--comment", "dnswhitelist"),
+        )
+        ipt.run(
+            Family.V4,
+            listOf("-I", "FORWARD", "1", "-j", "WHITELIST",
+                "-m", "comment", "--comment", "dnswhitelist"),
+        )
+        // a foreign (unmarked) rule must survive
+        ipt.run(Family.V4, listOf("-I", "INPUT", "1", "-j", "AFWALL_INPUT"))
+
+        val summary = DnswlFirewall.sweepDisableResidue(ipt)
+        assertEquals(3, summary.deleted)
+        assertEquals(0, summary.failed)
+
+        val input = ipt.rules(Family.V4, "INPUT")
+        // the inline block-drop and its DHCP accept are gone
+        assertFalse(input.any { it.contains("-i usb0 -j DROP") })
+        assertFalse(input.any { it.contains("dport 67") })
+        // the guard jump and the foreign rule survive
+        assertTrue(input.any { it.contains("-j ${DnswlFirewall.INPUT_CHAIN}") })
+        assertTrue(input.any { it.contains("-j AFWALL_INPUT") })
+        // the daemon's whitelist jump is collected from FORWARD
+        assertFalse(ipt.rules(Family.V4, "FORWARD").any { it.contains("-j WHITELIST") })
+        // the guard chains' contents untouched
+        assertEquals(DnswlFirewall.inputRules(), ipt.rules(Family.V4, DnswlFirewall.INPUT_CHAIN))
+        assertEquals(DnswlFirewall.outputRules(), ipt.rules(Family.V4, DnswlFirewall.OUTPUT_CHAIN))
+
+        // idempotent: a second pass over the swept state collects nothing
+        val again = DnswlFirewall.sweepDisableResidue(ipt)
+        assertEquals(0, again.deleted)
+        assertEquals(0, again.failed)
+    }
 }

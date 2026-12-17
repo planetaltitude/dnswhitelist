@@ -40,7 +40,11 @@ fn test_invalid_port_named() {
     pairs.retain(|(k, _)| k != "PROXY_LISTEN_PORT");
     pairs.push(("PROXY_LISTEN_PORT".into(), Json::Str("abc".into())));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
-    assert!(errors.iter().any(|e| e.contains("PROXY_LISTEN_PORT")), "{:?}", errors);
+    assert!(
+        errors.iter().any(|e| e.contains("PROXY_LISTEN_PORT")),
+        "{:?}",
+        errors
+    );
 }
 
 #[test]
@@ -58,7 +62,10 @@ fn test_malformed_subnet_named() {
     pairs.retain(|(k, _)| k != "TETHER_SUBNETS");
     pairs.push((
         "TETHER_SUBNETS".into(),
-        Json::Arr(vec![Json::Str("10.0.0.0/24".into()), Json::Str("not-a-subnet".into())]),
+        Json::Arr(vec![
+            Json::Str("10.0.0.0/24".into()),
+            Json::Str("not-a-subnet".into()),
+        ]),
     ));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
     assert!(errors.iter().any(|e| e.contains("TETHER_SUBNETS")));
@@ -83,10 +90,15 @@ fn test_subnet_interface_address_form_required() {
     pairs.retain(|(k, _)| k != "TETHER_SUBNETS");
     pairs.push((
         "TETHER_SUBNETS".into(),
-        Json::Arr(vec![Json::Str("10.0.0.0/24".into()), Json::Str("10.0.1.0/24".into())]),
+        Json::Arr(vec![
+            Json::Str("10.0.0.0/24".into()),
+            Json::Str("10.0.1.0/24".into()),
+        ]),
     ));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
-    assert!(errors.iter().any(|e| e.contains("network-address form") || e.contains("interface ADDRESS form")));
+    assert!(errors
+        .iter()
+        .any(|e| e.contains("network-address form") || e.contains("interface ADDRESS form")));
 }
 
 #[test]
@@ -104,7 +116,10 @@ fn test_invalid_iface_name_named() {
     pairs.retain(|(k, _)| k != "TETHER_INTERFACES");
     pairs.push((
         "TETHER_INTERFACES".into(),
-        Json::Arr(vec![Json::Str("eth0".into()), Json::Str("bad iface;name".into())]),
+        Json::Arr(vec![
+            Json::Str("eth0".into()),
+            Json::Str("bad iface;name".into()),
+        ]),
     ));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
     assert!(errors.iter().any(|e| e.contains("TETHER_INTERFACES")));
@@ -132,12 +147,18 @@ fn test_load_full_config() {
     let cfg = dns_whitelist_daemon::config::load("config.json").unwrap();
     // the dev fixture carries the full 4-iface set (base pair + the USB
     // tether names) — exercises multi-interface parsing
-    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0", "usb0", "rndis0"]);
+    assert_eq!(
+        cfg.tether_interfaces,
+        vec!["wlan1", "eth0", "usb0", "rndis0"]
+    );
     assert_eq!(cfg.proxy_listen_port, 5353);
     assert_eq!(cfg.upstream_dns.to_string(), "10.64.0.1:53");
     assert_eq!(cfg.rate_limit_qps, 25);
     assert_eq!(cfg.rate_limit_burst, 10);
-    assert_eq!(cfg.afwall_return_chains, vec!["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]);
+    assert_eq!(
+        cfg.afwall_return_chains,
+        vec!["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]
+    );
 }
 
 #[test]
@@ -155,7 +176,10 @@ fn test_minijson_roundtrip() {
 
 // === Tether subnet auto-detect (Stage 5: vpnhotspot renumbering) ===
 
-use dns_whitelist_daemon::config::{parse_ip_addr_output, resolve_tether_subnets, test_cfg};
+use dns_whitelist_daemon::config::{
+    parse_default_route_ifaces, parse_ip_addr_output, resolve_tether_subnets,
+    resolve_tether_subnets_core, test_cfg,
+};
 
 #[test]
 fn test_parse_ip_addr_output_extracts_v4() {
@@ -193,20 +217,146 @@ fn test_parse_no_address_yields_empty() {
 }
 
 #[test]
-fn test_resolve_keeps_explicit_subnets() {
+fn test_parse_default_route_ifaces_dedupes_in_order() {
+    let text = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wlan0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0
+rmnet0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0
+wlan1\t00AA00A0\t00000000\t0001\t0\t0\t0\t000FFFF8\t0\t0\t0
+wlan0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0
+";
+    // every 00000000 row, deduped, first-wins order (wlan1's row is a
+    // gateway route, not a default route)
+    assert_eq!(parse_default_route_ifaces(text), vec!["wlan0", "rmnet0"]);
+}
+
+#[test]
+fn test_parse_default_route_ifaces_empty_on_bare_table() {
+    let text = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\nwlan1\t00AA00A0\t00000000\t0001\t0\t0\t0\t000FFFF8\t0\t0\t0\n";
+    assert!(parse_default_route_ifaces(text).is_empty());
+}
+
+#[test]
+fn test_resolve_core_explicit_excludes_upstream() {
+    // THE BOTH-ENDS REGRESSION: an explicit config on a client-mode
+    // phone (its usb iface IS the default route) must not tether-
+    // classify the upstream — the pre-fix explicit early-return
+    // bypassed the role check and the daemon's inline INPUT block-drop
+    // on the upstream iface ate the phone's own inbound DNS replies
+    // (server sent, client never received, BOTH daemon states).
     let mut cfg = test_cfg();
-    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let c2 = calls.clone();
-    resolve_tether_subnets(&mut cfg, &move |m: String| {
-        c2.borrow_mut().push(m);
-    });
-    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24", "192.168.42.1/24"]);
-    // explicit mode emits exactly one line: the self-heal-disabled warning
-    // (a drifted subnet silently blackholes its tether's DNS otherwise)
-    let logged = calls.borrow();
-    assert_eq!(logged.len(), 1, "one warning, no detection: {:?}", *logged);
-    assert!(logged[0].contains("explicit TETHER_SUBNETS"));
-    assert!(logged[0].contains("self-heal disabled"));
+    cfg.tether_interfaces = vec!["usb0".into(), "wlan1".into()];
+    cfg.tether_subnets = vec!["192.168.42.1/24".into(), "192.168.43.33/24".into()];
+    cfg.subnets_explicit = true;
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("usb0"),
+        &["usb0".to_string()],
+        &|_i| Vec::new(),
+        &{
+            let l = lines.clone();
+            move |m: String| l.borrow_mut().push(m)
+        },
+    );
+    // the upstream is out; the lists stay parallel
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(
+        joined.contains("iface verdict: usb0 = UPSTREAM"),
+        "{}",
+        joined
+    );
+    assert!(!joined.contains("usb0 = TETHER"), "{}", joined);
+    assert!(
+        joined.contains(
+            "final tether config: upstream=usb0 tether=[wlan1:192.168.43.33/24] excluded=[usb0]"
+        ),
+        "{}",
+        joined
+    );
+}
+
+#[test]
+fn test_resolve_core_explicit_without_upstream_collision_untouched() {
+    // a server-mode phone: its upstream (rmnet0) is not a tether
+    // candidate — the explicit lists pass through verbatim
+    let mut cfg = test_cfg();
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("rmnet0"),
+        &["rmnet0".to_string()],
+        &|_i| Vec::new(),
+        &{
+            let l = lines.clone();
+            move |m: String| l.borrow_mut().push(m)
+        },
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0"]);
+    assert_eq!(
+        cfg.tether_subnets,
+        vec!["192.168.43.33/24", "192.168.42.1/24"]
+    );
+    let joined = lines.borrow().join("\n");
+    assert!(
+        joined.contains("wlan1 = TETHER 192.168.43.33/24 (explicit)"),
+        "{}",
+        joined
+    );
+    assert!(
+        joined.contains("eth0 = TETHER 192.168.42.1/24 (explicit)"),
+        "{}",
+        joined
+    );
+    assert!(
+        !joined.contains("UPSTREAM (the default route's device) — excluded"),
+        "{}",
+        joined
+    );
+}
+
+#[test]
+fn test_resolve_core_auto_skips_unaddressed_and_logs_verdicts() {
+    let mut cfg = test_cfg();
+    cfg.subnets_explicit = false;
+    cfg.tether_subnets = vec![];
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    resolve_tether_subnets_core(
+        &mut cfg,
+        None,
+        &[],
+        &|i| {
+            if i == "wlan1" {
+                vec!["192.168.43.33/24".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        &{
+            let l = lines.clone();
+            move |m: String| l.borrow_mut().push(m)
+        },
+    );
+    // iface/subnet lists stay parallel and every subnet is addr-form
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(joined.contains("no default route"), "{}", joined);
+    assert!(
+        joined.contains("wlan1 = TETHER 192.168.43.33/24"),
+        "{}",
+        joined
+    );
+    assert!(joined.contains("eth0 = SKIPPED"), "{}", joined);
+    assert!(
+        joined.contains(
+            "final tether config: upstream=none tether=[wlan1:192.168.43.33/24] skipped=[eth0]"
+        ),
+        "{}",
+        joined
+    );
 }
 
 #[test]
@@ -273,7 +423,10 @@ fn subnet_change_same_set_is_false() {
             ("eth0".to_string(), "10.75.238.144/24".to_string()),
         ],
         &["eth0".to_string(), "wlan1".to_string()],
-        &["10.75.238.144/24".to_string(), "10.30.241.33/24".to_string()],
+        &[
+            "10.75.238.144/24".to_string(),
+            "10.30.241.33/24".to_string()
+        ],
     ));
     // renumber detected
     assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
@@ -285,13 +438,18 @@ fn subnet_change_same_set_is_false() {
     assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
         &[("wlan1".to_string(), "10.30.241.33/24".to_string())],
         &["wlan1".to_string(), "eth0".to_string()],
-        &["10.30.241.33/24".to_string(), "10.75.238.144/24".to_string()],
+        &[
+            "10.30.241.33/24".to_string(),
+            "10.75.238.144/24".to_string()
+        ],
     ));
     // explicit mode never changes regardless of inputs
     let mut explicit = test_cfg();
     explicit.tether_subnets = vec!["10.0.0.1/24".into()];
     assert!(!dns_whitelist_daemon::config::subnet_set_changed(
-        &explicit, &[], &[]
+        &explicit,
+        &[],
+        &[]
     ));
 }
 
@@ -459,7 +617,9 @@ fn test_ap_isolate_parse() {
         )
     };
     let cfg_absent = from_slice(
-        body("true").replace(" \"AP_ISOLATE\": true,", "").as_bytes(),
+        body("true")
+            .replace(" \"AP_ISOLATE\": true,", "")
+            .as_bytes(),
     )
     .unwrap();
     assert!(cfg_absent.ap_isolate, "absent key defaults ON");

@@ -363,6 +363,59 @@ object DnswlFirewall {
         }
     }
 
+    /** The disable-residue sweep: the daemon's own fail_open teardown
+     *  is the normal disable path, but an unclean daemon death on the
+     *  disable transition (the give-up KILL, a wedged teardown) leaves
+     *  its marked inline rules behind — the client-mode killer among
+     *  them is the per-tether-iface INPUT block-drop
+     *  (`-i <upstream-iface> -j DROP`), which sits directly below the
+     *  static chain's ESTABLISHED,RELATED RETURN and eats the phone's
+     *  OWN inbound DNS replies (the both-ends interaction: replies sent
+     *  by the server, never received by the client, in BOTH daemon
+     *  states when the residue persists).
+     *
+     *  Runs on the DISABLE path only — the signed flag says off, the
+     *  daemon is confirmed down (the single-writer split: never while
+     *  it runs), and the OFF posture must be the static guard ALONE.
+     *  The crash/death-hook paths deliberately do NOT sweep: the
+     *  persisting whitelist judging IS the fail-closed respawn-gap
+     *  posture. Scope: the filter shared chains, both families — the
+     *  daemon's nat/raw tables keep their own sweep on every clean
+     *  path, and their residue is inert client-side (nothing sends
+     *  dport-53 inbound to a phone). Spares every jump to the DNSWL_*
+     *  guard chains (ours to keep); deletes every other marked rule
+     *  (the daemon's whitelist jumps and machinery, the inline DHCP/
+     *  NFLOG/DNAT/block rules — all unambiguously daemon-owned by the
+     *  marker). Idempotent: a clean leave-behind sweeps zero.
+     *  CAP-bounded against pathological duplication. */
+    data class ResidueSummary(val deleted: Int, val failed: Int) {
+        val clean: Boolean get() = failed == 0
+        fun describe(): String = "residue sweep: deleted=$deleted (failed $failed)"
+    }
+
+    fun sweepDisableResidue(ipt: Ipt): ResidueSummary {
+        var deleted = 0
+        var failed = 0
+        val spare = listOf(INPUT_CHAIN, OUTPUT_CHAIN, FWD_CONFINE_CHAIN)
+        for (f in Family.entries) {
+            for (chain in listOf("INPUT", "OUTPUT", "FORWARD")) {
+                var count = 0
+                for (line in ipt.run(f, listOf("-S", chain)).out) {
+                    if (count >= 64) break
+                    val t = line.trim()
+                    if (!t.startsWith("-A $chain ")) continue
+                    if (!t.contains("--comment dnswhitelist")) continue
+                    if (spare.any { t.contains("-j $it") }) continue
+                    count++
+                    deleted++
+                    val spec = t.removePrefix("-A $chain ").split(" ")
+                    if (!ipt.run(f, listOf("-D", chain) + spec).ok) failed++
+                }
+            }
+        }
+        return ResidueSummary(deleted, failed)
+    }
+
     /** Cheap probe for the service's re-assert loop: are both jumps at
      *  position 1, the contents exact, AND the confinement seated
      *  (state-dependent contents + the per-candidate jumps)? */

@@ -173,6 +173,27 @@ class DaemonSupervisorService : Service() {
                     Shell.cmd("kill -KILL $pid 2>/dev/null").exec() // failsafe
                 }
                 daemonPid = null
+                // the residue sweep: the daemon's own fail_open teardown
+                // is the normal disable path, but an unclean daemon death
+                // on this transition (the give-up KILL, a wedged
+                // teardown) leaves its marked inline rules behind — the
+                // client-mode killer among them is the per-tether-iface
+                // INPUT block-drop (it sits directly below the static
+                // chain's ESTABLISHED,RELATED RETURN and eats the phone's
+                // own inbound DNS replies). The daemon is confirmed DOWN
+                // here (the single-writer split: never while it runs),
+                // and ONLY on this path — the crash/death-hook paths must
+                // PERSIST the fail-closed judging for the respawn gap.
+                val residue = runCatching {
+                    DnswlFirewall.sweepDisableResidue(ShellIpt())
+                }.getOrNull()
+                logToDaemonLog(
+                    when {
+                        residue == null -> "[!] firewall disable: residue sweep threw"
+                        residue.clean -> "[*] firewall disable: ${residue.describe()}"
+                        else -> "[!] firewall disable: ${residue.describe()}"
+                    }
+                )
                 confirmToggle() // the disable is confirmed: the daemon's own
                 // fail_open teardown left the confinement and the static
                 // INPUT in place — the daemon-down posture is already correct

@@ -51,9 +51,7 @@ pub fn parse_offset(text: &str) -> Option<i32> {
 /// value (startup fallback is +0000) — log lines stay correct in UTC
 /// with a +0000 marker rather than disappearing.
 pub fn refresh_utc_offset(warn: &dyn Fn(String)) {
-    let out = std::process::Command::new("date")
-        .arg("+%z")
-        .output();
+    let out = std::process::Command::new("date").arg("+%z").output();
     match out {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
@@ -72,8 +70,7 @@ pub fn refresh_utc_offset(warn: &dyn Fn(String)) {
 }
 
 const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
 /// Format a unix epoch as local wall time given a fixed offset in
@@ -82,7 +79,11 @@ pub fn format_epoch_local(epoch: i64, offset_sec: i32) -> String {
     let local = epoch + offset_sec as i64;
     let days = local.div_euclid(86400);
     let secs_of_day = local.rem_euclid(86400);
-    let (h, m, s) = (secs_of_day / 3600, (secs_of_day % 3600) / 60, secs_of_day % 60);
+    let (h, m, s) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
     // Howard Hinnant's civil_from_days
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -272,7 +273,10 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // teardown was the old unsigned mechanism). The verified config can
     // only have been produced through the signed handoff.
     let policy = &cfg.teardown_policy;
-    (ipt.log)(format!("[*] Tearing down iptables rules (policy: {})...", policy));
+    (ipt.log)(format!(
+        "[*] Tearing down iptables rules (policy: {})...",
+        policy
+    ));
     let (in_chain, nat_chain, raw_chain) = crate::iptables::chain_names();
 
     // keep_alive: leave EVERYTHING in place — the daemon keeps serving.
@@ -280,6 +284,16 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
         (ipt.log)("[*] keep_alive: daemon keeps running".to_string());
         return;
     }
+
+    // the leave-behind visibility: the OFF posture's tether/upstream
+    // shape, in the same log the walk greps — the teardown companion of
+    // the bring-up's "final tether config" line (fresh re-detection: the
+    // routing table at exit is the truth, not the bring-up's guess)
+    let up_now = crate::config::detect_upstream_iface();
+    (ipt.log)(format!(
+        "[*] final tether config (teardown): {}",
+        crate::config::final_tether_config_line(cfg, up_now.as_deref())
+    ));
 
     // (RESTART LANES: the connmark-generation scheme handles
     // established-flow re-judging at the NEXT bring-up — the new gen
@@ -293,7 +307,12 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // 1. Delete the jumps. fail_closed KEEPS the FORWARD→WHITELIST jump
     //    (the chain becomes the block-all tail); fail_open deletes all 4.
     let jump_targets: [(&str, &str, &str, bool); 4] = [
-        ("filter", &cfg.main_chain, &cfg.whitelist_chain, policy != "fail_closed"),
+        (
+            "filter",
+            &cfg.main_chain,
+            &cfg.whitelist_chain,
+            policy != "fail_closed",
+        ),
         ("filter", "INPUT", in_chain, true),
         ("nat", "PREROUTING", nat_chain, true),
         ("raw", "PREROUTING", raw_chain, true),
@@ -342,9 +361,18 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // 2. Flush chains. fail_closed: WHITELIST keeps ONLY the REJECT tail
     //    (block-all state; the FORWARD jump stays). Everything else is
     //    flushed and deleted. keep_alive already returned above.
-    ipt.run_restore(&crate::iptables::build_teardown_flush_stream(cfg, &policy), false);
-    ipt.run_restore(&crate::iptables::build_teardown_flush_stream_nat(cfg), false);
-    ipt.run_restore(&crate::iptables::build_teardown_flush_stream_raw(cfg), false);
+    ipt.run_restore(
+        &crate::iptables::build_teardown_flush_stream(cfg, &policy),
+        false,
+    );
+    ipt.run_restore(
+        &crate::iptables::build_teardown_flush_stream_nat(cfg),
+        false,
+    );
+    ipt.run_restore(
+        &crate::iptables::build_teardown_flush_stream_raw(cfg),
+        false,
+    );
 
     // 3. Delete the chains. fail_closed KEEPS the WHITELIST chain (it
     //    holds the block-all tail); all others are deleted.
@@ -352,8 +380,14 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
         ipt.run_gated(&("v4", vec!["-X".into(), cfg.whitelist_chain.clone()]));
     }
     ipt.run_gated(&("v4", vec!["-X".into(), in_chain.into()]));
-    ipt.run_gated(&("v4", vec!["-t".into(), "nat".into(), "-X".into(), nat_chain.into()]));
-    ipt.run_gated(&("v4", vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()]));
+    ipt.run_gated(&(
+        "v4",
+        vec!["-t".into(), "nat".into(), "-X".into(), nat_chain.into()],
+    ));
+    ipt.run_gated(&(
+        "v4",
+        vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()],
+    ));
 
     // 3b. fail_open only: sweep rules we own that live INLINE in shared
     //     chains (pre-4-chain generations survive the flush/delete).
@@ -375,7 +409,10 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
             ipt.run_capture(&("v4", args))
         };
         let snapshots = vec![
-            ("filter:FORWARD".to_string(), snap("filter", &cfg.main_chain)),
+            (
+                "filter:FORWARD".to_string(),
+                snap("filter", &cfg.main_chain),
+            ),
             ("filter:INPUT".to_string(), snap("filter", "INPUT")),
             ("nat:PREROUTING".to_string(), snap("nat", "PREROUTING")),
             ("raw:PREROUTING".to_string(), snap("raw", "PREROUTING")),
@@ -388,10 +425,11 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
                     all.push_str(&snap("filter", ch));
                 }
                 all
-            }),        ];
-        for (chain_ref, argv) in crate::iptables::build_fail_open_sweep(
-            &snapshots, &port, &cfg.tether_interfaces,
-        ) {
+            }),
+        ];
+        for (chain_ref, argv) in
+            crate::iptables::build_fail_open_sweep(&snapshots, &port, &cfg.tether_interfaces)
+        {
             // argv is ["-D", <chain>, ...spec]; non-filter tables need
             // the -t flag FIRST (iptables argv: -t precedes the op)
             let table = chain_ref.split(':').next().unwrap_or("filter");
@@ -487,7 +525,10 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // WHITELIST_OK: the connmark-generation allow chain (filter). The
     // setup stream cannot -N it (restore streams cannot create chains —
     // live failure: "iptables-restore: line 14 failed").
-    ipt.run_gated(&("v4", vec!["-N".into(), crate::iptables::CONNMARK_OK_CHAIN.into()]));
+    ipt.run_gated(&(
+        "v4",
+        vec!["-N".into(), crate::iptables::CONNMARK_OK_CHAIN.into()],
+    ));
     // The supervisor's guard chains: the daemon's restore stream now
     // CARRIES them (single-writer split), so they need the same -N
     // precondition — in BOTH families (the guard is family-identical).
@@ -522,7 +563,10 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // copy reads the same gen.
     let gen = crate::iptables::bump_generation(&cfg.state_dir);
     crate::iptables::set_current_generation(gen);
-    (ipt.log)(format!("[*] connmark generation {} armed (established flows re-judge on change)", gen));
+    (ipt.log)(format!(
+        "[*] connmark generation {} armed (established flows re-judge on change)",
+        gen
+    ));
     let stream = crate::iptables::build_setup_stream_with_ipsets(cfg, ipsets, planes_armed);
     if ipt.run_restore(&stream, false) {
         (ipt.log)("[*] rules applied atomically (iptables-restore)".to_string());
@@ -601,8 +645,7 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // watchdog's re-assert uses.
     let dump = ipt.run_capture(&("v4", vec!["-S".to_string(), cfg.main_chain.clone()]));
     let rules: Vec<&str> = dump.lines().filter(|l| l.starts_with("-A ")).collect();
-    let jump_ok =
-        crate::iptables::forward_jump_owner(&rules, &cfg.whitelist_chain);
+    let jump_ok = crate::iptables::forward_jump_owner(&rules, &cfg.whitelist_chain);
     if !jump_ok {
         (ipt.log)(
             "[!] FORWARD jump missing after setup; packet-level filtering and raw-block logging are OFF"
@@ -675,10 +718,7 @@ pub fn handle_flush_repair(
     if pipeline.dns_seen_v4.is_empty() {
         return; // nothing learned yet: the flush took nothing we own
     }
-    let snapshot = ipt.run_capture(&(
-        "v4",
-        vec!["-S".into(), cfg.whitelist_chain.clone()],
-    ));
+    let snapshot = ipt.run_capture(&("v4", vec!["-S".into(), cfg.whitelist_chain.clone()]));
     if snapshot.is_empty() {
         // capture failed: cannot sweep — clear the memory anyway (the
         // kernel side re-learns from fresh answers; stale rules are
@@ -717,18 +757,15 @@ static UNPAIRED_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Version of the last successfully loaded whitelist (0 = none yet).
 /// Process-lifetime static: a restart IS a new process, so the fresh
 /// baseline comes free.
-static LAST_LOADED_WHITELIST: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static LAST_LOADED_WHITELIST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Versions of the last successfully loaded per-proto ipset files (0 =
 /// none yet). A version change joins the whitelist restart lane — ANY
 /// config change stops the daemon for a clean supervisor respawn and a
 /// fresh bring-up (no hot-swap: there is no diff/swap machinery by
 /// design; the atomic bring-up rebuilds everything from current state).
-static LAST_LOADED_IPSET_TCP: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-static LAST_LOADED_IPSET_UDP: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static LAST_LOADED_IPSET_TCP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_LOADED_IPSET_UDP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Restart decision: first load (prev 0) and same-version reloads never
 /// restart; a version change does. Pure + unit-testable.
@@ -771,8 +808,7 @@ fn log_reject_once(reason: &str) -> bool {
 
 /// Unix-seconds of the last upstream-unreachable log line (rate limit:
 /// one warning per minute — a dead upstream fails EVERY query).
-static UPSTREAM_FAIL_LOGGED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static UPSTREAM_FAIL_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Unix-seconds of the last MAX_ENTRIES warning (rate limit: one per
 /// minute, plus the count suppressed since — a burst of unique domains
@@ -830,7 +866,8 @@ pub fn load_signed_state_once(
         let _ = floor;
         (log)(format!(
             "[+] whitelist v{} loaded ({} domains)",
-            version, pipeline.whitelist.len()
+            version,
+            pipeline.whitelist.len()
         ));
         // Pair-state policy on a whitelist change: the OLD behavior
         // restarted for fresh pair state (killing ALL pairs — clients
@@ -848,18 +885,22 @@ pub fn load_signed_state_once(
         // stays wired for the OTHER lanes (grants/config/iface).
         let prev = last_loaded.swap(version, Ordering::SeqCst);
         if should_restart(prev, version) {
-            let (kept, removed) =
-                pipeline.retention_sweep(crate::pipeline::now_secs());
+            let (kept, removed) = pipeline.retention_sweep(crate::pipeline::now_secs());
             (log)(format!(
                 "[*] whitelist changed v{} → v{}; pair retention hot-swap: kept {}, deleted {} (no restart)",
                 prev, version, kept, removed.len()
             ));
             for (vc, vr) in removed {
                 if let (Some(q), Some(cv)) = (pair_queue, pair_queue_cv) {
-                    pair_queue_push_raw(q, cv, PairOp::Delete {
-                        client_ip: vc,
-                        resolved_ip: vr,
-                    }, log);
+                    pair_queue_push_raw(
+                        q,
+                        cv,
+                        PairOp::Delete {
+                            client_ip: vc,
+                            resolved_ip: vr,
+                        },
+                        log,
+                    );
                 }
             }
         }
@@ -870,7 +911,14 @@ pub fn load_signed_state_once(
         // The reject line fires once per (reason, version) pair so a NEW
         // rejected version is not silently swallowed by the dedup.
         if let LoadOutcome::Rejected(reason) = outcome {
-            let key = format!("{}|{}", reason, poller.mtime_of_base("whitelist").map(|t| format!("{:?}", t)).unwrap_or_default());
+            let key = format!(
+                "{}|{}",
+                reason,
+                poller
+                    .mtime_of_base("whitelist")
+                    .map(|t| format!("{:?}", t))
+                    .unwrap_or_default()
+            );
             if log_reject_once(&key) {
                 (log)(format!("[-] whitelist rejected: {}", reason));
             }
@@ -888,7 +936,11 @@ pub fn load_signed_state_once(
         if let Some((version, nets)) = loaded {
             poller.persist_version(proto_base, version);
             let set: std::collections::HashSet<String> = nets.into_iter().collect();
-            let proto = if proto_base.starts_with("tcp") { "tcp" } else { "udp" };
+            let proto = if proto_base.starts_with("tcp") {
+                "tcp"
+            } else {
+                "udp"
+            };
             let count = set.len();
             // swap the grant state BEFORE the restart decision: the
             // in-memory state is always the latest verified set, and on a
@@ -917,7 +969,14 @@ pub fn load_signed_state_once(
             // silent rejection hid the Dec-2026 grant bug (binary-garbage
             // state made ip_grammar reject every publish; no line = a
             // multi-session hunt) — same log_reject_once as the whitelist
-            let key = format!("{}|{}", reason, poller.mtime_of_base(proto_base).map(|t| format!("{:?}", t)).unwrap_or_default());
+            let key = format!(
+                "{}|{}",
+                reason,
+                poller
+                    .mtime_of_base(proto_base)
+                    .map(|t| format!("{:?}", t))
+                    .unwrap_or_default()
+            );
             if log_reject_once(&key) {
                 (log)(format!("[-] {} rejected: {}", proto_base, reason));
             }
@@ -1193,11 +1252,11 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     let mut config_state: Option<SignedFileState> = None;
     let mut cfg: Config = {
         let mut verified: Option<Config> = None;
-        match bootstrap_poller
-            .poll("config", &mut config_state, &config_grammar)
-        {
+        match bootstrap_poller.poll("config", &mut config_state, &config_grammar) {
             (LoadOutcome::Loaded, Some((version, _))) => {
-                if let Ok(c) = crate::config::from_slice(&config_state.as_ref().unwrap().content[8..]) {
+                if let Ok(c) =
+                    crate::config::from_slice(&config_state.as_ref().unwrap().content[8..])
+                {
                     bootstrap_poller.persist_version("config", version);
                     (log)(format!(
                         "[*] config: using verified config v{} from handoff",
@@ -1246,8 +1305,9 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     }) {
         (LoadOutcome::Loaded, Some((version, lines))) => {
             bootstrap_poller.persist_version("daemon_enabled", version);
-            let on = crate::grammar::parse_enabled_flag(lines.first().map(|s| s.as_str()).unwrap_or(""))
-                .unwrap_or(false);
+            let on =
+                crate::grammar::parse_enabled_flag(lines.first().map(|s| s.as_str()).unwrap_or(""))
+                    .unwrap_or(false);
             (log)(format!(
                 "[*] daemon_enabled flag: {} (v{})",
                 if on { "on" } else { "off" },
@@ -1256,7 +1316,10 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
             on
         }
         (LoadOutcome::Unpaired, _) => {
-            (log)("[*] daemon_enabled flag: unpaired — treating as enabled (pre-flag install)".to_string());
+            (log)(
+                "[*] daemon_enabled flag: unpaired — treating as enabled (pre-flag install)"
+                    .to_string(),
+            );
             true
         }
         _ => {
@@ -1267,14 +1330,20 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
                 (log)("[*] daemon_enabled flag: absent — enabled (pre-flag install)".to_string());
                 true
             } else {
-                (log)("[!] daemon_enabled flag: unreadable/malformed — FAIL-CLOSED: daemon disabled".to_string());
+                (log)(
+                    "[!] daemon_enabled flag: unreadable/malformed — FAIL-CLOSED: daemon disabled"
+                        .to_string(),
+                );
                 false
             }
         }
     };
     drop(handoff_lock); // the bootstrap reads are done; writes may proceed
     if !daemon_enabled {
-        (log)("[*] daemon disabled by signed config — running the fail_open teardown and exiting".to_string());
+        (log)(
+            "[*] daemon disabled by signed config — running the fail_open teardown and exiting"
+                .to_string(),
+        );
         let mut off_cfg = cfg.clone();
         off_cfg.teardown_policy = "fail_open".to_string();
         teardown_firewall(&ipt, &off_cfg);
@@ -1311,11 +1380,14 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // xt_comment (kernels without it reject the rule — fail-closed bring
     // up would die). One cheap call; failure keeps unmarked rules.
     cfg.comment_mark = ipt
-        .run(&("v4", vec![
-            "-m".to_string(),
-            "comment".to_string(),
-            "--help".to_string(),
-        ]))
+        .run(&(
+            "v4",
+            vec![
+                "-m".to_string(),
+                "comment".to_string(),
+                "--help".to_string(),
+            ],
+        ))
         .map(|r| r.rc == 0)
         .unwrap_or(false);
     if !cfg.comment_mark {
@@ -1327,7 +1399,11 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     let tap_bound = crate::tapmirror::bind_taps(&cfg.tether_interfaces, &log);
     (log)(format!(
         "[*] tee plane: {}",
-        if tap_bound.is_empty() { "tap bind failed — tee rule skipped" } else { "taps bound — tee rule armed" }
+        if tap_bound.is_empty() {
+            "tap bind failed — tee rule skipped"
+        } else {
+            "taps bound — tee rule armed"
+        }
     ));
     init_firewall(&ipt, &cfg, &crate::iptables::Ipsets::empty());
 
@@ -1474,7 +1550,12 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     (log)("[*] Stopped".to_string());
 }
 
-pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_bound: Vec<(String, i32)>) -> Vec<std::thread::JoinHandle<()>> {
+pub fn spawn_all(
+    cfg: Config,
+    shared: Arc<Shared>,
+    poller: Arc<Poller>,
+    tap_bound: Vec<(String, i32)>,
+) -> Vec<std::thread::JoinHandle<()>> {
     let mut handles = Vec::new();
     // UDP listener
     {
@@ -1695,8 +1776,8 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
     // NFLOG consumer
     {
         let shared = shared.clone();
-        handles.push(std::thread::spawn(move || {
-            match crate::nflog_consumer::bind_nflog(1) {
+        handles.push(std::thread::spawn(
+            move || match crate::nflog_consumer::bind_nflog(1) {
                 Some(fd) => {
                     (shared.log)("[*] NFLOG consumer listening on group 1".to_string());
                     crate::nflog_consumer::run_consumer(fd, shared.stop.0.clone(), |msg| {
@@ -1708,8 +1789,8 @@ pub fn spawn_all(cfg: Config, shared: Arc<Shared>, poller: Arc<Poller>, tap_boun
                         "[!] NFLOG consumer unavailable (EPERM); raw blocks not logged".to_string(),
                     );
                 }
-            }
-        }));
+            },
+        ));
     }
     // parent-death watchdog
     {
@@ -1728,12 +1809,18 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
     let server = match UdpServer::bind(cfg.proxy_listen_port) {
         Ok(s) => s,
         Err(e) => {
-            shared.log(format!("[!] UDP bind failed: {} (another daemon on :{}?)", e, cfg.proxy_listen_port));
+            shared.log(format!(
+                "[!] UDP bind failed: {} (another daemon on :{}?)",
+                e, cfg.proxy_listen_port
+            ));
             shared.stop.set();
             return;
         }
     };
-    shared.log(format!("[*] UDP resolver listening on :{}", cfg.proxy_listen_port));
+    shared.log(format!(
+        "[*] UDP resolver listening on :{}",
+        cfg.proxy_listen_port
+    ));
     // THREADED QUERY WORKERS (the v1.2.5 headline — re-apply of
     // ee95616, lost in 020a6e0's stale-copy re-apply): the serial
     // loop drained one query per upstream round-trip — a slow
@@ -1766,7 +1853,8 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 let dropped = RATE_LIMITED_DROPS.swap(0, Ordering::Relaxed);
                 shared.log(format!(
                     "[-] rate limited {} queries in the last 60s; the last from {}",
-                    dropped, src.ip(),
+                    dropped,
+                    src.ip(),
                 ));
             }
             continue;
@@ -1813,7 +1901,9 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         }
         std::thread::spawn(move || {
             let log = shared.log.clone();
-            let mut sink = RuleInsertSink { shared: shared.clone() };
+            let mut sink = RuleInsertSink {
+                shared: shared.clone(),
+            };
             // The per-query diagnostic line (the rc8 walk instrument):
             // the tuple the query arrived with + the pre-NAT original
             // destination + the DNS transaction ID. The reply log below
@@ -1866,7 +1956,13 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     return;
                 }
             }
-            if let Some(r) = run_query_split(&shared, &data, &src.ip().to_string(), shared.cfg.upstream_dns, &mut sink) {
+            if let Some(r) = run_query_split(
+                &shared,
+                &data,
+                &src.ip().to_string(),
+                shared.cfg.upstream_dns,
+                &mut sink,
+            ) {
                 // the reply's routing anchor: SO_BINDTODEVICE the client's
                 // tether interface — the route then follows THAT
                 // interface's own routes (its connected route reaches the
@@ -1881,7 +1977,9 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 // the design doc).
                 let mut anchor = String::from("UNBOUND");
                 if let std::net::IpAddr::V4(client) = src.ip() {
-                    if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
+                    if let Some(iface) =
+                        crate::listeners::iface_for_client(&shared.iface_map, client)
+                    {
                         if !crate::listeners::set_so_bindtodevice(&reply_sock, &iface) {
                             log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
                         }
@@ -1927,14 +2025,10 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 }
 
 /// Unix-seconds of the last UDP_WORKER-cap drop warning (rate limit).
-static UDP_WORKER_DROP_LOGGED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-
+static UDP_WORKER_DROP_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Unix-seconds of the last TCP-cap drop warning (rate limit).
-static TCP_CLIENT_DROP_LOGGED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static TCP_CLIENT_DROP_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The TCP-client cap decision, pure for the unit test: `n < cap` →
 /// admit (Some(n+1), the CAS's next value), else None (drop at cap).
@@ -1963,17 +2057,13 @@ pub fn dns_id(data: &[u8]) -> String {
 /// the last warning's unix-seconds (the same 60s-dedup pattern as the
 /// worker-cap warning — a flood must not spam the log, which is
 /// itself a DoS on the log).
-static MISLABELED_DROPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-static MISLABELED_WARN_AT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static MISLABELED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MISLABELED_WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The rate-limited query/connection bookkeeping: the same 60s-dedup
 /// pattern for both listeners' limiters.
-static RATE_LIMITED_DROPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-static RATE_LIMITED_WARN_AT: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static RATE_LIMITED_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RATE_LIMITED_WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Split-phase query execution for listener threads: validate under lock,
 /// fetch upstream UNLOCKED (the 5s x2 retry window must never block other
@@ -2111,9 +2201,15 @@ pub const PAIR_QUEUE_CAP: usize = 64;
 /// One queued kernel-write batch for the pair worker.
 pub enum PairOp {
     /// fresh pair learned: the 6 marked inserts
-    Insert { client_ip: String, resolved_ip: String },
+    Insert {
+        client_ip: String,
+        resolved_ip: String,
+    },
     /// LRU-evicted pair: the exact -D batch of the insert
-    Delete { client_ip: String, resolved_ip: String },
+    Delete {
+        client_ip: String,
+        resolved_ip: String,
+    },
 }
 
 /// The pair-apply worker: drains the queue in order, one iptables
@@ -2133,7 +2229,11 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
                 if shared.stop.is_set() {
                     return;
                 }
-                q = shared.pair_queue_cv.wait_timeout(q, Duration::from_millis(500)).unwrap().0;
+                q = shared
+                    .pair_queue_cv
+                    .wait_timeout(q, Duration::from_millis(500))
+                    .unwrap()
+                    .0;
             }
         };
         if ipt.is_none() {
@@ -2141,14 +2241,26 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
         }
         let ipt = ipt.as_ref().unwrap();
         match &op {
-            PairOp::Insert { client_ip, resolved_ip } => {
-                for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip) {
+            PairOp::Insert {
+                client_ip,
+                resolved_ip,
+            } => {
+                for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
+                {
                     ipt.run_gated(&("v4", cmd));
                 }
-                (shared.log)(format!("[+] Rules inserted: {} ↔ {}", client_ip, resolved_ip));
+                (shared.log)(format!(
+                    "[+] Rules inserted: {} ↔ {}",
+                    client_ip, resolved_ip
+                ));
             }
-            PairOp::Delete { client_ip, resolved_ip } => {
-                for cmd in crate::iptables::build_pair_delete_commands(&shared.cfg, client_ip, resolved_ip) {
+            PairOp::Delete {
+                client_ip,
+                resolved_ip,
+            } => {
+                for cmd in
+                    crate::iptables::build_pair_delete_commands(&shared.cfg, client_ip, resolved_ip)
+                {
                     ipt.run_gated(&("v4", cmd));
                 }
             }
@@ -2210,7 +2322,13 @@ impl crate::pipeline::PairSink for RuleInsertSink {
         // ASYNC: state (dedup/LRU) was already decided synchronously in
         // allow_pair; only the kernel writes move to the worker. The
         // pair arms ~100ms later than the DNS reply instead of gating it.
-        pair_queue_push(&self.shared, PairOp::Insert { client_ip: client_ip.to_string(), resolved_ip: resolved_ip.to_string() });
+        pair_queue_push(
+            &self.shared,
+            PairOp::Insert {
+                client_ip: client_ip.to_string(),
+                resolved_ip: resolved_ip.to_string(),
+            },
+        );
     }
 
     /// LRU-evicted pair: delete the exact -D of the insert commands.
@@ -2219,7 +2337,13 @@ impl crate::pipeline::PairSink for RuleInsertSink {
     /// partial failure) is inert until the next flush-repair sweep.
     /// Deletes are NEVER queue-dropped (fail-open residue risk).
     fn delete_pair(&mut self, client_ip: &str, resolved_ip: &str) {
-        pair_queue_push(&self.shared, PairOp::Delete { client_ip: client_ip.to_string(), resolved_ip: resolved_ip.to_string() });
+        pair_queue_push(
+            &self.shared,
+            PairOp::Delete {
+                client_ip: client_ip.to_string(),
+                resolved_ip: resolved_ip.to_string(),
+            },
+        );
     }
 }
 
@@ -2238,7 +2362,10 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
         .listener
         .set_nonblocking(true)
         .expect("nonblocking accept");
-    shared.log(format!("[*] TCP resolver listening on :{}", cfg.proxy_listen_port));
+    shared.log(format!(
+        "[*] TCP resolver listening on :{}",
+        cfg.proxy_listen_port
+    ));
     while !shared.stop.is_set() {
         match server.listener.accept() {
             Ok((mut stream, addr)) => {
@@ -2247,7 +2374,9 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                 // stream inherits the listener's (none), so set it per
                 // connection
                 if let std::net::IpAddr::V4(client) = addr.ip() {
-                    if let Some(iface) = crate::listeners::iface_for_client(&shared.iface_map, client) {
+                    if let Some(iface) =
+                        crate::listeners::iface_for_client(&shared.iface_map, client)
+                    {
                         if !crate::listeners::set_so_bindtodevice(&stream, &iface) {
                             shared.log(format!("[!] reply SO_BINDTODEVICE failed for {iface} — the reply may not reach the client"));
                         }
@@ -2268,7 +2397,8 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                         let dropped = RATE_LIMITED_DROPS.swap(0, Ordering::Relaxed);
                         shared.log(format!(
                             "[-] rate limited {} connections in the last 60s; the last from {}",
-                            dropped, addr.ip(),
+                            dropped,
+                            addr.ip(),
                         ));
                     }
                     continue;
@@ -2318,7 +2448,9 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     // pair learned on TCP isn't re-inserted by UDP (and
                     // vice versa) — matching the python single-Daemon
                     // semantics.
-                    let mut sink = RuleInsertSink { shared: shared.clone() };
+                    let mut sink = RuleInsertSink {
+                        shared: shared.clone(),
+                    };
                     TcpServer::serve_client(&mut stream, &mut |q| {
                         run_query_split(&shared, q, &addr.ip().to_string(), upstream, &mut sink)
                     });
