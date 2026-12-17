@@ -113,6 +113,16 @@ Not in the stock search — the repo must be added once.
    `pm install -r dnswhitelist-v<version>-release.apk` / adb).
 3. Updates are manual — check the releases page (or add the F-Droid
    repo above and stop thinking about it).
+4. **After an update, the running daemon is still the old binary** — the
+   update swaps the APK (and the packed daemon `.so`), but the daemon
+   process picks up the new build only when it restarts. Toggling the
+   daemon off/on in Settings (or restarting the phone) does it; the app
+   also detects the mismatch itself — a running daemon built by a
+   different app version is logged and automatically respawned at the
+   next enable. Every bring-up line in `daemon.log` names the app
+   version and the system uptime, so a stale daemon is visible in the
+   log rather than silently testing the wrong build.
+
 2. Open the app → grant the Magisk superuser prompt when asked.
 3. First run: the app creates the signing key automatically, then starts
    the daemon unpaired — the tether is intentionally DARK until a

@@ -25,6 +25,11 @@ import dev.dnswhitelist.app.firewall.ShellIpt
 class DaemonSupervisorService : Service() {
 
     private var daemonPid: Int? = null
+    /** The app version recorded by the PREVIOUS app session (read at
+     *  onCreate before the record is overwritten) — the adoption
+     *  guard's input: a running daemon built by a different app version
+     *  is not adoptable. */
+    private var recordedAppVersion: String? = null
     private var restarts = 0
     private var monitorThread: Thread? = null
     @Volatile private var stopping = false
@@ -33,6 +38,26 @@ class DaemonSupervisorService : Service() {
         super.onCreate()
         initLibsu()
         startForeground(NOTIF_ID, buildNotification("Starting daemon…"))
+        // the version + uptime marker at every app start: the daemon.log
+        // persists across builds, so each bring-up names its build and
+        // the boot-context (a small uptime = the phone just restarted;
+        // decreasing uptimes across the log = reboots between starts)
+        val uptimeS = android.os.SystemClock.elapsedRealtime() / 1000
+        val pi = packageManager.getPackageInfo(packageName, 0)
+        // the last-app-version record: READ the previous session's value
+        // BEFORE overwriting it — the adoption guard compares the running
+        // daemon's builder against this, so the write must not clobber
+        // the pre-update record first. The file lives in filesDir and
+        // survives app updates, which is what makes the comparison
+        // meaningful across an APK update.
+        recordedAppVersion = File(filesDir, "daemon_app_version")
+            .takeIf { it.exists() }?.readText()?.trim()
+        File(filesDir, "daemon_app_version").writeText(pi.versionName ?: "unknown")
+        logToDaemonLog(
+            "[*] dnswhitelist app v${pi.versionName} (vc ${pi.longVersionCode}) starting; system uptime since boot: ${uptimeS}s" +
+                (if (recordedAppVersion != null && recordedAppVersion != pi.versionName)
+                    " (previous app session: v$recordedAppVersion)" else "")
+        )
     }
 
     /** The CONFIGURED tether interface set (the confinement's loose-
@@ -413,6 +438,17 @@ class DaemonSupervisorService : Service() {
      * the monitor takes over liveness exactly as after a spawn.
      */
     private fun adoptHealthyDaemon(): Boolean {
+        // the stale-build guard: a running daemon built by a DIFFERENT
+        // app version is not adoptable — force the kill + fresh spawn so
+        // the running binary always matches the installed app (the
+        // app-update flow, automated). A missing record = a pre-feature
+        // daemon: also respawned, the safe default.
+        val recorded = recordedAppVersion
+        val current = packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
+        if (recorded != null && recorded != current) {
+            logToDaemonLog("[*] running daemon built for app v$recorded ≠ current app v$current — respawning with the current build")
+            return false
+        }
         val adopt = StaleDaemonPlan.adoptable(verifiedDaemonPids())
         if (adopt == null) return false
         daemonPid = adopt
