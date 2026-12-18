@@ -84,7 +84,8 @@ Sideload the OTA itself (avoids `Device is corrupt. It can't be trusted` and ens
    to reach the recovery GUI
 3. Volume buttons → **Apply update from ADB** → confirm with power
 4. `adb sideload <path to rooted ota.zip>`
-5. Reboot to bootloader
+5. Reboot once to the Graphene welcome screen. If you see `device is corrupt`, go back to step 1 (Install GrapheneOS) and re-run, do not lock.
+6. Reboot to bootloader (`restart` from Graphene, holding down volume key as device boots).
 
 Lock the bootloader (triggers a data wipe):
 
