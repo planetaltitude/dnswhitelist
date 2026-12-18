@@ -77,12 +77,12 @@ fastboot erase avb_custom_key
 fastboot flash avb_custom_key avb_pkmd.bin
 ```
 
-Sideload the OTA itself (avoids `Device is corrupt. It can't be trusted` and ensures future OTA updates will likely work):
+Sideload the OTA itself (not necessary to boot, but ensures future OTA updates will likely work):
 
 1. `fastboot reboot recovery`
 2. Android icon with "No command" → hold **power**, press **volume up** once
    to reach the recovery GUI
-3. Volume buttons → **Apply update from ADB** → confirm with power
+3. Volume buttons → **Apply update from ADB** → confirm with power. If you see an error re: /metadata, see step 1 (Install Graphene OS).
 4. `adb sideload <path to rooted ota.zip>`
 5. Reboot once to the Graphene welcome screen. If you see `device is corrupt`, go back to step 1 (Install GrapheneOS) and re-run, do not lock.
 6. Reboot to bootloader (`restart` from Graphene, holding down volume key as device boots).
