@@ -28,8 +28,7 @@ Root Rust daemon :5353
 
 The phone runs **GrapheneOS rooted via Magisk, with the bootloader locked and
 AVB verified** — root is patched into official OTAs with
-[avbroot](https://github.com/chenxiaolong/avbroot) rather than obtained by
-unlocking away verification. The builds are produced by
+[avbroot](https://github.com/chenxiaolong/avbroot). The builds are produced by
 [`planetaltitude/ota`](https://github.com/planetaltitude/ota), a fork of
 [schnatterer/rooted-graphene](https://github.com/schnatterer/rooted-graphene)
 (which carries the full, canonical guide - below is the short version). The fork
@@ -104,8 +103,9 @@ Confirm with volume down + power, then reboot.
 - Disable the **System Updater** app (Settings → Apps → See all apps →
   Show system → System Updater → Disable) or block its network access.
 - Install [Custota](https://github.com/chenxiaolong/Custota) and set the OTA
-  server URL to **your fork's** server:
-  `https://planetaltitude.github.io/ota/magisk/`
+  server URL to the `planetaltitude` server if you used this repo's key:
+  `https://planetaltitude.github.io/ota/magisk/` (or **your fork's** server if
+  you used your own key).
 - The `rootless` flavor (no Magisk) is available as a fallback by pointing
   Custota at `https://planetaltitude.github.io/ota/rootless/` — see upstream
   "Switching between root and rootless".
