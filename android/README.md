@@ -32,10 +32,10 @@ AVB verified** — root is patched into official OTAs with
 unlocking away verification. The builds are produced by
 [`planetaltitude/ota`](https://github.com/planetaltitude/ota), a fork of
 [schnatterer/rooted-graphene](https://github.com/schnatterer/rooted-graphene)
-(which carries the full, canonical guide — read it before flashing). The fork
+(which carries the full, canonical guide - below is the short version). The fork
 builds patched OTAs nightly via GitHub Actions and serves them from its own
-GitHub Pages OTA server; because it's your own fork, **you own the signing
-keys** (`avb_pkmd.bin` is yours, not upstream's).
+GitHub Pages OTA server, signing with its own key. If you'd like to sign with
+your own key, see instructions in [schnatterer/rooted-graphene](https://github.com/schnatterer/rooted-graphene).
 
 > ⚠️ Flashing always carries risk of a soft/hard brick. Follow the steps
 > exactly, keep version numbers matched, and don't skip the sideload step.
