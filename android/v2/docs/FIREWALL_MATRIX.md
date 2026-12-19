@@ -98,7 +98,7 @@ port still reads `:53`). No netd fall-open.
 
 ## E. USB
 
-| USB toggle | usb0/rndis0 |
+| USB toggle | usb0/rndis0/ncm0 |
 |---|---|
 | ON (configured) | identical to eth0/wlan1: the confinement jumps, the daemon's coverage |
 | OFF (not configured) | **TOTAL lockdown** (decided 12-15): the confinement jump exists for every candidate iface regardless of the toggle, and an unconfigured iface's DROP sits FIRST in the chain — before the tunnel RETURN — so nothing flows: no DNS (the REDIRECTs are config-scoped anyway), no tunnel-bound traffic, no P2P, no direct egress, in both conntrack states (the terminal DROP is unconditional — pre-existing flows die with new ones). The INPUT baseline drops its new packets too |

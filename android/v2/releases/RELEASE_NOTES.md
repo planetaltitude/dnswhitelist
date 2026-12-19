@@ -10,7 +10,7 @@ upcoming release — bump the version strings when cutting a release.
 ## v1.2.9 (pending)
 
 The v1.2.8 → v1.2.9 delta. versionCode = the rev-list count at the
-tag (monotonic; v1.2.8 shipped 430).
+tag (monotonic; v1.2.8 shipped 441)..
 
 ### The app-managed firewall (the headline)
 - **AFWall+ becomes optional** — the supervisor applies and re-asserts
