@@ -1074,7 +1074,7 @@ pub fn v6_whitelist_chain_bodies(
     conntrack.extend(comment_args(cfg));
     conntrack.extend(target.to_vec());
     out.push((false, conntrack));
-    let mut rej = vec!["-j".to_string(), "REJECT".to_string(), "--reject-with".to_string(), "icmp-port-unreachable".to_string()];
+    let rej = vec!["-j".to_string(), "REJECT".to_string(), "--reject-with".to_string(), "icmp-port-unreachable".to_string()];
     let _ = rej;
     let mut tail_rej = comment_args(cfg);
     tail_rej.extend([

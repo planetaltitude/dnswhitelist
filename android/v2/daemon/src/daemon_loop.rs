@@ -1432,7 +1432,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
                     NAT_READY.set(true);
                 }
                 // REDIRECT (NAT66) probe: -C (present?) then -I 1
-                let mut red_c = vec![
+                let red_c = vec![
                     "-t".into(),
                     "nat".into(),
                     "-C".into(),
@@ -1464,7 +1464,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
                 }
                 // the DNAT fallback (needs the iface's global v6 address)
                 if let Some(gw) = gw6 {
-                    let mut dnat_c = vec![
+                    let dnat_c = vec![
                         "-t".into(),
                         "nat".into(),
                         "-C".into(),
