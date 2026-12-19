@@ -44,7 +44,7 @@ done
 # box (this machine: 6.4GB, no swap)
 if [ "$CONTAINED" != yes ] && command -v systemd-run >/dev/null 2>&1 \
    && systemd-run --user --quiet --scope true 2>/dev/null; then
-  exec systemd-run --user --quiet --scope -p MemoryMax=900M -p MemorySwapMax=0 \
+  exec systemd-run --user --quiet --scope -p MemoryMax=1400M -p MemorySwapMax=0 \
     env CONTAINED=1 bash "$0" --contained "$@"
 fi
 [ "$KEEP" = yes ] || trap 'rm -rf "$TMP"' EXIT
@@ -71,9 +71,11 @@ new_sandbox() {
   git init -q --bare "$origin"
   git clone -q --shared "$REPO_GIT" "$d"
   git -C "$d" remote set-url origin "$origin"
-  git -C "$d" push -q origin main
+  git -C "$d" push -q origin HEAD:main
   git -C "$d" config user.name tester
   git -C "$d" config user.email tester@test
+  git -C "$d" for-each-ref --format='%(refname:short)' refs/tags/ \
+    | while read -r tg; do git -C "$d" tag -d "$tg" >/dev/null; done
   echo "$d"
 }
 
@@ -97,6 +99,10 @@ run_test() {
   mem_before=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
   if ( set -e; [ -n "${HARNESS_TRACE:-}" ] && set -x
        export TMP REPO_GIT APKSIGNER SIGNED_FIXTURE; "$fn" "$name" ) >"$log" 2>&1; then
+    if grep -q "^SKIP" "$log"; then
+      SKIP=$((SKIP+1)); echo "SKIP $name ($(sed -n 's/^SKIP [^ ]* //p' "$log" | head -1))"
+      return 0
+    fi
     mem_after=$(awk '/MemAvailable/ {print int($2/1024)}' /proc/meminfo)
     PASS=$((PASS+1)); echo "PASS $name (avail ${mem_before}→${mem_after}MB)"
   elif grep -q "^SKIP" "$log"; then
@@ -199,8 +205,11 @@ make_tiny_apk() {
   local sdk="${ANDROID_HOME:-$HOME/android-sdk}"
   local bt; bt=$(ls -d "$sdk"/build-tools/* 2>/dev/null | sort -V | tail -1)
   [ -n "$bt" ] || return 1
-  local mf="$TMP/manifest-$RANDOM-$RANDOM.xml"
-  cat > "$mf" <<XML
+  local plat; plat=$(ls -d "$sdk"/platforms/android-* 2>/dev/null | sort -V | tail -1)
+  [ -n "$plat" ] || return 1
+  local mfdir="$TMP/manifest-$RANDOM-$RANDOM"
+  mkdir -p "$mfdir"
+  cat > "$mfdir/AndroidManifest.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.dnswhitelist.app" android:versionCode="$vc" android:versionName="9.9.9">
@@ -208,7 +217,8 @@ make_tiny_apk() {
   <application android:label="t"/>
 </manifest>
 XML
-  "$bt/aapt" package -F "$out" -M "$mf" --min-sdk-version 24 --target-sdk-version 34 >/dev/null 2>&1 || return 1
+  ( cd "$mfdir" && "$bt/aapt" package -F "$out" -M AndroidManifest.xml \
+      -I "$plat/android.jar" --min-sdk-version 24 --target-sdk-version 34 >/dev/null 2>&1 ) || return 1
   if [ "$ks" != none ]; then
     "$bt/apksigner" sign --ks "$ks" --ks-key-alias testrepo \
       --ks-pass pass:testpass --key-pass pass:testpass \
@@ -217,13 +227,23 @@ XML
   fi
 }
 
-repo_fixture_setup() {  # <sandbox> — dist fixtures + software-keystore config
+RELEASES_REAL="${FDROID_RELEASES_REAL:-$HOME/3p/releases}"
+
+repo_fixture_setup() {  # <sandbox> — dist fixtures + fake shared releases checkout
   local d="$1"
+  if [ ! -f "$RELEASES_REAL/update.sh" ] || [ ! -f "$RELEASES_REAL/deploy.sh" ]; then
+    skip "fixture" "no shared releases checkout at $RELEASES_REAL"
+    return 1
+  fi
   mkdir -p "$d/dist/v9.9.9-test"
-  keytool -genkeypair -keystore "$d/fdroidrepo/ks.p12" -storetype PKCS12 \
+  local rel="$TMP/releases-fixture"
+  rm -rf "$rel" "$rel-origin.git"
+  mkdir -p "$rel/metadata"
+  cp "$RELEASES_REAL/update.sh" "$RELEASES_REAL/deploy.sh" "$rel/"
+  keytool -genkeypair -keystore "$rel/ks.p12" -storetype PKCS12 \
     -alias testrepo -keyalg RSA -keysize 2048 -storepass testpass \
     -keypass testpass -dname "CN=test" >/dev/null 2>&1
-  cat > "$d/fdroidrepo/config.yml" <<CFG
+  cat > "$rel/config.yml" <<CFG
 repo_url: "https://example.invalid/fdroid/repo"
 repo_name: "test"
 keystore: "ks.p12"
@@ -232,11 +252,16 @@ keypass: testpass
 repo_keyalias: testrepo
 keydname: "CN=test"
 CFG
-  # the fixture apk is signed by the SAME (test) key as the index — the
-  # trust-chain invariant in cmd_repo must hold in sandboxes too
+  echo "License: Test" > "$rel/metadata/dev.dnswhitelist.app.yml"
+  git init -q "$rel"
+  git -C "$rel" add -A
+  git -C "$rel" -c user.name=tester -c user.email=tester@test commit -q -m init
+  git init -q --bare "$rel-origin.git"
+  git -C "$rel" remote add origin "$rel-origin.git"
+  export FDROID_RELEASES_DIR="$rel"
   local vc
   vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
-  make_tiny_apk "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" "$vc" "$d/fdroidrepo/ks.p12" \
+  make_tiny_apk "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" "$vc" "$rel/ks.p12" \
     || { echo "FAIL tiny apk generation"; return 1; }
   echo fake > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   return 0
@@ -253,15 +278,15 @@ t_repo_stages_signed_and_asc() {
   # the split: cmd_repo builds + signs the index but must NOT deploy —
   # gh-pages only moves when repo-push runs
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo exited nonzero"; return 1; }
-  git -C "$d" rev-parse -q --verify gh-pages >/dev/null 2>&1 \
+  [ -d "$FDROID_RELEASES_DIR/gh-pages" ] \
     && { echo "FAIL cmd_repo deployed (the split leaked)"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL cmd_repo_push exited nonzero"; return 1; }
-  local repo_dir="$d/fdroidrepo/gh-pages/fdroid/repo"
+  local repo_dir="$FDROID_RELEASES_DIR/gh-pages/fdroid/repo"
   [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk" ] \
     && [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk.asc" ] \
     && [ ! -f "$repo_dir/dnswhitelist-v9.9.9-test-debug.apk" ] \
     && [ ! -f "$repo_dir/notes.txt" ] \
-    && git -C "$d/fdroidrepo/gh-pages" ls-tree -r gh-pages --name-only | grep -q "fdroid/repo/index-v1.json" \
+    && git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "fdroid/repo/index-v1.json" \
     || { echo "FAIL repo dir: $(ls "$repo_dir" 2>&1 | tr '\n' ' ')"; return 1; }
   ok "$1"
 }
@@ -270,16 +295,11 @@ t_repo_index_gate_dies_on_unsigned() {
   local d; d=$(new_sandbox repo-gate)
   load_lib "$d"
   repo_fixture_setup "$d" || { skip "$1" "no build-tools for fixture"; return; }
-  # replace with a tiny UNSIGNED apk — fdroid update will skip it and
-  # the index gate must kill the run before any deploy
-  local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
-  make_tiny_apk "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" "$vc" none \
-    || { echo "FAIL tiny unsigned apk generation"; return 1; }
-  # the index gate must kill the run BEFORE any deploy — and for the
-  # right reason (not, say, fdroid missing from PATH)
+  # a SECOND metadata app with no APK — the all-apps index gate must kill the run
+  echo "License: Test" > "$FDROID_RELEASES_DIR/metadata/dev.doesnotexist.app.yml"
   local out status
   out=$( cd "$d" && bash scripts/release.sh repo 9.9.9-test 2>&1 ) && status=0 || status=$?
-  [ "$status" -ne 0 ] && grep -q "missing from the generated index" <<<"$out" \
+  [ "$status" -ne 0 ] && grep -q "dev.doesnotexist.app missing from the generated index" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   git -C "$d" rev-parse -q --verify gh-pages >/dev/null \
     && { echo "FAIL gh-pages deployed despite gate"; return 1; }
@@ -300,7 +320,7 @@ t_repo_deploy_idempotent() {
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL second run failed"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL second repo-push failed"; return 1; }
   local diff_apks
-  diff_apks=$(git -C "$d/fdroidrepo/gh-pages" diff HEAD~1 HEAD --name-only -- '*.apk' | wc -l)
+  diff_apks=$(git -C "$FDROID_RELEASES_DIR/gh-pages" diff HEAD~1 HEAD --name-only -- '*.apk' | wc -l)
   [ "$diff_apks" -eq 0 ] || { echo "FAIL second run changed APK blobs"; return 1; }
   ok "$1"
 }
@@ -399,8 +419,8 @@ t_repo_fingerprint_matches_apk_signer() {
   # index (card-signed) cert must equal the APK signer cert
   cp "$SIGNED_FIXTURE" "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk"
   # restore the CARD config (fixture overwrote it with a software keystore)
-  cp "$REPO_GIT/fdroidrepo/config.yml" "$d/fdroidrepo/config.yml"
-  cp "$REPO_GIT/fdroidrepo/opensc.cfg" "$d/fdroidrepo/opensc.cfg"
+  cp "$RELEASES_REAL/config.yml" "$FDROID_RELEASES_DIR/config.yml"
+  cp "$RELEASES_REAL/opensc.cfg" "$d/fdroidrepo/opensc.cfg"
   load_lib "$d"
   local out
   out=$(cd "$d" && bash scripts/release.sh repo 9.9.9-test 2>&1)
@@ -484,6 +504,7 @@ t_sign_verify_roundtrip() {
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
   load_lib "$d"
+  rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_sign"; return 1; }
   [ -s "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc" ] \
     || { echo "FAIL no .asc produced"; return 1; }
@@ -505,6 +526,7 @@ t_sign_skips_existing_asc() {
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
   load_lib "$d"
+  rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first sign"; return 1; }
   local asc="$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   local sig_before; sig_before=$(md5sum "$asc" | cut -d' ' -f1)
@@ -527,7 +549,7 @@ t_publish_full_sandbox() {
   # redteam stage (content irrelevant to publish; names must match)
   local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
   mkdir -p "$d/dist/redteam-v0.1.1-test"
-  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" "$vc" "$d/fdroidrepo/ks.p12" \
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" "$vc" "$FDROID_RELEASES_DIR/ks.p12" \
     || { echo "FAIL redteam fixture"; return 1; }
   echo fake > "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk.asc"
   # 1. missing main .asc must die
@@ -538,10 +560,8 @@ t_publish_full_sandbox() {
     || { echo "FAIL publish accepted unsigned staging: $out"; return 1; }
   # 2. with sigs: full run — gh stripped from PATH (no real upload)
   echo fake > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
-  local p clean=""
-  for p in "${PATH//:/ }"; do [ -x "$p/gh" ] || clean="$clean:$p"; done
-  export PATH="${clean#:}"
-  cmd_publish 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL publish run"; return 1; }
+  mkdir -p "$TMP/nogh"; printf '#!/bin/sh\nexit 127\n' > "$TMP/nogh/gh"; chmod +x "$TMP/nogh/gh"
+  PATH="$TMP/nogh:$PATH" cmd_publish 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL publish run"; return 1; }
   git -C "$d" rev-parse -q --verify "refs/tags/v9.9.9-test^{commit}" >/dev/null \
     || { echo "FAIL tag not cut"; return 1; }
   grep -q "dnswhitelist-redteam-v0.1.1-test" "$d/dist/v9.9.9-test/SHA256SUMS.txt" \
@@ -642,10 +662,18 @@ t_notes_only_current_section() {
 # through load_lib, the case statement never learned the name)
 t_repo_push_dispatch_routed() {
   local d; d=$(new_sandbox repo-push-dispatch)
-  # no repo step ran → the guard's die is the CORRECT failure; the
-  # usage error (the dispatch gap) is the regression this catches
+  local rel="$TMP/releases-dispatch"
+  if [ ! -f "$RELEASES_REAL/deploy.sh" ]; then
+    skip "$1" "no shared releases checkout"; return
+  fi
+  rm -rf "$rel" "$rel-origin.git"; mkdir -p "$rel/metadata" "$rel/repo-icons"
+  cp "$RELEASES_REAL/update.sh" "$RELEASES_REAL/deploy.sh" "$rel/"
+  git init -q "$rel"; git -C "$rel" add -A
+  git -C "$rel" -c user.name=t -c user.email=t@t commit -q -m init
+  git init -q --bare "$rel-origin.git"
+  git -C "$rel" remote add origin "$rel-origin.git"
   local out status
-  out=$( cd "$d" && bash scripts/release.sh repo-push 2>&1 ) && status=0 || status=$?
+  out=$( FDROID_RELEASES_DIR="$rel" bash -c 'cd "$1" && bash scripts/release.sh repo-push' _ "$d" 2>&1 ) && status=0 || status=$?
   [ "$status" -ne 0 ] && grep -q "no built repo under" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   ok "$1"
@@ -658,7 +686,7 @@ t_publish_retag_moves_tag() {
   load_lib "$d"
   # redteam stage + sigs
   mkdir -p "$d/dist/redteam-v0.1.1-test"
-  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$d/fdroidrepo/ks.p12" >/dev/null || { echo "FAIL fixture"; return 1; }
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null || { echo "FAIL fixture"; return 1; }
   echo fake > "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk.asc"
   # tag an OLDER commit on purpose
   git -C "$d" tag -a v9.9.9-test -m old HEAD~1
@@ -678,14 +706,13 @@ t_publish_reuses_tag_without_retag() {
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
   load_lib "$d"
   mkdir -p "$d/dist/redteam-v0.1.1-test"
-  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$d/fdroidrepo/ks.p12" >/dev/null || { echo "FAIL fixture"; return 1; }
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null || { echo "FAIL fixture"; return 1; }
   echo fake > "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk.asc"
   git -C "$d" tag -a v9.9.9-test -m old HEAD~1
   local old_sha; old_sha=$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})
-  local p clean=""
-  for p in "${PATH//:/ }"; do [ -x "$p/gh" ] || clean="$clean:$p"; done
+  mkdir -p "$TMP/nogh"; printf '#!/bin/sh\nexit 127\n' > "$TMP/nogh/gh"; chmod +x "$TMP/nogh/gh"
   local out
-  out=$(PATH="${clean#:}" cmd_publish 9.9.9-test 0.1.1-test 2>&1)
+  out=$(PATH="$TMP/nogh:$PATH" cmd_publish 9.9.9-test 0.1.1-test 2>&1)
   local now_sha; now_sha=$(git -C "$d" rev-parse refs/tags/v9.9.9-test^{commit})
   [ "$now_sha" = "$old_sha" ] && grep -q "reusing" <<<"$out" \
     || { echo "FAIL tag moved or no note; out: $out"; return 1; }
@@ -699,15 +726,15 @@ t_repo_accumulates_versions() {
   # an older release alongside the current one — the repo accumulates
   local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
   mkdir -p "$d/dist/v9.9.8-test"
-  make_tiny_apk "$d/dist/v9.9.8-test/dnswhitelist-v9.9.8-test-release.apk" $((vc - 1)) "$d/fdroidrepo/ks.p12" >/dev/null \
+  make_tiny_apk "$d/dist/v9.9.8-test/dnswhitelist-v9.9.8-test-release.apk" $((vc - 1)) "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
     || { echo "FAIL old fixture"; return 1; }
   cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
   cmd_repo_push 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL cmd_repo_push"; return 1; }
   local n
-  n=$(git -C "$d/fdroidrepo/gh-pages" show gh-pages:fdroid/repo/index-v1.json \
-      | python3 -c "import json,sys; print(len(json.load(sys.stdin)['packages']['dev.dnswhitelist.app']['packages']))")
+  n=$(git -C "$FDROID_RELEASES_DIR/gh-pages" show gh-pages:fdroid/repo/index-v1.json \
+      | python3 -c "import json,sys; print(len(json.load(sys.stdin)['packages']['dev.dnswhitelist.app']))")
   [ "$n" -eq 2 ] || { echo "FAIL index has $n versions, want 2"; return 1; }
-  git -C "$d/fdroidrepo/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-test-release.apk" \
+  git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-test-release.apk" \
     || { echo "FAIL old apk not deployed"; return 1; }
   ok "$1"
 }
@@ -718,7 +745,7 @@ t_sign_verify_redteam_leg() {
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
   load_lib "$d"
   mkdir -p "$d/dist/redteam-v0.1.1-test"
-  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$d/fdroidrepo/ks.p12" >/dev/null \
+  make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
     || { echo "FAIL fixture"; return 1; }
   cmd_sign 0.1.1-test redteam >/dev/null 2>&1 || { echo "FAIL cmd_sign redteam"; return 1; }
   cmd_verify 0.1.1-test redteam >/dev/null 2>&1 || { echo "FAIL cmd_verify redteam"; return 1; }

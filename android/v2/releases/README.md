@@ -39,7 +39,8 @@ that was the legacy "pull and sign on another machine" flow
   scripts/release.sh sign 1.2.6         # GPG .asc sidecars + verify
   scripts/release.sh publish 1.2.6 0.1.3  # safety-net version check; tag
                                           # reused; push, GH release
-  scripts/release.sh repo 1.2.6 0.1.3   # YubiKey-signed index → gh-pages
+  scripts/release.sh repo 1.2.6 0.1.3   # stage → ~/3p/releases/update.sh (PIN + 2 touches)
+  scripts/release.sh repo-push 1.2.6 0.1.3 # ~/3p/releases/deploy.sh → gh-pages (SSH touch)
   ```
 
   Preflight: `scripts/test-release.sh` (~20 s, no card/network) checks
@@ -74,7 +75,7 @@ that was the legacy "pull and sign on another machine" flow
   hand-staged — it missed the GPG layer; v1.2.3 is the first
   hardware-signed one.)
 - Hardware signing (on-device YubiKey via OpenSC/PKCS11 — the linuxpass
-  machinery): `cd android/v2 && ./sign.sh` — expects the touch; writes
+  machinery): `cd android/v2 && ./sign.sh` — expects the touch (for key-rotation transitions, pass `SIGN_LINEAGE=~/3p/releases/lineage.bin` with both cards plugged); writes
   `android/v2/app-release-signed.apk`.
 - GPG detach-sign the staged artifacts:
   `scripts/release.sh sign <version>` (touch; run in YOUR terminal —
