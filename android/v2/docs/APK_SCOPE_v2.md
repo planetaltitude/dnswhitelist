@@ -146,7 +146,9 @@ it remains accurate; the Rust port reproduces it.
 | Phase | Task | Status |
 |---|---|---|
 | 0 | Branch `android/v2`, FLOWS.md, this revision | done 2026-10-27 |
-| 1 | Rust daemon: pure-logic port + parity tests → I/O (listeners, upstream, NFLOG, file poll + p256 verify + version persistence) → supervision (watchdog, reassert, parent-death) → parity gate (`--check` diff 192/192 identical) | code complete (live harness staged for maintenance window) |
+| 1 | Rust daemon: pure-logic port + parity tests → I/O (listeners, upstream, NFLOG, file poll + p256 verify + version persistence) → supervision (watchdog, reassert, parent-death) → parity gate (`--check`: byte-identical 192/192 at the 2026-10-27
+milestone; re-characterized 2026-12-19 as a structural gate — the
+byte deltas are the documented v2 divergences, see TEST_PLAN_v2 Stage 2) | code complete (live harness staged for maintenance window) |
 | 2 | Kotlin scaffold + FGS supervisor (libsu, log capture, lifecycle) | |
 | 3 | Signing key + Gatekeeper (per-change CryptoObject) + canonical writer + pubkey export + JGit repo | |
 | 4 | UI pages (§4) | |

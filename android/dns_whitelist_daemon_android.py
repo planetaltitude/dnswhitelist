@@ -847,14 +847,21 @@ def build_teardown_commands(cfg):
     here is an EXACT daemon-unique spec: never matches an AFWall or
     vpnhotspot rule (theirs carry different targets or extra match specs)."""
     cmds = []
-    for iface in cfg["TETHER_INTERFACES"]:
+    for idx, iface in enumerate(cfg["TETHER_INTERFACES"]):
         for proto in ("udp", "tcp"):
             cmds.append(("v4", ["-t", "nat", "-D", "PREROUTING", "-i", iface,
                                 "-p", proto, "--dport", "53", "-j", "REDIRECT",
                                 "--to-ports", str(cfg["PROXY_LISTEN_PORT"])]))
-        # raw-table non-gateway DNS drops (NFLOG + DROP shapes)
-        gw = _gateway_from_subnet(
-            cfg["TETHER_SUBNETS"][cfg["TETHER_INTERFACES"].index(iface)])
+        # raw-table non-gateway DNS drops (NFLOG + DROP shapes).
+        # BOUNDS-CHECKED, not indexed: an autodetect config
+        # (TETHER_SUBNETS empty) crashed here (IndexError) — the Rust
+        # port found this via its --check gate. In production resolve
+        # keeps the lists parallel, so the guard never skips a live
+        # rule; a subnet-less iface simply has no non-gateway drop
+        # (no gateway → no shape).
+        if idx >= len(cfg["TETHER_SUBNETS"]):
+            continue
+        gw = _gateway_from_subnet(cfg["TETHER_SUBNETS"][idx])
         for proto in ("udp", "tcp"):
             base = ["-D", "PREROUTING", "-i", iface, "-p", proto,
                     "--dport", "53", "!", "-d", gw]

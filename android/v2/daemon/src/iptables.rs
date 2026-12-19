@@ -2465,8 +2465,18 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
                 c
             }));
         }
-        // raw-table non-gateway DNS drops (NFLOG + DROP shapes)
-        let gw = gateway_from_subnet(&cfg.tether_subnets[idx]);
+        // raw-table non-gateway DNS drops (NFLOG + DROP shapes).
+        // BOUNDS-CHECKED via .get(), not indexed: an autodetect config
+        // (--check, or any path that skips resolve_tether_subnets)
+        // carries an EMPTY subnets list — indexing tether_subnets[idx]
+        // panicked here (len 0, idx 0). In production the lists stay
+        // parallel (resolve drops unaddressed ifaces from BOTH), so the
+        // guard never skips a live rule; a subnet-less iface simply has
+        // no non-gateway drop (no gateway → no shape).
+        let Some(subnet) = cfg.tether_subnets.get(idx) else {
+            continue;
+        };
+        let gw = gateway_from_subnet(subnet);
         for proto in ["udp", "tcp"] {
             let base = vec![
                 "-D".to_string(),

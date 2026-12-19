@@ -671,3 +671,48 @@ fn v6_plane_verdict_requires_both_legs() {
     assert!(!v6_plane_verdict(false, true));
     assert!(!v6_plane_verdict(false, false));
 }
+
+// === the rate-limit / tcp-cap validation contract (python
+// test_daemon_security.py: test_burst_validated_when_present + the
+// named-error shapes) — validate() covers QPS/BURST/TCP_CLIENTS; these
+// pin all three ===
+
+#[test]
+fn test_burst_validated_when_present() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "RATE_LIMIT_BURST");
+    pairs.push(("RATE_LIMIT_BURST".into(), Json::Str("fast".into())));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(
+        errors.iter().any(|e| e.contains("RATE_LIMIT_BURST")),
+        "{:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_qps_validated_when_present() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "RATE_LIMIT_QPS");
+    pairs.push(("RATE_LIMIT_QPS".into(), Json::Num(-1.0)));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(errors.iter().any(|e| e.contains("RATE_LIMIT_QPS")));
+}
+
+#[test]
+fn test_burst_out_of_range() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "RATE_LIMIT_BURST");
+    pairs.push(("RATE_LIMIT_BURST".into(), Json::Num(99999.0)));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(errors.iter().any(|e| e.contains("RATE_LIMIT_BURST")));
+}
+
+#[test]
+fn test_tcp_clients_validated_when_present() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "MAX_TCP_CLIENTS");
+    pairs.push(("MAX_TCP_CLIENTS".into(), Json::Num(0.0)));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(errors.iter().any(|e| e.contains("MAX_TCP_CLIENTS")));
+}

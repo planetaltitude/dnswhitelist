@@ -55,12 +55,35 @@ Rust ports transcribed from the python suite, byte-for-byte semantics:
     defaults (fail-closed). Config hot-reload: policy-only diffs swap
     the teardown policy, shape diffs clean-restart.
 
-## Stage 2 — --check parity gate (COMPLETE, 2026-10-27)
+## Stage 2 — --check parity gate (COMPLETE 2026-10-27; re-characterized 2026-12-19)
 
-`dns_whitelist_daemon --check config.json` output is byte-identical to
-the python daemon's over the same interface/subnet config: 192 iptables
-commands across setup/pair/teardown sections. Re-verified after the
-Config unification.
+On 2026-10-27 the gate was byte-identical to the python daemon: 192
+iptables commands across setup/pair/teardown over the same
+interface/subnet config. RE-RUN 2026-12-19: the streams no longer agree
+byte-for-byte, and every delta is one of the DOCUMENTED v2 divergences
+(all spec'd in FIREWALL_MATRIX.md, all covered by Rust unit tests):
+comment marking on every rule (`--comment dnswhitelist`), the
+`WHITELIST_OK` connmark target (replacing bare ACCEPTs), the NFLOG
+limit raise (5/min → 30/min) + `--nflog-prefix` tags (the Logs page's
+machine interface), the reshaped WHITELIST tail (the
+ESTABLISHED,RELATED accept folded into the connmark design; REJECT
+gains `--reject-with icmp-port-unreachable`), the P2P REJECT rows at
+FORWARD 2, the pair rules seated at `WHITELIST 2` (below the
+generation-gated fastpath), and the AFWall RETURN insert reworked
+around `-S` ownership capture. The python daemon remains the
+behavioral SPEC for the transcribed unit suites (dns_wire, grammar,
+nflog, rate_limiter, pipeline, iptables builders); the byte gate is now
+a STRUCTURAL check — same sections, same per-shape order, same counts
+per family — not a byte-diff.
+
+Also 2026-12-19: the teardown builder indexed `TETHER_SUBNETS[idx]`
+unbounded — an autodetect config (empty subnets, the v2-shaped gate
+config) panicked in BOTH implementations (IndexError in python). Both
+now bounds-check (`get(idx)` / `idx >= len(...) → skip`): the
+subnet-less iface gets no non-gateway raw drops (no gateway → no
+shape), and the parallel-list production invariant is untouched —
+byte-identical output on every parallel-list config (verified against
+both pre-fix dumps).
 
 ## Stage 3 — app unit tests (COMPLETE, 2026-10-28)
 
