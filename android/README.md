@@ -28,14 +28,13 @@ Root Rust daemon :5353
 
 The phone runs **GrapheneOS rooted via Magisk, with the bootloader locked and
 AVB verified** — root is patched into official OTAs with
-[avbroot](https://github.com/chenxiaolong/avbroot) rather than obtained by
-unlocking away verification. The builds are produced by
+[avbroot](https://github.com/chenxiaolong/avbroot). The builds are produced by
 [`planetaltitude/ota`](https://github.com/planetaltitude/ota), a fork of
 [schnatterer/rooted-graphene](https://github.com/schnatterer/rooted-graphene)
-(which carries the full, canonical guide — read it before flashing). The fork
+(which carries the full, canonical guide - below is the short version). The fork
 builds patched OTAs nightly via GitHub Actions and serves them from its own
-GitHub Pages OTA server; because it's your own fork, **you own the signing
-keys** (`avb_pkmd.bin` is yours, not upstream's).
+GitHub Pages OTA server, signing with its own key. If you'd like to sign with
+your own key, see instructions in [schnatterer/rooted-graphene](https://github.com/schnatterer/rooted-graphene).
 
 > ⚠️ Flashing always carries risk of a soft/hard brick. Follow the steps
 > exactly, keep version numbers matched, and don't skip the sideload step.
@@ -77,14 +76,15 @@ fastboot erase avb_custom_key
 fastboot flash avb_custom_key avb_pkmd.bin
 ```
 
-Sideload the OTA itself (avoids `Device is corrupt. It can't be trusted` and ensures future OTA updates will likely work):
+Sideload the OTA itself (not necessary to boot, but ensures future OTA updates will likely work):
 
 1. `fastboot reboot recovery`
 2. Android icon with "No command" → hold **power**, press **volume up** once
    to reach the recovery GUI
-3. Volume buttons → **Apply update from ADB** → confirm with power
+3. Volume buttons → **Apply update from ADB** → confirm with power. If you see an error re: /metadata, see step 1 (Install Graphene OS).
 4. `adb sideload <path to rooted ota.zip>`
-5. Reboot to bootloader
+5. Reboot once to the Graphene welcome screen. If you see `device is corrupt`, go back to step 1 (Install GrapheneOS) and re-run, do not lock.
+6. Reboot to bootloader (`restart` from Graphene, holding down volume key as device boots).
 
 Lock the bootloader (triggers a data wipe):
 
@@ -103,8 +103,9 @@ Confirm with volume down + power, then reboot.
 - Disable the **System Updater** app (Settings → Apps → See all apps →
   Show system → System Updater → Disable) or block its network access.
 - Install [Custota](https://github.com/chenxiaolong/Custota) and set the OTA
-  server URL to **your fork's** server:
-  `https://planetaltitude.github.io/ota/magisk/`
+  server URL to the `planetaltitude` server if you used this repo's key:
+  `https://planetaltitude.github.io/ota/magisk/` (or **your fork's** server if
+  you used your own key).
 - The `rootless` flavor (no Magisk) is available as a fallback by pointing
   Custota at `https://planetaltitude.github.io/ota/rootless/` — see upstream
   "Switching between root and rootless".
