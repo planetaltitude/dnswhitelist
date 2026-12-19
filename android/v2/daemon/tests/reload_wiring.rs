@@ -126,6 +126,11 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         teardown_policy: Mutex::new("fail_closed".to_string()),
         pair_queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
+                v6_plane: std::sync::Mutex::new(
+                    dns_whitelist_daemon::config::V6Plane { ifaces: vec![] },
+                ),
+                v6_plane_active: std::sync::atomic::AtomicBool::new(false),
+                v6_udp: std::sync::Mutex::new(None),
         udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),

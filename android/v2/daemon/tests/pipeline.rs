@@ -135,7 +135,7 @@ fn test_forwarded_response_learns_pairs() {
         _ => panic!("expected forwarded"),
     }
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
     assert_eq!(
         sink.pairs,
@@ -194,13 +194,13 @@ fn test_max_entries_cap() {
     // (43.50) — the cap no longer wedges the daemon (v1 wedged forever).
     assert_eq!(sink.pairs.len(), 3);
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.51".to_string(), "1.1.1.1".to_string())));
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
     assert!(!p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
 }
 
@@ -227,10 +227,10 @@ fn test_lru_evicts_least_recently_used() {
         other => panic!("expected Inserted with eviction, got {:?}", other),
     }
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.52".to_string(), "1.1.1.1".to_string())));
 }
 
@@ -265,7 +265,7 @@ fn test_lru_eviction_carries_victim_for_caller_delete() {
         sink.deleted,
         vec![("192.168.43.50".to_string(), "1.1.1.1".to_string())]
     );
-    assert_eq!(p.dns_seen_v4.len(), 1);
+    assert_eq!(p.dns_seen.len(), 1);
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn test_loopback_learns_no_pairs() {
     );
     assert!(matches!(out, QueryOutcome::Forwarded(_)));
     assert!(sink.pairs.is_empty());
-    assert!(p.dns_seen_v4.is_empty());
+    assert!(p.dns_seen.is_empty());
 }
 
 #[test]
@@ -385,10 +385,10 @@ fn test_multi_ip_response_learns_all_pairs() {
     );
     assert_eq!(sink.pairs.len(), 2);
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.50".to_string(), "1.2.3.4".to_string())));
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.50".to_string(), "5.6.7.8".to_string())));
 }
 
@@ -410,7 +410,7 @@ fn test_retention_keeps_fresh_still_whitelisted_pair() {
     let (kept, removed) = p.retention_sweep(now + 299);
     assert_eq!((kept, removed.len()), (1, 0));
     assert!(p
-        .dns_seen_v4
+        .dns_seen
         .contains_key(&("192.168.43.50".into(), "185.70.42.37".into())));
 }
 
@@ -429,7 +429,7 @@ fn test_retention_deletes_pair_of_removed_domain() {
         ("192.168.43.50".to_string(), "185.70.42.37".to_string())
     );
     assert!(
-        p.dns_seen_v4.is_empty(),
+        p.dns_seen.is_empty(),
         "removed pair must leave dedup state"
     );
 }
@@ -586,7 +586,7 @@ fn cs_txt_beacon_learns_no_transport_pair() {
     // NO pair, NO dns_seen entry: the TXT channel is data-flow-only.
     assert!(sink.pairs.is_empty(), "TXT answers must never learn pairs");
     assert!(
-        !p.dns_seen_v4
+        !p.dns_seen
             .contains_key(&("192.168.43.50".to_string(), "6.6.6.6".to_string())),
         "no dns_seen provenance from a TXT answer"
     );
@@ -814,6 +814,7 @@ fn duplicate_pair_returns_duplicate_without_reaching_the_sink() {
     impl PairSink for ArmingSink {
         fn insert_pair(&mut self, _c: &str, _r: &str) -> Arm {
             let (tx, rx) = std::sync::mpsc::channel();
+            std::mem::forget(tx); // the arm stays pending (deliberate)
             Arm::armed(rx)
         }
     }
@@ -829,4 +830,105 @@ fn duplicate_pair_returns_duplicate_without_reaching_the_sink() {
         PairInsert::Duplicate => {}
         other => panic!("expected Duplicate, got {:?}", other),
     }
+}
+
+// === the v6 plane's pipeline semantics (the IPv6 spec's stage 3) ===
+
+#[test]
+fn v6_pair_learns_routes_through_the_shared_maps() {
+    // a v6-transport query's pair: client v6 ↔ destination v6 — same
+    // LRU/dedup/provenance machinery, family-agnostic keys
+    let mut p = make_pipeline(&["google.com"], 8);
+    let mut sink = RecordingSink { pairs: vec![] };
+    match p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::6810:85e5", "google.com") {
+        PairInsert::Inserted { evicted, armed } => {
+            assert!(evicted.is_none());
+            assert!(armed.take().is_none(), "the test sink arms nothing");
+        }
+        other => panic!("expected Inserted, got {:?}", other),
+    }
+    // dedup: the second query is a Duplicate (the rule armed long ago)
+    assert!(matches!(
+        p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::6810:85e5", "google.com"),
+        PairInsert::Duplicate
+    ));
+    // the pair is in the SAME learned map (the connmark/IP-hole
+    // monitoring reads it family-agnostically)
+    assert!(p
+        .dns_seen
+        .contains_key(&("2001:db8:aaaa::50".to_string(), "2606:4700::6810:85e5".to_string())));
+}
+
+#[test]
+fn v6_pair_family_mismatch_is_refused() {
+    // a v6 destination from a v4-transport query: no client v6 source
+    // to pair — refused (the AAAA policy strips upstream of here; this
+    // is the backstop)
+    let mut p = make_pipeline(&["google.com"], 8);
+    let mut sink = RecordingSink { pairs: vec![] };
+    match p.allow_pair(&mut sink, "192.168.43.50", "2606:4700::6810:85e5", "google.com") {
+        PairInsert::InvalidIp(reason) => {
+            assert!(reason.contains("family mismatch"), "{}", reason);
+        }
+        other => panic!("expected InvalidIp, got {:?}", other),
+    }
+    // and the reverse direction (a v4 destination from a v6 query)
+    match p.allow_pair(&mut sink, "2001:db8:aaaa::50", "1.1.1.1", "google.com") {
+        PairInsert::InvalidIp(_) => {}
+        other => panic!("expected InvalidIp, got {:?}", other),
+    }
+    assert!(sink.pairs.is_empty(), "nothing leaked to the sink");
+}
+
+#[test]
+fn v6_self_pair_and_garbage_rejected() {
+    let mut p = make_pipeline(&["google.com"], 8);
+    let mut sink = RecordingSink { pairs: vec![] };
+    assert!(matches!(
+        p.allow_pair(&mut sink, "2001:db8::1", "2001:db8::1", ""),
+        PairInsert::SelfPair
+    ));
+    assert!(matches!(
+        p.allow_pair(&mut sink, "fe80::1%eth0", "2606:4700::1", ""),
+        PairInsert::InvalidIp(_)
+    ));
+}
+
+#[test]
+fn v6_client_admission_gates_on_the_plane_flag() {
+    // the per-query admission: a v6 client_ip is served ONLY while
+    // v6_enabled=true (the caller copies it from Shared per query);
+    // fail-closed default
+    let mut p = make_pipeline(&["google.com"], 8);
+    let q = {
+        let mut out = vec![0x12u8, 0x34];
+        out.extend_from_slice(&[0x01, 0x00]); // RD
+        out.extend_from_slice(&[0, 1]); // qd
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        for label in "google.com".split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out.extend_from_slice(&[0, 1, 0, 1]); // A/IN
+        out
+    };
+    // the plane OFF: a v6 client is dropped outright
+    p.v6_enabled = false;
+    assert!(matches!(
+        p.begin_query(&q, "2001:db8:aaaa::50"),
+        QueryDecision::Drop
+    ));
+    // the plane ON: the v6 client is served
+    p.v6_enabled = true;
+    assert!(matches!(
+        p.begin_query(&q, "2001:db8:aaaa::50"),
+        QueryDecision::Forward { .. }
+    ));
+    // the v4 client: unaffected either way
+    p.v6_enabled = false;
+    assert!(matches!(
+        p.begin_query(&q, "192.168.43.50"),
+        QueryDecision::Forward { .. }
+    ));
 }

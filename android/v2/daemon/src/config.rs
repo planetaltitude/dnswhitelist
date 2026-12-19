@@ -674,10 +674,76 @@ pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     // resolves AAAA, the tunnel carries no v6, the v6 egress dies at the
     // confinement tail) are only explicable with this fact in the log.
     log_iface_families(upstream.as_deref(), log);
-    // the v6 plane's capability verdict, per tether iface (logging only
-    // in this stage — the fail-closed REJECT plane governs until the v6
-    // stages land)
-    log_v6_plane(cfg, log);
+}/// Watchdog change detection (Stage 5): in auto-detect mode (empty
+/// configured subnets), re-resolve the interface/subnet set and report
+/// whether it DIFFERS from the running daemon's set — empty→appeared,
+/// renumbering, interface drop. Explicit-config mode never changes.
+pub fn subnet_set_changed(
+    cfg: &Config,
+    current_ifaces: &[String],
+    current_subnets: &[String],
+) -> bool {
+    // explicit-config detection must read the PARSE-TIME fact, not the
+    // current list: resolve_tether_subnets fills tether_subnets with
+    // detected values at startup, making auto-detect mode look explicit
+    // and permanently disarming the mid-run self-heal
+    if cfg.subnets_explicit {
+        return false; // explicit config: operator's choice, no detection
+    }
+    // Re-check the FULL interface list: an iface with no address at
+    // startup (dropped from tether_interfaces) may gain one mid-run —
+    // iterating only tether_interfaces is the blind spot that left the
+    // daemon DNS-dead for hours (Stage 5).
+    let mut now: Vec<(String, String)> = Vec::new();
+    for iface in &cfg.all_tether_interfaces {
+        if let Some(sub) = detect_iface_subnet(iface) {
+            now.push((iface.clone(), sub));
+        }
+    }
+    iface_subnet_sets_differ(&now, current_ifaces, current_subnets)
+}
+
+/// The pure comparison core (unit-testable without `ip`): sets are
+/// equal iff same (iface, subnet) pairs in any order.
+pub fn iface_subnet_sets_differ(
+    now: &[(String, String)],
+    current_ifaces: &[String],
+    current_subnets: &[String],
+) -> bool {
+    let mut old: Vec<(String, String)> = current_ifaces
+        .iter()
+        .cloned()
+        .zip(current_subnets.iter().cloned())
+        .collect();
+    let mut now = now.to_vec();
+    now.sort();
+    old.sort();
+    now != old
+}
+
+/// The CONFIGURED tether interface names (all_tether_interfaces) —
+/// the anti-spoof egress builder's exclusion list. Static: reads the
+/// last-parsed config's intent (the daemon sets this at parse time);
+/// empty in fresh processes until the first config parse. The tether
+/// ifaces must never appear as uplinks regardless of their up/down
+/// state.
+static TETHER_IFACES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn tether_iface_names() -> Vec<String> {
+    TETHER_IFACES
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+pub fn set_tether_iface_names(ifaces: &[String]) {
+    TETHER_IFACES
+        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .clone_from(&ifaces.to_vec());
 }
 
 /// The interface names from /proc/net/dev — the kernel's live iface
@@ -799,9 +865,11 @@ pub fn log_v6_plane(cfg: &Config, log: &dyn Fn(String)) {
     ));
 }
 
-/// The bring-up family-visibility line: every `tun*` iface plus the
-/// upstream candidate(s), each with its address families. Emitted once
-/// per bring-up (the wrapper calls it after the core returns).
+/// The family-visibility line: the tun* ifaces plus the upstream, each
+/// with its v4/v6 address families — the client-v6 cases (the client's
+/// VPN endpoint resolves AAAA, the tunnel carries no v6, the v6 egress
+/// dies at the confinement tail) are only explicable with this fact in
+/// the log. Emitted once per bring-up.
 pub fn log_iface_families(upstream: Option<&str>, log: &dyn Fn(String)) {
     let mut subjects: Vec<String> = Vec::new();
     for iface in list_ifaces() {
@@ -860,70 +928,189 @@ pub fn test_cfg() -> Config {
 /// configured subnets), re-resolve the interface/subnet set and report
 /// whether it DIFFERS from the running daemon's set — empty→appeared,
 /// renumbering, interface drop. Explicit-config mode never changes.
-pub fn subnet_set_changed(
-    cfg: &Config,
-    current_ifaces: &[String],
-    current_subnets: &[String],
-) -> bool {
-    // explicit-config detection must read the PARSE-TIME fact, not the
-    // current list: resolve_tether_subnets fills tether_subnets with
-    // detected values at startup, making auto-detect mode look explicit
-    // and permanently disarming the mid-run self-heal
-    if cfg.subnets_explicit {
-        return false; // explicit config: operator's choice, no detection
-    }
-    // Re-check the FULL interface list: an iface with no address at
-    // startup (dropped from tether_interfaces) may gain one mid-run —
-    // iterating only tether_interfaces is the blind spot that left the
-    // daemon DNS-dead for hours (Stage 5).
-    let mut now: Vec<(String, String)> = Vec::new();
-    for iface in &cfg.all_tether_interfaces {
-        if let Some(sub) = detect_iface_subnet(iface) {
-            now.push((iface.clone(), sub));
-        }
-    }
-    iface_subnet_sets_differ(&now, current_ifaces, current_subnets)
-}
-
 /// The pure comparison core (unit-testable without `ip`): sets are
 /// equal iff same (iface, subnet) pairs in any order.
-pub fn iface_subnet_sets_differ(
-    now: &[(String, String)],
-    current_ifaces: &[String],
-    current_subnets: &[String],
-) -> bool {
-    let mut old: Vec<(String, String)> = current_ifaces
-        .iter()
-        .cloned()
-        .zip(current_subnets.iter().cloned())
-        .collect();
-    let mut now = now.to_vec();
-    now.sort();
-    old.sort();
-    now != old
-}
-
 /// The CONFIGURED tether interface names (all_tether_interfaces) —
 /// the anti-spoof egress builder's exclusion list. Static: reads the
 /// last-parsed config's intent (the daemon sets this at parse time);
 /// empty in fresh processes until the first config parse. The tether
 /// ifaces must never appear as uplinks regardless of their up/down
 /// state.
-static TETHER_IFACES: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
-    std::sync::OnceLock::new();
-
-pub fn tether_iface_names() -> Vec<String> {
-    TETHER_IFACES
-        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
-        .lock()
-        .unwrap()
-        .clone()
+/// The interface names from /proc/net/dev — the kernel's live iface
+/// list, in name order. Empty when procfs is unreadable.
+/// Whether ONE iface carries a global v4 address and/or a
+/// non-link-local v6 address (link-local `fe80::` is present on every
+/// up iface and answers nothing). The v6 half is the plane's per-iface
+/// capability signal.
+/// Whether ONE iface carries a non-link-local v6 address. The v6
+/// plane's per-iface capability signal (`ip -6 addr show dev`): a
+/// global/ULA address means the tether handed this iface a prefix the
+/// plane could serve. Link-local `fe80::` is present on every up iface
+/// and answers nothing — never counted.
+/// The /proc/net/ipv6_route parse core (unit-testable): the ifaces of
+/// every DEFAULT v6 route (destination = all-zeros /0), in table order,
+/// deduped. The v6 plane's tunnel-leg signal: a default route on a
+/// NON-tether iface means the phone can route v6 somewhere upstream
+/// (wlan0/rmnet0/tailscale0 — the name is not assumed to be `tun*`).
+/// The v6 plane's verdict for ONE tether iface (pure — the shell reads
+/// live above it). Both legs must hold: the tether iface carries a v6
+/// prefix the client can source from, AND the phone can route v6
+/// upstream (a default v6 route on a non-tether iface). Either leg
+/// missing → the fail-closed REJECT plane stays for that iface.
+/// The v6 delivery mechanism the probe settled on for one iface.
+#[derive(Clone, Debug, PartialEq)]
+pub enum V6Delivery {
+    /// ip6tables nat REDIRECT (NAT66) — the preferred shape
+    Redirect,
+    /// DNAT to the resolver's v6 listener address ([gw6]:5353)
+    Dnat(String),
 }
 
-pub fn set_tether_iface_names(ifaces: &[String]) {
-    TETHER_IFACES
-        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
-        .lock()
-        .unwrap()
-        .clone_from(&ifaces.to_vec());
+/// One ENABLED tether iface: its serving prefix + the probed delivery.
+#[derive(Clone, Debug, PartialEq)]
+pub struct V6Iface {
+    pub iface: String,
+    pub prefix: String,
+    pub delivery: V6Delivery,
+}
+
+/// The v6 plane: the ENABLED tether ifaces (the capability ladder's
+/// output — `evaluate_v6_plane`, refined by the delivery probe).
+#[derive(Clone, Debug)]
+pub struct V6Plane {
+    pub ifaces: Vec<V6Iface>,
+}
+
+impl V6Plane {
+    pub fn is_empty(&self) -> bool {
+        self.ifaces.is_empty()
+    }
+    pub fn enabled(&self, iface: &str) -> bool {
+        self.ifaces.iter().any(|e| e.iface == iface)
+    }
+}
+
+/// The iface's serving v6 prefix: its first global (non-link-local)
+/// address, masked to its own advertised prefix length. Pure (the
+/// shell read lives in the caller).
+pub fn v6_prefix_from(addr_with_len: &str) -> Option<String> {
+    let (addr, len) = addr_with_len.split_once('/')?;
+    if !crate::grammar::valid_ipv6(addr) {
+        return None;
+    }
+    let len = len.parse::<u8>().ok()?;
+    if len > 128 {
+        return None;
+    }
+    // reuse the CIDR canonicalization (mask + canonical form)
+    crate::grammar::valid_ipv6_or_cidr(&format!("{}/{}", addr, len))
+}
+
+/// The iface's first global v6 address with its prefix length
+/// ("2001:db8::1/64" shape) — `ip -6 addr show dev` parsed. None when
+/// the iface has no global v6.
+pub fn iface_global_v6(iface: &str) -> Option<String> {
+    match std::process::Command::new("ip")
+        .args(["-6", "addr", "show", "dev", iface])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter(|l| l.contains("inet6") && !l.contains("fe80"))
+            .filter_map(|l| {
+                let tok = l.split_whitespace().nth(1)?;
+                (tok.contains('/') && !tok.starts_with("fe80")).then_some(tok.to_string())
+            })
+            .next(),
+        _ => None,
+    }
+}
+
+/// The quiet core (the watchdog's re-eval: logging every 10s tick
+/// would spam the log — the change itself is what gets logged).
+pub fn evaluate_v6_plane_quiet(cfg: &Config) -> V6Plane {
+    let routes = v6_default_route_ifaces();
+    let tether_set: std::collections::HashSet<&String> = cfg.tether_interfaces.iter().collect();
+    let upstream_v6 = routes.iter().any(|i| !tether_set.contains(i));
+    let mut ifaces = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        let prefix = if upstream_v6 { iface_global_v6(iface) } else { None };
+        if let Some(p) = prefix {
+            if let Some(prefix_cidr) = v6_prefix_from(&p) {
+                ifaces.push(V6Iface {
+                    iface: iface.clone(),
+                    prefix: prefix_cidr,
+                    delivery: V6Delivery::Redirect,
+                });
+            }
+        }
+    }
+    V6Plane { ifaces }
+}
+
+/// The bring-up evaluation: the quiet core + the full verdict log
+/// (per iface + the summary — the walk greps these).
+pub fn evaluate_v6_plane(cfg: &Config, log: &dyn Fn(String)) -> V6Plane {
+    let routes = v6_default_route_ifaces();
+    let tether_set: std::collections::HashSet<&String> = cfg.tether_interfaces.iter().collect();
+    let upstream_v6 = routes.iter().any(|i| !tether_set.contains(i));
+    (log)(format!(
+        "[*] v6 upstream: {}",
+        if routes.is_empty() {
+            "none (no default v6 route)".to_string()
+        } else {
+            format!("default route via {}", routes.join(", "))
+        }
+    ));
+    let mut ifaces = Vec::new();
+    for iface in &cfg.tether_interfaces {
+        let prefix = if upstream_v6 { iface_global_v6(iface) } else { None };
+        match prefix {
+            Some(p) => match v6_prefix_from(&p) {
+                Some(prefix_cidr) => {
+                    (log)(format!(
+                        "[*] v6 plane: {} ENABLED (tunnel/upstream v6 ✓, iface v6 ✓ — serving {})",
+                        iface, prefix_cidr
+                    ));
+                    ifaces.push(V6Iface {
+                        iface: iface.clone(),
+                        prefix: prefix_cidr,
+                        delivery: V6Delivery::Redirect,
+                    });
+                }
+                None => {
+                    (log)(format!(
+                        "[*] v6 plane: {} disabled (iface v6 address unparsable)",
+                        iface
+                    ));
+                }
+            },
+            None => {
+                (log)(format!(
+                    "[*] v6 plane: {} disabled (tunnel/upstream v6 {}, iface v6 {})",
+                    iface,
+                    if upstream_v6 { "✓" } else { "✗" },
+                    if iface_has_global_v6(iface) { "✓" } else { "✗" },
+                ));
+            }
+        }
+    }
+    let plane = V6Plane { ifaces };
+    (log)(format!(
+        "[*] v6 plane summary: {}",
+        if plane.is_empty() {
+            "no iface enabled — the fail-closed REJECT plane governs (AAAA stripped)".to_string()
+        } else {
+            format!(
+                "enabled on {} — the v6 whitelist plane governs (AAAA served over v6 transport)",
+                plane
+                    .ifaces
+                    .iter()
+                    .map(|e| e.iface.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    ));
+    plane
 }

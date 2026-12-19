@@ -99,7 +99,7 @@ pub struct Pipeline {
     /// the most recent use (LRU: Duplicate touches, cap evicts the least
     /// recently used). Eviction is MEMORY-ONLY at this layer — the
     /// caller deletes the evicted pair's kernel rules (see PairInsert).
-    pub dns_seen_v4: HashMap<(String, String), u64>,
+    pub dns_seen: HashMap<(String, String), u64>,
     /// PROVENANCE for the TTL-bounded pair retention: (client, ip) →
     /// (whitelist BASE that justified the learn, learned_at wall-clock
     /// secs). Written on insert; consulted by the whitelist-swap
@@ -111,6 +111,12 @@ pub struct Pipeline {
     pub lru_clock: u64,
     /// set when firewall gating fails; queries dropped (fail-closed)
     pub firewall_ready: bool,
+    /// The v6 plane's per-query admission: TRUE only for v6-transport
+    /// queries (the client's v6 source is the pair's client leg) while
+    /// the capability ladder enabled the plane. The caller copies it
+    /// from Shared per query (the firewall_ready pattern). Fail-closed
+    /// default: a v6 client_ip is DROPPED while this is false.
+    pub v6_enabled: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -136,10 +142,11 @@ impl Pipeline {
         Pipeline {
             whitelist,
             max_entries,
-            dns_seen_v4: HashMap::new(),
+            dns_seen: HashMap::new(),
             pair_provenance: HashMap::new(),
             lru_clock: 0,
             firewall_ready: true,
+            v6_enabled: false,
         }
     }
 
@@ -165,18 +172,38 @@ impl Pipeline {
         if client_ip == resolved_ip {
             return PairInsert::SelfPair;
         }
-        if !(valid_ipv4(client_ip) && valid_ipv4(resolved_ip)) {
+        // FAMILY ROUTING (the v6 plane's spine): the pair's two legs
+        // must share an address family — a v6 destination from a
+        // v4-transport query has no client v6 source to pair (the AAAA
+        // policy strips those answers upstream of here; this is the
+        // defense-in-depth backstop). The maps are family-agnostic: v6
+        // keys can never collide with v4 keys.
+        let client_v6 = client_ip.contains(':');
+        let resolved_v6 = resolved_ip.contains(':');
+        if client_v6 != resolved_v6 {
+            return PairInsert::InvalidIp(format!(
+                "family mismatch: client {} vs destination {} — a v6 destination requires a v6 client source",
+                client_ip, resolved_ip
+            ));
+        }
+        if client_v6 {
+            if !(crate::grammar::valid_ipv6(client_ip)
+                && crate::grammar::valid_ipv6(resolved_ip))
+            {
+                return PairInsert::InvalidIp(format!("{} <-> {}", client_ip, resolved_ip));
+            }
+        } else if !(valid_ipv4(client_ip) && valid_ipv4(resolved_ip)) {
             return PairInsert::InvalidIp(format!("{} <-> {}", client_ip, resolved_ip));
         }
         let key = (client_ip.to_string(), resolved_ip.to_string());
         self.lru_clock += 1;
-        if self.dns_seen_v4.contains_key(&key) {
+        if self.dns_seen.contains_key(&key) {
             // touch: refresh recency, no re-insert (kernel rule still
             // in place; -C-gated re-learning would be a no-op anyway).
             // Refresh the provenance clock too: a hot pair stays
             // retention-eligible as long as its answers keep coming.
             let stamp = self.lru_clock;
-            self.dns_seen_v4.insert(key.clone(), stamp);
+            self.dns_seen.insert(key.clone(), stamp);
             if let Some(base) = crate::grammar::whitelist_base_of(qname, &self.whitelist) {
                 self.pair_provenance
                     .insert(key, (base.clone(), crate::pipeline::now_secs()));
@@ -187,20 +214,20 @@ impl Pipeline {
         // eviction is rare after the initial fill, and the scan cost is
         // trivial vs the iptables spawn the delete will cost anyway.
         let mut evicted = None;
-        if self.dns_seen_v4.len() >= self.max_entries {
+        if self.dns_seen.len() >= self.max_entries {
             if let Some(victim) = self
-                .dns_seen_v4
+                .dns_seen
                 .iter()
                 .min_by_key(|(_, stamp)| **stamp)
                 .map(|(k, _)| k.clone())
             {
-                self.dns_seen_v4.remove(&victim);
+                self.dns_seen.remove(&victim);
                 self.pair_provenance.remove(&victim);
                 evicted = Some(victim);
             }
         }
         let stamp = self.lru_clock;
-        self.dns_seen_v4.insert(key.clone(), stamp);
+        self.dns_seen.insert(key.clone(), stamp);
         if let Some(base) = crate::grammar::whitelist_base_of(qname, &self.whitelist) {
             self.pair_provenance
                 .insert(key, (base.clone(), crate::pipeline::now_secs()));
@@ -223,7 +250,7 @@ impl Pipeline {
     pub fn retention_sweep(&mut self, now: u64) -> (usize, Vec<(String, String)>) {
         let mut removed = Vec::new();
         let mut kept = 0usize;
-        let old: Vec<(String, String)> = self.dns_seen_v4.keys().cloned().collect();
+        let old: Vec<(String, String)> = self.dns_seen.keys().cloned().collect();
         for key in old {
             let keep = match self.pair_provenance.get(&key) {
                 Some((base, learned_at)) => {
@@ -235,7 +262,7 @@ impl Pipeline {
             if keep {
                 kept += 1;
             } else {
-                self.dns_seen_v4.remove(&key);
+                self.dns_seen.remove(&key);
                 self.pair_provenance.remove(&key);
                 removed.push(key);
             }
@@ -300,7 +327,11 @@ impl Pipeline {
             Some(p) => p,
             None => return QueryDecision::Drop,
         };
-        if !valid_ipv4(client_ip) {
+        // the v6 plane's admission: a v6 client_ip is served ONLY while
+        // the caller copied v6_enabled=true (a v6-transport query while
+        // the ladder enabled the plane) — fail-closed default
+        if !(valid_ipv4(client_ip) || (self.v6_enabled && crate::grammar::valid_ipv6(client_ip)))
+        {
             return QueryDecision::Drop;
         }
         // whitelist/ipset reload is mtime-driven at the caller (I/O layer)

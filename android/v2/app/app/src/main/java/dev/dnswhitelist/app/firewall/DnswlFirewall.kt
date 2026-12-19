@@ -416,6 +416,68 @@ object DnswlFirewall {
         return ResidueSummary(deleted, failed)
     }
 
+    /** THE V6 FAIL-SAFE (the disable path's unclean-death hole): the
+     *  daemon's v6 plane DEMOTES the per-iface v6 forwarding REJECTs
+     *  when the capability ladder enables an iface — an unclean daemon
+     *  death on the disable transition (no teardown ran) leaves those
+     *  REJECTs missing while the residue sweep removes the v6 whitelist
+     *  jump: tether v6 would ride the confinement's tun+ RETURN into an
+     *  unfiltered masquerade — FAIL-OPEN. This restores the daemon's
+     *  `build_ipv6_block_commands` shapes directly (the OUTPUT DNS/DoT
+     *  REJECTs + the per-iface FORWARD REJECTs, both conntrack-free —
+     *  unconditional, family v6). Shapes mirror the daemon's builder —
+     *  a daemon-builder drift must update BOTH (the v6 shapes are NOT
+     *  fixture-locked — flag for a future mirror). */
+    fun restoreV6RejectPlane(ipt: Ipt) {
+        val candidates =
+            dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES
+        for (iface in candidates) {
+            // the v6 egress hygiene REJECTs (the phone's own v6 DNS via
+            // the tether iface) — -C-gated: insert only when absent
+            // (idempotent; the daemon's own rules stay singular)
+            for ((proto, port) in
+                listOf("udp" to "53", "tcp" to "53", "tcp" to "853", "udp" to "853")) {
+                val present =
+                    ipt.run(
+                        Family.V6,
+                        listOf(
+                            "-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port,
+                            "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
+                        ),
+                    ).ok
+                if (!present) {
+                    ipt.run(
+                        Family.V6,
+                        listOf(
+                            "-I", "OUTPUT", "1", "-o", iface, "-p", proto, "--dport", port,
+                            "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
+                        ),
+                    )
+                }
+            }
+            // the v6 forwarding REJECTs (all five protos, FORWARD 1)
+            for (proto in listOf("udp", "tcp", "icmp", "ipv6-icmp", "sctp")) {
+                val present =
+                    ipt.run(
+                        Family.V6,
+                        listOf(
+                            "-C", "FORWARD", "-i", iface, "-p", proto,
+                            "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
+                        ),
+                    ).ok
+                if (!present) {
+                    ipt.run(
+                        Family.V6,
+                        listOf(
+                            "-I", "FORWARD", "1", "-i", iface, "-p", proto,
+                            "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     /** Cheap probe for the service's re-assert loop: are both jumps at
      *  position 1, the contents exact, AND the confinement seated
      *  (state-dependent contents + the per-candidate jumps)? */

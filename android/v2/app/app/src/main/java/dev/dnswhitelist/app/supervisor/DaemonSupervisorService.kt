@@ -194,6 +194,13 @@ class DaemonSupervisorService : Service() {
                         else -> "[!] firewall disable: ${residue.describe()}"
                     }
                 )
+                // THE V6 FAIL-SAFE: the daemon-down posture is v6-dark —
+                // the REJECT plane restored for every candidate iface
+                // (an enabled plane's demotion + a swept v6 whitelist
+                // jump would otherwise leave tether v6 riding the
+                // confinement's tun+ RETURN unfiltered — fail-open)
+                runCatching { DnswlFirewall.restoreV6RejectPlane(ShellIpt()) }
+                    .onFailure { logToDaemonLog("[!] firewall disable: the v6 REJECT restore threw — ${it.message}") }
                 confirmToggle() // the disable is confirmed: the daemon's own
                 // fail_open teardown left the confinement and the static
                 // INPUT in place — the daemon-down posture is already correct

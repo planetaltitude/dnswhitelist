@@ -155,6 +155,18 @@ pub struct Shared {
     /// bypass the cap.
     pub pair_queue: Arc<Mutex<std::collections::VecDeque<PairOp>>>,
     pub pair_queue_cv: Arc<std::sync::Condvar>,
+    /// The v6 plane: the capability ladder's ENABLED ifaces (+ their
+    /// serving prefixes) as evaluated by the LAST bring-up. Read by the
+    /// reply path (the AAAA policy) and the watchdog (the snap-back
+    /// comparison); written by init_firewall's evaluation + the syncs.
+    pub v6_plane: Mutex<crate::config::V6Plane>,
+    /// The quick read the reply path gates on (empty plane = false =
+    /// AAAA stripped + the REJECT plane). Fail-closed default.
+    pub v6_plane_active: std::sync::atomic::AtomicBool,
+    /// The v6 UDP listener, bound at bring-up BEFORE the plane arms
+    /// (a bind failure demotes the whole plane — fail-closed: no
+    /// delivery without the listener). Taken by the v6 serve thread.
+    pub v6_udp: Mutex<Option<crate::listeners::UdpServer>>,
     /// The per-tether-network reply anchoring: (subnet address,
     /// prefix-len, discovered fwmark, interface) — the fwmark is
     /// tracked and logged for visibility (discovered from netd's
@@ -444,6 +456,51 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
         }
     }
 
+    // 3d. THE V6 SNAP-BACK (fail-closed): the daemon-down posture is
+    // v6-dark — the REJECT plane restored for EVERY tether iface. An
+    // enabled plane's demotion removed its per-iface REJECTs; without
+    // this the daemon-down tether v6 would ride the confinement's
+    // tun+ RETURN into an unfiltered masquerade (fail-open). The v6
+    // whitelist machinery (the FORWARD jump + the chain's contents)
+    // dies here too; the chain itself is flushed (its -N persists for
+    // the next bring-up).
+    crate::iptables::set_current_v6_plane(crate::config::V6Plane { ifaces: vec![] });
+    for (family, cmd) in crate::iptables::build_ipv6_block_commands(
+        cfg,
+        &crate::config::V6Plane { ifaces: vec![] },
+    ) {
+        ipt.run_gated(&(family, cmd));
+    }
+    for variant in [
+        vec!["-D".into(), cfg.whitelist_chain.clone()],
+        vec![
+            "-D".into(),
+            "FORWARD".into(),
+            "-j".into(),
+            cfg.whitelist_chain.clone(),
+        ],
+    ] {
+        ipt.run_gated(&("v6", variant));
+    }
+    ipt.run_gated(&("v6", vec!["-F".into(), cfg.whitelist_chain.clone()]));
+    // the v6 nat delivery dies with the plane (the chain flushed; the
+    // PREROUTING jump deleted — the next bring-up re-probes)
+    ipt.run_gated(&(
+        "v6",
+        vec!["-t".into(), "nat".into(), "-F".into(), "WHITELIST_NAT6".into()],
+    ));
+    ipt.run_gated(&(
+        "v6",
+        vec![
+            "-t".into(),
+            "nat".into(),
+            "-D".into(),
+            "PREROUTING".into(),
+            "-j".into(),
+            "WHITELIST_NAT6".into(),
+        ],
+    ));
+
     // 3c. RESTART LANES ONLY, LAST OP: arm the restart-window DROPs.
     //     The window rides INLINE in FORWARD (above the vpnhotspot
     //     ACCEPTs), marked for exact removal in the kernel's canonical
@@ -506,6 +563,13 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
 /// per table (raw, nat, filter) — kernel-atomic per table. Falls back
 /// to the legacy per-call path when restore fails.
 pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ipsets) {
+    // THE V6 LADDER, evaluated FIRST (the builders read the process
+    // global this sets): a bring-up re-run re-evaluates — the tunnel
+    // leg may have changed since the last one (the snap-back path;
+    // the fail-closed direction is automatic: a plane LOSS re-arms the
+    // REJECT plane in this same rebuild).
+    let v6_plane = crate::config::evaluate_v6_plane(cfg, ipt.log.as_ref());
+    crate::iptables::set_current_v6_plane(v6_plane);
     (ipt.log)("[*] Setting up iptables chains...".to_string());
     // Four dedicated chains (Stage 5 architecture): every rule we own
     // lives in one of WHITELIST / WHITELIST_IN / WHITELIST_NAT /
@@ -527,6 +591,19 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     // live failure: "iptables-restore: line 14 failed").
     ipt.run_gated(&(
         "v4",
+        vec!["-N".into(), crate::iptables::CONNMARK_OK_CHAIN.into()],
+    ));
+    // the v6 whitelist plane's chains: WHITELIST + WHITELIST_OK exist in
+    // ip6tables too when the capability ladder enables an iface (the v6
+    // setup stream flushes+builds them; restore streams cannot -N).
+    // Idempotent: they persist across bring-ups; the stream's -F ops
+    // flush to fresh contents. Empty plane = skipped (the REJECT plane
+    // governs; a stale chain from a previous v6-enabled run is flushed
+    // by the teardown's v6 restoration).
+    ipt.run_gated(&("v6", vec!["-N".into(), cfg.whitelist_chain.clone()]));
+    ipt.run_gated(&("v6", vec!["-F".into(), cfg.whitelist_chain.clone()]));
+    ipt.run_gated(&(
+        "v6",
         vec!["-N".into(), crate::iptables::CONNMARK_OK_CHAIN.into()],
     ));
     // The supervisor's guard chains: the daemon's restore stream now
@@ -700,13 +777,13 @@ fn dedup_existing(ipt: &Iptables, cfg: &Config) {
 /// empties WHITELIST_IN so the -C INPUT baseline check fails. The
 /// watchdog's -C-gated cycle re-asserts every baseline shape, but pair
 /// rules are NOT in that path (they exist only as learned state): after
-/// a flush, dns_seen_v4 still holds every pair while the kernel holds
+/// a flush, dns_seen still holds every pair while the kernel holds
 /// none — every match logs "[.] Matched" and inserts nothing, the
 /// REJECT tail blocks everything (the "Matched without Rules inserted"
 /// stall).
 ///
 /// Recovery: sweep the MARKED pair rules out of WHITELIST (exact -D on
-/// the -S lines; marked = provably ours) and clear dns_seen_v4, so the
+/// the -S lines; marked = provably ours) and clear dns_seen, so the
 /// next whitelisted DNS answer re-learns and re-inserts through the
 /// normal allow_pair path (≤10s self-heal, no re-insert sweep).
 pub fn handle_flush_repair(
@@ -715,7 +792,7 @@ pub fn handle_flush_repair(
     pipeline: &mut Pipeline,
     log: &Arc<dyn Fn(String) + Send + Sync>,
 ) {
-    if pipeline.dns_seen_v4.is_empty() {
+    if pipeline.dns_seen.is_empty() {
         return; // nothing learned yet: the flush took nothing we own
     }
     let snapshot = ipt.run_capture(&("v4", vec!["-S".into(), cfg.whitelist_chain.clone()]));
@@ -723,7 +800,7 @@ pub fn handle_flush_repair(
         // capture failed: cannot sweep — clear the memory anyway (the
         // kernel side re-learns from fresh answers; stale rules are
         // inert copies of what allow_pair would re-insert)
-        let n = pipeline.dns_seen_v4.drain().count();
+        let n = pipeline.dns_seen.drain().count();
         (log)(format!(
             "[-] flush detected; -S capture failed, cleared {} learned pair(s) (re-learning from DNS)",
             n
@@ -737,7 +814,7 @@ pub fn handle_flush_repair(
             done += 1;
         }
     }
-    let n = pipeline.dns_seen_v4.drain().count();
+    let n = pipeline.dns_seen.drain().count();
     (log)(format!(
         "[-] flush detected; swept {}/{} pair rule(s) from WHITELIST, cleared {} learned pair(s) — re-learning from DNS",
         done,
@@ -1276,6 +1353,153 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // network between runs and static subnets blackholed client DNS.
     crate::config::set_tether_iface_names(&cfg.all_tether_interfaces);
     crate::config::resolve_tether_subnets(&mut cfg, log.as_ref());
+    // ── THE V6 LADDER + THE DELIVERY PROBE (the v6 spec's stages 3-4) ──
+    // the bind FIRST (a bind failure demotes the whole plane BEFORE it
+    // arms — fail-closed: no delivery without the listener), then the
+    // per-iface delivery probe (NAT66 REDIRECT → DNAT fallback), THEN
+    // the plane arms (init_firewall's builders read the global).
+    let v6_candidates = crate::config::evaluate_v6_plane(&cfg, log.as_ref());
+    let v6_udp_listener = if v6_candidates.is_empty() {
+        None
+    } else {
+        match crate::listeners::UdpServer::bind_v6(cfg.proxy_listen_port) {
+            Ok(s) => {
+                (log)(format!(
+                    "[*] v6 UDP resolver listening on [::]:{} (V6ONLY)",
+                    cfg.proxy_listen_port
+                ));
+                Some(s)
+            }
+            Err(e) => {
+                (log)(format!(
+                    "[!] v6 UDP bind failed: {} — the v6 plane demotes wholesale (the REJECT plane governs)",
+                    e
+                ));
+                None
+            }
+        }
+    };
+    let v6_plane = if v6_udp_listener.is_none() && !v6_candidates.is_empty() {
+        crate::config::V6Plane { ifaces: vec![] }
+    } else {
+        let log2 = log.clone();
+        v6_delivery_refine(
+            v6_candidates,
+            log.as_ref(),
+            &mut |iface, proto, gw6| {
+                // the REAL prober: the nat chain armed once, then
+                // REDIRECT (NAT66) probed, then the DNAT fallback
+                use std::cell::Cell;
+                thread_local! {
+                    static NAT_READY: Cell<bool> = const { Cell::new(false) };
+                }
+                if !NAT_READY.get() {
+                    ipt.run_gated(&(
+                        "v6",
+                        vec!["-t".into(), "nat".into(), "-N".into(), "WHITELIST_NAT6".into()],
+                    ));
+                    ipt.run_gated(&(
+                        "v6",
+                        vec!["-t".into(), "nat".into(), "-F".into(), "WHITELIST_NAT6".into()],
+                    ));
+                    if !ipt.run_gated(&(
+                        "v6",
+                        vec![
+                            "-t".into(),
+                            "nat".into(),
+                            "-C".into(),
+                            "PREROUTING".into(),
+                            "-j".into(),
+                            "WHITELIST_NAT6".into(),
+                        ],
+                    )) {
+                        ipt.run_gated(&(
+                            "v6",
+                            vec![
+                                "-t".into(),
+                                "nat".into(),
+                                "-I".into(),
+                                "PREROUTING".into(),
+                                "1".into(),
+                                "-j".into(),
+                                "WHITELIST_NAT6".into(),
+                            ],
+                        ));
+                    }
+                    (log2)(format!(
+                        "[*] v6 delivery: the nat chain armed (WHITELIST_NAT6 ← PREROUTING 1)"
+                    ));
+                    NAT_READY.set(true);
+                }
+                // REDIRECT (NAT66) probe: -C (present?) then -I 1
+                let mut red_c = vec![
+                    "-t".into(),
+                    "nat".into(),
+                    "-C".into(),
+                    "WHITELIST_NAT6".into(),
+                    "-i".into(),
+                    iface.to_string(),
+                    "-p".into(),
+                    proto.to_string(),
+                    "--dport".into(),
+                    "53".into(),
+                    "-j".into(),
+                    "REDIRECT".into(),
+                    "--to-ports".into(),
+                    "5353".into(),
+                ];
+                if ipt.run_gated(&("v6", red_c.clone())) {
+                    return Some(crate::config::V6Delivery::Redirect);
+                }
+                let mut red_i = vec![
+                    "-t".into(),
+                    "nat".into(),
+                    "-I".into(),
+                    "WHITELIST_NAT6".into(),
+                    "1".into(),
+                ];
+                red_i.extend(red_c.into_iter().skip(4));
+                if ipt.run_gated(&("v6", red_i)) {
+                    return Some(crate::config::V6Delivery::Redirect);
+                }
+                // the DNAT fallback (needs the iface's global v6 address)
+                if let Some(gw) = gw6 {
+                    let mut dnat_c = vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-C".into(),
+                        "WHITELIST_NAT6".into(),
+                        "-i".into(),
+                        iface.to_string(),
+                        "-p".into(),
+                        proto.to_string(),
+                        "--dport".into(),
+                        "53".into(),
+                        "-j".into(),
+                        "DNAT".into(),
+                        "--to-destination".into(),
+                        format!("[{}]:5353", gw),
+                    ];
+                    if ipt.run_gated(&("v6", dnat_c.clone())) {
+                        return Some(crate::config::V6Delivery::Dnat(gw.to_string()));
+                    }
+                    let mut dnat_i = vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-I".into(),
+                        "WHITELIST_NAT6".into(),
+                        "1".into(),
+                    ];
+                    dnat_i.extend(dnat_c.into_iter().skip(4));
+                    if ipt.run_gated(&("v6", dnat_i)) {
+                        return Some(crate::config::V6Delivery::Dnat(gw.to_string()));
+                    }
+                }
+                None
+            },
+        )
+    };
+    crate::iptables::set_current_v6_plane(v6_plane.clone());
 
     // SIGNED DAEMON-ENABLED FLAG (Gatekeeper-gated in the app): "off" =
     // the fail_open teardown (our rules removed, other apps' rules
@@ -1494,6 +1718,9 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
         pair_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
+        v6_plane: Mutex::new(crate::config::V6Plane { ifaces: vec![] }),
+        v6_plane_active: std::sync::atomic::AtomicBool::new(false),
+        v6_udp: Mutex::new(None),
         udp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         udp_worker_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1703,6 +1930,25 @@ pub fn spawn_all(
                         shared.stop.set();
                         return;
                     }
+                    // the v6 ladder's mid-run re-eval (the snap-back's
+                    // live counterpart): a tunnel/iface losing (or
+                    // gaining) v6 changes the enabled set — restart for
+                    // fresh rules. Fail-closed by direction: a plane
+                    // LOSS re-arms the REJECT plane at the next
+                    // bring-up; a plane GAIN needs the fresh rules too.
+                    let fresh_v6 = crate::config::evaluate_v6_plane_quiet(&shared.cfg);
+                    {
+                        let current = shared.v6_plane.lock().unwrap();
+                        if fresh_v6.ifaces != current.ifaces {
+                            (shared.log)(format!(
+                                "[*] v6 capability changed: {:?} → {:?}; restarting for fresh rules",
+                                current.ifaces, fresh_v6.ifaces
+                            ));
+                            drop(current);
+                            shared.stop.set();
+                            return;
+                        }
+                    }
                     let ready = supervisor.watchdog_cycle();
                     if supervisor.flush_detected {
                         // A full flush empties the DEDICATED chains too
@@ -1723,7 +1969,7 @@ pub fn spawn_all(
                         // re-init ran INSIDE a cycle that already flagged
                         // baseline_missing; the NEXT cycle re-checks from
                         // the restored chains. Sweep pair rules after the
-                        // flush so dns_seen_v4 matches the emptied kernel.
+                        // flush so dns_seen matches the emptied kernel.
                         let mut pipeline = shared.pipeline.lock().unwrap();
                         handle_flush_repair(&ipt, &shared.cfg, &mut pipeline, &shared.log);
                     } else if !ready {
@@ -1805,9 +2051,26 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             return;
         }
     };
+    serve_udp_loop(cfg, shared, server, "");
+}
+
+/// The query loop, family-parameterized: the SAME structure serves the
+/// v4 listener (0.0.0.0:5353) and the v6 listener ([::]:5353, V6ONLY)
+/// — the worker caps, the rate limiter, the reply anchoring, and the
+/// pair-arm gate are shared (the Atomics are the same Shared fields).
+/// `label` distinguishes the log lines. The per-reply socket clone is
+/// the listener's own family (a v6 client gets a v6 reply socket —
+/// SO_BINDTODEVICE works on both).
+fn serve_udp_loop(
+    cfg: &Config,
+    shared: &Arc<Shared>,
+    server: UdpServer,
+    label: &str,
+) {
     shared.log(format!(
-        "[*] UDP resolver listening on :{}",
-        cfg.proxy_listen_port
+        "[*] UDP resolver listening on :{}{}",
+        cfg.proxy_listen_port,
+        if label.is_empty() { String::new() } else { format!(" ({})", label) }
     ));
     // THREADED QUERY WORKERS (the v1.2.5 headline — re-apply of
     // ee95616, lost in 020a6e0's stale-copy re-apply): the serial
@@ -1822,7 +2085,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
     // burst 10 — checked BEFORE the spawn so a flood spawns nothing);
     // each worker lives one query.
     while !shared.stop.is_set() {
-        let (data, src, _orig) = match server.recv() {
+        let (data, src, orig) = match server.recv() {
             Ok(r) => r,
             Err(_) => break, // shutdown or fatal
         };
@@ -1900,7 +2163,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             log(format!(
                 "query: ← {} redirect-to={} id={} len={}",
                 src,
-                _orig
+                orig
                     .as_ref()
                     .map(|(ip, port)| format!("{ip}:{port}"))
                     .unwrap_or_else(|| "none".into()),
@@ -1921,7 +2184,7 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
             // warning carrying the detail. The orig-dst-less fallback
             // (the sockopt hiccup) proceeds unfiltered: failing closed
             // there would take down all DNS on a sockopt hiccup.
-            if let Some((dst_ip, dst_port)) = _orig {
+            if let Some((dst_ip, dst_port)) = orig {
                 if !crate::listeners::addr_in_tracked_subnets(&shared.iface_map, dst_ip) {
                     MISLABELED_DROPS.fetch_add(1, Ordering::Relaxed);
                     let now = std::time::SystemTime::now()
@@ -2086,6 +2349,105 @@ pub fn wait_for_pair_arms(arms: Vec<std::sync::mpsc::Receiver<()>>, budget_ms: u
     timed_out
 }
 
+/// One pair-learn step, shared by the v4 and v6 loops (the same
+/// verdicts, the same logs, the same arm collection — the loops differ
+/// only in the address family they feed; the v6 loop exists only for
+/// v6-transport queries while the plane is active).
+fn learn_one_pair(
+    shared: &Arc<Shared>,
+    pipeline: &mut crate::pipeline::Pipeline,
+    sink: &mut dyn crate::pipeline::PairSink,
+    client_ip: &str,
+    resolved_ip: &str,
+    qname: &str,
+    arms: &mut Vec<std::sync::mpsc::Receiver<()>>,
+) {
+    match pipeline.allow_pair(sink, client_ip, resolved_ip, qname) {
+        crate::pipeline::PairInsert::Inserted { evicted, armed } => {
+            // LRU eviction: drop the victim's kernel rules (memory state
+            // already freed inside allow_pair). A delete of an
+            // already-absent rule fails harmlessly under run_gated.
+            if let Some((vc, vr)) = evicted {
+                sink.delete_pair(&vc, &vr);
+                (shared.log)(format!("[.] Evicted pair (LRU cap): {} ↔ {}", vc, vr));
+            }
+            // the reply gates on this pair's arm (multi-IP answers
+            // collect one per NEW pair; duplicates contribute nothing —
+            // their rules armed long ago)
+            if let Some(rx) = armed.take() {
+                arms.push(rx);
+            }
+        }
+        // Duplicate stays silent (v1 parity): a burst of repeat queries
+        // would spam.
+        crate::pipeline::PairInsert::Duplicate => {}
+        crate::pipeline::PairInsert::SelfPair => {}
+        crate::pipeline::PairInsert::InvalidIp(reason) => {
+            // v1 parity (daemon line 1501): every invalid pair is logged
+            // — rare, and it is a security-relevant signal (the family
+            // mismatch lands here too: a v6 destination without a v6
+            // client source).
+            (shared.log)(format!("[!] Refusing pair with invalid IP: {}", reason));
+        }
+        // Unreachable with the LRU cap (eviction makes room) — kept as
+        // the tripwire for a logic bug, rate-limited to 1/min with the
+        // suppressed count (v1 parity text, daemon line 1507).
+        crate::pipeline::PairInsert::CapReached(reason) => {
+            CAP_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
+            let suppressed = CAP_SUPPRESSED.load(Ordering::Relaxed);
+            log_rate_limited(
+                &CAP_LOGGED,
+                &shared.log,
+                format!(
+                    "[!] MAX_ENTRIES reached; refusing pair {} ({} suppressed since last warning)",
+                    reason,
+                    suppressed.saturating_sub(1)
+                ),
+            );
+        }
+    }
+}
+
+/// The delivery probe's refine: per candidate iface, ONE udp probe
+/// (the tcp v6 transport is not shipped — its tail REJECT governs and
+/// clients fall back to v4); a failed probe DEMOTES the iface (the
+/// REJECT plane governs it — fail-closed). The real prober arms the
+/// nat chain once (WHITELIST_NAT6 ← PREROUTING) then probes REDIRECT
+/// (NAT66) with the DNAT fallback. Pure w.r.t. the prober (unit-test
+/// seam).
+pub fn v6_delivery_refine(
+    candidates: crate::config::V6Plane,
+    log: &dyn Fn(String),
+    probe: &mut dyn FnMut(&str, &str, Option<&str>) -> Option<crate::config::V6Delivery>,
+) -> crate::config::V6Plane {
+    let mut ifaces = Vec::new();
+    for entry in candidates.ifaces {
+        let gw6 = crate::config::iface_global_v6(&entry.iface)
+            .map(|s| s.split('/').next().unwrap_or("").to_string())
+            .filter(|g| !g.is_empty());
+        match probe(&entry.iface, "udp", gw6.as_deref()) {
+            Some(delivery) => {
+                (log)(format!(
+                    "[*] v6 delivery: {} armed ({:?}; UDP transport — the v6 TCP DNS stays tail-REJECTed, clients fall back to v4)",
+                    entry.iface, delivery
+                ));
+                ifaces.push(crate::config::V6Iface {
+                    iface: entry.iface,
+                    prefix: entry.prefix,
+                    delivery,
+                });
+            }
+            None => {
+                (log)(format!(
+                    "[*] v6 delivery: {} DEMOTED (neither NAT66 REDIRECT nor DNAT available — the fail-closed REJECT plane governs)",
+                    entry.iface
+                ));
+            }
+        }
+    }
+    crate::config::V6Plane { ifaces }
+}
+
 /// Split-phase query execution for listener threads: validate under lock,
 /// fetch upstream UNLOCKED (the 5s x2 retry window must never block other
 /// clients' queries), pair-learn under lock, return the reply bytes.
@@ -2119,7 +2481,21 @@ pub fn run_query_split(
         crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {
             match crate::upstream::query_upstream(upstream, query) {
                 Some(up) => {
-                    let stripped = crate::dns_wire::strip_aaaa_answers(&up);
+                    // THE V6 AAAA POLICY: AAAA answers are served only to
+                    // v6-transport queries (the client's v6 source is the
+                    // pair's client leg) while the capability ladder
+                    // enabled the plane — everyone else gets the
+                    // IPv4-only firewall (AAAA stripped; the fail-closed
+                    // default). The A extraction reads the same body
+                    // either way (A records live in both shapes).
+                    let v6_transport = client_ip.contains(':');
+                    let v6_serving =
+                        v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
+                    let stripped = if v6_serving {
+                        up.clone()
+                    } else {
+                        crate::dns_wire::strip_aaaa_answers(&up)
+                    };
                     // the reply's pair-arm handles: one per NEW pair this
                     // answer learned (multi-IP answers collect several;
                     // duplicates/self-pairs/invalid contribute nothing)
@@ -2137,58 +2513,36 @@ pub fn run_query_split(
                                 "[.] Matched {}: {} ↔ {}",
                                 qname, client_ip, resolved_ip
                             ));
-                            match pipeline.allow_pair(sink, client_ip, &resolved_ip, &qname) {
-                                crate::pipeline::PairInsert::Inserted { evicted, armed } => {
-                                    // LRU eviction: drop the victim's
-                                    // kernel rules (memory state already
-                                    // freed inside allow_pair). A delete
-                                    // of an already-absent rule fails
-                                    // harmlessly under run_gated.
-                                    if let Some((vc, vr)) = evicted {
-                                        sink.delete_pair(&vc, &vr);
-                                        (shared.log)(format!(
-                                            "[.] Evicted pair (LRU cap): {} ↔ {}",
-                                            vc, vr
-                                        ));
-                                    }
-                                    // the reply gates on this pair's arm
-                                    // (multi-IP answers collect one per
-                                    // NEW pair; duplicates contribute
-                                    // nothing — their rules armed long ago)
-                                    if let Some(rx) = armed.take() {
-                                        arms.push(rx);
-                                    }
-                                }
-                                // Duplicate stays silent (v1 parity): a
-                                // burst of repeat queries would spam.
-                                crate::pipeline::PairInsert::Duplicate => {}
-                                crate::pipeline::PairInsert::SelfPair => {}
-                                crate::pipeline::PairInsert::InvalidIp(reason) => {
-                                    // v1 parity (daemon line 1501): every
-                                    // invalid pair is logged — rare, and
-                                    // it is a security-relevant signal.
-                                    (shared.log)(format!(
-                                        "[!] Refusing pair with invalid IP: {}",
-                                        reason
-                                    ));
-                                }
-                                // Unreachable with the LRU cap (eviction
-                                // makes room) — kept as the tripwire for
-                                // a logic bug, rate-limited to 1/min
-                                // with the suppressed count (v1 parity
-                                // text, daemon line 1507).
-                                crate::pipeline::PairInsert::CapReached(reason) => {
-                                    CAP_SUPPRESSED.fetch_add(1, Ordering::Relaxed);
-                                    let suppressed = CAP_SUPPRESSED.load(Ordering::Relaxed);
-                                    log_rate_limited(
-                                        &CAP_LOGGED,
-                                        &shared.log,
-                                        format!(
-                                            "[!] MAX_ENTRIES reached; refusing pair {} ({} suppressed since last warning)",
-                                            reason, suppressed.saturating_sub(1)
-                                        ),
-                                    );
-                                }
+                            learn_one_pair(
+                                &shared,
+                                &mut pipeline,
+                                sink,
+                                client_ip,
+                                &resolved_ip,
+                                &qname,
+                                &mut arms,
+                            );
+                        }
+                        // the v6 loop: only for v6-transport queries while
+                        // the plane is active — the pair legs share a
+                        // family (allow_pair backstops the mismatch)
+                        if v6_serving {
+                            for resolved_ip in
+                                crate::dns_wire::extract_valid_ipv6s_from_wire(&stripped)
+                            {
+                                (shared.log)(format!(
+                                    "[.] Matched {}: {} ↔ {}",
+                                    qname, client_ip, resolved_ip
+                                ));
+                                learn_one_pair(
+                                    &shared,
+                                    &mut pipeline,
+                                    sink,
+                                    client_ip,
+                                    &resolved_ip,
+                                    &qname,
+                                    &mut arms,
+                                );
                             }
                         }
                     }
@@ -2305,9 +2659,14 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
                 resolved_ip,
                 arm,
             } => {
+                // FAMILY ROUTING: the pair shapes are family-neutral
+                // (addresses + ports only) — the binary is the family.
+                // v6 pairs land in the ip6tables WHITELIST chain (the
+                // v6 plane's mirror of the v4 shapes).
+                let fam = if resolved_ip.contains(':') { "v6" } else { "v4" };
                 for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
                 {
-                    ipt.run_gated(&("v4", cmd));
+                    ipt.run_gated(&(fam, cmd));
                 }
                 // the arm fires on completion — success OR failure: the
                 // reply's bounded wait ends either way (a failed insert
@@ -2326,10 +2685,13 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
                 client_ip,
                 resolved_ip,
             } => {
+                // family routing mirrors the insert arm (an LRU eviction
+                // of a v6 pair deletes from the ip6tables chain)
+                let fam = if resolved_ip.contains(':') { "v6" } else { "v4" };
                 for cmd in
                     crate::iptables::build_pair_delete_commands(&shared.cfg, client_ip, resolved_ip)
                 {
-                    ipt.run_gated(&("v4", cmd));
+                    ipt.run_gated(&(fam, cmd));
                 }
             }
         }
@@ -2518,7 +2880,7 @@ fn serve_tcp_forever(cfg: &Config, shared: &Arc<Shared>) {
                     // the shared pipeline per query instead of snapshotting
                     // at accept time: the whitelist must reflect the
                     // daemon's CURRENT state, not a stale accept-time copy.
-                    // dns_seen_v4 dedup stays in the shared pipeline so a
+                    // dns_seen dedup stays in the shared pipeline so a
                     // pair learned on TCP isn't re-inserted by UDP (and
                     // vice versa) — matching the python single-Daemon
                     // semantics.

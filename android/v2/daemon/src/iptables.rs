@@ -365,12 +365,40 @@ pub fn build_guard_commands(cfg: &Config) -> Vec<FamilyArgv> {
     out
 }
 
+/// The v6 plane's process-global slot (the current_generation pattern:
+/// set by init_firewall BEFORE the streams build; the per-call builders
+/// read the same value — both copies of one bring-up always agree).
+/// Empty = the fail-closed REJECT plane governs (v6 dark for tether).
+static CURRENT_V6_PLANE: std::sync::OnceLock<std::sync::Mutex<crate::config::V6Plane>> =
+    std::sync::OnceLock::new();
+
+pub fn set_current_v6_plane(plane: crate::config::V6Plane) {
+    CURRENT_V6_PLANE
+        .get_or_init(|| std::sync::Mutex::new(crate::config::V6Plane { ifaces: vec![] }))
+        .lock()
+        .unwrap()
+        .clone_from(&plane);
+}
+
+pub fn current_v6_plane() -> crate::config::V6Plane {
+    CURRENT_V6_PLANE
+        .get_or_init(|| std::sync::Mutex::new(crate::config::V6Plane { ifaces: vec![] }))
+        .lock()
+        .unwrap()
+        .clone()
+}
+
 /// IPv6 is not supported for tethered clients: REJECT DNS/DoT egress
 /// (kills hardcoded-v6 resolvers fast) and REJECT all forwarded v6 from
-/// tether interfaces. Parity: build_ipv6_block_commands.
-pub fn build_ipv6_block_commands(cfg: &Config) -> Vec<FamilyArgv> {
+/// tether interfaces — EXCEPT the ifaces the capability ladder ENABLED
+/// (the v6 whitelist plane governs those; the OUTPUT REJECTs stay
+/// unconditional — they gate the phone's own v6 DNS egress via the
+/// tether, not the client plane, and the resolver's replies are
+/// sport-5353, untouched). Parity: build_ipv6_block_commands.
+pub fn build_ipv6_block_commands(cfg: &Config, plane: &crate::config::V6Plane) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
     for iface in &cfg.tether_interfaces {
+        let enabled = plane.enabled(iface);
         // v6 egress: block DNS and DoT so hardcoded-v6 resolvers fail fast
         for (proto, port) in [("udp", "53"), ("tcp", "53"), ("tcp", "853"), ("udp", "853")] {
             cmds.push((
@@ -386,7 +414,13 @@ pub fn build_ipv6_block_commands(cfg: &Config) -> Vec<FamilyArgv> {
                 ]),
             ));
         }
-        // v6 forwarding: REJECT everything leaving a tether client via v6
+        // v6 forwarding: REJECT everything leaving a tether client via
+        // v6 — SKIPPED for the ladder-enabled ifaces (their v6 is
+        // judged by the v6 whitelist chain; the fail-closed tail
+        // governs there)
+        if enabled {
+            continue;
+        }
         for proto in ["udp", "tcp", "icmp", "ipv6-icmp", "sctp"] {
             cmds.push((
                 "v6",
@@ -946,7 +980,203 @@ pub fn restore_op_line(argv: &[String]) -> Option<String> {
 /// the INPUT baseline DROPs and the v6 REJECT block; the setup restore
 /// stream is v4-only, so v6 needs its own ip6tables-restore pass (same
 /// --noflush atomicity). Ops: -A only (preconditions stay per-call).
+/// The v6 WHITELIST chain's rule bodies — the ONE declaration of the
+/// chain's fail-closed shapes, consumed by the v6 setup stream (the -A
+/// build; the P2P rows carry at_top = the -I-1 position) AND by the
+/// per-call re-assert (-C/-A pairs). Shared so the two builders cannot
+/// drift. Empty plane = empty list (the callers gate on it).
+pub fn v6_whitelist_chain_bodies(
+    cfg: &Config,
+    plane: &crate::config::V6Plane,
+    gen: u32,
+) -> Vec<(bool, Vec<String>)> {
+    let chain = &cfg.whitelist_chain;
+    let mut out: Vec<(bool, Vec<String>)> = Vec::new();
+    // the gen-gated fastpath FIRST (the same position discipline as
+    // v4). COMMENT BEFORE TARGET (kernel canonical — the restart-
+    // window lesson: the comment-after form never matches its own
+    // -C/-D). Same for every body below.
+    let rule = connmark_fastpath_rule(gen);
+    let (matches, target) = rule.split_at(rule.len() - 2);
+    let mut body = matches.to_vec();
+    body.extend(comment_args(cfg));
+    body.extend(target.to_vec());
+    let _ = chain;
+    out.push((false, body));
+    // the AP-isolate-gated P2P returns: -i/-o scoped (the serving
+    // prefixes make -s/-d redundant) — at_top: in-stream -I 1 lands
+    // ABOVE the fastpath, the same mechanics the v4 stream's -I-1 P2P
+    // returns use
+    if !cfg.ap_isolate {
+        for ia in &plane.ifaces {
+            for ib in &plane.ifaces {
+                let mut body = vec![
+                    "-i".to_string(),
+                    ia.iface.clone(),
+                    "-o".to_string(),
+                    ib.iface.clone(),
+                ];
+                body.extend(comment_args(cfg));
+                body.extend(["-j".to_string(), "RETURN".to_string()]);
+                out.push((true, body));
+            }
+        }
+    }
+    for entry in &plane.ifaces {
+        let prefix = &entry.prefix;
+        // the DoT v6 :853 in-chain REJECT (the dot_rules v6 cousin)
+        for proto in ["tcp", "udp"] {
+            let mut nflog = vec![
+                "-s".to_string(),
+                prefix.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "853".to_string(),
+            ];
+            nflog.extend(nflog_tail_args("dot853"));
+            nflog.push(NFLOG_SNAPLEN.to_string());
+            nflog.push("--nflog-group".into());
+            nflog.push(NFLOG_GROUP.to_string());
+            out.push((false, nflog));
+            let mut rej = vec![
+                "-s".to_string(),
+                prefix.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "853".to_string(),
+            ];
+            rej.extend(comment_args(cfg));
+            rej.extend(["-j".to_string(), "REJECT".to_string()]);
+            out.push((false, rej));
+        }
+        // the client→gateway :53 marking (the delivery's FORWARD leg)
+        let mut ok = vec![
+            "-s".to_string(),
+            prefix.clone(),
+            "-d".to_string(),
+            prefix.clone(),
+            "-p".to_string(),
+            "udp".to_string(),
+            "--dport".to_string(),
+            "53".to_string(),
+        ];
+        ok.extend(comment_args(cfg));
+        ok.extend(["-j".to_string(), CONNMARK_OK_CHAIN.to_string()]);
+        out.push((false, ok));
+    }
+    // the tail: the gen-gated conntrack copy (re-judges — the same
+    // reason the v4 tail carries it) + the terminal REJECT
+    let rule = connmark_fastpath_rule(gen);
+    let (matches, target) = rule.split_at(rule.len() - 2);
+    let mut conntrack = matches.to_vec();
+    conntrack.extend(comment_args(cfg));
+    conntrack.extend(target.to_vec());
+    out.push((false, conntrack));
+    let mut rej = vec!["-j".to_string(), "REJECT".to_string(), "--reject-with".to_string(), "icmp-port-unreachable".to_string()];
+    let _ = rej;
+    let mut tail_rej = comment_args(cfg);
+    tail_rej.extend([
+        "-j".to_string(),
+        "REJECT".to_string(),
+        "--reject-with".to_string(),
+        "icmp-port-unreachable".to_string(),
+    ]);
+    out.push((false, tail_rej));
+    out
+}
+
+/// The v6 plane's per-call re-assert: -C-gated re-inserts for the
+/// FORWARD jump and the v6 WHITELIST chain's contents (the AFWall-flush
+/// self-heal — the same discipline the v4 shapes ride; an AFWall flush
+/// wipes v6 chains exactly as it wipes v4). Empty plane = no ops (the
+/// REJECT plane's re-assert rides build_ipv6_block_commands).
+pub fn build_v6_plane_reassert_commands(
+    cfg: &Config,
+    plane: &crate::config::V6Plane,
+    gen: u32,
+) -> Vec<FamilyArgv> {
+    let mut cmds: Vec<FamilyArgv> = Vec::new();
+    let plane_ref = plane;
+    if plane.is_empty() {
+        return cmds;
+    }
+    let chain = &cfg.whitelist_chain;
+    // the jump: -C then -I 1 (the forward_jump_owner discipline, v6) —
+    // comment BEFORE target (kernel canonical)
+    let mut chk = vec!["-C".to_string(), "FORWARD".to_string()];
+    chk.extend(comment_args(cfg));
+    chk.extend(["-j".to_string(), chain.clone()]);
+    cmds.push(("v6", chk));
+    let mut ins = vec!["-I".to_string(), "FORWARD".to_string(), "1".to_string()];
+    ins.extend(comment_args(cfg));
+    ins.extend(["-j".to_string(), chain.clone()]);
+    cmds.push(("v6", ins));
+    // the chain's contents: -C (found anywhere = skip) / -A (append)
+    for (_at_top, body) in v6_whitelist_chain_bodies(cfg, plane_ref, gen) {
+        let mut chk = vec!["-C".to_string(), chain.clone()];
+        chk.extend(body.iter().cloned());
+        cmds.push(("v6", chk));
+        let mut ins = vec!["-A".to_string(), chain.clone()];
+        ins.extend(body);
+        cmds.push(("v6", ins));
+    }
+    // the nat delivery rules (the probe's choices, -C-gated re-inserts)
+    for entry in &plane.ifaces {
+        for proto in ["udp"] {
+            let (target, to) = match &entry.delivery {
+                crate::config::V6Delivery::Redirect => (
+                    "REDIRECT".to_string(),
+                    vec!["--to-ports".to_string(), "5353".to_string()],
+                ),
+                crate::config::V6Delivery::Dnat(gw) => (
+                    "DNAT".to_string(),
+                    vec!["--to-destination".to_string(), format!("[{}]:5353", gw)],
+                ),
+            };
+            let mut chk = vec![
+                "-t".to_string(),
+                "nat".to_string(),
+                "-C".to_string(),
+                "WHITELIST_NAT6".to_string(),
+                "-i".to_string(),
+                entry.iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+                "-j".to_string(),
+                target.clone(),
+            ];
+            chk.extend(to.clone());
+            cmds.push(("v6", chk));
+            let mut ins = vec![
+                "-t".to_string(),
+                "nat".to_string(),
+                "-I".to_string(),
+                "WHITELIST_NAT6".to_string(),
+                "1".to_string(),
+                "-i".to_string(),
+                entry.iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+                "-j".to_string(),
+                target,
+            ];
+            ins.extend(to);
+            cmds.push(("v6", ins));
+        }
+    }
+    cmds
+}
+
 pub fn build_setup_stream_v6(cfg: &Config) -> String {
+    let plane = current_v6_plane();
+    let gen = current_generation();
+    let plane_ref = &plane;
     let mut filter_ops: Vec<String> = Vec::new();
     let (in_chain, _, _) = chain_names();
     // v6 baseline rules live in the v6 WHITELIST_IN chain (same 4-chain
@@ -968,7 +1198,7 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
             filter_ops.push(a.join(" "));
         }
     }
-    for (family, cmd) in build_ipv6_block_commands(cfg) {
+    for (family, cmd) in build_ipv6_block_commands(cfg, &plane) {
         if family != "v6" {
             continue;
         }
@@ -984,6 +1214,45 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
             // hardcoded-v6 resolvers escaping via FORWARD, not INPUT)
             filter_ops.push(a.join(" "));
         }
+    }
+    // the v6 whitelist plane: the FORWARD jump + the chain contents —
+    // only when the capability ladder enabled an iface (an empty plane
+    // leaves the blanket REJECT plane governing, byte-identical to the
+    // pre-v6 posture). The chain mirrors the v4 fail-closed shapes 1:1
+    // via the SHARED body list (the re-assert parses the same bodies —
+    // no stream/re-assert drift). NO TEE (the AF_PACKET tap is v4-only;
+    // not a security gate).
+    if !plane.is_empty() {
+        let chain = &cfg.whitelist_chain;
+        // the gen-bearing allow chain rides the v6 restore too (the -N
+        // precondition is init_firewall's job — v6 included)
+        filter_ops.push(restore_op_line(&v(&["-F", CONNMARK_OK_CHAIN])).unwrap_or_default());
+        for op in connmark_ok_rules(gen) {
+            let mut a = vec!["-A".to_string(), CONNMARK_OK_CHAIN.to_string()];
+            a.extend(op);
+            filter_ops.push(restore_op_line(&a).unwrap());
+        }
+        // the whitelist chain: declared (flush) then built
+        filter_ops.push(format!(":{} - [0:0]", chain));
+        for (at_top, body) in v6_whitelist_chain_bodies(cfg, plane_ref, gen) {
+            let mut op = if at_top {
+                vec!["-I".to_string(), chain.clone(), "1".to_string()]
+            } else {
+                vec!["-A".to_string(), chain.clone()]
+            };
+            op.extend(body);
+            filter_ops.push(op.join(" "));
+        }
+        // the FORWARD jump: -I 1 in-stream (topmost; the per-call
+        // re-assert's -C/-I pair keeps it seated against displacement)
+        let mut jump = vec![
+            "-I".to_string(),
+            "FORWARD".to_string(),
+            "1".to_string(),
+        ];
+        jump.extend(comment_args(cfg));
+        jump.extend(["-j".to_string(), chain.clone()]);
+        filter_ops.push(jump.join(" "));
     }
     // the supervisor's guard chains ride the v6 stream too (the same
     // family-identical contents; the candidates are v4-named ifaces
@@ -2162,7 +2431,12 @@ pub fn build_iptables_commands_with_ipsets(
             c
         }));
     }
-    cmds.extend(build_ipv6_block_commands(cfg));
+    let plane = current_v6_plane();
+    cmds.extend(build_ipv6_block_commands(cfg, &plane));
+    // the v6 plane's re-assert: the FORWARD jump + the v6 WHITELIST
+    // chain's contents (-C-gated; the AFWall-flush self-heal) — empty
+    // plane = no ops (the REJECT plane above governs)
+    cmds.extend(build_v6_plane_reassert_commands(cfg, &plane, current_generation()));
     cmds.extend(build_ipset_reassert_commands(cfg, ipsets));
     cmds
 }

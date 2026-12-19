@@ -69,6 +69,10 @@ pub struct ListenerStats {
 pub struct UdpServer {
     pub sock: UdpSocket,
     pub stats: Arc<ListenerStats>,
+    /// family: the v6 listener's recv skips the v4 orig-dst cmsg path
+    /// (the mislabel check's v6 protection is the ip6tables nat rule's
+    /// iface scoping — see bind_v6).
+    pub is_v6: bool,
 }
 
 impl UdpServer {
@@ -90,13 +94,53 @@ impl UdpServer {
         Ok(UdpServer {
             sock,
             stats: Arc::new(ListenerStats::default()),
+            is_v6: false,
         })
     }
 
     /// One receive: returns (data, client_addr, orig_dst). Uses recvmsg
-    /// with ancillary buffer when the sockopt took, else recvfrom.
+    /// with ancillary buffer when the sockopt took, else recvfrom. The
+    /// v6 listener: recv_simple (no orig-dst — always None).
     pub fn recv(&self) -> std::io::Result<(Vec<u8>, SocketAddr, Option<(Ipv4Addr, u16)>)> {
+        if self.is_v6 {
+            return self.recv_simple().map(|(d, s)| (d, s, None));
+        }
         recvmsg_udp(&self.sock)
+    }
+
+    /// The v6 twin: `[::]:port` with IPV6_V6ONLY=1 — the v4 listener
+    /// owns the v4 port (a dual-stack bind would EADDRINUSE-conflict or
+    /// double-serve); the families stay separate sockets. NO orig-dst
+    /// sockopt: the v6 delivery's mislabel protection is the ip6tables
+    /// nat rule's iface scoping (the REDIRECT only matches the tether
+    /// ifaces). Nix for the sockopt (the syscall surface's owner since
+    /// the hand-FFI removal).
+    pub fn bind_v6(port: u16) -> std::io::Result<UdpServer> {
+        let sock = UdpSocket::bind(std::net::SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            port,
+       ))?;
+        sock.set_nonblocking(false)?;
+        let _ = sock.set_broadcast(false);
+        let _ = nix::sys::socket::setsockopt(
+            &sock,
+            nix::sys::socket::sockopt::Ipv6V6Only,
+            &true,
+        );
+        Ok(UdpServer {
+            sock,
+            stats: Arc::new(ListenerStats::default()),
+            is_v6: true,
+        })
+    }
+
+    /// Family-agnostic one receive (std recv_from — no ancillary): the
+    /// v6 loop's recv (the v4 loop keeps its recvmsg/orig-dst path).
+    pub fn recv_simple(&self) -> std::io::Result<(Vec<u8>, SocketAddr)> {
+        let mut buf = vec![0u8; 65535];
+        let (n, src) = self.sock.recv_from(&mut buf)?;
+        buf.truncate(n);
+        Ok((buf, src))
     }
 }
 

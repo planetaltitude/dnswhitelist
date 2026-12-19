@@ -433,6 +433,11 @@ mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
+                v6_plane: std::sync::Mutex::new(
+                    dns_whitelist_daemon::config::V6Plane { ifaces: vec![] },
+                ),
+                v6_plane_active: std::sync::atomic::AtomicBool::new(false),
+                v6_udp: std::sync::Mutex::new(None),
                 udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -491,7 +496,7 @@ mod tests {
 //
 // The baseline_repaired false→true transition IS the flush signature;
 // handle_flush_repair sweeps the marked pair rules out of WHITELIST and
-// clears dns_seen_v4 so the next DNS answer re-learns.
+// clears dns_seen so the next DNS answer re-learns.
 
 #[cfg(unix)]
 mod flush_repair {
@@ -532,7 +537,7 @@ mod flush_repair {
     }
 
     /// Full flush with learned pairs: after the watchdog cycle repairs
-    /// the baseline, handle_flush_repair must clear dns_seen_v4.
+    /// the baseline, handle_flush_repair must clear dns_seen.
     #[test]
     fn flush_clears_learned_pairs_and_kernel_rules() {
         let env = FakeEnv::new();
@@ -573,7 +578,7 @@ mod flush_repair {
                 }
             );
         }
-        assert_eq!(pipeline.dns_seen_v4.len(), 2);
+        assert_eq!(pipeline.dns_seen.len(), 2);
         assert_eq!(inserts.lock().unwrap().len(), 2);
 
         // AFWall-style full flush
@@ -587,7 +592,7 @@ mod flush_repair {
         // the repair: sweep kernel rules + clear the learned set
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
         assert!(
-            pipeline.dns_seen_v4.is_empty(),
+            pipeline.dns_seen.is_empty(),
             "learned pairs must be cleared"
         );
         // the marked pair rules are gone from the fake's state
@@ -614,7 +619,7 @@ mod flush_repair {
         let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
         let mut pipeline = Pipeline::new(HashSet::new(), 500);
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
-        assert!(pipeline.dns_seen_v4.is_empty());
+        assert!(pipeline.dns_seen.is_empty());
         let joined = lines.lock().unwrap().join("\n");
         assert!(!joined.contains("flush detected"), "no-op must not log");
     }
@@ -643,7 +648,7 @@ mod flush_repair {
             );
         }
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
-        assert!(pipeline.dns_seen_v4.is_empty());
+        assert!(pipeline.dns_seen.is_empty());
         {
             let mut sink = CountingSink {
                 inserts: inserts.clone(),
@@ -656,7 +661,7 @@ mod flush_repair {
                 }
             );
         }
-        assert_eq!(pipeline.dns_seen_v4.len(), 1);
+        assert_eq!(pipeline.dns_seen.len(), 1);
         assert_eq!(inserts.lock().unwrap().len(), 2, "re-learn re-inserted");
     }
 }
@@ -709,7 +714,7 @@ mod midrun_recovery {
 
         let mut pipeline = Pipeline::new(HashSet::new(), 500);
         pipeline
-            .dns_seen_v4
+            .dns_seen
             .insert(("192.168.43.9".into(), "1.2.3.4".into()), 0);
 
         // AFWall full flush (dedicated chains emptied)
@@ -721,7 +726,7 @@ mod midrun_recovery {
         init_firewall(&ipt, &cfg, &Ipsets::empty());
         handle_flush_repair(&ipt, &cfg, &mut pipeline, &log);
 
-        assert!(pipeline.dns_seen_v4.is_empty(), "pair state cleared");
+        assert!(pipeline.dns_seen.is_empty(), "pair state cleared");
         // the NEXT cycle is ready again — the gap this closes (pre-fix:
         // firewall_ready never passed again without a restart trigger)
         assert!(sup.watchdog_cycle(), "ready after re-init");

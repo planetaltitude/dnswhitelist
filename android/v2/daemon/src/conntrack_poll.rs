@@ -273,7 +273,7 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
         tether_subnets,
         ipsets_tcp: ipsets.tcp,
         ipsets_udp: ipsets.udp,
-        dns_pairs: pipeline.dns_seen_v4.keys().cloned().collect(),
+        dns_pairs: pipeline.dns_seen.keys().cloned().collect(),
         self_addrs: local_iface_addrs(),
     }
 }

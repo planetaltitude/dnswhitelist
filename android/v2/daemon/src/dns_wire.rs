@@ -235,7 +235,7 @@ pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
         None => vec![],
         Some(records) => records
             .into_iter()
-            .filter_map(|(owner, rdata)| {
+            .filter_map(|(_owner, rdata)| {
                 let ip = format!("{}.{}.{}.{}", rdata[0], rdata[1], rdata[2], rdata[3]);
                 (ip != "0.0.0.0").then_some(ip)
             })

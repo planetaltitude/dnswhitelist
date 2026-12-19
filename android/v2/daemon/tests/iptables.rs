@@ -441,7 +441,10 @@ fn test_baseline_insertion_order() {
 #[test]
 fn test_ipv6_block_and_teardown_symmetric() {
     let cfg = make_cfg();
-    let block: Vec<String> = build_ipv6_block_commands(&cfg)
+    let block: Vec<String> = build_ipv6_block_commands(
+        &cfg,
+        &dns_whitelist_daemon::config::V6Plane { ifaces: vec![] },
+    )
         .iter()
         .filter(|(f, _)| *f == "v6")
         .map(|(_, c)| c.join(" "))
@@ -1070,7 +1073,10 @@ fn no_forwarder_or_dnat_hole_anywhere() {
         build_inbound_baseline_commands(&cfg),
         build_input_rules(&cfg),
         build_resolver_destination_rules(&cfg),
-        build_ipv6_block_commands(&cfg),
+        build_ipv6_block_commands(
+            &cfg,
+            &dns_whitelist_daemon::config::V6Plane { ifaces: vec![] },
+        ),
     ]
     .concat()
     .iter()
@@ -1891,4 +1897,115 @@ fn cs_port53_c2_intercepted_by_redirect_both_protos() {
             );
         }
     }
+}
+
+// === the v6 plane's conditional demotion + the chain shapes (stage 3) ===
+
+#[test]
+fn test_v6_plane_demotes_the_forward_rejects_per_iface() {
+    use dns_whitelist_daemon::config::{V6Delivery, V6Iface, V6Plane};
+    let mut cfg = make_cfg();
+    cfg.ap_isolate = false; // the P2P bodies exist only when isolate is off
+    cfg.comment_mark = true; // production runs marked — the -C must match its own insert
+    let plane = V6Plane {
+        ifaces: vec![V6Iface {
+            iface: "wlan1".into(),
+            prefix: "2001:db8:aaaa::/64".into(),
+            delivery: V6Delivery::Redirect,
+        }],
+    };
+    let block: Vec<String> = build_ipv6_block_commands(&cfg, &plane)
+        .iter()
+        .filter(|(f, _)| *f == "v6")
+        .map(|(_, c)| c.join(" "))
+        .collect();
+    // wlan1 ENABLED: its FORWARD REJECTs are GONE (the v6 whitelist
+    // chain judges it)
+    assert!(!block
+        .iter()
+        .any(|c| c.contains("-I FORWARD 1 -i wlan1") && c.contains("-j REJECT")));
+    // eth0 DISABLED: its fail-closed REJECTs stay
+    assert!(block
+        .iter()
+        .any(|c| c.contains("-I FORWARD 1 -i eth0") && c.contains("-j REJECT")));
+    // the OUTPUT DNS/DoT REJECTs: BOTH ifaces, unconditional (they gate
+    // the phone's own v6 DNS via the tether, not the client plane)
+    for iface in ["wlan1", "eth0"] {
+        for port in ["53", "853"] {
+            assert!(
+                block
+                    .iter()
+                    .any(|c| c.contains(&format!("-o {} ", iface))
+                        && c.contains(&format!("--dport {} ", port))
+                        && c.contains("REJECT")),
+                "the v6 egress REJECT must stay for {} :{}",
+                iface,
+                port
+            );
+        }
+    }
+
+    // the v6 WHITELIST chain's bodies (the shared declaration)
+    let bodies = v6_whitelist_chain_bodies(&cfg, &plane, 7);
+    let joined: Vec<String> = bodies.iter().map(|(_, b)| b.join(" ")).collect();
+    // the gen-gated fastpath
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("--ctstate ESTABLISHED,RELATED") && c.contains("ACCEPT")));
+    // the P2P return (isolate OFF): -i/-o scoped, at_top
+    assert!(bodies.iter().any(|(top, b)| *top
+        && b.join(" ").contains("-i wlan1 -o wlan1")
+        && b.join(" ").contains("-j RETURN")));
+    // the DoT v6 :853 in-chain REJECT scoped to the serving prefix
+    assert!(joined.iter().any(|c| c.contains("-s 2001:db8:aaaa::/64")
+        && c.contains("--dport 853")
+        && c.contains("-j REJECT")));
+    // the client→gateway :53 CONNMARK_OK marking
+    assert!(joined.iter().any(|c| c.contains("-s 2001:db8:aaaa::/64")
+        && c.contains("--dport 53")
+        && c.contains("WHITELIST_OK")));
+    // the terminal REJECT tail
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("-j REJECT --reject-with icmp-port-unreachable")));
+
+    // the per-call re-assert: the jump -C/-I, the chain -C/-A, the nat
+    // delivery (-C/-I REDIRECT into WHITELIST_NAT6)
+    let re = build_v6_plane_reassert_commands(&cfg, &plane, 7);
+    let v6: Vec<String> = re
+        .iter()
+        .filter(|(f, _)| *f == "v6")
+        .map(|(_, c)| c.join(" "))
+        .collect();
+    // comment BEFORE target (kernel canonical — the -C must match its
+    // own insert)
+    assert!(v6
+        .iter()
+        .any(|c| c == "-C FORWARD -m comment --comment dnswhitelist -j WHITELIST"));
+    assert!(v6.iter().any(|c| c
+        == "-I FORWARD 1 -m comment --comment dnswhitelist -j WHITELIST"));
+    assert!(v6
+        .iter()
+        .any(|c| c.contains("-C WHITELIST") && c.contains("--dport 853")));
+    assert!(v6.iter().any(|c| c.contains("-t nat")
+        && c.contains("-C WHITELIST_NAT6")
+        && c.contains("-i wlan1")
+        && c.contains("REDIRECT --to-ports 5353")));
+    assert!(v6.iter().any(|c| c.contains("-t nat")
+        && c.contains("-I WHITELIST_NAT6")
+        && c.contains("REDIRECT --to-ports 5353")));
+
+    // the empty plane: the demotion returns NOTHING extra (the blanket
+    // REJECT plane governs — byte-identical to the pre-v6 posture)
+    let empty = V6Plane { ifaces: vec![] };
+    let block_empty: Vec<String> = build_ipv6_block_commands(&cfg, &empty)
+        .iter()
+        .filter(|(f, _)| *f == "v6")
+        .map(|(_, c)| c.join(" "))
+        .collect();
+    assert!(block_empty
+        .iter()
+        .any(|c| c.contains("-I FORWARD 1 -i wlan1") && c.contains("-j REJECT")));
+    assert!(v6_whitelist_chain_bodies(&cfg, &empty, 7).is_empty());
+    assert!(build_v6_plane_reassert_commands(&cfg, &empty, 7).is_empty());
 }
