@@ -116,17 +116,47 @@ impl UdpServer {
     /// ifaces). Nix for the sockopt (the syscall surface's owner since
     /// the hand-FFI removal).
     pub fn bind_v6(port: u16) -> std::io::Result<UdpServer> {
-        let sock = UdpSocket::bind(std::net::SocketAddr::new(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        // V6ONLY must be set BEFORE bind(2): Linux rejects a post-bind
+        // IPV6_V6ONLY write with EINVAL (verified 12-19 — the rc1-rc8
+        // shape swallowed exactly that failure, leaving this socket
+        // DUAL-STACK: v4 datagrams arrived as ::ffff:-mapped sources
+        // (a v4 client passes the reply path's `contains(':')`
+        // v6-transport check — AAAA answers past the IPv4-only
+        // firewall), and on-device the [::]:5353 bind collided with the
+        // v4 listener's 0.0.0.0:5353 — EADDRINUSE — demoting the plane
+        // wholesale). Built via nix's typed socket API so the option is
+        // in effect at bind time; std's UdpSocket::bind offers no
+        // pre-bind hook.
+        use nix::sys::socket::{
+            bind, socket, sockopt, AddressFamily, SockFlag, SockProtocol, SockType, SockaddrIn6,
+        };
+        use std::net::{Ipv6Addr, SocketAddrV6};
+        use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+        let fd = socket(
+            AddressFamily::Inet6,
+            SockType::Datagram,
+            SockFlag::empty(), // blocking; NO SO_REUSEADDR (Stage 5 thrash)
+            Some(SockProtocol::Udp),
+        )
+        .map_err(std::io::Error::from)?;
+        if let Err(e) = nix::sys::socket::setsockopt(&fd, sockopt::Ipv6V6Only, &true) {
+            return Err(std::io::Error::from(e));
+        }
+        let addr = SockaddrIn6::from(SocketAddrV6::new(
+            Ipv6Addr::UNSPECIFIED,
             port,
-       ))?;
+            0,
+            0,
+        ));
+        if let Err(e) = bind(fd.as_raw_fd(), &addr) {
+            return Err(std::io::Error::from(e));
+        }
+        // SAFETY: `fd` is the OwnedFd nix created above (the option and
+        // the bind both succeeded); from_raw_fd takes its ownership and
+        // the UdpSocket's Drop closes it exactly once.
+        let sock: UdpSocket = unsafe { UdpSocket::from_raw_fd(fd.into_raw_fd()) };
         sock.set_nonblocking(false)?;
         let _ = sock.set_broadcast(false);
-        let _ = nix::sys::socket::setsockopt(
-            &sock,
-            nix::sys::socket::sockopt::Ipv6V6Only,
-            &true,
-        );
         Ok(UdpServer {
             sock,
             stats: Arc::new(ListenerStats::default()),

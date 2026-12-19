@@ -3,7 +3,7 @@
 // a coverage verification: nix PRESERVES unrecognized cmsg types as
 // `ControlMessageOwned::Unknown` with the raw bytes, which rustix
 // drops — and IP_RECVORIGDSTADDR, the mislabel check's foundation, is
-// exactly such a cmsg). The remaining `unsafe` is three kinds of call
+// exactly such a cmsg). The remaining `unsafe` is four kinds of call
 // site, each with a `// SAFETY:` comment stating the contract:
 //   daemon_loop.rs  — nix's `sigaction` install (the handler is
 //                     async-signal-safe: one atomic store)
@@ -13,6 +13,10 @@
 //                     `libc::sockaddr_ll` (nix's SockProtocol is a
 //                     closed enum without an ETH_P variant, and its
 //                     LinkAddr is read-only: no safe constructor)
+//   listeners.rs    — `UdpSocket::from_raw_fd` on the v6 listener (the
+//                     fd is an OwnedFd nix created and armed with the
+//                     PRE-bind IPV6_V6ONLY; from_raw_fd takes ownership
+//                     and Drop closes it exactly once)
 // The `IP_RECVORIGDSTADDR` sockopt itself is SAFE — typed via nix's
 // exported setsockopt_impl! macro (the option is linux-only and absent
 // from libc's linux headers, hence this crate's literal consts).

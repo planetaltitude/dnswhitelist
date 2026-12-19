@@ -115,3 +115,57 @@ fn test_stop_flag() {
     let flag2 = StopFlag(flag.0.clone());
     assert!(flag2.is_set());
 }
+
+// === the v6 UDP listener (the v6 plane's delivery path) — parity with
+// the v4 bind/roundtrip suite ===
+
+#[test]
+fn udp_v6_bind_roundtrip_and_v6only_isolation() {
+    let server = UdpServer::bind_v6(0).unwrap(); // ephemeral port
+    assert!(server.is_v6, "the v6 server flags itself (the v6 loop's recv path)");
+    let port = server.sock.local_addr().unwrap().port();
+
+    // a v6 client roundtrips (recv_simple — the v6 loop's family-
+    // agnostic receive; no v4 orig-dst cmsg parsing)
+    let client = UdpSocket::bind("[::1]:0").unwrap();
+    client.send_to(b"ping", ("::1", port)).unwrap();
+    let (data, src) = server.recv_simple().unwrap();
+    assert_eq!(data, b"ping");
+    assert_eq!(src.ip().to_string(), "::1");
+    // reply from the listener socket (the reply-path contract)
+    server.sock.send_to(b"pong", src).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let mut buf = [0u8; 16];
+    let (n, _) = client.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"pong");
+
+    // V6ONLY: a v4 packet must NOT land on the v6 listener (the v4
+    // plane has its own socket — a v4 datagram here would be a
+    // family-confusion bug, not a delivery)
+    let v4_client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    v4_client.send_to(b"v4", ("127.0.0.1", port)).unwrap();
+    // the packet is either refused at send (v4→v6 loopback) or simply
+    // never delivered — either way recv_simple must not return it
+    match server.sock.set_read_timeout(Some(std::time::Duration::from_millis(300))) {
+        Ok(_) => {
+            let leaked = server.recv_simple().map(|(d, _)| d == b"v4").unwrap_or(false);
+            assert!(!leaked, "a v4 datagram landed on the V6ONLY listener");
+        }
+        Err(_) => {}
+    }
+}
+
+#[test]
+fn udp_v6_no_reuseaddr_second_bind_fails_loudly() {
+    // the Stage 5 thrash invariant holds for the v6 listener too: a
+    // second bind of the SAME port must fail (no SO_REUSEADDR — a
+    // co-binding second daemon would split the clients' answers)
+    let first = UdpServer::bind_v6(0).unwrap();
+    let port = first.sock.local_addr().unwrap().port();
+    assert!(
+        UdpServer::bind_v6(port).is_err(),
+        "the v6 bind must not silently co-bind port {port}"
+    );
+}

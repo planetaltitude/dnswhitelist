@@ -333,6 +333,27 @@ pub fn build_nxdomain(query_id: u16, qname: &str, qtype: u16) -> Option<Vec<u8>>
     Some(out)
 }
 
+/// THE V6 AAAA POLICY, as one pure decision (extracted from the serve
+/// loop so the four quadrants are testable): AAAA answers are served
+/// only to v6-transport queries (the client's v6 source is the pair's
+/// client leg) while the capability ladder enabled the plane — everyone
+/// else gets the IPv4-only firewall (AAAA stripped; the fail-closed
+/// default). A records live in both shapes, so the A extraction reads
+/// the same body either way. Malformed input follows
+/// `strip_aaaa_answers` (returned unchanged) in every stripping
+/// quadrant.
+pub fn aaaa_policy_response(
+    upstream_response: &[u8],
+    v6_transport: bool,
+    v6_plane_active: bool,
+) -> Vec<u8> {
+    if v6_transport && v6_plane_active {
+        upstream_response.to_vec()
+    } else {
+        strip_aaaa_answers(upstream_response)
+    }
+}
+
 /// Remove AAAA records from a response so clients cannot leak past the
 /// IPv4-only firewall. Parity with `strip_aaaa_answers`: malformed input
 /// returns the input unchanged.

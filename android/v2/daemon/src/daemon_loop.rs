@@ -2491,11 +2491,8 @@ pub fn run_query_split(
                     let v6_transport = client_ip.contains(':');
                     let v6_serving =
                         v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
-                    let stripped = if v6_serving {
-                        up.clone()
-                    } else {
-                        crate::dns_wire::strip_aaaa_answers(&up)
-                    };
+                    let stripped =
+                        crate::dns_wire::aaaa_policy_response(&up, v6_transport, v6_serving);
                     // the reply's pair-arm handles: one per NEW pair this
                     // answer learned (multi-IP answers collect several;
                     // duplicates/self-pairs/invalid contribute nothing)

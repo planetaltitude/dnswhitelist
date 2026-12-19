@@ -932,3 +932,125 @@ fn v6_client_admission_gates_on_the_plane_flag() {
         QueryDecision::Forward { .. }
     ));
 }
+
+// === v6 parity for the v4 pair-map suite (the maps are family-agnostic
+// — these pin that the v6 legs ride the SAME LRU/cap/retention rules;
+// the family-mismatch backstop is tested above) ===
+
+#[test]
+fn v6_multi_destination_learn_mirrors_the_multi_ip_shape() {
+    // one v6 client, two AAAA destinations in one answer — both pairs
+    // learn (the v4 test_multi_ip_response_learns_all_pairs shape)
+    let mut p = make_pipeline(&["google.com"], 100);
+    let mut sink = RecordingSink { pairs: vec![] };
+    for dst in ["2606:4700::6810:85e5", "2606:4700::6810:85e6"] {
+        match p.allow_pair(&mut sink, "2001:db8:aaaa::50", dst, "google.com") {
+            PairInsert::Inserted { evicted, armed } => {
+                assert!(evicted.is_none());
+                assert!(armed.take().is_none(), "the test sink arms nothing");
+            }
+            other => panic!("expected Inserted for {dst}, got {:?}", other),
+        }
+    }
+    assert_eq!(
+        sink.pairs,
+        vec![
+            (
+                "2001:db8:aaaa::50".to_string(),
+                "2606:4700::6810:85e5".to_string()
+            ),
+            (
+                "2001:db8:aaaa::50".to_string(),
+                "2606:4700::6810:85e6".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn v6_lru_evicts_least_recently_used() {
+    // the v4 test_lru_evicts_least_recently_used shape, pure v6 legs
+    let mut p = make_pipeline(&["google.com"], 2);
+    let mut sink = RecordingSink { pairs: vec![] };
+    p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::1", "");
+    p.allow_pair(&mut sink, "2001:db8:aaaa::51", "2606:4700::1", "");
+    // touch A (Duplicate refreshes its recency)
+    assert_eq!(
+        p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::1", ""),
+        PairInsert::Duplicate
+    );
+    // insert C: victim must be B (least recent), not A
+    match p.allow_pair(&mut sink, "2001:db8:aaaa::52", "2606:4700::1", "") {
+        PairInsert::Inserted { evicted, .. } => {
+            assert_eq!(
+                evicted,
+                Some((
+                    "2001:db8:aaaa::51".to_string(),
+                    "2606:4700::1".to_string()
+                ))
+            );
+        }
+        other => panic!("expected Inserted with eviction, got {:?}", other),
+    }
+}
+
+#[test]
+fn v6_and_v4_pairs_share_one_cap() {
+    // ONE map, ONE cap: a v6 insert evicts the least-recent pair even
+    // when it is a v4 pair (no per-family quotas to sidestep)
+    let mut p = make_pipeline(&["google.com"], 2);
+    let mut sink = RecordingSink { pairs: vec![] };
+    p.allow_pair(&mut sink, "192.168.43.50", "1.1.1.1", "");
+    p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::1", "");
+    // the third insert (v6) evicts the v4 pair (least recent)
+    match p.allow_pair(&mut sink, "2001:db8:aaaa::51", "2606:4700::2", "") {
+        PairInsert::Inserted { evicted, .. } => {
+            assert_eq!(
+                evicted,
+                Some(("192.168.43.50".to_string(), "1.1.1.1".to_string()))
+            );
+        }
+        other => panic!("expected Inserted with eviction, got {:?}", other),
+    }
+    assert!(p
+        .dns_seen
+        .contains_key(&("2001:db8:aaaa::50".to_string(), "2606:4700::1".to_string())));
+    assert!(!p
+        .dns_seen
+        .contains_key(&("192.168.43.50".to_string(), "1.1.1.1".to_string())));
+}
+
+#[test]
+fn v6_retention_sweep_matches_the_v4_rules() {
+    // the v4 retention suite's shapes, v6 legs: fresh + still-
+    // whitelisted → kept; expired → removed; removed-domain provenance →
+    // removed
+    let mut p = make_pipeline(&["proton.me"], 10);
+    let mut sink = RecordingSink { pairs: vec![] };
+    let now = now_secs();
+    assert!(matches!(
+        p.allow_pair(
+            &mut sink,
+            "2001:db8:aaaa::50",
+            "2606:4700::6810:85e5",
+            "mail.proton.me"
+        ),
+        PairInsert::Inserted { .. }
+    ));
+    // fresh + still whitelisted → keep
+    let (kept, removed) = p.retention_sweep(now + 299);
+    assert_eq!((kept, removed.len()), (1, 0));
+    // expired → the fixed TTL cap kills it
+    let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS + 1);
+    assert_eq!((kept, removed.len()), (0, 1));
+    // removed-domain provenance → gone at the next sweep
+    let _ = p.allow_pair(
+        &mut sink,
+        "2001:db8:aaaa::51",
+        "2606:4700::6810:85e6",
+        "mail.proton.me",
+    );
+    p.whitelist = ["example.net".to_string()].into_iter().collect();
+    let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS + 2);
+    assert_eq!((kept, removed.len()), (0, 1));
+}

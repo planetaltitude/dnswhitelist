@@ -992,6 +992,13 @@ pub fn v6_whitelist_chain_bodies(
 ) -> Vec<(bool, Vec<String>)> {
     let chain = &cfg.whitelist_chain;
     let mut out: Vec<(bool, Vec<String>)> = Vec::new();
+    // THE DOCUMENTED CONTRACT (the header above): an empty plane returns
+    // an EMPTY list — the callers gate on is_empty(), and this backstops
+    // a future caller that forgets (a stray fastpath body in an
+    // undeclared chain is not a rule, it is a bug).
+    if plane.is_empty() {
+        return out;
+    }
     // the gen-gated fastpath FIRST (the same position discipline as
     // v4). COMMENT BEFORE TARGET (kernel canonical — the restart-
     // window lesson: the comment-after form never matches its own
