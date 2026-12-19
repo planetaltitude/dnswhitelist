@@ -54,13 +54,18 @@ change requires biometric/PIN confirmation.
   <img src="fdroid/repo-qr.png" alt="Add the dnswhitelist F-Droid repo" width="220">
 </p>
 
-[https://planetaltitude.github.io/dnswhitelist/fdroid/repo](https://planetaltitude.github.io/dnswhitelist/fdroid/repo)
-(the client pins the fingerprint on first add — verify it matches):
+[https://planetaltitude.github.io/releases/fdroid/repo](https://planetaltitude.github.io/releases/fdroid/repo)
+(the shared planetaltitude repo — one index key = one repo identity, so
+every app ships through the one repo; the client pins the fingerprint on
+first add — verify it matches):
 
 ```
-Fingerprint: d3d5 7795 6234 588b 6a68 eebe 7370 a3e0 9beb d267
-             666c ff0b 43b3 f763 637f b2a3
+Fingerprint: d273 3ce2 223b d171 79b6 e4c5 e64a 4f89 7489 b30d
+             a781 cc9e 9ad6 c97c 5984 0be0
 ```
+(rotated at v1.2.9 from `d3d5 7795 … 637f b2a3` via APK v3 lineage —
+existing installs upgrade in place; F-Droid clients re-pin the new
+fingerprint)
 
 or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
 

@@ -11,7 +11,7 @@
 # "Keystore password for signer #1:" prompt: that is the OpenPGP card
 # PIN, typed interactively (the script must run in a real TTY).
 # (gpg --card-status → "Signature key" fingerprint present; the keyring
-# stub is bound to card serial 0006 22699826).
+# stub is bound to card serial 0006 26332685).
 #
 # main    : Input  app/app/build/outputs/apk/release/app-release-unsigned.apk
 #           Output app-release-signed.apk
@@ -68,14 +68,33 @@ if pgrep -x scdaemon >/dev/null; then
 fi
 # OPENSC_DRIVER=openpgp: force the openpgp card driver — slot 1 of the
 # YubiKey (slot 0 is the PIV applet). Same as linuxpass android/sign.sh.
-OPENSC_DRIVER=openpgp "$APKSIGNER" \
-  -J-add-exports=jdk.crypto.cryptoki/sun.security.pkcs11=ALL-UNNAMED \
-  sign --ks NONE --ks-type PKCS11 \
-  --ks-key-alias "SIG certificate" \
-  --provider-class sun.security.pkcs11.SunPKCS11 \
-  --provider-arg opensc.cfg \
-  --out "$OUT" \
-  "$UNSIGNED"
+# Transition mode (SIGN_LINEAGE=<path/to/lineage.bin>): v3-only with
+# --rotation-min-sdk-version 28 using the new card alone (fdroidserver
+# rejects APKs where v2 and v3 carry different certificates; v3 covers
+# Android 9+ which is the minimum API for key rotation). Unset (1.2.10+
+# steady state) = normal single-card opensc.cfg signing.
+if [ -n "${SIGN_LINEAGE:-}" ]; then
+    [ -f "$SIGN_LINEAGE" ] || { echo "[!] SIGN_LINEAGE missing: $SIGN_LINEAGE" >&2; exit 1; }
+    echo "[*] Lineage transition mode (v3-only): $SIGN_LINEAGE"
+    OPENSC_DRIVER=openpgp "$APKSIGNER" \
+      -J-add-exports=jdk.crypto.cryptoki/sun.security.pkcs11=ALL-UNNAMED \
+      sign --v1-signing-enabled false --v2-signing-enabled false --v3-signing-enabled true \
+      --lineage "$SIGN_LINEAGE" --rotation-min-sdk-version 28 \
+      --ks NONE --ks-type PKCS11 \
+      --ks-key-alias "SIG certificate" \
+      --provider-class sun.security.pkcs11.SunPKCS11 --provider-arg opensc.cfg \
+      --out "$OUT" \
+      "$UNSIGNED"
+else
+    OPENSC_DRIVER=openpgp "$APKSIGNER" \
+      -J-add-exports=jdk.crypto.cryptoki/sun.security.pkcs11=ALL-UNNAMED \
+      sign --ks NONE --ks-type PKCS11 \
+      --ks-key-alias "SIG certificate" \
+      --provider-class sun.security.pkcs11.SunPKCS11 \
+      --provider-arg opensc.cfg \
+      --out "$OUT" \
+      "$UNSIGNED"
+fi
 
 "$APKSIGNER" verify --print-certs "$OUT"
 echo "[+] signed: $OUT"
