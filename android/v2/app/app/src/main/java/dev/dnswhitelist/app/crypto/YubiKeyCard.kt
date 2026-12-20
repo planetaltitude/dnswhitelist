@@ -1,0 +1,383 @@
+package dev.dnswhitelist.app.crypto
+
+import android.content.Context
+import android.hardware.usb.UsbManager
+import android.util.Log
+import com.yubico.yubikit.android.transport.usb.UsbYubiKeyDevice
+import com.yubico.yubikit.core.keys.PublicKeyValues
+import com.yubico.yubikit.core.smartcard.SmartCardConnection
+import com.yubico.yubikit.openpgp.KeyRef
+import com.yubico.yubikit.openpgp.OpenPgpSession
+
+/**
+ * The card REJECTED the PIN — the caller must invalidate its cache: a
+ * proven-wrong cached PIN must never be retried (each retry burns one
+ * of the card's 3 attempts).
+ */
+class OpenPgpPinRejected(message: String, cause: Throwable? = null) :
+    java.io.IOException(message, cause)
+
+/**
+ * The YubiKit backend for the OpenPGP card ops over USB-OTG — the
+ * offlinepass-proven direct-card path (no OpenKeyChain in the process):
+ *
+ *  - [decKeyId] / [enrollDecRecipient]: the DEC slot's public reads (no
+ *    PIN, no touch) — the enrollment source.
+ *  - [decryptEnvelopeBytes]: the card recovers the session key (PSO:DEC
+ *    on the DECRYPTION slot); BouncyCastle's bcpg does all the OpenPGP
+ *    framing ([OpenPgpCardCrypto]).
+ *
+ * THE OP ORDER IS LOAD-BEARING: the public-key reads run BEFORE the PIN
+ * verify, and the verify itself uses the "extended" flavor (YubiKit's
+ * `verifyUserPin(pin, true)`, P2=0x82): with the plain signature-only
+ * flavor (P2=0x81) the verify returns 9000 but PSO:DEC answers APDU
+ * 0x6982 "security status not satisfied" — measured on-device by
+ * offlinepass on a card whose DEC slot is RSA-4096. Verifying LAST makes
+ * the PSO:DEC the very next command after the 9000.
+ *
+ * The card's touch policy applies on the hardware side (the DEC slot's
+ * UIF): [touch] wraps the card op in the caller's touch prompt.
+ *
+ * The pre-check ([OpenPgpCardCrypto.pkeskKeyIds]) makes a wrong card
+ * fail BY NAME before the PIN — with MULTIPLE enrolled recipients the
+ * plugged card may be one of several: it only needs to own ONE of the
+ * envelope's PKESKs (the dispatch then opens the message through it).
+ */
+object YubiKeyCard {
+
+    private const val TAG = "YubiKeyCard"
+    private const val YUBICO_VENDOR_ID = 0x1050
+
+    /** THE BLANK-CARD MESSAGE: the OpenPGP applet answers but holds NO
+     *  GPG key (the fingerprint DO absent or the spec's all-zero shape).
+     *  The fix is the card's OpenPGP initialization (from Linux gpg or
+     *  OpenKeyChain). */
+    const val BLANK_CARD_MESSAGE: String =
+        "The security key has no GPG key set (it may have other keys) — " +
+            "it is new/uninitialized for OpenPGP. Initialize a key set on the " +
+            "YubiKey first."
+
+    /** The DECRYPTION-slot fingerprint state: BLANK when absent or the
+     *  spec's 20-zero-bytes shape (a factory-new card — without this the
+     *  all-zero pass used to enroll recipient id 0). */
+    fun isBlankFingerprint(fp: ByteArray?): Boolean =
+        fp == null || fp.size < 20 || fp.all { it.toInt() == 0 }
+
+    /** The connected YubiKey (the Yubico vendor id), or null. */
+    fun findDevice(context: Context): android.hardware.usb.UsbDevice? {
+        val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+            ?: return null
+        return usbManager.deviceList.values.firstOrNull { it.vendorId == YUBICO_VENDOR_ID }
+    }
+
+    /** The attached-device diagnostic string — or "(no YubiKey
+     *  enumerated)" / the USB permission state. The settings UI shows
+     *  this when a scan finds nothing. */
+    fun deviceInfo(context: Context): String {
+        val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+            ?: return "no USB service"
+        val devices = usbManager.deviceList
+        val yubi = devices.values.firstOrNull { it.vendorId == YUBICO_VENDOR_ID }
+            ?: return "no YubiKey enumerated (${devices.size} USB devices)"
+        return "${yubi.deviceName} vid=${"%04x".format(yubi.vendorId)} " +
+            "pid=${"%04x".format(yubi.productId)} " +
+            "permission=${usbManager.hasPermission(yubi)}"
+    }
+
+    private fun requirePermission(context: Context): Pair<android.hardware.usb.UsbDevice, UsbManager> {
+        val device = findDevice(context)
+            ?: throw java.io.IOException("no YubiKey connected")
+        val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+            ?: throw java.io.IOException("USB service unavailable")
+        if (!usbManager.hasPermission(device)) {
+            throw java.io.IOException("USB permission not granted for the YubiKey")
+        }
+        return Pair(device, usbManager)
+    }
+
+    private inline fun <T> withSession(context: Context, block: (OpenPgpSession) -> T): T {
+        val (device, usbManager) = requirePermission(context)
+        val ykDevice = UsbYubiKeyDevice(usbManager, device)
+        val connection = ykDevice.openConnection(SmartCardConnection::class.java)
+        try {
+            val session = OpenPgpSession(connection as SmartCardConnection)
+            try {
+                return block(session)
+            } finally {
+                session.close()
+            }
+        } finally {
+            runCatching { connection.close() }
+        }
+    }
+
+    /** The card's OpenPGP serial number — the PHYSICAL key's stable id
+     *  (the last 4 bytes of the AID). Requires the USB permission; no
+     *  PIN, no touch. THE CARD IDENTITY the settings page displays. */
+    fun cardSerial(context: Context): Int? = try {
+        withSession(context) { session -> session.aid.serial }
+    } catch (e: Exception) {
+        Log.w(TAG, "cardSerial failed: ${e.message}")
+        null
+    }
+
+    /** The DECRYPTION slot's key id — an unauthenticated read (no PIN,
+     *  no touch). The id = the v4 fingerprint's low half — the same id
+     *  the PKESKs name. */
+    fun decKeyId(context: Context): Long {
+        return withSession(context) { session ->
+            val decFp = session.applicationRelatedData.discretionary
+                .getFingerprint(KeyRef.DEC)
+            if (isBlankFingerprint(decFp)) {
+                throw java.io.IOException(BLANK_CARD_MESSAGE)
+            }
+            (12 until 20).fold(0L) { acc, k ->
+                (acc shl 8) or (decFp[k].toLong() and 0xFF)
+            }
+        }
+    }
+
+    /** One enrolled recipient's display identity: the card serial, the
+     *  DEC slot's key id, and the fingerprint hex. */
+    data class RecipientIdentity(
+        val serial: Int,
+        val keyId: Long,
+        val fingerprintHex: String,
+    )
+
+    /**
+     * Reads the plugged card's DEC slot identity (no PIN, no touch).
+     * Throws [java.io.IOException] with the human reason (no device, no
+     * USB permission, blank card).
+     */
+    fun decIdentity(context: Context): RecipientIdentity {
+        return withSession(context) { session ->
+            val decFp = session.applicationRelatedData.discretionary
+                .getFingerprint(KeyRef.DEC)
+            if (isBlankFingerprint(decFp)) {
+                throw java.io.IOException(BLANK_CARD_MESSAGE)
+            }
+            val decId = (12 until 20).fold(0L) { acc, k ->
+                (acc shl 8) or (decFp[k].toLong() and 0xFF)
+            }
+            RecipientIdentity(
+                serial = session.aid.serial,
+                keyId = decId,
+                fingerprintHex = decFp.joinToString("") { "%02X".format(it) },
+            )
+        }
+    }
+
+    /**
+     * Enrolls the plugged card's DEC slot as a recipient: the slot's raw
+     * public key + the card's own creation time = a v4 public-key packet
+     * ([OpenPgpCardCrypto.recipientKeyFromRaw] for RSA,
+     * [OpenPgpCardCrypto.recipientKeyFromEc] for ECDH with the
+     * curve-derived RFC 6637 KDF parameters — gpg's own curve mapping).
+     * THE SELF-CHECK: the constructed fingerprint must equal the card's
+     * reported one — a wrong time or an applet quirk = the loud failure,
+     * never a recipient nobody can decrypt.
+     *
+     * Returns the constructed key + its identity (the caller persists
+     * the armored record).
+     */
+    data class EnrolledKey(val key: org.bouncycastle.openpgp.PGPPublicKey, val identity: RecipientIdentity)
+
+    fun enrollDecRecipient(context: Context): EnrolledKey {
+        return withSession(context) { session ->
+            val decFp = session.applicationRelatedData.discretionary
+                .getFingerprint(KeyRef.DEC)
+            if (isBlankFingerprint(decFp)) {
+                throw java.io.IOException(BLANK_CARD_MESSAGE)
+            }
+            val decId = (12 until 20).fold(0L) { acc, k ->
+                (acc shl 8) or (decFp[k].toLong() and 0xFF)
+            }
+            val identity = RecipientIdentity(
+                serial = session.aid.serial,
+                keyId = decId,
+                fingerprintHex = decFp.joinToString("") { "%02X".format(it) },
+            )
+            val pub = session.getPublicKey(KeyRef.DEC)
+            val creationSecs = session.applicationRelatedData.discretionary
+                .getGenerationTime(KeyRef.DEC)
+            val pubKey = when (pub) {
+                is PublicKeyValues.Rsa -> OpenPgpCardCrypto.recipientKeyFromRaw(
+                    pub.modulus, pub.publicExponent, creationSecs)
+                is PublicKeyValues.Ec -> {
+                    // The curve OID + the point; the KDF params follow
+                    // gpg's curve→(hash, sym) mapping — the fingerprint
+                    // self-check below refuses the recipient when the
+                    // card's key was generated with non-default params.
+                    // (YubiKit's EllipticCurveValues.getOid() is
+                    // package-private — the OID map here is explicit.)
+                    val (hash, sym) = kdfParamsFor(pub.curveParams)
+                    OpenPgpCardCrypto.recipientKeyFromEc(
+                        curveOid(pub.curveParams), pub.encodedPoint, creationSecs, hash, sym)                }                else -> throw java.io.IOException(
+                    "the DECRYPTION slot key type is unsupported (${pub.javaClass.simpleName})")
+            }
+            if (!pubKey.fingerprint.contentEquals(decFp)) {
+                val got = pubKey.fingerprint?.joinToString("") { "%02x".format(it) }
+                Log.w(TAG, "enrollDecRecipient: fingerprint mismatch (constructed $got)")
+                throw java.io.IOException(
+                    "The constructed key does not match the card's fingerprint " +
+                        "— refusing to add a recipient the card may not decrypt " +
+                        "(export the public key from gpg and import it instead)")
+            }
+            EnrolledKey(pubKey, identity)
+        }
+    }
+
+    /** gpg's ECDH KDF parameter mapping (gnupg's ecdh.c
+     *  pk_ecdh_default_params): curve size → (digest, symmetric wrap).
+     *  The tag numbers are the RFC 4880 registries (8=SHA-256, 9=SHA-384,
+     *  10=SHA-512; 7=AES-128, 8=AES-192, 9=AES-256). */
+    private fun kdfParamsFor(curve: com.yubico.yubikit.core.keys.EllipticCurveValues): Pair<Int, Int> {
+        return when (curve.bitLength) {
+            in 0..256 -> Pair(8, 7)   // SHA-256, AES-128
+            384 -> Pair(9, 8)         // SHA-384, AES-192
+            else -> Pair(10, 9)       // SHA-512, AES-256
+        }
+    }
+
+    /** The RFC 4880 curve OIDs for the OpenPGP-capable YubiKey curves
+     *  (YubiKit's EllipticCurveValues.getOid() is package-private — the
+     *  map is explicit; the fingerprint self-check at enrollment catches
+     *  any wrong entry, so an error here fails loudly, never silently). */
+    private fun curveOid(curve: com.yubico.yubikit.core.keys.EllipticCurveValues): String {
+        return when (curve) {
+            com.yubico.yubikit.core.keys.EllipticCurveValues.SECP256R1 -> "1.2.840.10045.3.1.7"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.SECP384R1 -> "1.3.132.0.34"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.SECP521R1 -> "1.3.132.0.35"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.SECP256K1 -> "1.3.132.0.10"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.BrainpoolP256R1 -> "1.3.36.3.3.2.8.1.1.7"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.BrainpoolP384R1 -> "1.3.36.3.3.2.8.1.1.11"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.BrainpoolP512R1 -> "1.3.36.3.3.2.8.1.1.13"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.X25519 -> "1.3.6.1.4.1.11591.15.31"
+            else -> throw java.io.IOException(
+                "the DECRYPTION slot curve is not OpenPGP-capable (${curve.name})")
+        }
+    }
+
+    /**
+     * Decrypts an OpenPGP message with the plugged card's DECRYPTION
+     * slot, returning the original plaintext.
+     *
+     * [pin] = the OpenPGP user PIN (verified on the applet just before
+     * the decrypt). [log] = the diagnostics channel (breadcrumbs must
+     * land in the pullable log). [touch] wraps the card operation
+     * (PSO:DEC) in the caller's touch prompt. [softwareDecryptors] maps
+     * a recipient key id to a software decryptor (tests; a matching card
+     * costs one op, a card-less envelope opens through the software
+     * layer).
+     */
+    fun decryptEnvelopeBytes(
+        context: Context,
+        msgBytes: ByteArray,
+        pin: CharArray,
+        log: (String) -> Unit,
+        touch: ((() -> ByteArray) -> ByteArray),
+        softwareDecryptors: Map<Long, org.bouncycastle.openpgp.operator.PublicKeyDataDecryptorFactory> = emptyMap(),
+    ): ByteArray {
+        val (_, usbManager) = requirePermission(context)
+        log("yubikit-decrypt: opening SmartCardConnection")
+        Log.i(TAG, "yubikit: opening SmartCardConnection for the decrypt")
+        val ykDevice = UsbYubiKeyDevice(usbManager, requirePermission(context).first)
+        val connection = ykDevice.openConnection(SmartCardConnection::class.java)
+        try {
+            val session = OpenPgpSession(connection as SmartCardConnection)
+            try {
+                log("yubikit-decrypt: applet=${session.getVersion()}")
+                // The DEC slot's fingerprint → the PKESK dispatch id (an
+                // unauthenticated read; the key id = the fp's low half).
+                val decFp = session.applicationRelatedData.discretionary
+                    .getFingerprint(KeyRef.DEC)
+                if (isBlankFingerprint(decFp)) {
+                    // A blank card cannot decrypt — name the cause
+                    // instead of the later wrong-card PKESK failure.
+                    val msg = BLANK_CARD_MESSAGE
+                    log("yubikit-decrypt: $msg")
+                    Log.w(TAG, "yubikit: $msg")
+                    throw java.io.IOException(msg)
+                }
+                val decKeyId = (12 until 20).fold(0L) { acc, k ->
+                    (acc shl 8) or (decFp[k].toLong() and 0xFF)
+                }
+                // The ciphertext's wire length: RSA = the modulus length
+                // (the zero-padded MPI); EC = the ephemeral point (65
+                // bytes for P-256, NO padding — the card performs the
+                // RFC 6637 KDF + the AES-key-unwrap and returns the plain
+                // session data).
+                val (commandLen, padded) = when (val pub = session.getPublicKey(KeyRef.DEC)) {
+                    is PublicKeyValues.Rsa -> {
+                        val modulusLen = (pub.modulus.bitLength() + 7) / 8
+                        Pair(modulusLen, true)
+                    }
+                    is PublicKeyValues.Ec -> {
+                        Pair(pub.encodedPoint.size, false)
+                    }
+                    else -> throw java.io.IOException(
+                        "the DECRYPTION slot key type is unsupported (${pub.javaClass.simpleName})")
+                }
+                log("yubikit-decrypt: DEC key id 0x%016X, command $commandLen bytes (${if (padded) "RSA-padded" else "EC point"})".format(decKeyId))
+                // THE CARD PRE-CHECK: the ciphertext's PKESK recipients vs
+                // the live DEC key — a wrong card fails BY NAME here,
+                // before the PIN (the decrypt could never open anyway;
+                // the PIN attempt would be pure loss). With multiple
+                // enrolled recipients a match on ANY PKESK passes.
+                runCatching { OpenPgpCardCrypto.pkeskKeyIds(msgBytes) }.onSuccess { ids ->
+                    if (ids.isNotEmpty() && decKeyId !in ids) {
+                        val listed = ids.joinToString(", ") { "0x%016X".format(it) }
+                        val msg = ("this export is encrypted to key(s) $listed; " +
+                            "the attached card's DEC key is 0x%016X — wrong card?"
+                            ).format(decKeyId)
+                        log("yubikit-decrypt: $msg")
+                        Log.w(TAG, "yubikit: $msg")
+                        throw java.io.IOException(msg)
+                    }
+                }
+                // THE VERIFY = THE "EXTENDED" FLAVOR: with extended=false
+                // YubiKit verifies PW1 for SIGNATURE USE ONLY (P2=0x81) —
+                // the PSO:DEC then fails with 0x6982 despite the verify's
+                // own 9000. extended=true = P2=0x82 = the decrypt-capable
+                // verify.
+                try {
+                    session.verifyUserPin(pin, true)
+                } catch (e: com.yubico.yubikit.core.application.InvalidPinException) {
+                    val left = runCatching { session.pinStatus.attemptsUser }.getOrDefault(-1)
+                    val msg = if (left >= 0) "wrong OpenPGP PIN — $left attempt(s) left before the key locks"
+                              else "wrong OpenPGP PIN"
+                    log("yubikit-decrypt: $msg")
+                    Log.w(TAG, "yubikit: $msg")
+                    throw OpenPgpPinRejected(msg, e)
+                }
+                log("yubikit-decrypt: PIN verified (extended) — PSO:DEC next")
+                val plain = OpenPgpCardCrypto.decrypt(msgBytes, longArrayOf(decKeyId),
+                    softwareDecryptors = softwareDecryptors,
+                    cardDecrypt = { mpiValue ->
+                        if (padded) {
+                            // RSA: the card wants the zero-padded MPI; the response
+                            // = the PKCS#1 type-2 block (or the unpadded M on the
+                            // newer applets — the factory handles both shapes).
+                            val paddedBlock = ByteArray(commandLen) { 0 }
+                            mpiValue.copyInto(paddedBlock, commandLen - mpiValue.size)
+                            touch { session.decrypt(paddedBlock) }
+                        } else {
+                            // ECDH: the card wants the bare ephemeral POINT (the
+                            // MPI value, the 0x04-prefixed SEC1 encoding) and
+                            // returns the plain session data (the card did the
+                            // RFC 6637 KDF + the AES-key-unwrap internally).
+                            touch { session.decrypt(mpiValue) }
+                        }
+                    })
+                log("yubikit-decrypt: plaintext recovered (${plain.size}B)")
+                Log.i(TAG, "yubikit: plaintext recovered (${plain.size}B)")
+                return plain
+            } finally {
+                session.close()
+            }
+        } finally {
+            runCatching { connection.close() }
+        }
+    }
+}
