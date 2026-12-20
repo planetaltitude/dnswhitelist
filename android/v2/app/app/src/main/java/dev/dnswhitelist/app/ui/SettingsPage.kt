@@ -147,6 +147,66 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 },
             )
         }
+
+        // Start at boot (a Daemon subsection — the BOOT_COMPLETED
+        // receiver consults this pref AND the signed daemon_enabled flag:
+        // the daemon toggle stays the sole authority on enforcement)
+        Spacer(Modifier.height(4.dp))
+        var startAtBoot by remember {
+            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
+                .START_AT_BOOT_PREF, true))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Start at boot", style = MaterialTheme.typography.bodyMedium)
+            }
+            Switch(
+                checked = startAtBoot,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "Start at boot: ON" else "Start at boot: OFF",
+                        onSuccess = {
+                            startAtBoot = want
+                            prefs.edit().putBoolean(
+                                dev.dnswhitelist.app.store.DeviceStore.START_AT_BOOT_PREF,
+                                want,
+                            ).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish a stale teardown_policy
+                            // through a config re-sign
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, "keep_alive")
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} start_at_boot=$want")
+                            // not a firewall-shape diff → no daemon restart;
+                            // the mtime watch logs the hot-reload
+                            message = "config v${entry.version} signed (start_at_boot=$want)"
+                        },
+                        onError = { message = "config change failed: $it" },
+                    )
+                },
+            )
+        }
         Spacer(Modifier.height(16.dp))
 
         // --- AP isolation (inter-client guard) ---
@@ -298,65 +358,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        // Start at boot (a Daemon subsection — the BOOT_COMPLETED
-        // receiver consults this pref AND the signed daemon_enabled flag:
-        // the daemon toggle stays the sole authority on enforcement)
-        Spacer(Modifier.height(4.dp))
-        var startAtBoot by remember {
-            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
-                .START_AT_BOOT_PREF, true))
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text("Start at boot", style = MaterialTheme.typography.bodyMedium)
-            }
-            Switch(
-                checked = startAtBoot,
-                onCheckedChange = { want ->
-                    val act = activity ?: return@Switch
-                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                        act,
-                        title = "Config change",
-                        subtitle = if (want) "Start at boot: ON" else "Start at boot: OFF",
-                        onSuccess = {
-                            startAtBoot = want
-                            prefs.edit().putBoolean(
-                                dev.dnswhitelist.app.store.DeviceStore.START_AT_BOOT_PREF,
-                                want,
-                            ).apply()
-                            val store = dev.dnswhitelist.app.store.HandoffStore(
-                                context,
-                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
-                            )
-                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
-                            // invariant): never publish a stale teardown_policy
-                            // through a config re-sign
-                            val body = dev.dnswhitelist.app.store.DeviceStore
-                                .daemonConfigBody(context, "keep_alive")
-                                ?: return@authenticate
-                            val entry = store.writeSigned(
-                                "config",
-                                body,
-                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
-                            dev.dnswhitelist.app.store.WhitelistRepo(
-                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
-                                listOf(
-                                    dev.dnswhitelist.app.store.DeviceStore
-                                        .serverRepoPath(
-                                            dev.dnswhitelist.app.store.DeviceStore
-                                                .activeServer(context)
-                                        ) + "/config",
-                                ),
-                            ).commit("config v${entry.version} start_at_boot=$want")
-                            // not a firewall-shape diff → no daemon restart;
-                            // the mtime watch logs the hot-reload
-                            message = "config v${entry.version} signed (start_at_boot=$want)"
-                        },
-                        onError = { message = "config change failed: $it" },
-                    )
-                },
-            )
-        }
         Spacer(Modifier.height(16.dp))
 
         // --- Server switcher ---
