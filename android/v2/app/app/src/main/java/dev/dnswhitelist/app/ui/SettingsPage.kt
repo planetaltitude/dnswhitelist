@@ -425,6 +425,101 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
+        // --- Import (empty config set only) ---
+        Text("Import", style = MaterialTheme.typography.titleMedium)
+        // computed FRESH per recomposition (a cheap walk): a storage wipe
+        // + page reopen re-enables import without a process restart (the
+        // old remember{} cached the gate across the wipe)
+        val empty = ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context))
+        // keyless (wiped keystore): the import auto-enrolls FIRST — one
+        // ceremony ("Enroll screen lock & restore") creates the key, then
+        // the picker launches; no dead end, no second prompt
+        val keyReady = dev.dnswhitelist.app.security.SigningKey.exists()
+        fun launchRestorePicker() {
+            val act = activity ?: return
+            val err = ExportHelper.restoreBackup(act)
+            if (err != null) {
+                message = err
+            } else {
+                dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
+                    ExportHelper.handleRestoreResult(
+                        act, ExportHelper.REQUEST_RESTORE, resultCode, data,
+                    ) { result -> message = result }
+                }
+            }
+        }
+        Button(
+            enabled = empty,
+            onClick = {
+                val act = activity ?: return@Button
+                if (keyReady) {
+                    launchRestorePicker()
+                } else {
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Enroll screen lock & restore",
+                        subtitle = "creates the signing key, then restores the backup",
+                        onSuccess = {
+                            // keygen ~4s on StrongBox — off main, with the
+                            // interstitial + log (the user sees the 5-10s)
+                            ExportHelper.ProgressEvents.begin("enrolling screen lock…")
+                            ExportHelper.ProgressEvents.logLine("generating RSA-2048 key (StrongBox)…")
+                            kotlinx.coroutines.CoroutineScope(
+                                kotlinx.coroutines.Dispatchers.IO
+                            ).launch {
+                                val ok = dev.dnswhitelist.app.security.SigningKey.ensureCreated(context)
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    ExportHelper.ProgressEvents.logLine(
+                                        if (ok) "keygen done" else "keygen FAILED",
+                                    )
+                                    ExportHelper.ProgressEvents.done()
+                                    if (ok) {
+                                        launchRestorePicker()
+                                    } else {
+                                        message = "keygen failed — try again"
+                                    }
+                                }
+                            }
+                        },
+                        onError = { message = "enroll canceled: $it" },
+                    )
+                }
+            },
+        ) {
+            Text("rulesets")
+        }
+
+        Spacer(Modifier.height(8.dp))
+        // the disabled button swallows taps silently — explain why
+        if (!empty) {
+            Text(
+                "import available only when app storage is cleared.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+        // --- Export ---
+        Text("Export", style = MaterialTheme.typography.titleMedium)
+        Row {
+            Button(onClick = { ExportHelper.backupRepoSigned(context, activeServer) }) {
+                Text("rulesets")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { ExportHelper.exportLog(context) }) {
+                Text("logs")
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Exports are screenlock-signed (+ encrypted to the enrolled " +
+                "recipients when the checkbox is on); they go to Downloads " +
+                "via the system save dialog.",
+            style = MaterialTheme.typography.labelSmall,
+        )
+
+        Spacer(Modifier.height(16.dp))
         // --- Encryption (the sync/encryption enrollment) ---
         // The recipients = the OpenPGP DEC slots the exports encrypt to
         // (MULTIPLE: every export carries one PKESK per recipient — any
@@ -617,81 +712,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         onError = { encryptionStatus = "canceled: $it" },
                     )
                 },
-            )
-        }
-
-        Spacer(Modifier.height(16.dp))
-        // --- Import (empty config set only) ---
-        Text("Import", style = MaterialTheme.typography.titleMedium)
-        // computed FRESH per recomposition (a cheap walk): a storage wipe
-        // + page reopen re-enables import without a process restart (the
-        // old remember{} cached the gate across the wipe)
-        val empty = ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context))
-        // keyless (wiped keystore): the import auto-enrolls FIRST — one
-        // ceremony ("Enroll screen lock & restore") creates the key, then
-        // the picker launches; no dead end, no second prompt
-        val keyReady = dev.dnswhitelist.app.security.SigningKey.exists()
-        fun launchRestorePicker() {
-            val act = activity ?: return
-            val err = ExportHelper.restoreBackup(act)
-            if (err != null) {
-                message = err
-            } else {
-                dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
-                    ExportHelper.handleRestoreResult(
-                        act, ExportHelper.REQUEST_RESTORE, resultCode, data,
-                    ) { result -> message = result }
-                }
-            }
-        }
-        Button(
-            enabled = empty,
-            onClick = {
-                val act = activity ?: return@Button
-                if (keyReady) {
-                    launchRestorePicker()
-                } else {
-                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                        act,
-                        title = "Enroll screen lock & restore",
-                        subtitle = "creates the signing key, then restores the backup",
-                        onSuccess = {
-                            // keygen ~4s on StrongBox — off main, with the
-                            // interstitial + log (the user sees the 5-10s)
-                            ExportHelper.ProgressEvents.begin("enrolling screen lock…")
-                            ExportHelper.ProgressEvents.logLine("generating RSA-2048 key (StrongBox)…")
-                            kotlinx.coroutines.CoroutineScope(
-                                kotlinx.coroutines.Dispatchers.IO
-                            ).launch {
-                                val ok = dev.dnswhitelist.app.security.SigningKey.ensureCreated(context)
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                    ExportHelper.ProgressEvents.logLine(
-                                        if (ok) "keygen done" else "keygen FAILED",
-                                    )
-                                    ExportHelper.ProgressEvents.done()
-                                    if (ok) {
-                                        launchRestorePicker()
-                                    } else {
-                                        message = "keygen failed — try again"
-                                    }
-                                }
-                            }
-                        },
-                        onError = { message = "enroll canceled: $it" },
-                    )
-                }
-            },
-        ) {
-            Text("rulesets")
-        }
-
-        Spacer(Modifier.height(8.dp))
-        // the disabled button swallows taps silently — explain why
-        if (!empty) {
-            Text(
-                "import available only when app storage is cleared.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.error,
             )
         }
 
@@ -923,26 +943,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
 
         Spacer(Modifier.height(16.dp))
 
-        // --- Export ---
-        Text("Export", style = MaterialTheme.typography.titleMedium)
-        Row {
-            Button(onClick = { ExportHelper.backupRepoSigned(context, activeServer) }) {
-                Text("rulesets")
-            }
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = { ExportHelper.exportLog(context) }) {
-                Text("logs")
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Exports are screenlock-signed (+ encrypted to the enrolled " +
-                "recipients when the checkbox is on); they go to Downloads " +
-                "via the system save dialog.",
-            style = MaterialTheme.typography.labelSmall,
-        )
-
-        Spacer(Modifier.height(16.dp))
         // --- Submit ---
         Text("Submit", style = MaterialTheme.typography.titleMedium)
         Button(onClick = { showReportDialog = true }) {
