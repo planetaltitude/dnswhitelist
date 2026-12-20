@@ -826,10 +826,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 TextButton(onClick = { sshVersion++ }) { Text("refresh card") }
             }
         }
-        // THE DEPLOY-KEY INSTRUCTIONS: a deep link built from the
-        // configured remote address (GitHub: Settings → Deploy keys;
-        // GitLab: Settings → Repository → Deploy keys; self-hosted:
-        // per-project keys) — shown only when the remote parses.
+        // THE DEPLOY-KEY INSTRUCTIONS: a clickable deep link built from
+        // the configured remote address (GitHub: Settings → Deploy keys;
+        // GitLab: Settings → Repository → Deploy keys; self-hosted: no
+        // generic link) — shown only when the remote parses.
         val deployKeyUrl = runCatching {
             val u = remoteUrl.trim()
             when {
@@ -845,13 +845,17 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         if (deployKeyUrl != null &&
             sshLineState?.let { it.startsWith("ssh-") || it.startsWith("ecdsa-") } == true
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Paste the copied key as a deploy key (with write access) at:",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.labelSmall,
-                )
-                TextButton(onClick = {
+            Text(
+                "Paste the copied key as a deploy key (with write access):",
+                style = MaterialTheme.typography.labelSmall,
+            )
+            androidx.compose.foundation.text.ClickableText(
+                text = androidx.compose.ui.text.AnnotatedString(deployKeyUrl),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = MaterialTheme.colorScheme.primary,
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                ),
+                onClick = {
                     runCatching {
                         context.startActivity(
                             android.content.Intent(
@@ -860,12 +864,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
                     }.onFailure { remoteStatus = "no browser available for the deploy-key link" }
-                }) { Text("open deploy keys") }
-            }
-            Text(
-                deployKeyUrl,
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                },
             )
         }
 
