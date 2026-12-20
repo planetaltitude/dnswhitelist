@@ -458,12 +458,70 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         var showImportArmored by remember { mutableStateOf(false) }
         var armoredInput by remember { mutableStateOf("") }
+        var encryptionStatus by remember { mutableStateOf<String?>(null) }
+        var scanning by remember { mutableStateOf(false) }
+        fun runYubiKeyScan(act: FragmentActivity) {
+            scanning = true
+            // the USB card read: no PIN, no touch — the DEC slot's
+            // public identity + the fingerprint self-check (a
+            // mismatched key refuses the recipient)
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                val outcome = runCatching {
+                    val enrolled = dev.dnswhitelist.app.crypto.YubiKeyCard.enrollDecRecipient(act)
+                    val st = dev.dnswhitelist.app.store.SyncStore
+                    st.addRecipient(act, dev.dnswhitelist.app.store.SyncStore.Recipient(
+                        enrolled.identity.serial, enrolled.identity.keyId,
+                        enrolled.identity.fingerprintHex))
+                    st.armoredKeyFile(act, enrolled.identity.keyId).writeText(
+                        dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(enrolled.key))
+                    "enrolled card ${enrolled.identity.serial} " +
+                        "(${enrolled.identity.fingerprintHex.take(16)}…)"
+                }.recover { e ->
+                    if (e.message?.contains("USB permission") == true) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(act) { granted ->
+                                if (granted) {
+                                    runYubiKeyScan(act)
+                                } else {
+                                    scanning = false
+                                    encryptionStatus = "USB permission denied"
+                                }
+                            }
+                        }
+                        "USB permission requested — approve the dialog…"
+                    } else (e.message ?: "scan failed")
+                }.getOrDefault("scan failed")
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (!outcome.startsWith("USB permission requested")) {
+                        scanning = false
+                        if (!outcome.startsWith("USB permission")) syncVersion++
+                    }
+                    encryptionStatus = outcome
+                }
+            }
+        }
+        Row {
+            Button(enabled = !scanning, onClick = {
+                val act = activity ?: return@Button
+                runYubiKeyScan(act)
+            }) { Text(if (scanning) "scanning…" else "scan YubiKey") }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(enabled = !scanning, onClick = {
+                armoredInput = ""
+                showImportArmored = true
+            }) { Text("import public key") }
+        }
+        // Enrolled recipients & status directly under the enroll actions
         if (recipients.isEmpty()) {
             Text(
                 "no recipients enrolled — exports stay signed-only",
                 style = MaterialTheme.typography.bodySmall,
             )
         } else {
+            Text(
+                "Recipients (${recipients.size}):",
+                style = MaterialTheme.typography.labelMedium,
+            )
             recipients.forEach { r ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -482,51 +540,17 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         ) {
                             dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
                             encryptLog = false
-                            message = "removed recipient ${r.display()} — export encryption off (no recipients left)"
+                            encryptionStatus = "removed recipient ${r.display()} — export encryption off (no recipients left)"
                         } else {
-                            message = "removed recipient ${r.display()}"
+                            encryptionStatus = "removed recipient ${r.display()}"
                         }
                     }) { Text("remove") }
                 }
             }
         }
-        var scanning by remember { mutableStateOf(false) }
-        Row {
-            Button(enabled = !scanning, onClick = {
-                val act = activity ?: return@Button
-                scanning = true
-                // the USB card read: no PIN, no touch — the DEC slot's
-                // public identity + the fingerprint self-check (a
-                // mismatched key refuses the recipient)
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                    val outcome = runCatching {
-                        val enrolled = dev.dnswhitelist.app.crypto.YubiKeyCard.enrollDecRecipient(act)
-                        val st = dev.dnswhitelist.app.store.SyncStore
-                        st.addRecipient(act, dev.dnswhitelist.app.store.SyncStore.Recipient(
-                            enrolled.identity.serial, enrolled.identity.keyId,
-                            enrolled.identity.fingerprintHex))
-                        st.armoredKeyFile(act, enrolled.identity.keyId).writeText(
-                            dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(enrolled.key))
-                        "enrolled card ${enrolled.identity.serial} " +
-                            "(${enrolled.identity.fingerprintHex.take(16)}…)"
-                    }.recover { e ->
-                        if (e.message?.contains("USB permission") == true) {
-                            dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(act)
-                            "USB permission requested — approve the dialog, then scan again"
-                        } else (e.message ?: "scan failed")
-                    }.getOrDefault("scan failed")
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                        scanning = false
-                        message = outcome
-                        if (!outcome.startsWith("USB permission")) syncVersion++
-                    }
-                }
-            }) { Text(if (scanning) "scanning…" else "scan YubiKey") }
-            Spacer(Modifier.width(8.dp))
-            OutlinedButton(enabled = !scanning, onClick = {
-                armoredInput = ""
-                showImportArmored = true
-            }) { Text("import public key") }
+        encryptionStatus?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary)
         }
         if (showImportArmored) {
             AlertDialog(
@@ -561,7 +585,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             syncVersion++
                             "imported $added recipient key(s)"
                         }.getOrElse { e -> "import key failed: ${e.message}" }
-                        message = outcome
+                        encryptionStatus = outcome
                     }) { Text("import") }
                 },
                 dismissButton = {
@@ -590,7 +614,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     if (!want) {
                         dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
                         encryptLog = false
-                        message = "export encryption off (exports stay signed)"
+                        encryptionStatus = "export encryption off (exports stay signed)"
                         return@Checkbox
                     }
                     val act = activity ?: return@Checkbox
@@ -601,9 +625,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         onSuccess = {
                             dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, true)
                             encryptLog = true
-                            message = "export encryption ON"
+                            encryptionStatus = "export encryption ON"
                         },
-                        onError = { message = "canceled: $it" },
+                        onError = { encryptionStatus = "canceled: $it" },
                     )
                 },
             )
@@ -667,8 +691,12 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     }
                 }.getOrElse { e ->
                     if (e.message?.contains("USB permission") == true && activity != null) {
-                        dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(activity)
-                        "USB permission requested — approve, then tap refresh"
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(activity) { granted ->
+                                if (granted) sshVersion++
+                            }
+                        }
+                        "USB permission requested — approve the dialog…"
                     } else "unavailable: ${e.message}"
                 }
             }
@@ -677,6 +705,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             sshLineState ?: "resolving…",
             style = MaterialTheme.typography.bodySmall,
         )
+        var remoteStatus by remember { mutableStateOf<String?>(null) }
         Row {
             val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
             TextButton(
@@ -684,7 +713,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 onClick = {
                     sshLineState?.let {
                         clipboard.setText(androidx.compose.ui.text.AnnotatedString(it))
-                        message = "copied SSH public key"
+                        remoteStatus = "copied SSH public key"
                     }
                 },
             ) { Text("copy ssh key") }
@@ -720,7 +749,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 }.getOrElse { e -> "enroll failed: ${e.message}" }
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     enrolling = false
-                    message = outcome
+                    remoteStatus = outcome
                 }
             }
         }
@@ -738,7 +767,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     title = "Enroll remote",
                     subtitle = "unlocks the screenlock SSH identity to push scaffold",
                     onSuccess = { launchEnrollWorker() },
-                    onError = { message = "enroll canceled: $it" },
+                    onError = { remoteStatus = "enroll canceled: $it" },
                 )
             }
         }
@@ -809,11 +838,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             "pushed $dir/$filename"
                         }.getOrElse { e -> "push failed: ${e.message}" }
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                            message = outcome
+                            remoteStatus = outcome
                         }
                     }
                 },
-                onError = { message = "push canceled: $it" },
+                onError = { remoteStatus = "push canceled: $it" },
             )
         }
         Row {
@@ -824,6 +853,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Button(enabled = !enrolling, onClick = { pushArtifact("logs") }) {
                 Text("Push: logs")
             }
+        }
+        remoteStatus?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary)
         }
 
         Spacer(Modifier.height(16.dp))

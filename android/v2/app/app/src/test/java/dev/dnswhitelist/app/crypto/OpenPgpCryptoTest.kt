@@ -302,4 +302,99 @@ class OpenPgpCryptoTest {
             softwareDecryptors = mapOf(pub.keyID to BcPublicKeyDataDecryptorFactory(privKey)))
         assertArrayEquals("ecdh".toByteArray(), out)
     }
+
+    @Test
+    fun recipientKeyFromEc_allNistCurves_roundTripAndExactFingerprintVector() {
+        // 1. Exact vector from a real YubiKey nistp521 DEC slot (no secrets):
+        //    proves YubiKeyCard's (curveOid, point, creationSecs, SHA-512, AES-256)
+        //    reconstructs the exact OpenPGP v4 fingerprint the card reports.
+        val hexPoint = "0400a76c90a0f36886c1f60b8100d32c934d9e39690050fdf76fd6fa117c54c2" +
+            "c1e6579dca5f380d71ae6990c1848fbf0d00cb02f29ca8eb0ea205b50fc1d9c6" +
+            "059a6200c7f62e7e927263a3f80f3db35dd6628c86e10e5d002efec7390944f7" +
+            "106ce7f6e5147944910e8004d439d55d3fe91396bf3d3008748a395358e977c4" +
+            "d6f1d5c0ff"
+        val pointBytes = hexPoint.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val vecPub = OpenPgpCardCrypto.recipientKeyFromEc(
+            curveOid = "1.3.132.0.35", // SECP521R1
+            encodedPoint = pointBytes,
+            creationSecs = 1797636000,
+            hashAlg = HashAlgorithmTags.SHA512,
+            symAlg = SymmetricKeyAlgorithmTags.AES_256,
+        )
+        assertEquals(
+            "FEDA5057F5B6B6E40C434CA9A52388EE86CD63CC",
+            vecPub.fingerprint.joinToString("") { "%02X".format(it) },
+        )
+        assertEquals("A52388EE86CD63CC", "%016X".format(vecPub.keyID))
+
+        // 2. Full envelope round-trips for nistp384 and nistp521 (mirrors nistp256)
+        for ((curve, oid, hash, sym) in listOf(
+            listOf("secp384r1", "1.3.132.0.34", HashAlgorithmTags.SHA384, SymmetricKeyAlgorithmTags.AES_192),
+            listOf("secp521r1", "1.3.132.0.35", HashAlgorithmTags.SHA512, SymmetricKeyAlgorithmTags.AES_256),
+        )) {
+            val kpg = KeyPairGenerator.getInstance("EC")
+            kpg.initialize(java.security.spec.ECGenParameterSpec(curve as String), SecureRandom())
+            val jca = kpg.generateKeyPair()
+            val spec = org.bouncycastle.jce.ECNamedCurveTable.getParameterSpec(curve)
+            val ecPriv = jca.private as java.security.interfaces.ECPrivateKey
+            val ecPub = jca.public as java.security.interfaces.ECPublicKey
+            val pt = spec.curve.createPoint(ecPub.w.affineX, ecPub.w.affineY).getEncoded(false)
+            val pub = OpenPgpCardCrypto.recipientKeyFromEc(
+                oid as String, pt, 1797636000, hash as Int, sym as Int)
+            val msg = OpenPgpCardCrypto.encryptToBytes("ec-$curve".toByteArray(), "e.txt", listOf(pub))
+            val domain = org.bouncycastle.crypto.params.ECDomainParameters(spec.curve, spec.g, spec.n)
+            val privKey = BcPGPKeyConverter().getPGPPrivateKey(
+                pub, org.bouncycastle.crypto.params.ECPrivateKeyParameters(ecPriv.s, domain))
+            val out = OpenPgpCardCrypto.decrypt(msg, cardDecrypt = { throw java.io.IOException("no card") },
+                softwareDecryptors = mapOf(pub.keyID to BcPublicKeyDataDecryptorFactory(privKey)))
+            assertArrayEquals("ec-$curve".toByteArray(), out)
+        }
+    }
+
+    @Test
+    fun recipientKeyFromX25519_roundTripThroughTheEnvelope() {
+        // Curve25519 (X25519) ECDH DEC slot: raw 32-byte LE key ->
+        // OpenPGP 0x40-prefixed packet -> encrypt -> decrypt via BC X25519.
+        val kpGen = org.bouncycastle.crypto.generators.X25519KeyPairGenerator()
+        kpGen.init(org.bouncycastle.crypto.params.X25519KeyGenerationParameters(SecureRandom()))
+        val kp = kpGen.generateKeyPair()
+        val pubParam = kp.public as org.bouncycastle.crypto.params.X25519PublicKeyParameters
+        val privParam = kp.private as org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+
+        val pub = OpenPgpCardCrypto.recipientKeyFromX25519(pubParam.encoded, creationSecs = 1797636000)
+        assertTrue(pub.isEncryptionKey)
+        val msg = OpenPgpCardCrypto.encryptToBytes("x25519-secret".toByteArray(), "e.txt", listOf(pub))
+        val privKey = BcPGPKeyConverter().getPGPPrivateKey(pub, privParam)
+        val out = OpenPgpCardCrypto.decrypt(msg, cardDecrypt = { throw java.io.IOException("no card") },
+            softwareDecryptors = mapOf(pub.keyID to BcPublicKeyDataDecryptorFactory(privKey)))
+        assertArrayEquals("x25519-secret".toByteArray(), out)
+    }
+
+    @Test
+    fun recipientKeyFromRaw_rsa4096_roundTrip() {
+        val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(4096, SecureRandom()) }
+        val jca = kpg.generateKeyPair()
+        val rsaPub = jca.public as java.security.interfaces.RSAPublicKey
+        val pub = OpenPgpCardCrypto.recipientKeyFromRaw(
+            rsaPub.modulus, rsaPub.publicExponent, creationSecs = 1786229613)
+        val msg = OpenPgpCardCrypto.encryptToBytes("rsa4096".toByteArray(), "e.txt", listOf(pub))
+        val priv = jca.private as java.security.interfaces.RSAPrivateCrtKey
+        val privKey = BcPGPKeyConverter().getPGPPrivateKey(
+            pub, RSAPrivateCrtKeyParameters(
+                priv.modulus, priv.publicExponent, priv.privateExponent,
+                priv.primeP, priv.primeQ, priv.primeExponentP, priv.primeExponentQ, priv.crtCoefficient))
+        val out = OpenPgpCardCrypto.decrypt(msg, cardDecrypt = { throw java.io.IOException("no card") },
+            softwareDecryptors = mapOf(pub.keyID to BcPublicKeyDataDecryptorFactory(privKey)))
+        assertArrayEquals("rsa4096".toByteArray(), out)
+    }
+
+    @Test
+    fun loadRecipientKeys_multiKeyringArmoredPaste_collectsAll() {
+        val cardA = SoftwareCard()
+        val cardB = SoftwareCard()
+        val combined = OpenPgpCardCrypto.armoredKey(cardA.publicKey) + "\n" +
+            OpenPgpCardCrypto.armoredKey(cardB.publicKey)
+        val keys = OpenPgpCardCrypto.loadRecipientKeys(combined.toByteArray(Charsets.ISO_8859_1))
+        assertEquals(listOf(cardA.keyId, cardB.keyId), keys.map { it.keyID })
+    }
 }

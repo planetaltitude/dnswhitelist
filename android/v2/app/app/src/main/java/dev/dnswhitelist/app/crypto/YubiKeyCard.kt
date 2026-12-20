@@ -86,13 +86,32 @@ object YubiKeyCard {
     }
 
     /** Fires the system's USB permission dialog for the YubiKey (the
-     *  one-time grant every USB host app needs). The caller surfaces
-     *  "approve, then scan again" — the grant persists per device. */
-    fun requestUsbPermission(activity: android.app.Activity): Boolean {
+     *  one-time grant every USB host app needs). Returns true immediately
+     *  when already granted; otherwise registers a one-shot receiver and
+     *  invokes [onResult] once the user taps Allow/Deny. */
+    fun requestUsbPermission(
+        activity: android.app.Activity,
+        onResult: ((Boolean) -> Unit)? = null,
+    ): Boolean {
         val usbManager = activity.getSystemService(Context.USB_SERVICE) as? UsbManager
             ?: return false
         val device = findDevice(activity) ?: return false
         if (usbManager.hasPermission(device)) return true
+        if (onResult != null) {
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: android.content.Intent) {
+                    runCatching { activity.unregisterReceiver(this) }
+                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    onResult(granted)
+                }
+            }
+            val filter = android.content.IntentFilter(ACTION_USB_PERMISSION)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                activity.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                activity.registerReceiver(receiver, filter)
+            }
+        }
         val pi = android.app.PendingIntent.getBroadcast(
             activity, 0,
             android.content.Intent(ACTION_USB_PERMISSION).setPackage(activity.packageName),
@@ -219,6 +238,7 @@ object YubiKeyCard {
             val pub = session.getPublicKey(KeyRef.DEC)
             val creationSecs = session.applicationRelatedData.discretionary
                 .getGenerationTime(KeyRef.DEC)
+            Log.i(TAG, "enrollDecRecipient: card=${identity.serial} keyId=0x%016X pub=${pub.javaClass.simpleName} created=$creationSecs".format(decId))
             val pubKey = when (pub) {
                 is PublicKeyValues.Rsa -> OpenPgpCardCrypto.recipientKeyFromRaw(
                     pub.modulus, pub.publicExponent, creationSecs)
@@ -233,6 +253,11 @@ object YubiKeyCard {
                     OpenPgpCardCrypto.recipientKeyFromEc(
                         curveOid(pub.curveParams), pub.encodedPoint, creationSecs, hash, sym)
                 }
+                is PublicKeyValues.Cv25519 -> {
+                    // Curve25519 (X25519) ECDH: OpenPGP prefixes 0x40 to the
+                    // 32-byte point, OID = Cryptlib curvey25519 (1.3.6.1.4.1.3029.1.5.1)
+                    OpenPgpCardCrypto.recipientKeyFromX25519(pub.bytes, creationSecs)
+                }
                 else -> throw java.io.IOException(
                     "the DECRYPTION slot key type is unsupported (${pub.javaClass.simpleName})")
             }
@@ -244,6 +269,7 @@ object YubiKeyCard {
                         "— refusing to add a recipient the card may not decrypt " +
                         "(export the public key from gpg and import it instead)")
             }
+            Log.i(TAG, "enrollDecRecipient: OK card=${identity.serial} fp=${identity.fingerprintHex.take(16)}…")
             EnrolledKey(pubKey, identity)
         }
     }
@@ -284,7 +310,9 @@ object YubiKeyCard {
                     ?: (fp?.let { f ->
                         "%04X".format(((f[18].toInt() and 0xFF) shl 8) or (f[19].toInt() and 0xFF))
                     } ?: "key"))
-            when (val pub = session.getPublicKey(KeyRef.AUT)) {
+            val pub = session.getPublicKey(KeyRef.AUT)
+            Log.i(TAG, "authSshLine: card=${session.aid.serial} pub=${pub.javaClass.simpleName}")
+            when (pub) {
                 is PublicKeyValues.Rsa -> SshWire.rsaSshLine(pub.modulus, pub.publicExponent, comment)
                 is PublicKeyValues.Ec -> SshWire.ecSshLine(curveSshName(pub.curveParams), pub.encodedPoint, comment)
                 is PublicKeyValues.Cv25519 -> {
@@ -449,7 +477,8 @@ object YubiKeyCard {
             com.yubico.yubikit.core.keys.EllipticCurveValues.BrainpoolP256R1 -> "1.3.36.3.3.2.8.1.1.7"
             com.yubico.yubikit.core.keys.EllipticCurveValues.BrainpoolP384R1 -> "1.3.36.3.3.2.8.1.1.11"
             com.yubico.yubikit.core.keys.EllipticCurveValues.BrainpoolP512R1 -> "1.3.36.3.3.2.8.1.1.13"
-            com.yubico.yubikit.core.keys.EllipticCurveValues.X25519 -> "1.3.6.1.4.1.11591.15.31"
+            com.yubico.yubikit.core.keys.EllipticCurveValues.X25519 ->
+                org.bouncycastle.asn1.cryptlib.CryptlibObjectIdentifiers.curvey25519.id
             else -> throw java.io.IOException(
                 "the DECRYPTION slot curve is not OpenPGP-capable (${curve.name})")
         }
@@ -504,18 +533,21 @@ object YubiKeyCard {
                 // bytes for P-256, NO padding — the card performs the
                 // RFC 6637 KDF + the AES-key-unwrap and returns the plain
                 // session data).
-                val (commandLen, padded) = when (val pub = session.getPublicKey(KeyRef.DEC)) {
+                val (commandLen, padded, isX25519) = when (val pub = session.getPublicKey(KeyRef.DEC)) {
                     is PublicKeyValues.Rsa -> {
                         val modulusLen = (pub.modulus.bitLength() + 7) / 8
-                        Pair(modulusLen, true)
+                        Triple(modulusLen, true, false)
                     }
                     is PublicKeyValues.Ec -> {
-                        Pair(pub.encodedPoint.size, false)
+                        Triple(pub.encodedPoint.size, false, false)
+                    }
+                    is PublicKeyValues.Cv25519 -> {
+                        Triple(32, false, true)
                     }
                     else -> throw java.io.IOException(
                         "the DECRYPTION slot key type is unsupported (${pub.javaClass.simpleName})")
                 }
-                log("yubikit-decrypt: DEC key id 0x%016X, command $commandLen bytes (${if (padded) "RSA-padded" else "EC point"})".format(decKeyId))
+                log("yubikit-decrypt: DEC key id 0x%016X, command $commandLen bytes (${if (padded) "RSA-padded" else if (isX25519) "X25519" else "EC point"})".format(decKeyId))
                 // THE CARD PRE-CHECK: the ciphertext's PKESK recipients vs
                 // the live DEC key — a wrong card fails BY NAME here,
                 // before the PIN (the decrypt could never open anyway;
@@ -558,6 +590,13 @@ object YubiKeyCard {
                             val paddedBlock = ByteArray(commandLen) { 0 }
                             mpiValue.copyInto(paddedBlock, commandLen - mpiValue.size)
                             touch { session.decrypt(paddedBlock) }
+                        } else if (isX25519) {
+                            // X25519: the PKESK carries 0x40 || 32-byte point;
+                            // OpenPGP cards take the bare 32-byte value.
+                            val pt = if (mpiValue.size == 33 && mpiValue[0] == 0x40.toByte()) {
+                                mpiValue.copyOfRange(1, 33)
+                            } else mpiValue
+                            touch { session.decrypt(pt) }
                         } else {
                             // ECDH: the card wants the bare ephemeral POINT (the
                             // MPI value, the 0x04-prefixed SEC1 encoding) and

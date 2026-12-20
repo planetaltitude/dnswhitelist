@@ -257,6 +257,25 @@ object OpenPgpCardCrypto {
         return PGPPublicKey(packet, JcaKeyFingerprintCalculator())
     }
 
+    /**
+     * Builds a v4 Curve25519 (X25519) ECDH public-key packet from the
+     * card's raw 32-byte little-endian point (OpenPGP prepends 0x40 to
+     * mark the native curve point format; OID = Cryptlib curvey25519
+     * `1.3.6.1.4.1.3029.1.5.1`, KDF defaults SHA-256 / AES-128).
+     */
+    fun recipientKeyFromX25519(
+        raw32: ByteArray,
+        creationSecs: Int,
+        hashAlg: Int = org.bouncycastle.bcpg.HashAlgorithmTags.SHA256,
+        symAlg: Int = org.bouncycastle.bcpg.SymmetricKeyAlgorithmTags.AES_128,
+    ): PGPPublicKey {
+        val point = if (raw32.size == 33 && raw32[0] == 0x40.toByte()) raw32
+        else byteArrayOf(0x40) + raw32
+        return recipientKeyFromEc(
+            org.bouncycastle.asn1.cryptlib.CryptlibObjectIdentifiers.curvey25519.id,
+            point, creationSecs, hashAlg, symAlg)
+    }
+
     /** The armored (ASCII-armored public-key) form of a key — the
      *  record of a recipient. */
     fun armoredKey(key: PGPPublicKey): String {
@@ -318,26 +337,56 @@ object OpenPgpCardCrypto {
      * algorithm-level check.
      */
     fun loadRecipientKeys(armored: ByteArray): List<PGPPublicKey> {
-        val decoder = PGPUtil.getDecoderStream(ByteArrayInputStream(armored))
-        val obj = PGPObjectFactory(decoder, JcaKeyFingerprintCalculator()).nextObject()
-            ?: throw PGPException("empty key file")
-        val ring = obj as? PGPPublicKeyRing
-            ?: throw PGPException("not a public key ring: ${obj.javaClass.simpleName}")
-        val keys = ring.publicKeys.asSequence().toList()
-        // A ring that expresses NO flags at all (the card-constructed bare
-        // keys) falls back to the RFC default — the algorithm-level check.
-        if (keys.none { keyFlags(it) != 0 }) return keys.filter { it.isEncryptionKey }
-        fun flagged(subkey: Boolean) = keys.filter {
-            (if (subkey) !it.isMasterKey else it.isMasterKey) &&
-                (keyFlags(it) and KEY_FLAG_ENCRYPT) != 0
+        val text = armored.toString(Charsets.ISO_8859_1)
+        val beginMarker = "-----BEGIN PGP PUBLIC KEY BLOCK-----"
+        // Multiple separate armor blocks (e.g. concatenated pastes) need
+        // separate decoder passes — PGPUtil.getDecoderStream stops at the
+        // first END PGP PUBLIC KEY BLOCK, while a single armor block with
+        // multiple rings iterates inside factory.nextObject().
+        val chunks = if (text.indexOf(beginMarker).let { first ->
+                first >= 0 && text.indexOf(beginMarker, first + beginMarker.length) > 0
+            }) {
+            text.split(beginMarker)
+                .filter { it.isNotBlank() && it.contains("-----END PGP PUBLIC KEY BLOCK-----") }
+                .map { (beginMarker + it).toByteArray(Charsets.ISO_8859_1) }
+        } else {
+            listOf(armored)
         }
-        flagged(subkey = true).takeIf { it.isNotEmpty() }?.let { return it }
-        flagged(subkey = false).takeIf { it.isNotEmpty() }?.let { return it }
-        // The ring carries flags but grants no encryption (a sign-only
-        // layout) — sealing to it would produce PKESKs nothing can open.
-        throw PGPException(
-            "the key ring grants no encryption capability (the KEY FLAGS " +
-                "certify/sign/auth only) — re-export the recipient key")
+        val selected = mutableListOf<PGPPublicKey>()
+        val seenIds = mutableSetOf<Long>()
+        for (chunk in chunks) {
+            val decoder = PGPUtil.getDecoderStream(ByteArrayInputStream(chunk))
+            val factory = PGPObjectFactory(decoder, JcaKeyFingerprintCalculator())
+            var obj: Any? = factory.nextObject() ?: throw PGPException("empty key file")
+            while (obj != null) {
+                val ring = obj as? PGPPublicKeyRing
+                    ?: throw PGPException("not a public key ring: ${obj.javaClass.simpleName}")
+                val keys = ring.publicKeys.asSequence().toList()
+                val ringPicked = if (keys.none { keyFlags(it) != 0 }) {
+                    // A ring that expresses NO flags at all (the card-constructed bare
+                    // keys) falls back to the RFC default — the algorithm-level check.
+                    keys.filter { it.isEncryptionKey }
+                } else {
+                    fun flagged(subkey: Boolean) = keys.filter {
+                        (if (subkey) !it.isMasterKey else it.isMasterKey) &&
+                            (keyFlags(it) and KEY_FLAG_ENCRYPT) != 0
+                    }
+                    flagged(subkey = true).takeIf { it.isNotEmpty() }
+                        ?: flagged(subkey = false).takeIf { it.isNotEmpty() }
+                        // The ring carries flags but grants no encryption (a sign-only
+                        // layout) — sealing to it would produce PKESKs nothing can open.
+                        ?: throw PGPException(
+                            "the key ring grants no encryption capability (the KEY FLAGS " +
+                                "certify/sign/auth only) — re-export the recipient key")
+                }
+                for (k in ringPicked) {
+                    if (seenIds.add(k.keyID)) selected.add(k)
+                }
+                obj = factory.nextObject()
+            }
+        }
+        if (selected.isEmpty()) throw PGPException("empty key file")
+        return selected
     }
 
     /** The union of the KEY FLAGS subpackets across a key's signatures

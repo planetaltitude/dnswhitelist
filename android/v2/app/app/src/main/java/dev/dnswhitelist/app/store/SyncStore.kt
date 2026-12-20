@@ -71,7 +71,11 @@ object SyncStore {
         return f.readLines().mapNotNull { line ->
             val parts = line.split('\t')
             if (parts.size != 3) return@mapNotNull null
-            val keyId = parts[0].toLongOrNull(16) ?: return@mapNotNull null
+            // OpenPGP key ids are UNSIGNED 64-bit values — any id with
+            // its high bit set (0x8000…-0xFFFF…, incl. F3E2A264FA4B09AB
+            // and A52388EE86CD63CC) overflows signed Long.MAX_VALUE, so
+            // parse via ULong first instead of toLongOrNull(16).
+            val keyId = parts[0].toULongOrNull(16)?.toLong() ?: return@mapNotNull null
             val serial = parts[1].toIntOrNull() ?: return@mapNotNull null
             Recipient(serial, keyId, parts[2])
         }
@@ -88,10 +92,10 @@ object SyncStore {
         val f = indexFile(context)
         if (!f.exists()) return
         val kept = f.readLines().filter {
-            val id = it.split('\t').firstOrNull()?.toLongOrNull(16)
+            val id = it.split('\t').firstOrNull()?.toULongOrNull(16)?.toLong()
             id != keyId
         }
-        f.writeText(kept.joinToString("", postfix = if (kept.isEmpty()) "" else "\n"))
+        f.writeText(kept.joinToString("\n", postfix = if (kept.isEmpty()) "" else "\n"))
         // the armored record dies with the index entry
         File(syncDir(context), "recipient-%016x.asc".format(keyId)).delete()
     }

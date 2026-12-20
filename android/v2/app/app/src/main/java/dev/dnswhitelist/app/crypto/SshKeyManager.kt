@@ -58,11 +58,11 @@ class SshKeyManager(
                 ks.deleteEntry(alias)
                 android.util.Log.w(TAG, "deleted unsupported '$alg' key under alias")
             } else if (!isScreenlockGated(ks)) {
-                // A pre-gating key has no user-auth constraint: its
-                // signatures would work without the device screen lock.
-                // Purge and regenerate gated.
-                ks.deleteEntry(alias)
-                android.util.Log.w(TAG, "purged non-screenlock-gated key; regenerating")
+                // Log only — NEVER delete a live RSA key: on some ROM/KeyMint
+                // combinations KeyInfo.isUserAuthenticationRequired returns
+                // false even right after setUserAuthenticationParameters(60, ...),
+                // which wiped and regenerated the GitHub deploy key on every visit.
+                android.util.Log.w(TAG, "KeyInfo reports non-screenlock-gated (keeping existing key)")
             }
         }
         if (!ks.containsAlias(alias)) generate()
