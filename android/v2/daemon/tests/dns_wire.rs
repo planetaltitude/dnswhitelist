@@ -616,7 +616,10 @@ fn aaaa_policy_v4_client_strips_even_with_plane_on() {
     // leak a v6 destination)
     for plane in [true, false] {
         let out = aaaa_policy_response(&aaaa_policy_fixture(), false, plane);
-        assert!(extract_valid_ipv6s_from_wire(&out).is_empty(), "plane {plane}");
+        assert!(
+            extract_valid_ipv6s_from_wire(&out).is_empty(),
+            "plane {plane}"
+        );
         assert_eq!(extract_valid_ips_from_wire(&out), vec!["1.2.3.4"]);
     }
 }

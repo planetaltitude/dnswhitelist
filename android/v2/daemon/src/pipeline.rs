@@ -187,9 +187,7 @@ impl Pipeline {
             ));
         }
         if client_v6 {
-            if !(crate::grammar::valid_ipv6(client_ip)
-                && crate::grammar::valid_ipv6(resolved_ip))
-            {
+            if !(crate::grammar::valid_ipv6(client_ip) && crate::grammar::valid_ipv6(resolved_ip)) {
                 return PairInsert::InvalidIp(format!("{} <-> {}", client_ip, resolved_ip));
             }
         } else if !(valid_ipv4(client_ip) && valid_ipv4(resolved_ip)) {
@@ -330,8 +328,7 @@ impl Pipeline {
         // the v6 plane's admission: a v6 client_ip is served ONLY while
         // the caller copied v6_enabled=true (a v6-transport query while
         // the ladder enabled the plane) — fail-closed default
-        if !(valid_ipv4(client_ip) || (self.v6_enabled && crate::grammar::valid_ipv6(client_ip)))
-        {
+        if !(valid_ipv4(client_ip) || (self.v6_enabled && crate::grammar::valid_ipv6(client_ip))) {
             return QueryDecision::Drop;
         }
         // whitelist/ipset reload is mtime-driven at the caller (I/O layer)

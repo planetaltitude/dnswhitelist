@@ -122,7 +122,10 @@ fn test_stop_flag() {
 #[test]
 fn udp_v6_bind_roundtrip_and_v6only_isolation() {
     let server = UdpServer::bind_v6(0).unwrap(); // ephemeral port
-    assert!(server.is_v6, "the v6 server flags itself (the v6 loop's recv path)");
+    assert!(
+        server.is_v6,
+        "the v6 server flags itself (the v6 loop's recv path)"
+    );
     let port = server.sock.local_addr().unwrap().port();
 
     // a v6 client roundtrips (recv_simple — the v6 loop's family-
@@ -148,9 +151,15 @@ fn udp_v6_bind_roundtrip_and_v6only_isolation() {
     v4_client.send_to(b"v4", ("127.0.0.1", port)).unwrap();
     // the packet is either refused at send (v4→v6 loopback) or simply
     // never delivered — either way recv_simple must not return it
-    match server.sock.set_read_timeout(Some(std::time::Duration::from_millis(300))) {
+    match server
+        .sock
+        .set_read_timeout(Some(std::time::Duration::from_millis(300)))
+    {
         Ok(_) => {
-            let leaked = server.recv_simple().map(|(d, _)| d == b"v4").unwrap_or(false);
+            let leaked = server
+                .recv_simple()
+                .map(|(d, _)| d == b"v4")
+                .unwrap_or(false);
             assert!(!leaked, "a v4 datagram landed on the V6ONLY listener");
         }
         Err(_) => {}
