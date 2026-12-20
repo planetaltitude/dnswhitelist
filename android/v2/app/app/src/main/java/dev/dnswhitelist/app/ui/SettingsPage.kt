@@ -625,15 +625,26 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         var remoteUrl by remember {
             mutableStateOf(dev.dnswhitelist.app.store.SyncStore.remoteUrl(context))
         }
+        var remoteValid by remember(remoteUrl) {
+            mutableStateOf(runCatching {
+                dev.dnswhitelist.app.crypto.SshWire.validateRemoteUrl(remoteUrl)
+            }.isSuccess)
+        }
         OutlinedTextField(
             value = remoteUrl,
             onValueChange = {
                 remoteUrl = it
                 dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(context, it)
             },
-            label = { Text("remote github address (git@github.com:you/repo.git)") },
+            label = { Text("remote git address (git@github.com:you/repo.git)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
+            isError = remoteUrl.isNotBlank() && !remoteValid,
+            supportingText = {
+                if (remoteUrl.isNotBlank() && !remoteValid) {
+                    Text("the remote must be git@github.com:<user>/<repo>.git")
+                }
+            },
         )
         // THE SSH IDENTITY SOURCE: the screenlock Keystore key (the
         // default — pushes ride the biometric window) or the YubiKey's
@@ -687,9 +698,20 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 }
             }
         }
+        // THE UI SHOWS THE FINGERPRINT ONLY (the full line stays available
+        // through the copy button — less screen real estate, less copy noise)
+        val sshFingerprint = sshLineState?.takeIf {
+            it.startsWith("ssh-") || it.startsWith("ecdsa-")
+        }?.let { line ->
+            runCatching { dev.dnswhitelist.app.crypto.SshWire.fingerprintOf(line) }.getOrNull()
+        }
         Text(
-            sshLineState ?: "resolving…",
+            when {
+                sshFingerprint != null -> "SSH key fingerprint: $sshFingerprint"
+                else -> sshLineState ?: "resolving…"
+            },
             style = MaterialTheme.typography.bodySmall,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         )
         var remoteStatus by remember { mutableStateOf<String?>(null) }
         Row {
@@ -699,7 +721,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 onClick = {
                     sshLineState?.let {
                         clipboard.setText(androidx.compose.ui.text.AnnotatedString(it))
-                        remoteStatus = "copied SSH public key"
+                        remoteStatus = "copied SSH public key (paste as a deploy key with write access)"
                     }
                 },
             ) { Text("copy ssh key") }
@@ -707,11 +729,48 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 TextButton(onClick = { sshVersion++ }) { Text("refresh card") }
             }
         }
-        Text(
-            "Add this line as a deploy key (write access) on the remote " +
-                "repository — the push authenticates with the matching key.",
-            style = MaterialTheme.typography.labelSmall,
-        )
+        // THE DEPLOY-KEY INSTRUCTIONS: a deep link built from the
+        // configured remote address (GitHub: Settings → Deploy keys;
+        // GitLab: Settings → Repository → Deploy keys; self-hosted:
+        // per-project keys) — shown only when the remote parses.
+        val deployKeyUrl = runCatching {
+            val u = remoteUrl.trim()
+            when {
+                u.startsWith("git@github.com:") ->
+                    "https://github.com/" + u.removePrefix("git@github.com:")
+                        .removeSuffix(".git") + "/settings/keys"
+                u.startsWith("git@gitlab.com:") ->
+                    "https://gitlab.com/" + u.removePrefix("git@gitlab.com:")
+                        .removeSuffix(".git") + "/-/settings/repository"
+                else -> null // self-hosted: no generic deep link
+            }
+        }.getOrNull()
+        if (deployKeyUrl != null &&
+            sshLineState?.let { it.startsWith("ssh-") || it.startsWith("ecdsa-") } == true
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Paste the copied key as a deploy key (with write access) at:",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.labelSmall,
+                )
+                TextButton(onClick = {
+                    runCatching {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(deployKeyUrl),
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }.onFailure { remoteStatus = "no browser available for the deploy-key link" }
+                }) { Text("open deploy keys") }
+            }
+            Text(
+                deployKeyUrl,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+            )
+        }
 
         // Push: Rulesets / Logs — the Gatekeeper ceremony first (it IS
         // the screenlock signature's gate AND unlocks the SSH identity's
@@ -731,7 +790,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         try {
                             ExportHelper.ProgressEvents.logLine("assembling the report…")
                             val url = dev.dnswhitelist.app.store.SyncStore.remoteUrl(act)
-                            if (url.isBlank()) throw IllegalStateException("set the remote github address first")
+                            dev.dnswhitelist.app.crypto.SshWire.validateRemoteUrl(url)
                             val (content, filename, dir) = when (kind) {
                                 "rulesets" -> Triple(
                                     java.io.ByteArrayOutputStream().also {

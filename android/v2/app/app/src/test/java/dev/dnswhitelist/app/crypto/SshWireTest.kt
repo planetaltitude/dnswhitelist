@@ -123,4 +123,57 @@ class SshWireTest {
             assertArrayEquals("digest mismatch for $alg", expected, extracted)
         }
     }
+
+    @Test
+    fun validateRemoteUrl_acceptsGitSshRemotesAndRejectsTheRest() {
+        // the accepted shapes: SCP-style (any host) + ssh://
+        SshWire.validateRemoteUrl("git@github.com:you/repo.git")
+        SshWire.validateRemoteUrl("git@github.com:planetaltitude/dnswhitelist")
+        SshWire.validateRemoteUrl("git@gitlab.com:you/repo.git")
+        SshWire.validateRemoteUrl("git@git.example.com:whitelist/sync.git")
+        SshWire.validateRemoteUrl("ssh://git@github.com/you/repo.git")
+        SshWire.validateRemoteUrl("ssh://git@github.com:2222/you/repo.git")
+        SshWire.validateRemoteUrl("  git@github.com:you/repo.git  ") // trimmed
+        // rejects: empty, https, missing path, spaces
+        for (bad in listOf(
+            "",
+            "   ",
+            "https://github.com/you/repo.git",
+            "git@github.com:",
+            "git@github.com",
+            "ssh://git@github.com",
+            "git@github.com:you repo.git",
+            "git@github.com:  ",
+        )) {
+            try {
+                SshWire.validateRemoteUrl(bad)
+                throw AssertionError("validateRemoteUrl accepted \"$bad\"")
+            } catch (e: SshWire.SshWireException) {
+                // expected
+            }
+        }
+    }
+
+
+    @Test
+    fun fingerprintOf_roundTripsAcrossLineForms() {
+        // a line built by rsaSshLine fingerprints identically when
+        // re-serialized (the UI shows only the fingerprint; the copy
+        // button carries the full line)
+        val kpg = java.security.KeyPairGenerator.getInstance("RSA").apply {
+            initialize(java.security.spec.RSAKeyGenParameterSpec(2048, java.security.spec.RSAKeyGenParameterSpec.F4))
+        }
+        val kp = kpg.generateKeyPair()
+        val rsa = kp.public as java.security.interfaces.RSAPublicKey
+        val line = SshWire.rsaSshLine(rsa.modulus, rsa.publicExponent, "dnswhitelist-test")
+        val fp1 = SshWire.fingerprintOf(line)
+        // the fingerprint is stable across trim/re-parse (the UI shows
+        // the fingerprint; the copy button carries the full line)
+        val fp2 = SshWire.fingerprintOf("  " + line + "  ")
+        assertEquals(fp1, fp2)
+        assertTrue(fp1.startsWith("SHA256:"))
+        // a DIFFERENT key must fingerprint differently
+        val other = SshWire.rsaSshLine(rsa.modulus.add(BigInteger.ONE), rsa.publicExponent, "")
+        assertTrue(SshWire.fingerprintOf(other) != fp1)
+    }
 }

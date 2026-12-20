@@ -19,6 +19,37 @@ object SshWire {
         val comment: String,
     )
 
+    /**
+     * The REMOTE ADDRESS validation: any git SSH remote is supported
+     * (`git@<host>:<path>` or `ssh://git@<host>/<path>` — GitHub,
+     * GitLab, self-hosted). The transport authenticates with the
+     * device's SSH identity; an HTTPS remote would need a token
+     * credential and is not accepted.
+     */
+    fun validateRemoteUrl(url: String) {
+        val u = url.trim()
+        if (u.isEmpty()) throw SshWireException("set the remote git address first")
+        val path = when {
+            u.startsWith("ssh://") -> {
+                // ssh://git@host[:port]/<path>
+                val after = u.removePrefix("ssh://")
+                val slash = after.indexOf('/')
+                if (slash < 0) throw SshWireException(
+                    "the ssh:// remote must carry a path: ssh://git@<host>/<user>/<repo>.git")
+                after.substring(slash + 1)
+            }
+            // SCP-style: <user>@<host>:<path>
+            u.contains('@') && u.contains(':') && !u.contains("://") -> u.substringAfter(':')
+            else -> throw SshWireException(
+                "the remote must be an SSH git address: git@<host>:<user>/<repo>.git")
+        }
+        // strip the optional .git; the path must be non-empty, space-free
+        val repo = path.removeSuffix(".git")
+        if (repo.isBlank() || repo.any { it.isWhitespace() }) {
+            throw SshWireException("the remote path must be <user>/<repo>.git after the host (got \"$path\")")
+        }
+    }
+
     fun sshString(b: ByteArray): ByteArray {
         val out = ByteArray(4 + b.size)
         var i = b.size
