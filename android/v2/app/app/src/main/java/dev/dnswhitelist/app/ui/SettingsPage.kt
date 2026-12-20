@@ -990,7 +990,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall,
                     )
                 },
-                confirmButton = {
+                dismissButton = {
                     TextButton(onClick = {
                         showReportDialog = false
                         runCatching {
@@ -1003,7 +1003,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         }.onFailure { message = "no browser available for the issue link" }
                     }) { Text("Open GitHub issue") }
                 },
-                dismissButton = {
+                confirmButton = {
                     TextButton(onClick = { showReportDialog = false }) { Text("cancel") }
                 },
             )
