@@ -744,6 +744,14 @@ cmd_repo_push() {
 cmd_publish() {
   local main_ver="${1:-}" redteam_ver="${2:-}"
   [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
+  if [ -z "$redteam_ver" ]; then
+    # The NEWEST STAGED redteam (the repo-push logic) — a bare publish
+    # must never silently attach a stale DEFAULT version's artifacts
+    # (the rc10 field case: a bare publish shipped redteam v0.1.1 — the
+    # hardcoded default — over v0.1.3, the actually-released one).
+    redteam_ver=$(ls -1d "$DIST_ROOT"/redteam-v*/ 2>/dev/null | sort -V | tail -1) || redteam_ver=""
+    redteam_ver=${redteam_ver%/}; redteam_ver=${redteam_ver##*/redteam-v}
+  fi
   [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
   resolve_app main "$main_ver"
   local MAIN_STAGE="$STAGE" MAIN_TAG="$TAG" MAIN_VERSION="$VERSION" MAIN_PREFIX="$PREFIX"
@@ -808,17 +816,30 @@ cmd_publish() {
     if command -v gh >/dev/null 2>&1; then
       if gh release view "$MAIN_TAG" >/dev/null 2>&1; then
         echo "release $MAIN_TAG exists — (re-)uploading artifacts"
+        # Sweep stale redteam-v* assets from earlier publishes on this
+        # tag (e.g. a bare publish that attached a different redteam
+        # version before a follow-up upload): --clobber only replaces
+        # same-named assets, so old versions otherwise accumulate forever.
+        local old_asset
+        while IFS= read -r old_asset; do
+          [ -n "$old_asset" ] || continue
+          case "$old_asset" in
+            "$RT_PREFIX"-*) ;;
+            *) gh release delete-asset "$MAIN_TAG" "$old_asset" -y >/dev/null 2>&1 \
+                 && echo "    removed stale asset: $old_asset" || true ;;
+          esac
+        done < <(gh release view "$MAIN_TAG" --json assets -q '.assets[].name' 2>/dev/null | grep '^dnswhitelist-redteam-v' || true)
         gh release upload "$MAIN_TAG" --clobber \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk.asc \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk.asc \
           "$MAIN_STAGE"/SHA256SUMS.txt "$MAIN_STAGE"/RELEASE_NOTES.md
-        # the release's body = the staged notes (the resume-path's
-        # refresh: the create's --notes-file ran once; the resumed
-        # publishes overwrite the assets but not the description)
-        gh release edit "$MAIN_TAG" --notes-file "$MAIN_STAGE/RELEASE_NOTES.md" \
-          || echo "note: the release body refresh failed (non-fatal — edit manually)"
+        # the release's title + body = the current versions + staged notes
+        gh release edit "$MAIN_TAG" \
+          --title "dnswhitelist $MAIN_TAG (incl. redteam v$RT_VERSION)" \
+          --notes-file "$MAIN_STAGE/RELEASE_NOTES.md" \
+          || echo "note: the release metadata refresh failed (non-fatal — edit manually)"
       else
         # a pre-release version (a hyphen: 1.2.9-rc1) ships as a FORMAL
         # GitHub pre-release: the badge, the protected /releases/latest
