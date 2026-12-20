@@ -507,10 +507,21 @@ with zipfile.ZipFile('$d/fake-mismatch.apk', 'w') as z:
   ok "$1"
 }
 
+# The release gpg key is resolved from the staged APK's signer cert
+# (scripts/release.sh); these sandbox tests stage software-keystore
+# fixture APKs, so the card-inference path can never match — they pin
+# RELEASE_GPG_KEY to the throwaway key (which also exercises the
+# override path).
+harness_gpg_fpr() {
+  gpg --batch --list-secret-keys --with-colons 2>/dev/null | awk -F: '/^sec/{print $5; exit}'
+}
+
 t_sign_verify_roundtrip() {
   local d; d=$(new_sandbox sign-verify)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_sign"; return 1; }
@@ -533,6 +544,8 @@ t_sign_skips_existing_asc() {
   local d; d=$(new_sandbox sign-skip)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first sign"; return 1; }
@@ -553,6 +566,8 @@ t_publish_full_sandbox() {
   local d; d=$(new_sandbox publish-full)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   # redteam stage (content irrelevant to publish; names must match)
   local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
@@ -751,6 +766,8 @@ t_sign_verify_redteam_leg() {
   local d; d=$(new_sandbox sign-redteam)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   mkdir -p "$d/dist/redteam-v0.1.1-test"
   make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
@@ -821,6 +838,160 @@ t_constants_hyphen_roundtrip() {
 }
 
 # ----------------------------------------------------------------------------
+# the release gpg key resolution (the card/APK-cert inference)
+# ----------------------------------------------------------------------------
+
+t_parse_card_blocks_multi() {
+  # two readers: one WITH the X.509 SIG cert, one without — the parser
+  # must return one TSV line per reader, sig fpr from the Signature key
+  # section (NOT the Encryption/Auth sections' own fprs), x509 fpr from
+  # the `used for ...: X.509` subsection.
+  local out line1 line2
+  out=$(parse_card_blocks <<'EOF'
+Reader ...........: Yubico YubiKey OTP FIDO CCID 00 00
+Card type ........: yubikey
+Serial number ....: D2760001240100000006263326850000
+Displayed s/n ....: 26 332 685
+Signature key ....: 328469E5CC68A424F0C7C6983CA35A93C29C4B02
+      keyref .....: OPENPGP.1  (sign,cert)
+      algorithm ..: nistp384
+      stored fpr .: 8B13078537DFF10165DCC3D25B901EC2413110C6
+      created ....: 2026-12-18 23:14:00
+      used for ...: OpenPGP
+        main key .: <this>
+        fpr ......: 8B13078537DFF10165DCC3D25B901EC2413110C6
+        user id ..: Tombo T. <ki.say899+tombo@passmail.net>
+      used for ...: X.509
+        fpr ......: 2B5E4168DF1F867CDE83B6861F90D6C3BAD9ED9D
+        created ..: 2026-12-19 00:04:13
+        user id ..: CN=Planet Altitude Android Signer
+Encryption key....: 568C206523327BADA1AF0522EFF5FA048FEEC05C
+      keyref .....: OPENPGP.2  (encr)
+      stored fpr .: FEDA5057F5B6B6E40C434CA9A52388EE86CD63CC
+      used for ...: OpenPGP
+        fpr ......: FEDA5057F5B6B6E40C434CA9A52388EE86CD63CC
+Reader ...........: Yubico YubiKey OTP FIDO CCID 00 01
+Displayed s/n ....: 22 699 826
+Signature key ....: 0B45C2FC5F4A8FD3D8F04B4CC8F4AEE13C3FA96E
+      stored fpr .: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+      used for ...: OpenPGP
+        fpr ......: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+EOF
+)
+  line1=$(sed -n 1p <<<"$out"); line2=$(sed -n 2p <<<"$out")
+  [ "$(sed -n 3p <<<"$out")" = "" ] || { echo "FAIL extra lines: $out"; return 1; }
+  [ "$line1" = $'26332685\t8B13078537DFF10165DCC3D25B901EC2413110C6\t2B5E4168DF1F867CDE83B6861F90D6C3BAD9ED9D' ] \
+    || { echo "FAIL line1: $line1"; return 1; }
+  [ "$line2" = $'22699826\tFA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E\t-' ] \
+    || { echo "FAIL line2: $line2"; return 1; }
+  ok "$1"
+}
+
+t_apk_signer_sha1s() {
+  # the extraction equals apksigner's own printed SHA-1 (lowercase)
+  local d; d=$(new_sandbox asha1)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  load_lib "$d"
+  make_tiny_apk "$d/t.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  local mine expect apks
+  mine=$(apk_signer_sha1s "$d/t.apk")
+  apks=$(apksigner_bin) || { skip "$1" "no apksigner"; return; }
+  expect=$("$apks" verify --print-certs "$d/t.apk" 2>/dev/null \
+    | grep -i "certificate SHA-1 digest:" | grep -oiE "[0-9a-f]{40}" | tr 'A-F' 'a-f')
+  [ -n "$mine" ] && [ "$mine" = "$expect" ] \
+    || { echo "FAIL mine=[$mine] expect=[$expect]"; return 1; }
+  ok "$1"
+}
+
+t_resolve_card_match() {
+  # the inference end-to-end: a recorded card list (the test seam)
+  # whose SIG slot holds the throwaway key and whose X.509 cert equals
+  # the fixture APK's signer cert → that key, with the card serial in
+  # the source label.
+  local d; d=$(new_sandbox resolve-match)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  resolve_app main 9.9.9-test
+  local kf; kf=$(harness_gpg_fpr)
+  [ -n "$kf" ] || { skip "$1" "no gpg key"; return; }
+  make_tiny_apk "$STAGE/$PREFIX-release.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  local sha1; sha1=$(apk_signer_sha1s "$STAGE/$PREFIX-release.apk" | head -1)
+  [ -n "$sha1" ] || { echo "FAIL no signer sha1"; return 1; }
+  unset RELEASE_GPG_KEY
+  RELEASE_CARD_LIST="Reader ...........: Test Reader 00 00
+Displayed s/n ....: 12 34 56 78
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112233
+      stored fpr .: $kf
+      used for ...: OpenPGP
+        fpr ......: $kf
+      used for ...: X.509
+        fpr ......: ${sha1^^}
+Encryption key....: 00112233445566778899AABBCCDDEEFF00112234"
+  resolve_release_gpg_key || { echo "FAIL resolve failed"; return 1; }
+  [ "$GPG_SIGN_KEY" = "$kf" ] || { echo "FAIL key: $GPG_SIGN_KEY != $kf"; return 1; }
+  grep -q "card 12345678" <<<"$GPG_SIGN_KEY_SRC" \
+    || { echo "FAIL src: $GPG_SIGN_KEY_SRC"; return 1; }
+  ok "$1"
+}
+
+t_resolve_ambiguous_dies() {
+  # two cards both report the APK's signer cert → un-decidable → die
+  local d; d=$(new_sandbox resolve-ambig)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  resolve_app main 9.9.9-test
+  local kf; kf=$(harness_gpg_fpr)
+  make_tiny_apk "$STAGE/$PREFIX-release.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  local sha1; sha1=$(apk_signer_sha1s "$STAGE/$PREFIX-release.apk" | head -1)
+  unset RELEASE_GPG_KEY
+  RELEASE_CARD_LIST="Reader ...........: Test Reader A
+Displayed s/n ....: 12 34 56 78
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112233
+      stored fpr .: $kf
+      used for ...: X.509
+        fpr ......: ${sha1^^}
+Reader ...........: Test Reader B
+Displayed s/n ....: 87 65 43 21
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112244
+      stored fpr .: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+      used for ...: X.509
+        fpr ......: ${sha1^^}"
+  local out status; out=$(resolve_release_gpg_key 2>&1) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "ambiguous" <<<"$out" \
+    || { echo "FAIL status=$status; out: $out"; return 1; }
+  ok "$1"
+}
+
+t_resolve_no_match_dies() {
+  # the staged APK's signer cert matches no visible card (the signing
+  # card is unplugged) → die, never silently sign with another key
+  local d; d=$(new_sandbox resolve-nomatch)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  resolve_app main 9.9.9-test
+  local kf; kf=$(harness_gpg_fpr)
+  make_tiny_apk "$STAGE/$PREFIX-release.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  unset RELEASE_GPG_KEY
+  RELEASE_CARD_LIST="Reader ...........: Wrong Card
+Displayed s/n ....: 99 88 77 66
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112255
+      stored fpr .: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+      used for ...: X.509
+        fpr ......: 0000000000000000000000000000000000000000"
+  local out status; out=$(resolve_release_gpg_key 2>&1) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "matches NO plugged card" <<<"$out" \
+    || { echo "FAIL status=$status; out: $out"; return 1; }
+  ok "$1"
+}
+
+# ----------------------------------------------------------------------------
 main() {
   echo "== release toolchain tests (sandbox: $TMP)"
   local only="${TEST_ONLY:-}"
@@ -844,6 +1015,7 @@ main() {
     "t_daemon_cargo_tests daemon_cargo_tests"
     "t_trust_chain_case_insensitive trust_chain_case_insensitive"
     "t_index_fp_extraction index_fp_extraction"
+    "t_parse_card_blocks_multi parse_card_blocks_multi"
   )
   # gpg+java tier: fdroid update / jarsigner — a few hundred MB of
   # headroom; enable with --repo (or --card, which implies it)
@@ -859,6 +1031,10 @@ main() {
     "t_publish_reuses_tag_without_retag publish_reuses_tag_without_retag"
     "t_repo_accumulates_versions repo_accumulates_versions"
     "t_sign_verify_redteam_leg sign_verify_redteam_leg"
+    "t_apk_signer_sha1s apk_signer_sha1s"
+    "t_resolve_card_match resolve_card_match"
+    "t_resolve_ambiguous_dies resolve_ambiguous_dies"
+    "t_resolve_no_match_dies resolve_no_match_dies"
   )
   local t
   if [ -n "$only" ]; then

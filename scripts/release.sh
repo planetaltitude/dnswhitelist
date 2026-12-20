@@ -48,8 +48,10 @@
 #      stays an intermediate (not published) unless
 #      RELEASE_STAGE_UNSIGNED=1 (the legacy "sign elsewhere" flow).
 #   2. Every staged artifact ALSO gets a detached ASCII-armored GPG
-#      signature (.asc sidecar) from the same key. Set RELEASE_GPG_KEY=
-#      <keyid/email> to pick a non-default key.
+#      signature (.asc sidecar) from the SAME OpenPGP key the card's
+#      SIG slot holds — resolved automatically from the staged APK's
+#      signer certificate (see the release-gpg-key-resolution section);
+#      RELEASE_GPG_KEY=<keyid/fpr> overrides (headless/CI).
 #
 # The `publish` step requires: a CLEAN git tree (commit the release
 # first) and `gh` authed with write access to origin. It is RESUMABLE:
@@ -143,8 +145,165 @@ checksums() {
   ( cd "$STAGE" && sha256sum ./*.apk > SHA256SUMS.txt )
 }
 
-gpg_key_args() {
-  [ -n "${RELEASE_GPG_KEY:-}" ] && echo "--local-user" "$RELEASE_GPG_KEY"
+# -- release gpg key resolution ----------------------------------------------
+#
+# The .asc sidecars must come from the SAME OpenPGP key that signs the
+# APKs (android/v2/sign.sh — the PKCS11 "SIG certificate" of the
+# INSERTED YubiKey). This box's keyring carries SEVERAL OpenPGP card
+# keys (past and current YubiKeys — the 2026-12 key rotation moved the
+# release identity to a new card), and gpg's default-key pick does not
+# follow the rotation — the sign step silently picked a sibling card's
+# key. So the key is INFERRED from the artifacts themselves: the staged
+# release APK's signer certificate (apksigner --print-certs, SHA-1)
+# equals the X.509 fingerprint each plugged card reports for its SIG
+# slot (`gpg-card list`), and the matched card's OpenPGP fingerprint is
+# what gpg gets (--local-user <fpr>!). No fingerprint is hardcoded —
+# whatever card signed the APK IS the key; the next rotation needs no
+# script change.
+#
+# Priority: RELEASE_GPG_KEY override (headless/CI) → the APK-cert card
+# match → a single visible card with no cert to match against (loud
+# assumption warning) → gpg's default (warned — headless GNUPGHOME
+# sandboxes). A staged release APK whose signer cert matches NO plugged
+# card DIES (the signing card is unplugged — signing sidecars with any
+# other key is exactly the wrong-key bug), as does an ambiguous match.
+# The debug APK is never matched: it is debug-keystore-signed, a
+# different identity by design. RELEASE_CARD_LIST (a recorded
+# `gpg-card list` output) is a test seam — the parsers are unit-tested
+# without a card.
+
+apksigner_bin() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "$sdk" ] && [ -n "${PROJ:-}" ] && [ -f "$PROJ/local.properties" ]; then
+    sdk=$(grep '^sdk.dir' "$PROJ/local.properties" | cut -d= -f2- | sed 's/\\:/:/g')
+  fi
+  if [ -n "$sdk" ] && [ -x "$sdk/build-tools/35.0.0/apksigner" ]; then
+    echo "$sdk/build-tools/35.0.0/apksigner"
+    return 0
+  fi
+  local found
+  found=$(ls "${sdk:-/nonexistent}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+  [ -n "$found" ] && { echo "$found"; return 0; }
+  return 1
+}
+
+# Every signer certificate SHA-1 of one APK, lowercase, one per line
+# (a lineage-rotated APK carries two certs — both collected).
+apk_signer_sha1s() {
+  local apk="$1" apks
+  apks=$(apksigner_bin) || return 1
+  "$apks" verify --print-certs "$apk" 2>/dev/null \
+    | grep -i "certificate SHA-1 digest:" \
+    | grep -oiE "[0-9a-f]{40}" | tr 'A-F' 'a-f'
+}
+
+# gpg-card list output → one "serial<TAB>sigfpr<TAB>x509fpr" line per
+# reader (x509fpr "-" when the card reports no SIG-slot certificate).
+# Pure: stdin → stdout, unit-testable without a card. The sig fpr is
+# the Signature key section's stored fpr (guarded against the
+# Encryption/Auth sections' own fprs); the x509 fpr is the `fpr`
+# inside the `used for ...: X.509` subsection.
+parse_card_blocks() {
+  awk '
+    function val() { line = $0; sub(/^[^:]*:[ ]*/, "", line); return line }
+    function flush() {
+      if (inrec)
+        print (serno == "" ? "?" : serno) "\t" (sig == "" ? "-" : sig) "\t" (x509 == "" ? "-" : x509)
+    }
+    /^Reader [.]+:/ { flush(); inrec = 1; serno = ""; sig = ""; x509 = ""; mode = ""; next }
+    inrec && /^Displayed s\/n [.]*:/ { serno = val(); gsub(/ /, "", serno); next }
+    inrec && /^Serial number [.]*:/ {
+      if (serno == "") { serno = val(); serno = substr(serno, 1, length(serno) - 4); serno = substr(serno, length(serno) - 7) }
+      next
+    }
+    inrec && /^Signature key/ { mode = "sig"; next }
+    inrec && /^Encryption key/ { mode = "enc"; next }
+    inrec && mode != "enc" && /^ *used for [.]*:/ {
+      line = val(); mode = (line ~ /^X\.509/ ? "x509" : (line ~ /^OpenPGP/ ? "sig" : mode)); next
+    }
+    inrec && mode != "enc" && mode != "x509" && sig == "" && /^ *stored fpr [.]*:/ { sig = val(); next }
+    inrec && mode == "x509" && x509 == "" && /^ *fpr [.]*:/ { x509 = val(); next }
+    END { flush() }
+  '
+}
+
+# Sets GPG_SIGN_KEY (empty = gpg's default) + GPG_SIGN_KEY_SRC; returns
+# 0 resolved, 1 unresolvable (the caller dies with the printed reason).
+resolve_release_gpg_key() {
+  GPG_SIGN_KEY=""
+  GPG_SIGN_KEY_SRC=""
+  if [ -n "${RELEASE_GPG_KEY:-}" ]; then
+    GPG_SIGN_KEY="$RELEASE_GPG_KEY"
+    GPG_SIGN_KEY_SRC="RELEASE_GPG_KEY override"
+    return 0
+  fi
+  local cards="" release_apk="$STAGE/$PREFIX-release.apk" apk_fps=""
+  if [ -n "${RELEASE_CARD_LIST:-}" ]; then
+    cards=$(parse_card_blocks <<<"$RELEASE_CARD_LIST")
+  elif command -v gpg-card >/dev/null 2>&1; then
+    cards=$(gpg-card list 2>/dev/null | parse_card_blocks) || cards=""
+  fi
+  if [ -f "$release_apk" ]; then
+    apk_fps=$(apk_signer_sha1s "$release_apk" | sort -u) || apk_fps=""
+  fi
+  if [ -n "$apk_fps" ] && [ -n "$cards" ]; then
+    local serial sigfpr x509 match="" match_serial="" matchable=no
+    while IFS=$'\t' read -r serial sigfpr x509; do
+      [ -n "$serial" ] || continue
+      [ "$sigfpr" != "-" ] || continue
+      if [ "$x509" != "-" ]; then
+        matchable=yes
+        if grep -qiFx "$x509" <<<"$apk_fps"; then
+          if [ -n "$match" ]; then
+            echo "release: ambiguous signing identity — cards $match_serial and $serial both report an APK signer cert; set RELEASE_GPG_KEY=<fpr>" >&2
+            return 1
+          fi
+          match="$sigfpr"; match_serial="$serial"
+        fi
+      fi
+    done <<<"$cards"
+    if [ -n "$match" ]; then
+      if gpg --list-secret-keys "$match" >/dev/null 2>&1; then
+        GPG_SIGN_KEY="$match"
+        GPG_SIGN_KEY_SRC="the APK signer cert (card $match_serial)"
+        return 0
+      fi
+      echo "release: card $match_serial signed the APK but its OpenPGP key ($match) is not in this keyring — run 'gpg --card-status' to learn the card, or set RELEASE_GPG_KEY=<fpr>" >&2
+      return 1
+    fi
+    if [ "$matchable" = yes ]; then
+      echo "release: the staged APK's signer cert matches NO plugged card — the signing card is unplugged. Plug it in, or set RELEASE_GPG_KEY=<fpr>" >&2
+      return 1
+    fi
+    # every visible card lacks a SIG-slot cert (unmatchable) → fall through
+  fi
+  local count=0 only="" only_serial="" serial sigfpr x509
+  if [ -n "$cards" ]; then
+    while IFS=$'\t' read -r serial sigfpr x509; do
+      [ "$sigfpr" != "-" ] && [ -n "$sigfpr" ] || continue
+      count=$((count + 1)); only="$sigfpr"; only_serial="$serial"
+    done <<<"$cards"
+  fi
+  if [ "$count" -gt 1 ]; then
+    echo "release: $count OpenPGP cards are plugged in and the signing identity cannot be inferred — set RELEASE_GPG_KEY=<fpr>" >&2
+    return 1
+  fi
+  if [ "$count" = 1 ]; then
+    if gpg --list-secret-keys "$only" >/dev/null 2>&1; then
+      echo "[!] release gpg key: single-card assumption — the OpenPGP key of card $only_serial, WITHOUT an APK-cert match${apk_fps:+ (the staged APK signer cert matched no card — verify this is the right card)}" >&2
+      GPG_SIGN_KEY="$only"
+      GPG_SIGN_KEY_SRC="single visible card $only_serial (assumption)"
+      return 0
+    fi
+    echo "[!] release gpg key: card $only_serial is plugged in but its OpenPGP key ($only) is not in this keyring — falling back to gpg's DEFAULT key (verify who signed!)" >&2
+    GPG_SIGN_KEY=""
+    GPG_SIGN_KEY_SRC="gpg default (card key not in keyring)"
+    return 0
+  fi
+  echo "[!] release gpg key: no OpenPGP card visible — falling back to gpg's DEFAULT key (verify who signed!)" >&2
+  GPG_SIGN_KEY=""
+  GPG_SIGN_KEY_SRC="gpg default (no card)"
+  return 0
 }
 
 # The packaged .so must match the committed jniLibs binary — the daemon
@@ -411,6 +570,13 @@ cmd_sign() {
   [ -n "$ver" ] || die "usage: scripts/release.sh sign <version> [main|redteam]"
   resolve_app "$app" "$ver"
   require_stage
+  resolve_release_gpg_key || die "cannot resolve the release gpg signing key (see the message above)"
+  local gpg_args=()
+  if [ -n "$GPG_SIGN_KEY" ]; then
+    gpg_args=(--local-user "$GPG_SIGN_KEY")
+    echo "[*] gpg signing key: $GPG_SIGN_KEY"
+    echo "    resolved from: $GPG_SIGN_KEY_SRC"
+  fi
   local found=0
   for apk in "$STAGE"/"$PREFIX"-*.apk; do
     [ -f "$apk" ] || continue
@@ -427,9 +593,22 @@ cmd_sign() {
     # --output file before the touch/pinentry). The mv is atomic within
     # the stage dir, so a concurrent verify can never see a partial sig.
     rm -f "$tmp"
-    gpg --detach-sign --armor --output "$tmp" $(gpg_key_args) "$apk"
+    gpg --detach-sign --armor --output "$tmp" "${gpg_args[@]}" "$apk"
+    # The issuer guard: a card-derived key MUST be the signature's
+    # issuer — gpg silently falling back to another key (or a primary's
+    # subkey slipping in) dies here instead of shipping a wrong-key
+    # sidecar. The override source skips the equality (the given key
+    # may be a primary whose signing subkey issues), but the issuer is
+    # printed either way so the operator sees exactly who signed.
+    local issuer
+    issuer=$(gpg --list-packets "$tmp" 2>/dev/null | grep -oE "issuer fpr v4 [0-9A-Fa-f]+" | head -1 | awk '{print tolower($4)}')
+    if [ -n "$GPG_SIGN_KEY" ] && [[ "$GPG_SIGN_KEY_SRC" != "RELEASE_GPG_KEY override" ]] \
+       && [[ "$GPG_SIGN_KEY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+      [ "$issuer" = "${GPG_SIGN_KEY,,}" ] \
+        || { rm -f "$tmp"; die "signature issuer ($issuer) != the resolved release key ($GPG_SIGN_KEY) — refusing to stage a wrong-key sidecar"; }
+    fi
     mv "$tmp" "$sig"
-    echo "signed: $(basename "$apk")"
+    echo "signed: $(basename "$apk") (issuer fpr ${issuer:-?})"
   done
   [ "$found" = 1 ] || die "no APKs staged in $STAGE"
   checksums
