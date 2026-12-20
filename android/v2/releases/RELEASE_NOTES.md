@@ -18,34 +18,44 @@ tag (monotonic; v1.2.8 shipped 441)..
   the payload in a self-describing container (`DNSWLEXPORT1`: the
   signer's algorithm + public key + the signature ride the bundle, so
   ANY device verifies the import without a prior pin). Tampered or
-  re-signed-by-anything-else files are refused BY NAME at import.
+  re-signed-by-anything-else files are refused BY NAME at import. The
+  signing/encryption work rides a progress interstitial. Encrypted
+  files name themselves `.asc` (logs → `…-logs-<stamp>.txt.asc`,
+  backups → `…-backup-<server>.zip.asc`); unencrypted keep `.txt/.zip`.
 - **"Encrypt log file"** (Settings → Encryption, Gatekeeper-gated):
-  disabled until at least one recipient is enrolled (removing the last
-  recipient turns it off automatically). When on, the WHOLE signed
-  bundle is OpenPGP-encrypted (AES-256 SEIPD, armored) to EVERY
-  enrolled recipient — **multiple YubiKeys supported** (one PKESK per
-  card; any one card opens the export). Encrypt-on with zero
+  the checkbox stays DISABLED until at least one recipient is enrolled
+  (removing the last recipient turns it off automatically). When on,
+  the WHOLE signed bundle is OpenPGP-encrypted (AES-256 SEIPD, armed)
+  to EVERY enrolled recipient — **multiple YubiKeys supported** (one
+  PKESK per card; any one card opens the export). Encrypt-on with zero
   recipients refuses loudly — never a silent plaintext fallback.
 - **Card identity + scan/import** (Settings → Encryption): the
-  enrolled recipients (card serial + DEC fingerprint), added via the
-  USB card read (no PIN, no touch — the fingerprint self-check
-  refuses a mismatched key) or an armored public-key import dialog;
-  per-recipient remove. ECDH cards supported (the curve-derived RFC
-  6637 KDF params + the self-check; gpg-exported armored keys are the
-  universal fallback). Imports of encrypted exports decrypt via the
-  PLUGGED card (the card's own PIN + touch — no app-level prompt).
-- **Remote + Push** (Settings → Remote): the remote github address +
-  the app's SSH identity (**dual-source**: Android Keystore RSA-3072
-  screenlock-gated, or the YubiKey's OpenPGP AUTH slot exported as an
-  OpenSSH line — RSA / ECDSA nistp256/384/521 / Ed25519 — signing
-  over USB with the card's PIN + touch). **One-click enrollment**
-  scaffolds the sync repo and pushes the initial commit —
-  the confirm dialogue guards only the very first push. **Push:
-  rulesets / logs** commit the signed (+ encrypted) exports and push
-  over SSH; every failure surfaces GitHub's actual reason, and a
-  rejected push is never reported as success. The sync repo is
-  SEPARATE from the whitelist audit repo (the audit history stays
-  private).
+  enrolled recipients list with per-card remove, added via the USB
+  card read (no PIN, no touch — the fingerprint self-check refuses a
+  mismatched key) or an armored public-key import (multi-key pastes
+  supported); RSA-2048/3072/4096, ECDH nistp256/384/521 and Curve25519
+  DEC slots supported (the curve-derived RFC 6637 KDF params + the
+  fingerprint self-check; gpg-exported armored keys are the universal
+  fallback). Imports of encrypted exports decrypt via the PLUGGED card
+  (the card's own PIN + touch — no app-level prompt).
+- **Remote + Push** (Settings → Remote): any git SSH remote
+  (`git@<host>:<path>` or `ssh://…` — GitHub, GitLab, self-hosted;
+  live-validated in the field) + the app's SSH identity (**dual
+  source**: Android Keystore RSA-3072 screenlock-gated, or the
+  YubiKey's OpenPGP AUTH slot exported as an OpenSSH line — RSA /
+  ECDSA nistp256/384/521 / Ed25519 — signing over USB with the card's
+  PIN + touch). The UI shows the SSH key's SHA256 FINGERPRINT (the
+  full line rides the copy button), with deploy-key instructions +
+  a deep link built from the remote. **Push: Rulesets / Logs** commit
+  the signed (+ encrypted) exports and push over SSH — a first push
+  to an EMPTY remote auto-enrolls it (the scaffold rides the same
+  commit, no separate action); every failure surfaces the server's
+  actual reason, and a rejected push is never reported as success.
+  The sync repo is SEPARATE from the whitelist audit repo (the audit
+  history stays private).
+- **Start at boot** returns as a Daemon subsection (default on — the
+  spawn waits for the first unlock and only while the daemon toggle
+  is on).
 
 ### The app-managed firewall (the headline)
 - **AFWall+ becomes optional** — the supervisor applies and re-asserts

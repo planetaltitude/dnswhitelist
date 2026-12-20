@@ -298,9 +298,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        // --- Start at boot (a Daemon subsection — the BOOT_COMPLETED
+        // Start at boot (a Daemon subsection — the BOOT_COMPLETED
         // receiver consults this pref AND the signed daemon_enabled flag:
-        // the daemon toggle stays the sole authority on enforcement) ---
+        // the daemon toggle stays the sole authority on enforcement)
+        Spacer(Modifier.height(4.dp))
         var startAtBoot by remember {
             mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
                 .START_AT_BOOT_PREF, true))
@@ -620,6 +621,81 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
 
         Spacer(Modifier.height(16.dp))
+        // --- Import (empty config set only) ---
+        Text("Import", style = MaterialTheme.typography.titleMedium)
+        // computed FRESH per recomposition (a cheap walk): a storage wipe
+        // + page reopen re-enables import without a process restart (the
+        // old remember{} cached the gate across the wipe)
+        val empty = ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context))
+        // keyless (wiped keystore): the import auto-enrolls FIRST — one
+        // ceremony ("Enroll screen lock & restore") creates the key, then
+        // the picker launches; no dead end, no second prompt
+        val keyReady = dev.dnswhitelist.app.security.SigningKey.exists()
+        fun launchRestorePicker() {
+            val act = activity ?: return
+            val err = ExportHelper.restoreBackup(act)
+            if (err != null) {
+                message = err
+            } else {
+                dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
+                    ExportHelper.handleRestoreResult(
+                        act, ExportHelper.REQUEST_RESTORE, resultCode, data,
+                    ) { result -> message = result }
+                }
+            }
+        }
+        Button(
+            enabled = empty,
+            onClick = {
+                val act = activity ?: return@Button
+                if (keyReady) {
+                    launchRestorePicker()
+                } else {
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Enroll screen lock & restore",
+                        subtitle = "creates the signing key, then restores the backup",
+                        onSuccess = {
+                            // keygen ~4s on StrongBox — off main, with the
+                            // interstitial + log (the user sees the 5-10s)
+                            ExportHelper.ProgressEvents.begin("enrolling screen lock…")
+                            ExportHelper.ProgressEvents.logLine("generating RSA-2048 key (StrongBox)…")
+                            kotlinx.coroutines.CoroutineScope(
+                                kotlinx.coroutines.Dispatchers.IO
+                            ).launch {
+                                val ok = dev.dnswhitelist.app.security.SigningKey.ensureCreated(context)
+                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                    ExportHelper.ProgressEvents.logLine(
+                                        if (ok) "keygen done" else "keygen FAILED",
+                                    )
+                                    ExportHelper.ProgressEvents.done()
+                                    if (ok) {
+                                        launchRestorePicker()
+                                    } else {
+                                        message = "keygen failed — try again"
+                                    }
+                                }
+                            }
+                        },
+                        onError = { message = "enroll canceled: $it" },
+                    )
+                }
+            },
+        ) {
+            Text("rulesets")
+        }
+
+        Spacer(Modifier.height(8.dp))
+        // the disabled button swallows taps silently — explain why
+        if (!empty) {
+            Text(
+                "import available only when app storage is cleared.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
         // --- Remote (the push target + the one-click enrollment) ---
         Text("Remote", style = MaterialTheme.typography.titleMedium)
         var remoteUrl by remember {
@@ -636,13 +712,13 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 remoteUrl = it
                 dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(context, it)
             },
-            label = { Text("remote git address (git@github.com:you/repo.git)") },
+            label = { Text("remote git address (git@host:you/repo.git)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             isError = remoteUrl.isNotBlank() && !remoteValid,
             supportingText = {
                 if (remoteUrl.isNotBlank() && !remoteValid) {
-                    Text("the remote must be git@github.com:<user>/<repo>.git")
+                    Text("the remote must be an SSH git address: git@<host>:<user>/<repo>.git")
                 }
             },
         )
@@ -867,81 +943,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
 
         Spacer(Modifier.height(16.dp))
-        // --- Import (empty config set only) ---
-        Text("Import", style = MaterialTheme.typography.titleMedium)
-        // computed FRESH per recomposition (a cheap walk): a storage wipe
-        // + page reopen re-enables import without a process restart (the
-        // old remember{} cached the gate across the wipe)
-        val empty = ExportHelper.repoIsEmpty(dev.dnswhitelist.app.store.DeviceStore.repoRoot(context))
-        // keyless (wiped keystore): the import auto-enrolls FIRST — one
-        // ceremony ("Enroll screen lock & restore") creates the key, then
-        // the picker launches; no dead end, no second prompt
-        val keyReady = dev.dnswhitelist.app.security.SigningKey.exists()
-        fun launchRestorePicker() {
-            val act = activity ?: return
-            val err = ExportHelper.restoreBackup(act)
-            if (err != null) {
-                message = err
-            } else {
-                dev.dnswhitelist.app.MainActivity.pendingCallbacks[ExportHelper.REQUEST_RESTORE] = { resultCode, data ->
-                    ExportHelper.handleRestoreResult(
-                        act, ExportHelper.REQUEST_RESTORE, resultCode, data,
-                    ) { result -> message = result }
-                }
-            }
-        }
-        Button(
-            enabled = empty,
-            onClick = {
-                val act = activity ?: return@Button
-                if (keyReady) {
-                    launchRestorePicker()
-                } else {
-                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
-                        act,
-                        title = "Enroll screen lock & restore",
-                        subtitle = "creates the signing key, then restores the backup",
-                        onSuccess = {
-                            // keygen ~4s on StrongBox — off main, with the
-                            // interstitial + log (the user sees the 5-10s)
-                            ExportHelper.ProgressEvents.begin("enrolling screen lock…")
-                            ExportHelper.ProgressEvents.logLine("generating RSA-2048 key (StrongBox)…")
-                            kotlinx.coroutines.CoroutineScope(
-                                kotlinx.coroutines.Dispatchers.IO
-                            ).launch {
-                                val ok = dev.dnswhitelist.app.security.SigningKey.ensureCreated(context)
-                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                    ExportHelper.ProgressEvents.logLine(
-                                        if (ok) "keygen done" else "keygen FAILED",
-                                    )
-                                    ExportHelper.ProgressEvents.done()
-                                    if (ok) {
-                                        launchRestorePicker()
-                                    } else {
-                                        message = "keygen failed — try again"
-                                    }
-                                }
-                            }
-                        },
-                        onError = { message = "enroll canceled: $it" },
-                    )
-                }
-            },
-        ) {
-            Text("rulesets")
-        }
-
-        Spacer(Modifier.height(8.dp))
-        // the disabled button swallows taps silently — explain why
-        if (!empty) {
-            Text(
-                "import available only when app storage is cleared.",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-
-        Spacer(Modifier.height(16.dp))
         // --- Submit ---
         Text("Submit", style = MaterialTheme.typography.titleMedium)
         Button(onClick = { showReportDialog = true }) {
@@ -990,6 +991,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall,
                     )
                 },
+                // The ACTION is the secondary slot (left): the deploy-key
+                // link; cancel stays the primary (right).
                 dismissButton = {
                     TextButton(onClick = {
                         showReportDialog = false
