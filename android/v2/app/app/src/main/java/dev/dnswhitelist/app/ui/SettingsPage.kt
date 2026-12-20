@@ -364,10 +364,259 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
+        // --- Encryption (the sync/encryption enrollment) ---
+        // The recipients = the OpenPGP DEC slots the exports encrypt to
+        // (MULTIPLE: every export carries one PKESK per recipient — any
+        // one card opens it). "Scan or import public key" ADDS a
+        // recipient; "remove" removes exactly one. The "encrypt log
+        // file" checkbox (Gatekeeper-gated) turns the encryption ON for
+        // the exports; the signing is always on (the screenlock key).
+        Text("Encryption", style = MaterialTheme.typography.titleMedium)
+        var syncVersion by remember { mutableStateOf(0) }
+        val recipients = remember(syncVersion) {
+            dev.dnswhitelist.app.store.SyncStore.recipients(context)
+        }
+        if (recipients.isEmpty()) {
+            Text(
+                "no recipients enrolled — exports stay signed-only",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            recipients.forEach { r ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        r.display(),
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = {
+                        dev.dnswhitelist.app.store.SyncStore.removeRecipient(context, r.keyId)
+                        syncVersion++
+                        message = "removed recipient ${r.display()}"
+                    }) { Text("remove") }
+                }
+            }
+        }
+        var scanning by remember { mutableStateOf(false) }
+        Row {
+            Button(enabled = !scanning, onClick = {
+                val act = activity ?: return@Button
+                scanning = true
+                // the USB card read: no PIN, no touch — the DEC slot's
+                // public identity + the fingerprint self-check (a
+                // mismatched key refuses the recipient)
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    val outcome = runCatching {
+                        val enrolled = dev.dnswhitelist.app.crypto.YubiKeyCard.enrollDecRecipient(act)
+                        val st = dev.dnswhitelist.app.store.SyncStore
+                        st.addRecipient(act, dev.dnswhitelist.app.store.SyncStore.Recipient(
+                            enrolled.identity.serial, enrolled.identity.keyId,
+                            enrolled.identity.fingerprintHex))
+                        st.armoredKeyFile(act, enrolled.identity.keyId).writeText(
+                            dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(enrolled.key))
+                        "enrolled card ${enrolled.identity.serial} " +
+                            "(${enrolled.identity.fingerprintHex.take(16)}…)"
+                    }.recover { e ->
+                        if (e.message?.contains("USB permission") == true) {
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(act)
+                            "USB permission requested — approve the dialog, then scan again"
+                        } else (e.message ?: "scan failed")
+                    }.getOrDefault("scan failed")
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        scanning = false
+                        message = outcome
+                        if (!outcome.startsWith("USB permission")) syncVersion++
+                    }
+                }
+            }) { Text(if (scanning) "scanning…" else "scan / import public key") }
+        }
+        var encryptLog by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Encrypt log file", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "Exports (logs, rulesets) encrypt to the enrolled " +
+                        "recipients — any one security key opens them. " +
+                        "Signing always applies (the screenlock prompt).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Checkbox(
+                checked = encryptLog,
+                onCheckedChange = { want ->
+                    if (!want) {
+                        dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
+                        encryptLog = false
+                        message = "export encryption off (exports stay signed)"
+                        return@Checkbox
+                    }
+                    val act = activity ?: return@Checkbox
+                    Gatekeeper.authenticate(
+                        act,
+                        title = "Enable export encryption",
+                        subtitle = "exports encrypt to the enrolled recipients",
+                        onSuccess = {
+                            dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, true)
+                            encryptLog = true
+                            message = "export encryption ON"
+                        },
+                        onError = { message = "canceled: $it" },
+                    )
+                },
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+        // --- Remote (the push target + the one-click enrollment) ---
+        Text("Remote", style = MaterialTheme.typography.titleMedium)
+        var remoteUrl by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.remoteUrl(context))
+        }
+        OutlinedTextField(
+            value = remoteUrl,
+            onValueChange = { remoteUrl = it },
+            label = { Text("remote github address (git@github.com:you/repo.git)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        var sshVersion by remember { mutableStateOf(0) }
+        val sshLine = remember(sshVersion) {
+            runCatching {
+                val mgr = dev.dnswhitelist.app.crypto.SshKeyManager()
+                if (mgr.hasKeyPair()) mgr.ensureKeyPair().openSshLine else null
+            }.getOrNull()
+        }
+        Text(
+            sshLine ?: "SSH key not generated yet (the enrollment generates it)",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        TextButton(onClick = {
+            val act = activity ?: return@TextButton
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                val line = runCatching {
+                    dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair().openSshLine
+                }.getOrElse { "keygen failed: ${it.message}" }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    sshVersion++
+                    message = if (line.startsWith("ssh-")) "SSH key ready — add it as a deploy key" else line
+                }
+            }
+        }) { Text("generate ssh key") }
+
+        var enrolling by remember { mutableStateOf(false) }
+        fun doEnroll() {
+            val act = activity ?: return
+            enrolling = true
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                val outcome = runCatching {
+                    val url = remoteUrl.trim()
+                    if (url.isBlank()) throw IllegalStateException("set the remote github address first")
+                    dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair()
+                    dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(act, url)
+                    dev.dnswhitelist.app.sync.SyncClient(
+                        java.io.File(act.filesDir, "sync-repo"),
+                    ).scaffoldAndPush(url)
+                    dev.dnswhitelist.app.store.SyncStore.setRemoteEnrolled(act, true)
+                    "remote enrolled — the scaffold is on $url"
+                }.getOrElse { e -> "enroll failed: ${e.message}" }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    enrolling = false
+                    message = outcome
+                }
+            }
+        }
+        var confirmEnroll by remember { mutableStateOf(false) }
+        Button(enabled = !enrolling, onClick = {
+            val act = activity ?: return@Button
+            if (dev.dnswhitelist.app.store.SyncStore.remoteEnrolled(act)) {
+                doEnroll() // the scaffold already landed — no dialogue
+            } else {
+                confirmEnroll = true // THE FIRST PUSH: confirm it
+            }
+        }) { Text(if (enrolling) "enrolling…" else "enroll remote") }
+        if (confirmEnroll) {
+            AlertDialog(
+                onDismissRequest = { confirmEnroll = false },
+                title = { Text("Enroll remote?") },
+                text = {
+                    Text(
+                        "This pushes the scaffold commit to:\n${remoteUrl.trim()}\n\n" +
+                            "The remote repository must exist and carry this " +
+                            "device's SSH key as a deploy key (write access). " +
+                            "First push — the remote branch is created now; " +
+                            "later pushes skip this dialog.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { confirmEnroll = false; doEnroll() }) { Text("push scaffold") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmEnroll = false }) { Text("cancel") }
+                },
+            )
+        }
+        // Push: Rulesets / Logs — the Gatekeeper ceremony first (it IS
+        // the screenlock signature's gate AND unlocks the SSH identity's
+        // 60s window the push's userauth signature rides)
+        fun pushArtifact(kind: String) {
+            val act = activity ?: return
+            Gatekeeper.authenticate(
+                act,
+                title = "Push $kind",
+                subtitle = "screenlock-signed (+ encrypted when the checkbox is on) → the remote",
+                onSuccess = {
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                        val outcome = runCatching {
+                            val url = dev.dnswhitelist.app.store.SyncStore.remoteUrl(act)
+                            if (url.isBlank()) throw IllegalStateException("set the remote github address first")
+                            val stamp = java.text.SimpleDateFormat(
+                                "yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+                            val (content, filename, dir) = when (kind) {
+                                "rulesets" -> Triple(
+                                    java.io.ByteArrayOutputStream().also {
+                                        ExportHelper.zipRepo(DeviceStore.repoRoot(act), it)
+                                    }.toByteArray(),
+                                    "rulesets-$activeServer-$stamp.zip", "rulesets")
+                                else -> Triple(
+                                    ExportHelper.buildLogBundle(act),
+                                    "logs-$stamp.txt", "logs")
+                            }
+                            val bundle = ExportHelper.buildSignedBundle(
+                                act, content,
+                                dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(act),
+                                filename)
+                            dev.dnswhitelist.app.sync.SyncClient(
+                                java.io.File(act.filesDir, "sync-repo"),
+                            ).pushArtifact(dir, filename, bundle, url)
+                            "pushed $dir/$filename"
+                        }.getOrElse { e -> "push failed: ${e.message}" }
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            message = outcome
+                        }
+                    }
+                },
+                onError = { message = "push canceled: $it" },
+            )
+        }
+        Row {
+            Button(enabled = !enrolling, onClick = { pushArtifact("rulesets") }) {
+                Text("Push: rulesets")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(enabled = !enrolling, onClick = { pushArtifact("logs") }) {
+                Text("Push: logs")
+            }
+        }
+
+        Spacer(Modifier.height(16.dp))
+
         // --- Export ---
         Text("Export", style = MaterialTheme.typography.titleMedium)
         Row {
-            Button(onClick = { ExportHelper.backupRepo(context, activeServer) }) {
+            Button(onClick = { ExportHelper.backupRepoSigned(context, activeServer) }) {
                 Text("rulesets")
             }
             Spacer(Modifier.width(8.dp))
@@ -377,7 +626,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            "Exports go to Downloads via the system save dialog.",
+            "Exports are screenlock-signed (+ encrypted to the enrolled " +
+                "recipients when the checkbox is on); they go to Downloads " +
+                "via the system save dialog.",
             style = MaterialTheme.typography.labelSmall,
         )
 

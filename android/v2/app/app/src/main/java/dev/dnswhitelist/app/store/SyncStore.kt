@@ -35,7 +35,14 @@ object SyncStore {
         val keyId: Long,
         /** The DEC fingerprint, uppercase hex. */
         val fingerprint: String,
-    )
+    ) {
+        /** The display identity for the Settings page: the card serial
+         *  (or "imported") + the fingerprint head. */
+        fun display(): String {
+            val card = if (serial == 0) "imported" else "card $serial"
+            return "$card · ${fingerprint.take(16)}…"
+        }
+    }
 
     private fun prefs(context: Context) =
         context.getSharedPreferences("settings", 0)
@@ -102,10 +109,6 @@ object SyncStore {
 
     /** The display identity for the Settings page: the card serial (or
      *  "imported") + the fingerprint. */
-    fun Recipient.display(): String {
-        val card = if (serial == 0) "imported" else "card $serial"
-        return "$card · ${fingerprint.take(16)}…"
-    }
 
     // ── the remote ──────────────────────────────────────────────────
 

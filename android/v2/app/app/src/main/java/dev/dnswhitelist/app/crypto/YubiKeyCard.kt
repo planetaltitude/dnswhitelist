@@ -47,6 +47,7 @@ object YubiKeyCard {
 
     private const val TAG = "YubiKeyCard"
     private const val YUBICO_VENDOR_ID = 0x1050
+    private const val ACTION_USB_PERMISSION = "dev.dnswhitelist.app.USB_PERMISSION"
 
     /** THE BLANK-CARD MESSAGE: the OpenPGP applet answers but holds NO
      *  GPG key (the fingerprint DO absent or the spec's all-zero shape).
@@ -82,6 +83,23 @@ object YubiKeyCard {
         return "${yubi.deviceName} vid=${"%04x".format(yubi.vendorId)} " +
             "pid=${"%04x".format(yubi.productId)} " +
             "permission=${usbManager.hasPermission(yubi)}"
+    }
+
+    /** Fires the system's USB permission dialog for the YubiKey (the
+     *  one-time grant every USB host app needs). The caller surfaces
+     *  "approve, then scan again" — the grant persists per device. */
+    fun requestUsbPermission(activity: android.app.Activity): Boolean {
+        val usbManager = activity.getSystemService(Context.USB_SERVICE) as? UsbManager
+            ?: return false
+        val device = findDevice(activity) ?: return false
+        if (usbManager.hasPermission(device)) return true
+        val pi = android.app.PendingIntent.getBroadcast(
+            activity, 0,
+            android.content.Intent(ACTION_USB_PERMISSION).setPackage(activity.packageName),
+            android.app.PendingIntent.FLAG_MUTABLE,
+        )
+        usbManager.requestPermission(device, pi)
+        return false
     }
 
     private fun requirePermission(context: Context): Pair<android.hardware.usb.UsbDevice, UsbManager> {
