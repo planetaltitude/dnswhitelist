@@ -453,6 +453,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         val recipients = remember(syncVersion) {
             dev.dnswhitelist.app.store.SyncStore.recipients(context)
         }
+        var encryptLog by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context))
+        }
+        var showImportArmored by remember { mutableStateOf(false) }
+        var armoredInput by remember { mutableStateOf("") }
         if (recipients.isEmpty()) {
             Text(
                 "no recipients enrolled — exports stay signed-only",
@@ -469,7 +474,18 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     TextButton(onClick = {
                         dev.dnswhitelist.app.store.SyncStore.removeRecipient(context, r.keyId)
                         syncVersion++
-                        message = "removed recipient ${r.display()}"
+                        // THE LAST RECIPIENT OUT = the encryption auto-off:
+                        // the checkbox must never sit ON with zero
+                        // recipients (an on-but-unusable posture)
+                        if (dev.dnswhitelist.app.store.SyncStore.recipients(context).isEmpty() &&
+                            dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context)
+                        ) {
+                            dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
+                            encryptLog = false
+                            message = "removed recipient ${r.display()} — export encryption off (no recipients left)"
+                        } else {
+                            message = "removed recipient ${r.display()}"
+                        }
                     }) { Text("remove") }
                 }
             }
@@ -505,23 +521,71 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         if (!outcome.startsWith("USB permission")) syncVersion++
                     }
                 }
-            }) { Text(if (scanning) "scanning…" else "scan / import public key") }
+            }) { Text(if (scanning) "scanning…" else "scan YubiKey") }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(enabled = !scanning, onClick = {
+                armoredInput = ""
+                showImportArmored = true
+            }) { Text("import public key") }
         }
-        var encryptLog by remember {
-            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context))
+        if (showImportArmored) {
+            AlertDialog(
+                onDismissRequest = { showImportArmored = false },
+                title = { Text("Import OpenPGP public key") },
+                text = {
+                    OutlinedTextField(
+                        value = armoredInput,
+                        onValueChange = { armoredInput = it },
+                        label = { Text("-----BEGIN PGP PUBLIC KEY BLOCK-----") },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 220.dp),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val raw = armoredInput.trim()
+                        showImportArmored = false
+                        val outcome = runCatching {
+                            val keys = dev.dnswhitelist.app.crypto.OpenPgpCardCrypto
+                                .loadRecipientKeys(raw.toByteArray(Charsets.ISO_8859_1))
+                            var added = 0
+                            val st = dev.dnswhitelist.app.store.SyncStore
+                            for (k in keys) {
+                                val fpr = k.fingerprint.joinToString("") { "%02X".format(it) }
+                                if (st.addRecipient(context, dev.dnswhitelist.app.store.SyncStore.Recipient(
+                                        serial = 0, keyId = k.keyID, fingerprint = fpr))) {
+                                    added++
+                                }
+                                st.armoredKeyFile(context, k.keyID).writeText(
+                                    dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(k))
+                            }
+                            syncVersion++
+                            "imported $added recipient key(s)"
+                        }.getOrElse { e -> "import key failed: ${e.message}" }
+                        message = outcome
+                    }) { Text("import") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showImportArmored = false }) { Text("cancel") }
+                },
+            )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Encrypt log file", style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    "Exports (logs, rulesets) encrypt to the enrolled " +
-                        "recipients — any one security key opens them. " +
-                        "Signing always applies (the screenlock prompt).",
+                    if (recipients.isEmpty()) {
+                        "Enroll a recipient above to enable encryption."
+                    } else {
+                        "Exports (logs, rulesets) encrypt to the enrolled " +
+                            "recipients — any one security key opens them. " +
+                            "Signing always applies (the screenlock prompt)."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
             Checkbox(
-                checked = encryptLog,
+                enabled = recipients.isNotEmpty(), // no recipients = nothing to encrypt to
+                checked = encryptLog && recipients.isNotEmpty(),
                 onCheckedChange = { want ->
                     if (!want) {
                         dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
@@ -553,44 +617,100 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         OutlinedTextField(
             value = remoteUrl,
-            onValueChange = { remoteUrl = it },
+            onValueChange = {
+                remoteUrl = it
+                dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(context, it)
+            },
             label = { Text("remote github address (git@github.com:you/repo.git)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
-        var sshVersion by remember { mutableStateOf(0) }
-        val sshLine = remember(sshVersion) {
-            runCatching {
-                val mgr = dev.dnswhitelist.app.crypto.SshKeyManager()
-                if (mgr.hasKeyPair()) mgr.ensureKeyPair().openSshLine else null
-            }.getOrNull()
+        // THE SSH IDENTITY SOURCE: the screenlock Keystore key (the
+        // default — pushes ride the biometric window) or the YubiKey's
+        // AUTH slot (card-bound: the card's PIN + touch per push). The
+        // display + the transport follow the same source; the GitHub
+        // deploy key must match the chosen line.
+        var sshSource by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.sshSource(context))
         }
-        Text(
-            sshLine ?: "SSH key not generated yet (the enrollment generates it)",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        TextButton(onClick = {
-            val act = activity ?: return@TextButton
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                val line = runCatching {
-                    dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair().openSshLine
-                }.getOrElse { "keygen failed: ${it.message}" }
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    sshVersion++
-                    message = if (line.startsWith("ssh-")) "SSH key ready — add it as a deploy key" else line
+        var sshVersion by remember { mutableStateOf(0) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("SSH key from:", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(8.dp))
+            listOf(
+                dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_SCREENLOCK to "screenlock",
+                dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY to "YubiKey",
+            ).forEach { (value, label) ->
+                FilterChip(
+                    selected = sshSource == value,
+                    onClick = {
+                        sshSource = value
+                        dev.dnswhitelist.app.store.SyncStore.setSshSource(context, value)
+                        sshVersion++
+                    },
+                    label = { Text(label) },
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+        }
+        var sshLineState by remember(sshSource, sshVersion) {
+            mutableStateOf<String?>(null)
+        }
+        LaunchedEffect(sshSource, sshVersion) {
+            sshLineState = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    when (sshSource) {
+                        dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY ->
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.authSshLine(context)
+                        else ->
+                            dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair().openSshLine
+                    }
+                }.getOrElse { e ->
+                    if (e.message?.contains("USB permission") == true && activity != null) {
+                        dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(activity)
+                        "USB permission requested — approve, then tap refresh"
+                    } else "unavailable: ${e.message}"
                 }
             }
-        }) { Text("generate ssh key") }
+        }
+        Text(
+            sshLineState ?: "resolving…",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Row {
+            val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+            TextButton(
+                enabled = sshLineState?.let { it.startsWith("ssh-") || it.startsWith("ecdsa-") } == true,
+                onClick = {
+                    sshLineState?.let {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(it))
+                        message = "copied SSH public key"
+                    }
+                },
+            ) { Text("copy ssh key") }
+            if (sshSource == dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY) {
+                TextButton(onClick = { sshVersion++ }) { Text("refresh card") }
+            }
+        }
+        Text(
+            "Add this line as a deploy key (write access) on the remote " +
+                "repository — the push authenticates with the matching key.",
+            style = MaterialTheme.typography.labelSmall,
+        )
 
         var enrolling by remember { mutableStateOf(false) }
-        fun doEnroll() {
+        fun launchEnrollWorker() {
             val act = activity ?: return
             enrolling = true
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
                 val outcome = runCatching {
                     val url = remoteUrl.trim()
                     if (url.isBlank()) throw IllegalStateException("set the remote github address first")
-                    dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair()
+                    if (dev.dnswhitelist.app.store.SyncStore.sshSource(act) !=
+                        dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY
+                    ) {
+                        dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair()
+                    }
                     dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(act, url)
                     dev.dnswhitelist.app.sync.SyncClient(
                         java.io.File(act.filesDir, "sync-repo"),
@@ -602,6 +722,24 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     enrolling = false
                     message = outcome
                 }
+            }
+        }
+        fun doEnroll() {
+            val act = activity ?: return
+            if (dev.dnswhitelist.app.store.SyncStore.sshSource(act) ==
+                dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY
+            ) {
+                launchEnrollWorker() // YubiKey PIN + touch is the gate
+            } else {
+                // screenlock SSH key requires a fresh Gatekeeper auth
+                // (60s validity window) before JSch can sign userauth
+                Gatekeeper.authenticate(
+                    act,
+                    title = "Enroll remote",
+                    subtitle = "unlocks the screenlock SSH identity to push scaffold",
+                    onSuccess = { launchEnrollWorker() },
+                    onError = { message = "enroll canceled: $it" },
+                )
             }
         }
         var confirmEnroll by remember { mutableStateOf(false) }

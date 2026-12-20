@@ -20,23 +20,26 @@ tag (monotonic; v1.2.8 shipped 441)..
   ANY device verifies the import without a prior pin). Tampered or
   re-signed-by-anything-else files are refused BY NAME at import.
 - **"Encrypt log file"** (Settings → Encryption, Gatekeeper-gated):
-  when on, the WHOLE signed bundle is OpenPGP-encrypted (AES-256
-  SEIPD, armored) to EVERY enrolled recipient — **multiple YubiKeys
-  supported** (one PKESK per card; any one card opens the export).
-  Encrypt-on with zero recipients refuses loudly — never a silent
-  plaintext fallback.
+  disabled until at least one recipient is enrolled (removing the last
+  recipient turns it off automatically). When on, the WHOLE signed
+  bundle is OpenPGP-encrypted (AES-256 SEIPD, armored) to EVERY
+  enrolled recipient — **multiple YubiKeys supported** (one PKESK per
+  card; any one card opens the export). Encrypt-on with zero
+  recipients refuses loudly — never a silent plaintext fallback.
 - **Card identity + scan/import** (Settings → Encryption): the
   enrolled recipients (card serial + DEC fingerprint), added via the
   USB card read (no PIN, no touch — the fingerprint self-check
-  refuses a mismatched key) or an armored public-key import;
+  refuses a mismatched key) or an armored public-key import dialog;
   per-recipient remove. ECDH cards supported (the curve-derived RFC
   6637 KDF params + the self-check; gpg-exported armored keys are the
   universal fallback). Imports of encrypted exports decrypt via the
   PLUGGED card (the card's own PIN + touch — no app-level prompt).
 - **Remote + Push** (Settings → Remote): the remote github address +
-  the app's SSH identity (RSA-3072 in Android Keystore, screenlock-
-  gated, OpenSSH public line for the GitHub deploy key). **One-click
-  enrollment** scaffolds the sync repo and pushes the initial commit —
+  the app's SSH identity (**dual-source**: Android Keystore RSA-3072
+  screenlock-gated, or the YubiKey's OpenPGP AUTH slot exported as an
+  OpenSSH line — RSA / ECDSA nistp256/384/521 / Ed25519 — signing
+  over USB with the card's PIN + touch). **One-click enrollment**
+  scaffolds the sync repo and pushes the initial commit —
   the confirm dialogue guards only the very first push. **Push:
   rulesets / logs** commit the signed (+ encrypted) exports and push
   over SSH; every failure surfaces GitHub's actual reason, and a

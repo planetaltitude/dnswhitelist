@@ -26,6 +26,7 @@ object SyncStore {
     private const val PREF_ENCRYPT = "sync_encrypt_log"
     private const val PREF_REMOTE_URL = "sync_remote_url"
     private const val PREF_REMOTE_ENROLLED = "sync_remote_enrolled"
+    private const val PREF_SSH_SOURCE = "sync_ssh_source"
 
     /** One enrolled encryption recipient. */
     data class Recipient(
@@ -127,5 +128,20 @@ object SyncStore {
 
     fun setRemoteEnrolled(context: Context, enrolled: Boolean) {
         prefs(context).edit().putBoolean(PREF_REMOTE_ENROLLED, enrolled).apply()
+    }
+
+    /** The SSH identity source for the push transport: the screenlock
+     *  Keystore key (the default — pushes ride the biometric window)
+     *  or the YubiKey's AUTH slot (card-bound — the card's PIN + touch
+     *  per push). The Remote page's key display follows the source. */
+    const val SSH_SOURCE_SCREENLOCK = "screenlock"
+    const val SSH_SOURCE_YUBIKEY = "yubikey"
+
+    fun sshSource(context: Context): String =
+        prefs(context).getString(PREF_SSH_SOURCE, SSH_SOURCE_SCREENLOCK)
+            ?: SSH_SOURCE_SCREENLOCK
+
+    fun setSshSource(context: Context, source: String) {
+        prefs(context).edit().putString(PREF_SSH_SOURCE, source).apply()
     }
 }

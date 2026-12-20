@@ -85,6 +85,9 @@ class SyncClient(private val repoDir: File) {
      *  or an auth rejection THROWS with the transport's diagnostics
      *  (GitHub's actual reason — JGit's generic message hides it). */
     private fun push(git: Git, remoteUrl: String, what: String) {
+        if (remoteUrl.startsWith("git@") || remoteUrl.startsWith("ssh://")) {
+            SshSyncTransport.register()
+        }
         try {
             val results = git.push()
                 .setRemote(remoteUrl)

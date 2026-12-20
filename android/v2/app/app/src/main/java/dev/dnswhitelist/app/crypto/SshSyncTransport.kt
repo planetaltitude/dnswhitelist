@@ -36,8 +36,135 @@ object SshSyncTransport {
 
     private val keyManager = SshKeyManager()
 
+    /** The app context + the main-thread runner — the SSH identity needs
+     *  both (the card ops take a Context; the OpenPGP PIN prompt must
+     *  open on Main while the handshake blocks the worker thread). Set
+     *  in MainActivity.onCreate. */
+    @Volatile var appContext: android.content.Context? = null
+    @Volatile var uiRunner: ((Runnable) -> Unit)? = null
+
+    /** The OpenPGP PIN prompt hook (the Remote UI's dialog) — [cb]
+     *  receives the typed PIN or null on cancel. Null hook = the YubiKey
+     *  source falls back to a loud error instead of a silent hang. */
+    @Volatile var pinPrompt: ((cb: (CharArray?) -> Unit) -> Unit)? = null
+
     fun register() {
         if (SshSessionFactory.getInstance() !is Factory) SshSessionFactory.setInstance(Factory())
+    }
+
+    /** The resolved identity: the source follows SyncStore.sshSource —
+     *  the screenlock Keystore key (the JSch Identity signs in-process
+     *  within the Gatekeeper-unlocked 60s window) or the YubiKey's AUTH
+     *  slot (the card signs over USB; PIN + touch per handshake). */
+    private fun buildIdentity(context: android.content.Context): com.jcraft.jsch.Identity {
+        if (dev.dnswhitelist.app.store.SyncStore.sshSource(context) ==
+            dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY
+        ) {
+            return yubiKeyIdentity(context)
+        }
+        val info = runCatching { keyManager.ensureKeyPair() }.getOrElse {
+            throw IOException("the screenlock SSH identity is unavailable: ${it.message}")
+        }
+        return object : com.jcraft.jsch.Identity {
+            override fun getAlgName(): String = keyManager.keyTypeName(info.publicKey)
+            override fun getName(): String = "dnswhitelist-android"
+            override fun getPublicKeyBlob(): ByteArray = info.wireBlob
+            override fun getSignature(data: ByteArray): ByteArray {
+                val sig = keyManager.newSigner()
+                sig.update(data)
+                val s = sig.sign()
+                // The SSH wire blob: string(alg) + string(sig) — the
+                // rsa-sha2-256 algorithm name (SHA-256 + PKCS#1).
+                return sshString("rsa-sha2-256".toByteArray()) + sshString(s)
+            }
+            override fun setPassphrase(passphrase: ByteArray?): Boolean = true
+            override fun isEncrypted(): Boolean = false
+            override fun clear() {}
+        }
+    }
+
+    /** The YubiKey-backed identity: the enrolled OpenSSH line (the AUTH
+     *  slot, read at push time) + the card's PSO:CDS/INTERNAL-
+     *  AUTHENTICATE signature per handshake. The PIN arrives through
+     *  [pinPrompt] (a main-thread dialog; the handshake blocks on a
+     *  latch — the touch is the card's own). */
+    private fun yubiKeyIdentity(context: android.content.Context): com.jcraft.jsch.Identity {
+        val line = runCatching {
+            dev.dnswhitelist.app.crypto.YubiKeyCard.authSshLine(context)
+        }.getOrElse { throw IOException("the YubiKey SSH identity is unavailable: ${it.message}") }
+        val parsed = runCatching { SshWire.parsePublicKeyLine(line) }
+            .getOrElse { throw IOException("the YubiKey SSH line is unparseable: ${it.message}") }
+        val enrolledFp = runCatching { SshWire.fingerprintOf(line) }.getOrNull()
+        return object : com.jcraft.jsch.Identity {
+            override fun getAlgName(): String = parsed.algorithm
+            override fun getName(): String = "dnswhitelist-yubikey"
+            override fun getPublicKeyBlob(): ByteArray = parsed.wireBlob
+
+            override fun getSignature(data: ByteArray, algorithm: String): ByteArray? {
+                val prompt = pinPrompt ?: run {
+                    lastSessionDiagnostics = "the OpenPGP PIN prompt is unavailable — set the screenlock SSH source"
+                    return null
+                }
+                // THE PIN DIALOG: main thread; the handshake blocks on a
+                // latch until the user answers (the card's touch follows
+                // inside the card op — the key blinks).
+                var pin: CharArray? = null
+                val latch = java.util.concurrent.CountDownLatch(1)
+                uiRunner?.invoke(java.lang.Runnable {
+                    prompt { p ->
+                        pin = p
+                        latch.countDown()
+                    }
+                }) ?: run {
+                    lastSessionDiagnostics = "no main-thread runner for the OpenPGP PIN prompt"
+                    return null
+                }
+                if (!latch.await(5, java.util.concurrent.TimeUnit.MINUTES)) {
+                    lastSessionDiagnostics = "the OpenPGP PIN prompt timed out"
+                    return null
+                }
+                val entered = pin
+                if (entered == null || entered.isEmpty()) {
+                    lastSessionDiagnostics = "the OpenPGP PIN was cancelled"
+                    return null
+                }
+                // The payload follows the NEGOTIATED algorithm:
+                // - Ed25519 → the raw handshake data (PureEdDSA);
+                // - ECDSA → the curve's SHA (nistp256→SHA-256,
+                //   nistp384→SHA-384, nistp521→SHA-512) wrapped in
+                //   DigestInfo (YubiKeyCard.sshSign strips to raw hash);
+                // - RSA → DigestInfo (the card pads on-device).
+                val payload = when {
+                    parsed.algorithm == "ssh-ed25519" -> data
+                    else -> SshRsaPkcs1.digestInfo(algorithm, data)
+                }
+                return try {
+                    val (cardAlg, raw) = dev.dnswhitelist.app.crypto.YubiKeyCard.sshSign(
+                        context, entered, payload, enrolledFp)
+                    // RFC 5656 §3.1.2: ECDSA sig blob = mpint r || mpint s
+                    // (no curve name inside the sig blob — confirmed in
+                    // JSch's SignatureECDSAN/KeyPairECDSA); RSA and
+                    // Ed25519 pass through raw.
+                    val inner = if (cardAlg.startsWith("ecdsa-sha2-")) {
+                        SshWire.ecdsaSshSigValue(raw)
+                    } else raw
+                    sshString(algorithm.toByteArray()) + sshString(inner)
+                } catch (e: OpenPgpPinRejected) {
+                    lastSessionDiagnostics = e.message ?: "the OpenPGP PIN was rejected"
+                    null
+                } catch (e: Exception) {
+                    lastSessionDiagnostics = "the card signature failed: ${e.message}"
+                    null
+                }
+            }
+
+            // The legacy single-arg shape: JSch's modern path uses the
+            // two-arg form; return null so it falls back to it.
+            override fun getSignature(data: ByteArray): ByteArray? = null
+            override fun setPassphrase(passphrase: ByteArray?): Boolean = true
+            override fun isEncrypted(): Boolean = false
+            override fun clear() {}
+        }
     }
 
     class Factory : SshSessionFactory() {
@@ -49,32 +176,22 @@ object SshSyncTransport {
             fs: org.eclipse.jgit.util.FS?,
             tms: Int
         ): RemoteSession {
-            val info = runCatching { keyManager.ensureKeyPair() }.getOrElse {
-                throw IOException("the SSH git identity is unavailable: ${it.message}")
-            }
+            val ctx = appContext
+                ?: throw IOException("the app context is not initialized — open the app and retry")
+            val identity = buildIdentity(ctx)
             val port = if (uri.port > 0) uri.port else 22
             val user = uri.user ?: "git"
             val host = uri.host
             val jsch = JSch()
-            // The Keystore-backed identity: the public blob offers, the
-            // private half signs IN-PROCESS via the Keystore (no key file
-            // exists — nothing to steal).
-            jsch.addIdentity(object : com.jcraft.jsch.Identity {
-                override fun getAlgName(): String = keyManager.keyTypeName(info.publicKey)
-                override fun getName(): String = "dnswhitelist-android"
-                override fun getPublicKeyBlob(): ByteArray = info.wireBlob
-                override fun getSignature(data: ByteArray): ByteArray {
-                    val sig = keyManager.newSigner()
-                    sig.update(data)
-                    val s = sig.sign()
-                    // The SSH wire blob: string(alg) + string(sig) — the
-                    // rsa-sha2-256 algorithm name (SHA-256 + PKCS#1).
-                    return sshString("rsa-sha2-256".toByteArray()) + sshString(s)
-                }
-                override fun setPassphrase(passphrase: ByteArray?): Boolean = true
-                override fun isEncrypted(): Boolean = false
-                override fun clear() {}
-            }, null)
+            val knownHosts = java.io.File(ctx.filesDir, "sync/known_hosts").apply {
+                parentFile?.mkdirs()
+                if (!exists()) createNewFile()
+            }
+            jsch.setKnownHosts(knownHosts.absolutePath)
+            // The identity = the enrolled source (the screenlock Keystore
+            // key signs in-process; the YubiKey signs over USB with its
+            // own PIN + touch — the offer blob is the public half).
+            jsch.addIdentity(identity, null)
 
             val session = jsch.getSession(user, host, port)
             session.setConfig("StrictHostKeyChecking", "accept-new")
@@ -90,7 +207,7 @@ object SshSyncTransport {
                         "(offered fp=SHA256:" + java.util.Base64.getEncoder()
                             .withoutPadding()
                             .encodeToString(java.security.MessageDigest.getInstance("SHA-256")
-                                .digest(info.wireBlob)) + ")")
+                                .digest(identity.publicKeyBlob)) + ")")
                 throw e
             }
             return JschRemoteSession(session)

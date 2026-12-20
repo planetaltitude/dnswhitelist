@@ -231,7 +231,9 @@ object YubiKeyCard {
                     // package-private — the OID map here is explicit.)
                     val (hash, sym) = kdfParamsFor(pub.curveParams)
                     OpenPgpCardCrypto.recipientKeyFromEc(
-                        curveOid(pub.curveParams), pub.encodedPoint, creationSecs, hash, sym)                }                else -> throw java.io.IOException(
+                        curveOid(pub.curveParams), pub.encodedPoint, creationSecs, hash, sym)
+                }
+                else -> throw java.io.IOException(
                     "the DECRYPTION slot key type is unsupported (${pub.javaClass.simpleName})")
             }
             if (!pubKey.fingerprint.contentEquals(decFp)) {
@@ -250,6 +252,182 @@ object YubiKeyCard {
      *  pk_ecdh_default_params): curve size → (digest, symmetric wrap).
      *  The tag numbers are the RFC 4880 registries (8=SHA-256, 9=SHA-384,
      *  10=SHA-512; 7=AES-128, 8=AES-192, 9=AES-256). */
+    /** The YubiKit curve → the SSH curve name (the wire's "nistpNNN"). */
+    fun curveSshName(curve: com.yubico.yubikit.core.keys.EllipticCurveValues): String = when (curve) {
+        com.yubico.yubikit.core.keys.EllipticCurveValues.SECP256R1 -> "nistp256"
+        com.yubico.yubikit.core.keys.EllipticCurveValues.SECP384R1 -> "nistp384"
+        com.yubico.yubikit.core.keys.EllipticCurveValues.SECP521R1 -> "nistp521"
+        else -> throw java.io.IOException(
+            "the curve ${curve.name} has no SSH mapping (only the NIST curves do)")
+    }
+
+    /** The AUTH slot's full OpenSSH line — "ecdsa-sha2-nistpNNN AAAA…
+     *  dnswhitelist-<holder|serial>" — the deploy key the user pastes
+     *  into GitHub. Unauthenticated reads only (no PIN, no touch).
+     *  Ported from offlinepass's slotSshLine (useAut=true — the SSH
+     *  identity lives in the AUTHENTICATION slot; the SIG slot stays
+     *  free for the OpenPGP signing). */
+    fun authSshLine(context: Context): String {
+        return withSession(context) { session ->
+            val fp = runCatching {
+                session.applicationRelatedData.discretionary.getFingerprint(KeyRef.AUT)
+            }.getOrNull()
+            if (isBlankFingerprint(fp)) {
+                throw java.io.IOException(
+                    "the card's AUTHENTICATION slot is empty — it carries no SSH key")
+            }
+            val holder = runCatching {
+                parseHolderName(session.getData(0x0065))
+            }.getOrNull()
+            val comment = "dnswhitelist-" +
+                (holder?.takeIf { it.isNotBlank() }?.replace(' ', '-')
+                    ?: (fp?.let { f ->
+                        "%04X".format(((f[18].toInt() and 0xFF) shl 8) or (f[19].toInt() and 0xFF))
+                    } ?: "key"))
+            when (val pub = session.getPublicKey(KeyRef.AUT)) {
+                is PublicKeyValues.Rsa -> SshWire.rsaSshLine(pub.modulus, pub.publicExponent, comment)
+                is PublicKeyValues.Ec -> SshWire.ecSshLine(curveSshName(pub.curveParams), pub.encodedPoint, comment)
+                is PublicKeyValues.Cv25519 -> {
+                    // Ed25519 (EdDSA): the blob = string("ssh-ed25519") + string(the 32B point)
+                    val blob = SshWire.sshString("ssh-ed25519".toByteArray()) +
+                        SshWire.sshString(pub.bytes)
+                    "ssh-ed25519 " + java.util.Base64.getEncoder().encodeToString(blob) + " " + comment
+                }
+                else -> throw java.io.IOException(
+                    "the AUTH slot key type is unsupported for SSH (${pub.javaClass.simpleName})")
+            }
+        }
+    }
+
+    /** The cardholder name from DO 0x0065 (unauthenticated): gpg's
+     *  "SURNAME<<Given" convention → "Given Surname". Null when empty. */
+    private fun parseHolderName(raw: ByteArray?): String? {
+        if (raw == null) return null
+        val name = raw.take(39)
+            .map { b -> if (b == '<'.code.toByte()) ' ' else (b.toInt() and 0xFF).toChar() }
+            .joinToString("").trim()
+        return name.ifEmpty { null }
+    }
+
+    /**
+     * The SSH userauth signature via the card's AUTHENTICATION slot —
+     * the offlinepass-proven direct-card path (no OpenKeyChain). THE OP
+     * ORDER: the unauthenticated which-key read (the live AUTH
+     * fingerprint — a mismatch with [expectedFingerprint] REFUSES to
+     * sign by name, never spending a PIN attempt), then the PIN verify
+     * (extended=true = P2=0x82 = the "other use" flavor the AUT slot's
+     * INTERNAL AUTHENTICATE requires), then the card op:
+     *  - RSA: the padded DigestInfo challenge → session.authenticate
+     *    (RSA-2048 fits; RSA-4096 = the 0x6581 transport dead end);
+     *  - EC: the RAW digest → session.authenticate → the DER (r, s);
+     *  - Ed25519: the raw material → session.authenticate → 64B R||S.
+     *
+     * Returns the RAW card output; the caller wraps it into the SSH
+     * blob per the algorithm ([SshWire.ecdsaSshSigValue] for the EC
+     * case). [payload] = the RSA-shaped DigestInfo (the callers build
+     * it without branching on the key type — the EC/Ed25519 branches
+     * strip/ignore it here).
+     */
+    fun sshSign(
+        context: Context,
+        pin: CharArray,
+        payload: ByteArray,
+        expectedFingerprint: String? = null,
+    ): Pair<String, ByteArray> {
+        val (device, usbManager) = requirePermission(context)
+        val ykDevice = UsbYubiKeyDevice(usbManager, device)
+        val connection = ykDevice.openConnection(SmartCardConnection::class.java)
+        try {
+            val session = OpenPgpSession(connection as SmartCardConnection)
+            try {
+                Log.i(TAG, "yubikit: applet=${session.getVersion()} — the SSH sign")
+                val slotPub = runCatching { session.getPublicKey(KeyRef.AUT) }.getOrNull()
+                val liveFp: String = when (val pub = slotPub) {
+                    is PublicKeyValues.Rsa ->
+                        SshWire.fingerprintOf(SshWire.rsaSshLine(pub.modulus, pub.publicExponent, ""))
+                    is PublicKeyValues.Ec ->
+                        SshWire.fingerprintOf(SshWire.ecSshLine(curveSshName(pub.curveParams), pub.encodedPoint, ""))
+                    is PublicKeyValues.Cv25519 -> {
+                        val blob = SshWire.sshString("ssh-ed25519".toByteArray()) +
+                            SshWire.sshString(pub.bytes)
+                        "SHA256:" + java.util.Base64.getEncoder().withoutPadding()
+                            .encodeToString(java.security.MessageDigest.getInstance("SHA-256").digest(blob))
+                    }
+                    else -> "unreadable/" + (slotPub?.javaClass?.simpleName ?: "empty")
+                }
+                if (expectedFingerprint != null && liveFp != expectedFingerprint) {
+                    Log.w(TAG, "refusing to sign: live=$liveFp expected=$expectedFingerprint")
+                    throw java.io.IOException(
+                        "refusing to sign: the card's AUTH key is $liveFp, expected " +
+                            "$expectedFingerprint — wrong card or stale enrollment")
+                }
+                // THE VERIFY = THE "OTHER USE" FLAVOR (extended=true,
+                // P2=0x82) — the AUT slot's INTERNAL AUTHENTICATE access
+                // condition; the signature-only verify (P2=0x81) answers
+                // 9000 but the authenticate then fails 0x6982.
+                try {
+                    session.verifyUserPin(pin, true)
+                } catch (e: com.yubico.yubikit.core.application.InvalidPinException) {
+                    val left = runCatching { session.pinStatus.attemptsUser }.getOrDefault(-1)
+                    val msg = if (left >= 0) "wrong OpenPGP PIN — $left attempt(s) left before the key locks"
+                              else "wrong OpenPGP PIN"
+                    throw OpenPgpPinRejected(msg, e)
+                }
+                Log.i(TAG, "yubikit: PIN verified — INTERNAL AUTHENTICATE on the AUTH slot (touch if the LED blinks)")
+                val raw: ByteArray = when (val pub = slotPub) {
+                    is PublicKeyValues.Rsa -> {
+                        val modulusLen = (pub.modulus.bitLength() + 7) / 8
+                        require(payload.size <= modulusLen) {
+                            "the payload (${payload.size}B) exceeds the AUT modulus (${modulusLen}B)"
+                        }
+                        val block = ByteArray(modulusLen) { 0 }
+                        payload.copyInto(block, modulusLen - payload.size)
+                        try {
+                            session.authenticate(block)
+                        } catch (e: com.yubico.yubikit.core.smartcard.ApduException) {
+                            if (e.sw.toInt() == 0x6581) {
+                                throw java.io.IOException(
+                                    "the AUTH slot answered 0x6581 (command too long): an RSA-" +
+                                        "${pub.modulus.bitLength()} challenge exceeds this USB " +
+                                        "transport's INTERNAL AUTHENTICATE limit — use an EC " +
+                                        "or RSA-2048 AUTH key", e)
+                            }
+                            throw e
+                        }
+                    }
+                    is PublicKeyValues.Ec -> {
+                        // ECDSA: BOTH operations take the RAW digest — the
+                        // DigestInfo the RSA path built is stripped here.
+                        val hash = SshRsaPkcs1.digestWithin(payload)
+                            ?: throw java.io.IOException(
+                                "the EC slot needs the hashed payload — an unrecognized DigestInfo")
+                        require(hash.size * 8 <= pub.curveParams.bitLength) {
+                            "the digest exceeds the ${pub.curveParams.bitLength}-bit key"
+                        }
+                        session.authenticate(hash)
+                    }
+                    is PublicKeyValues.Cv25519 -> {
+                        // Ed25519: PureEdDSA over the RAW material.
+                        session.authenticate(payload)
+                    }
+                    else -> throw java.io.IOException(
+                        "the AUTH slot's key type is unsupported for SSH auth")
+                }
+                val algName = when (slotPub) {
+                    is PublicKeyValues.Rsa -> "ssh-rsa"
+                    is PublicKeyValues.Ec -> "ecdsa-sha2-" + curveSshName(slotPub.curveParams)
+                    is PublicKeyValues.Cv25519 -> "ssh-ed25519"
+                    else -> "ssh-rsa"
+                }
+                return Pair(algName, raw)
+            } finally {
+                session.close()
+            }
+        } finally {
+            runCatching { connection.close() }
+        }
+    }
+
     private fun kdfParamsFor(curve: com.yubico.yubikit.core.keys.EllipticCurveValues): Pair<Int, Int> {
         return when (curve.bitLength) {
             in 0..256 -> Pair(8, 7)   // SHA-256, AES-128

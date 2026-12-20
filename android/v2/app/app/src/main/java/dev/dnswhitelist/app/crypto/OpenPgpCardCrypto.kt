@@ -174,10 +174,11 @@ object OpenPgpCardCrypto {
                 // BC recovers the session key THROUGH the factory (the card
                 // op + the strip, or the software decrypt; BC confirms the
                 // checksum — a wrong PKESK throws here) and then decrypts
-                // the SEIPD.
-                val sessionKey = pkesk.getSessionKey(usedFactory)
-                val dataStream = pkesk.getDataStream(
-                    BcSessionKeyDataDecryptorFactory(sessionKey))
+                // the SEIPD. The ONE-CALL form: the factory recovers the
+                // session key AND provides the stream (the split
+                // getDataStream(SessionKeyDataDecryptorFactory) overload
+                // is deprecated in bcpg 1.77).
+                val dataStream = pkesk.getDataStream(usedFactory)
                 val plain = unpack(dataStream)
                 // The MDC verification: BC's verify() drains the stream and
                 // RETURNS the verdict (it does not throw) — a tampered

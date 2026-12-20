@@ -110,8 +110,9 @@ self-contained crypto + sync stack (`dev.dnswhitelist.app.crypto`,
 |---|---|
 | `SignedExport` | the `DNSWLEXPORT1` container (screenlock-signed, self-describing pubkey) + the OpenPGP encryption to N recipients |
 | `OpenPgpCardCrypto` | the bcpg framing (SEIPD v1, MDC-fail-closed, the PKESK dispatch card-first) — the card seam is a plain lambda |
-| `YubiKeyCard` | the USB-OTG OpenPGP session (YubiKit): DEC-slot enrollment (fingerprint self-check), PSO:DEC decrypt (extended PIN verify — the op order is load-bearing), USB permission |
-| `SshKeyManager` + `SshSyncTransport` | the screenlock-gated SSH identity (Android Keystore RSA-3072) + the JGit/JSch push transport (TOFU host keys, stderr-tail diagnostics) |
+| `YubiKeyCard` | the USB-OTG OpenPGP session (YubiKit): DEC-slot enrollment (fingerprint self-check), PSO:DEC decrypt (extended PIN verify — the op order is load-bearing), AUTH-slot OpenSSH line export + INTERNAL AUTHENTICATE SSH userauth, USB permission |
+| `SshKeyManager` + `SshSyncTransport` | the dual-source SSH identity (Android Keystore RSA-3072 screenlock-gated, or YubiKey AUTH slot over USB) + the JGit/JSch push transport (TOFU `known_hosts`, stderr-tail diagnostics) |
+| `SshWire` + `SshRsaPkcs1` | RFC 4253/5656 OpenSSH line & ECDSA `mpint r \|\| mpint s` sig formatting + DigestInfo framing/stripping |
 | `SyncClient` + `SyncStore` | the separate sync repo (filesDir/sync-repo — NOT the whitelist audit repo), the recipients index, the remote state |
 
 Trust notes:
