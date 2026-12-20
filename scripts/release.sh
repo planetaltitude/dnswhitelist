@@ -816,17 +816,15 @@ cmd_publish() {
     if command -v gh >/dev/null 2>&1; then
       if gh release view "$MAIN_TAG" >/dev/null 2>&1; then
         echo "release $MAIN_TAG exists — (re-)uploading artifacts"
-        # Sweep stale redteam-v* assets from earlier publishes on this
-        # tag (e.g. a bare publish that attached a different redteam
-        # version before a follow-up upload): --clobber only replaces
-        # same-named assets, so old versions otherwise accumulate forever.
+        # Warn (never auto-delete) if the release already holds redteam-v*
+        # assets from another version: --clobber only replaces same-named
+        # assets, so mismatched strays stay visible for manual review.
         local old_asset
         while IFS= read -r old_asset; do
           [ -n "$old_asset" ] || continue
           case "$old_asset" in
             "$RT_PREFIX"-*) ;;
-            *) gh release delete-asset "$MAIN_TAG" "$old_asset" -y >/dev/null 2>&1 \
-                 && echo "    removed stale asset: $old_asset" || true ;;
+            *) echo "[!] warning: existing release $MAIN_TAG has mismatched redteam asset: $old_asset (not deleted automatically)" ;;
           esac
         done < <(gh release view "$MAIN_TAG" --json assets -q '.assets[].name' 2>/dev/null | grep '^dnswhitelist-redteam-v' || true)
         gh release upload "$MAIN_TAG" --clobber \
