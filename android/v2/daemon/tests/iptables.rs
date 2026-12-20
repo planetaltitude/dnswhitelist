@@ -445,10 +445,10 @@ fn test_ipv6_block_and_teardown_symmetric() {
         &cfg,
         &dns_whitelist_daemon::config::V6Plane { ifaces: vec![] },
     )
-        .iter()
-        .filter(|(f, _)| *f == "v6")
-        .map(|(_, c)| c.join(" "))
-        .collect();
+    .iter()
+    .filter(|(f, _)| *f == "v6")
+    .map(|(_, c)| c.join(" "))
+    .collect();
     let teardown: Vec<String> = build_ipv6_teardown_commands(&cfg)
         .iter()
         .filter(|(f, _)| *f == "v6")
@@ -1564,7 +1564,17 @@ fn guard_chains_ride_the_setup_stream() {
     assert!(s.contains("-F DNSWL_INPUT"), "{}", s);
     assert!(s.contains("-A DNSWL_INPUT -i lo -j RETURN"));
     assert!(s.contains("-A DNSWL_INPUT -j DROP"));
-    assert!(s.contains("-A DNSWL_OUTPUT -o tun+ -p tcp --dport 853 -j ACCEPT"));
+    // DNSWL_OUTPUT: the uid-0 tunnel exemptions (tcp/853 shown; tcp/443
+    // is GONE — the all-UID :443 ACCEPT was an AFWall/fw_OUTPUT bypass)
+    assert!(
+        s.contains("-A DNSWL_OUTPUT -o tun+ -m owner --uid-owner 0 -p tcp --dport 853 -j ACCEPT")
+    );
+    assert!(!s.contains("--dport 443"));
+    // the off-tunnel DNS lockdown (netd's PROTECTED_FROM_VPN probes die here)
+    assert!(s.contains("-A DNSWL_OUTPUT -p udp --dport 53 -j REJECT"));
+    assert!(s.contains("-A DNSWL_OUTPUT -p tcp --dport 53 -j REJECT"));
+    assert!(s.contains("-A DNSWL_OUTPUT -p tcp --dport 853 -j REJECT"));
+    assert!(s.contains("-A DNSWL_OUTPUT -p udp --dport 853 -j REJECT"));
     assert!(s.contains("-A DNSWL_FWD_CONFINE -o tun+ -j RETURN"));
     assert!(s.contains("-A DNSWL_FWD_CONFINE -o wlan1 -j RETURN"));
     assert!(s.contains("-A DNSWL_FWD_CONFINE -o eth0 -j RETURN"));
@@ -1626,7 +1636,13 @@ fn guard_rides_the_v6_stream() {
     let cfg = make_cfg();
     let s = build_setup_stream_v6(&cfg);
     assert!(s.contains("-A DNSWL_INPUT -i lo -j RETURN"));
-    assert!(s.contains("-A DNSWL_OUTPUT -o tun+ -p udp --dport 53 -j ACCEPT"));
+    // the v6 stream carries the SAME lockdown shape: off-tunnel v6
+    // :53/:853 REJECT (the connectivity probes' v6 leg dies here too)
+    assert!(
+        s.contains("-A DNSWL_OUTPUT -o tun+ -m owner --uid-owner 0 -p udp --dport 53 -j ACCEPT")
+    );
+    assert!(s.contains("-A DNSWL_OUTPUT -p udp --dport 53 -j REJECT"));
+    assert!(s.contains("-A DNSWL_OUTPUT -p tcp --dport 853 -j REJECT"));
     assert!(s.contains("-j DNSWL_INPUT"));
     assert!(s.contains("-I FORWARD 2 -i wlan1 -j DNSWL_FWD_CONFINE"));
 }
@@ -1933,11 +1949,9 @@ fn test_v6_plane_demotes_the_forward_rejects_per_iface() {
     for iface in ["wlan1", "eth0"] {
         for port in ["53", "853"] {
             assert!(
-                block
-                    .iter()
-                    .any(|c| c.contains(&format!("-o {} ", iface))
-                        && c.contains(&format!("--dport {} ", port))
-                        && c.contains("REJECT")),
+                block.iter().any(|c| c.contains(&format!("-o {} ", iface))
+                    && c.contains(&format!("--dport {} ", port))
+                    && c.contains("REJECT")),
                 "the v6 egress REJECT must stay for {} :{}",
                 iface,
                 port
@@ -1982,8 +1996,9 @@ fn test_v6_plane_demotes_the_forward_rejects_per_iface() {
     assert!(v6
         .iter()
         .any(|c| c == "-C FORWARD -m comment --comment dnswhitelist -j WHITELIST"));
-    assert!(v6.iter().any(|c| c
-        == "-I FORWARD 1 -m comment --comment dnswhitelist -j WHITELIST"));
+    assert!(v6
+        .iter()
+        .any(|c| c == "-I FORWARD 1 -m comment --comment dnswhitelist -j WHITELIST"));
     assert!(v6
         .iter()
         .any(|c| c.contains("-C WHITELIST") && c.contains("--dport 853")));

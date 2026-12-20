@@ -59,7 +59,8 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - AFWall+ is OPTIONAL: per-app OUTPUT policy for the phone's own
   traffic, configured entirely in its UI — no custom script. The app
   manages its own firewall surface directly (the `DNSWL_INPUT` INPUT
-  default-deny + the `DNSWL_OUTPUT` tunnel exemptions, applied and
+  default-deny + the `DNSWL_OUTPUT` uid-0 tunnel exemptions and the
+  off-tunnel `:53`/`:853` REJECT lockdown, applied and
   re-asserted by the supervisor above AFWall's chains), with or
   without AFWall+ present. [`afwall_custom.sh`](afwall_custom.sh) is
   optional-legacy: extra daemon-down hardening for installs that want

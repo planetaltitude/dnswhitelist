@@ -26,11 +26,13 @@ tether client (wlan1)
   │    └─▶ INPUT: DNSWL_INPUT :5353 RETURN (static)
   │         └─ inline: ctstate DNAT :5353 ACCEPT ─▶ resolver
   │              ├─ whitelist judge ─ non-whitelisted: REFUSED (fail-closed DNS)
-  │              ├─ whitelisted: upstream DoT :853 ─▶ DNSWL_OUTPUT -o tun+ ACCEPT
+  │              ├─ whitelisted: upstream DoT :853 ─▶ DNSWL_OUTPUT -o tun+ uid0 ACCEPT
   │              │    ─▶ tun0 ─▶ VPN ─▶ answer ─▶ pair learned
   │              │    └─ [pair-arm gate: reply holds ≤250ms until the allow rule arms]
   │              └─ reply: SO_BINDTODEVICE=wlan1, sport 5353
   │                   ─▶ OUTPUT: DNSWL_OUTPUT sport-5353 ACCEPT (above AFWall) ✓
+  │                        (off-tunnel :53/:853 → DNSWL_OUTPUT REJECT — the
+  │                         PROTECTED_FROM_VPN connectivity probes die here)
   │
   └─ IP packet ─▶ FORWARD (v4):
        1  -j WHITELIST (daemon)

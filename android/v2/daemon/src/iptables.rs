@@ -176,25 +176,107 @@ pub fn guard_input_rules() -> Vec<Vec<String>> {
     ]
 }
 
-/// DNSWL_OUTPUT's contents — the tunnel exemptions: tunnel-bound
-/// 53/853/443 terminal-ACCEPT above AFWall's jump (the daemon's own
-/// DoT egress survives AFWall's default-deny), then the resolver
-/// replies' ACCEPT: sport-5353 udp/tcp on ANY iface. The reply ACCEPT
-/// is the structural AFWall-independence fix — the replies ACCEPT in
-/// OUR chain before AFWall's jump is ever reached, so AFWall's
-/// rebuild cycles (which wipe our uid-0 RETURN inside its chains)
-/// cannot blackhole them. Everything else falls through to AFWall's
-/// per-app policy. No uid-0 exemption. Mirror of
-/// `DnswlFirewall.outputRules`; locked to the Kotlin side by
+/// DNSWL_OUTPUT's contents — the static lockdown+exemption shape:
+///   -o lo RETURN (netd's local proxy/IPC untouched)
+///   -o tun+ uid-0 ACCEPTs: the daemon's upstream egress (udp/53,
+///     tcp/53, tcp/853) above AFWall's jump — uid-scoped so no app can
+///     ride the exemptions; tcp/443 is GONE (the daemon never uses it,
+///     and an all-UID tun+ :443 ACCEPT let every app bypass
+///     fw_OUTPUT/bw_OUTPUT/AFWall for all HTTPS)
+///   the resolver replies' ACCEPT: udp sport-5353 uid-0; tcp
+///     sport-5353 by CONNTRACK (ESTABLISHED,RELATED) — the split is
+///     deliberate: xt_owner evaluates FALSE for TCP server-side
+///     SYN-ACK (TCP_NEW_SYN_RECV) and TIME_WAIT segments (sk_socket ==
+///     NULL in owner_mt()), so a uid-0 TCP rule would blackhole every
+///     TCP DNS reply under AFWall; conntrack matches the
+///     kernel-generated segments while an app's outbound NEW TCP from
+///     sport 5353 stays governed
+///   -o tun+ RETURN: everything else tunnel-bound falls DOWN to
+///     netd/AFWall/OS policy (no bypass)
+///   off-tunnel :53/:853 REJECT (ANY uid — incl. netd/NetworkStack's
+///     PROTECTED_FROM_VPN connectivity probes, which bypass VpnService
+///     even under Always-on + block-without-VPN) — the probes die at
+///     DNS resolution, never hitting the wire; v4 AND v6 both carry
+///     the same shape
+/// Always-on/static: captive-portal sign-in and a Mullvad API-IP
+/// rotation while tun0 is down need manual/network workarounds —
+/// deliberate fail-closed (documented limit, FIREWALL_DESIGN.md).
+/// Mirror of `DnswlFirewall.outputRules`; locked to the Kotlin side by
 /// `guard_mirror.spec` (both suites assert against it).
 pub fn guard_output_rules() -> Vec<Vec<String>> {
     vec![
-        v(&["-o", "tun+", "-p", "udp", "--dport", "53", "-j", "ACCEPT"]),
-        v(&["-o", "tun+", "-p", "tcp", "--dport", "53", "-j", "ACCEPT"]),
-        v(&["-o", "tun+", "-p", "tcp", "--dport", "853", "-j", "ACCEPT"]),
-        v(&["-o", "tun+", "-p", "tcp", "--dport", "443", "-j", "ACCEPT"]),
-        v(&["-p", "udp", "--sport", "5353", "-j", "ACCEPT"]),
-        v(&["-p", "tcp", "--sport", "5353", "-j", "ACCEPT"]),
+        v(&["-o", "lo", "-j", "RETURN"]),
+        v(&[
+            "-o",
+            "tun+",
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-p",
+            "udp",
+            "--dport",
+            "53",
+            "-j",
+            "ACCEPT",
+        ]),
+        v(&[
+            "-o",
+            "tun+",
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-p",
+            "tcp",
+            "--dport",
+            "53",
+            "-j",
+            "ACCEPT",
+        ]),
+        v(&[
+            "-o",
+            "tun+",
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-p",
+            "tcp",
+            "--dport",
+            "853",
+            "-j",
+            "ACCEPT",
+        ]),
+        v(&[
+            "-m",
+            "owner",
+            "--uid-owner",
+            "0",
+            "-p",
+            "udp",
+            "--sport",
+            "5353",
+            "-j",
+            "ACCEPT",
+        ]),
+        v(&[
+            "-m",
+            "conntrack",
+            "--ctstate",
+            "ESTABLISHED,RELATED",
+            "-p",
+            "tcp",
+            "--sport",
+            "5353",
+            "-j",
+            "ACCEPT",
+        ]),
+        v(&["-o", "tun+", "-j", "RETURN"]),
+        v(&["-p", "udp", "--dport", "53", "-j", "REJECT"]),
+        v(&["-p", "tcp", "--dport", "53", "-j", "REJECT"]),
+        v(&["-p", "tcp", "--dport", "853", "-j", "REJECT"]),
+        v(&["-p", "udp", "--dport", "853", "-j", "REJECT"]),
     ]
 }
 
@@ -1081,7 +1163,12 @@ pub fn v6_whitelist_chain_bodies(
     conntrack.extend(comment_args(cfg));
     conntrack.extend(target.to_vec());
     out.push((false, conntrack));
-    let rej = vec!["-j".to_string(), "REJECT".to_string(), "--reject-with".to_string(), "icmp-port-unreachable".to_string()];
+    let rej = vec![
+        "-j".to_string(),
+        "REJECT".to_string(),
+        "--reject-with".to_string(),
+        "icmp-port-unreachable".to_string(),
+    ];
     let _ = rej;
     let mut tail_rej = comment_args(cfg);
     tail_rej.extend([
@@ -1252,11 +1339,7 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
         }
         // the FORWARD jump: -I 1 in-stream (topmost; the per-call
         // re-assert's -C/-I pair keeps it seated against displacement)
-        let mut jump = vec![
-            "-I".to_string(),
-            "FORWARD".to_string(),
-            "1".to_string(),
-        ];
+        let mut jump = vec!["-I".to_string(), "FORWARD".to_string(), "1".to_string()];
         jump.extend(comment_args(cfg));
         jump.extend(["-j".to_string(), chain.clone()]);
         filter_ops.push(jump.join(" "));
@@ -2443,7 +2526,11 @@ pub fn build_iptables_commands_with_ipsets(
     // the v6 plane's re-assert: the FORWARD jump + the v6 WHITELIST
     // chain's contents (-C-gated; the AFWall-flush self-heal) — empty
     // plane = no ops (the REJECT plane above governs)
-    cmds.extend(build_v6_plane_reassert_commands(cfg, &plane, current_generation()));
+    cmds.extend(build_v6_plane_reassert_commands(
+        cfg,
+        &plane,
+        current_generation(),
+    ));
     cmds.extend(build_ipset_reassert_commands(cfg, ipsets));
     cmds
 }

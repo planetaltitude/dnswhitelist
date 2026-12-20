@@ -602,77 +602,82 @@ impl<'a> Supervisor<'a> {
     /// 2 (the phone-wide INPUT baseline judges before everything of
     /// ours); OUTPUT carries only the guard's jump. Two independent
     /// position-1 claimants would war — the layout is ONE fact, rebuilt
-    /// together when either half is displaced. v4 (the incumbent
-    /// re-asserts are v4; the v6 jumps ride the bring-up restore).
+    /// together when either half is displaced.
+    /// BOTH families: a displaced/flushed ip6tables OUTPUT or INPUT jump
+    /// must re-seat too (v6 guard drift would otherwise stand forever —
+    /// the off-tunnel v6 :53/:853 REJECTs live in DNSWL_OUTPUT).
     fn reassert_guard_builtin_jumps(&mut self) {
         let (in_chain, _, _) = crate::iptables::chain_names();
         let layouts: Vec<(&str, &str, Option<&str>)> = vec![
             ("INPUT", crate::iptables::GUARD_INPUT_CHAIN, Some(in_chain)),
             ("OUTPUT", crate::iptables::GUARD_OUTPUT_CHAIN, None),
         ];
-        for (builtin, guard_chain, below) in layouts {
-            let out = self
-                .ipt
-                .run_capture(&("v4", vec!["-S".into(), builtin.into()]));
-            if out.is_empty() {
-                continue; // capture failed: skip this chain this cycle
-            }
-            let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
-            let guard_at_1 = rules
-                .first()
-                .map(|l| l.contains(&format!("-j {}", guard_chain)))
-                .unwrap_or(false);
-            let below_ok = match below {
-                None => true,
-                Some(chain) => rules
-                    .get(1)
-                    .map(|l| l.contains(&format!("-j {}", chain)))
-                    .unwrap_or(false),
-            };
-            if guard_at_1 && below_ok {
-                continue; // the layout holds
-            }
-            (self.ipt.log)(format!(
-                "[*] Re-asserting guard layout ({}: {} at 1{})",
-                builtin,
-                guard_chain,
-                below.map(|c| format!(", {} at 2", c)).unwrap_or_default(),
-            ));
-            // delete every variant of BOTH jumps (marked first, then the
-            // bare legacy shape — reassert_forward_jump's parity), then
-            // rebuild the layout top-down
-            let mut targets: Vec<&str> = vec![guard_chain];
-            if let Some(chain) = below {
-                targets.push(chain);
-            }
-            for t in &targets {
-                for variant in 0..2 {
-                    for _ in 0..4 {
-                        let mut d: Vec<String> =
-                            vec!["-D".into(), builtin.into(), "-j".into(), t.to_string()];
-                        if variant == 0 {
-                            d.extend(crate::iptables::comment_args(self.cfg));
-                        }
-                        if !self.ipt.run_gated(&("v4", d)) {
-                            break;
+        for family in ["v4", "v6"] {
+            for (builtin, guard_chain, below) in &layouts {
+                let out = self
+                    .ipt
+                    .run_capture(&(family, vec!["-S".into(), (*builtin).into()]));
+                if out.is_empty() {
+                    continue; // capture failed: skip this chain this cycle
+                }
+                let rules: Vec<&str> = out.lines().filter(|l| l.starts_with("-A ")).collect();
+                let guard_at_1 = rules
+                    .first()
+                    .map(|l| l.contains(&format!("-j {}", guard_chain)))
+                    .unwrap_or(false);
+                let below_ok = match below {
+                    None => true,
+                    Some(chain) => rules
+                        .get(1)
+                        .map(|l| l.contains(&format!("-j {}", chain)))
+                        .unwrap_or(false),
+                };
+                if guard_at_1 && below_ok {
+                    continue; // the layout holds
+                }
+                (self.ipt.log)(format!(
+                    "[*] Re-asserting guard layout ({} {}: {} at 1{})",
+                    family,
+                    builtin,
+                    guard_chain,
+                    below.map(|c| format!(", {} at 2", c)).unwrap_or_default(),
+                ));
+                // delete every variant of BOTH jumps (marked first, then the
+                // bare legacy shape — reassert_forward_jump's parity), then
+                // rebuild the layout top-down
+                let mut targets: Vec<&str> = vec![guard_chain];
+                if let Some(chain) = below {
+                    targets.push(chain);
+                }
+                for t in &targets {
+                    for variant in 0..2 {
+                        for _ in 0..4 {
+                            let mut d: Vec<String> =
+                                vec!["-D".into(), (*builtin).into(), "-j".into(), (*t).into()];
+                            if variant == 0 {
+                                d.extend(crate::iptables::comment_args(self.cfg));
+                            }
+                            if !self.ipt.run_gated(&(family, d)) {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            let insert_at = |self_: &mut Self, pos: u32, target: &str| {
-                let mut i: Vec<String> = vec![
-                    "-I".into(),
-                    builtin.into(),
-                    pos.to_string(),
-                    "-j".into(),
-                    target.into(),
-                ];
-                i.extend(crate::iptables::comment_args(self_.cfg));
-                self_.ipt.run_gated(&("v4", i));
-            };
-            insert_at(self, 1, guard_chain);
-            if let Some(chain) = below {
-                insert_at(self, 2, chain);
+                let mut insert_at = |pos: u32, target: &str| {
+                    let mut i: Vec<String> = vec![
+                        "-I".into(),
+                        (*builtin).into(),
+                        pos.to_string(),
+                        "-j".into(),
+                        target.into(),
+                    ];
+                    i.extend(crate::iptables::comment_args(self.cfg));
+                    self.ipt.run_gated(&(family, i));
+                };
+                insert_at(1, guard_chain);
+                if let Some(chain) = below {
+                    insert_at(2, chain);
+                }
             }
         }
     }

@@ -167,7 +167,8 @@ image by avbroot) — what the phone is missing is the **manager app**:
 4. AFWall+ is OPTIONAL (per-app OUTPUT policy, configured in its UI —
    no custom script): the app applies and re-asserts its own firewall
    surface directly — the `DNSWL_INPUT` INPUT default-deny and the
-   `DNSWL_OUTPUT` tunnel exemptions, layered above AFWall's chains.
+   `DNSWL_OUTPUT` uid-0 tunnel exemptions + the off-tunnel
+   `:53`/`:853` REJECT lockdown, layered above AFWall's chains.
    [`v2/afwall_custom.sh`](v2/afwall_custom.sh) is optional-legacy
    hardening (see its header). Ownership rationale:
    [`v2/docs/APK_SCOPE_v2.md`](v2/docs/APK_SCOPE_v2.md) §5.

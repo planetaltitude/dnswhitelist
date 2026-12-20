@@ -19,9 +19,18 @@ tag (monotonic; v1.2.8 shipped 441)..
   - `DNSWL_INPUT` — the phone-wide INPUT default-deny (lo,
     established, DHCP, tether-DNS RETURNs; everything else NEW drops),
     alive in every daemon state;
-  - `DNSWL_OUTPUT` — the tunnel exemptions (tunnel-bound 53/853/443
-    ACCEPT, above AFWall's jump) — the daemon's upstream egress rides
-    the VPN like everyone else's traffic; **no uid-0 exemption**;
+  - `DNSWL_OUTPUT` — the static lockdown + the uid-0 exemptions
+    (above AFWall's jump, v4 AND v6): loopback RETURN; the daemon's
+    tunnel-bound upstream (udp/tcp `:53`, tcp `:853`) ACCEPT for
+    **uid 0 only** — tcp/443 is gone (an all-UID tun+ :443 ACCEPT let
+    every app bypass fw_OUTPUT/bw_OUTPUT/AFWall for all HTTPS); the
+    resolver replies' ACCEPT (udp sport-5353 by uid-0, tcp
+    sport-5353 by conntrack — xt_owner evaluates FALSE for TCP
+    server-side SYN-ACK/TIME_WAIT segments, conntrack matches them
+    while an app's outbound NEW TCP from sport 5353 stays governed);
+    everything else tunnel-bound RETURNs DOWN to netd/AFWall/OS
+    policy; and the **off-tunnel `:53`/`:853` REJECT lockdown** (any
+    uid, both families — see the probe bullet below);
   - `DNSWL_FWD_CONFINE` — **the tether confinement: tethered clients
     can only egress via the VPN interface, in both switch states**.
     Daemon ON: the whitelist governs inside the tunnel (pairs,
@@ -30,6 +39,18 @@ tag (monotonic; v1.2.8 shipped 441)..
     while the confinement holds. The fail-safe: an intended-ON daemon
     crash leaves the persisting whitelist rules judging — fail-closed
     and visible.
+- **The off-tunnel DNS lockdown (the connectivity-probe fix)**:
+  Android's connectivity probes are `PROTECTED_FROM_VPN` — netd/
+  NetworkStack bypass VpnService even under Always-on + "Block
+  connections without VPN" (observed live: probe DNS hit the tether
+  server with Mullvad ON and blocking). The static `DNSWL_OUTPUT`
+  REJECTs kill off-tunnel `:53`/`:853` at DNS resolution — any uid,
+  v4 and v6 — so the probes never hit the wire and their follow-up
+  HTTP checks have no IP to reach. Always-on by design: with the
+  tunnel down the phone cannot resolve DNS off-tunnel (captive-portal
+  sign-in and a Mullvad API-IP rotation during the down window need
+  manual/network workarounds) — deliberate fail-closed, pinned as a
+  documented limit.
 - **AFWall+ custom script no longer required** — its INPUT plumbing is
   superseded by `DNSWL_INPUT`, its tunnel RETURNs by `DNSWL_OUTPUT`,
   and its per-iface FORWARD drops were dead rules (below VPN Hotspot's
@@ -84,12 +105,17 @@ tag (monotonic; v1.2.8 shipped 441)..
   (the rc3 walk's whole-table wipes came from the old shape).
 - **Single-writer split**: while the daemon runs, its own bring-up
   restore carries the guard chains (it knows the flag, AP-isolate, and
-  the tether set) — the supervisor applies only in the daemon-down
-  moments (pre-spawn, the death-hook, the disable stand-down, stop).
-  The two processes can no longer restore over each other; the
-  daemon's watchdog re-asserts the guard's jump layout (INPUT 1 /
-  OUTPUT 1 / the confinement seat below the whitelist jump) like it
-  re-asserts its own.
+  the tether set) — the supervisor's routine iptables surface is
+  DELETED (the 30s guard pass, the state-shaped INPUT, the
+  disable-time apply); what remains is ONE narrow fail-safe write at
+  the daemon-down moments (the death-hook, the give-up ladder,
+  ACTION_STOP — the confinement tightened for the respawn gap) plus
+  the disable-residue sweep. The two processes can no longer restore
+  over each other; the daemon's watchdog re-asserts the guard's jump
+  layout (INPUT 1 / OUTPUT 1 / the confinement seat below the
+  whitelist jump) like it re-asserts its own — **in both families
+  now** (a displaced ip6tables guard jump re-seats on the same
+  watchdog pass; the v6 off-tunnel DNS REJECTs live in that chain).
 - **The tether confinement's terminal rule drops ESTABLISHED too** —
   a `--ctstate NEW`-only tail let pre-existing conntrack entries ride
   through a lockdown (the rc3 report: a USB client fully open on its
@@ -129,15 +155,23 @@ tag (monotonic; v1.2.8 shipped 441)..
   sometimes"), and the per-network fwmarks are now tracked and logged
   (`reply anchor: <iface> … (netId N, table T, via …)`) as the
   verification points instead.
-- **The INPUT baseline is state-shaped by the signed toggle (rc6)**:
-  daemon ON = the strict `:5353` shape (the whitelist-only DNS);
-  daemon OFF = the netd-`:53` restore shape (the no-whitelist DNS via
-  the phone's own resolvers) — the lockdown maintained in both modes
-  (the clients reach the phone for DNS/DHCP only), and the shape keys
-  on the SIGNED toggle, not the process liveness: a crash with
-  intent-ON keeps the strict shape — the DNS fails closed, visibly.
-  The disable lands the restore shape at disable-time (the bounded
-  exit-wait + the apply), closing the 30-second dead-DNS window.
+- **The INPUT baseline is STATIC (the rc8 redesign; the previously
+  published rc's state-shaped predecessor is gone)**: both DNS ports
+  are RETURNed in INPUT at all times — `:5353` serves the daemon's
+  resolver when it runs; `--ctorigdstport 53` serves netd's proxy when
+  it doesn't (the deliberate-OFF's no-whitelist DNS). Each is harmless
+  in the state where it's "wrong", so the shape keys on NOTHING: no
+  flag-driven flip, no apply at disable-time, the same rules forever —
+  and the lockdown (the terminal DROP, NEW *and* INVALID) is
+  maintained in every state. A crash with intent-ON stays fail-closed:
+  the persisting PREROUTING REDIRECT keeps the clients' `:53`
+  intercepted to the dead `:5353` — the DNS dies visibly (no netd
+  fall-open). The disable path applies no guard write (the daemon's
+  leave-behind IS the OFF posture) but runs the **disable-residue
+  sweep** (an unclean daemon death on the disable transition must
+  leave no daemon-owned inline rule behind — the client-mode killer
+  was the per-tether-iface INPUT block-drop eating the phone's own
+  inbound DNS replies).
 - **The lifecycle + anti-thrash suite**: the enable/disable/crash/
   restart transition chains asserted end-to-end through the simulator,
   the re-assert cycles byte-stable (the re-assert war detector), the

@@ -14,7 +14,7 @@ one of them is a bug — fix both.
 | AFWall+ (optional) | per-app OUTPUT policy for the phone's traffic (its UI, no custom script) | its own apply cycle |
 | **VPN Hotspot** | **the tether→VPN masquerade and routing** (`-s <subnet> -o tun0 MASQUERADE` + its FORWARD accepts) — the whitelist stack assumes its service is ARMED; without it no tether client reaches the internet through the tunnel, in any daemon state | its own service lifecycle |
 | the supervisor (app, root) | the process lifecycle: the spawn/stop/the handoff lock — plus **ONE narrow fail-safe write**: at the daemon-down moments (the death-hook, the give-up ladder, ACTION_STOP) the guard chains are rewritten with the daemon-down confinement form (the tight fail-safe when the flag is ON — the respawn-gap window would otherwise be fail-open for client↔client when AP-isolate is off). The disable path applies NO guard write (the daemon's leave-behind is already the OFF posture) but DOES run the **disable-residue sweep**: an unclean daemon death on the disable transition would otherwise leave the daemon's marked inline rules live — the per-tether-iface INPUT block-drop among them, which eats the phone's own inbound DNS replies (the both-ends interaction, section F). Never a write while the daemon runs — the daemon is the single writer while up | the process lifecycle + the fail-safe write + the disable-residue sweep |
-| the daemon (root) | EVERYTHING iptables: the whitelist machinery (the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring), the confinement, **and the static INPUT/OUTPUT rulesets** (`DNSWL_INPUT` with both DNS RETURNs, `DNSWL_OUTPUT` with the tunnel exemptions and the sport-5353 LAN-reply ACCEPTs) + the reply anchoring (`SO_BINDTODEVICE` per reply) — the single writer, always | its own lifecycle (signed config = ground truth) |
+| the daemon (root) | EVERYTHING iptables: the whitelist machinery (the jump at FORWARD 1, pairs, cidrs, the P2P gate, the fail-closed tail, AP-isolate, tee, connmark generations, IP-hole monitoring), the confinement, **and the static INPUT/OUTPUT rulesets** (`DNSWL_INPUT` with both DNS RETURNs, `DNSWL_OUTPUT` with the uid-0 tunnel exemptions, the sport-5353 LAN-reply ACCEPTs, and the off-tunnel :53/:853 REJECT lockdown) + the reply anchoring (`SO_BINDTODEVICE` per reply) — the single writer, always | its own lifecycle (signed config = ground truth) |
 
 ## A. The tethered clients (FORWARD)
 
@@ -78,14 +78,30 @@ present but unreachable end-to-end while the REDIRECT stands (the
 REDIRECT rewrites the port before INPUT; only the conntrack ORIGINAL
 port still reads `:53`). No netd fall-open.
 
-## C. The phone's OUTPUT (`DNSWL_OUTPUT` — the tunnel exemptions)
+## C. The phone's OUTPUT (`DNSWL_OUTPUT` — the lockdown + the uid-0 exemptions)
+
+The static shape (v4 AND v6, family-identical): loopback RETURN, the
+uid-0 tunnel exemptions, the uid-0/conntrack reply ACCEPTs, the tun+
+RETURN, and the off-tunnel DNS/DoT REJECTs. `guard_mirror.spec`
+[output] is the fixture; both builders assert against it.
 
 | packet | verdict |
 |---|---|
-| tunnel-bound 53/853/443 (any uid, incl. the daemon) | ACCEPT at our layer (above AFWall's jump) |
-| the resolver's replies — udp/tcp sport :5353, ANY iface | ACCEPT at our layer (above AFWall's jump) — the structural AFWall-independence fix: the accept matches the listener-sourced replies **before the reverse-NAT** (the de-NAT runs at nat-POSTROUTING, after the filter), so it matches regardless of whether the reverse-NAT fires; AFWall's rebuild cycles cannot blackhole the replies through its uid-0-RETURN wipes. The open rc8-walk question is NOT AFWall's: whether the kernel reverse-NATs the sport to :53 (the client's validation pair) — the walk's entries cycled `[UNREPLIED]`, the instrument adjudicates |
-| tunnel-bound, other ports | falls through → AFWall's per-app policy (present) / the OS default (absent) |
-| non-tunnel (any uid incl. the daemon) | AFWall's per-app policy (present) / the OS default (absent) — **no uid-0 exemption** (the sport-5353 ACCEPT covers the resolver's replies; everything else the daemon emits is governed like any app's traffic) |
+| `-o lo` (netd's local proxy/IPC) | RETURN — untouched |
+| tunnel-bound `:53`/`:853`, **uid 0** (the daemon's upstream) | ACCEPT at our layer (above AFWall's jump) |
+| resolver replies — udp sport `:5353`, **uid 0** | ACCEPT at our layer (above AFWall's jump) — matched before the reverse-NAT (nat-POSTROUTING runs after filter), so the accept holds regardless of the reverse-NAT's fate; AFWall's rebuild cycles cannot blackhole the replies |
+| resolver replies — tcp sport `:5353`, `ESTABLISHED,RELATED` | ACCEPT at our layer — conntrack, NOT `-m owner`: xt_owner evaluates FALSE for TCP server-side SYN-ACK (`TCP_NEW_SYN_RECV`) and TIME_WAIT segments (`sk_socket == NULL` in `owner_mt()`), so a uid-0 TCP rule would blackhole every TCP DNS reply under AFWall; conntrack matches the kernel-generated segments while an app's outbound NEW TCP from sport 5353 stays governed |
+| tunnel-bound, other ports / non-root tunnel-bound | RETURN → AFWall's per-app policy (present) / the OS default (absent) — **no all-UID bypass**: the previous blanket `-o tun+ :53/:853/:443` ACCEPTs let ANY app skip fw_OUTPUT/bw_OUTPUT/AFWall (tcp/443 = all HTTPS); they are gone |
+| **off-tunnel `:53`/`:853` (ANY uid — incl. netd/NetworkStack)** | **REJECT** — the connectivity-probe lockdown. Android's probes are `PROTECTED_FROM_VPN`: they bypass VpnService even under Always-on + "Block connections without VPN" (observed live: probe DNS hit the tether server with Mullvad ON and blocking). The REJECT kills them at DNS resolution — the follow-up HTTP probes have no IP to reach — and closes every other off-tunnel DNS/DoT/DoQ leak, v4 and v6 |
+| off-tunnel non-DNS (Mullvad's WireGuard handshake, DHCP renewal) | falls through → the OS policy (the VPN's own egress and DHCP are exempt from it) — untouched at our layer |
+
+The off-tunnel lockdown is ALWAYS-ON/static: with `tun0` down, the
+phone itself cannot resolve DNS off-tunnel — captive-portal sign-in
+and a Mullvad API-IP rotation during the down window need manual or
+network-level workarounds. Deliberate fail-closed (see
+FIREWALL_DESIGN.md's documented limits). The per-tether-iface v6
+OUTPUT REJECTs (section G) remain as belt-and-braces beneath this
+chain — same verdict, never reached for :53/:853.
 
 ## D. P2P (client ↔ client — the whitelist's early-RETURNs + the confinement's tether↔tether RETURNs)
 

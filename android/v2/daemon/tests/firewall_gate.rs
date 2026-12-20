@@ -433,9 +433,9 @@ mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
-                v6_plane: std::sync::Mutex::new(
-                    dns_whitelist_daemon::config::V6Plane { ifaces: vec![] },
-                ),
+                v6_plane: std::sync::Mutex::new(dns_whitelist_daemon::config::V6Plane {
+                    ifaces: vec![],
+                }),
                 v6_plane_active: std::sync::atomic::AtomicBool::new(false),
                 v6_udp: std::sync::Mutex::new(None),
                 udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -958,9 +958,11 @@ mod war {
 
     /// The V6 bring-up layout: family-identical guard shapes. The v6
     /// FORWARD has NO whitelist jump by design (v6 judging is the
-    /// inline fail-closed REJECTs), and the built-in-flush recovery is
-    /// v4-scoped — the v6 jumps return via the flush-detected bring-up
-    /// re-run — so this is asserted only straight after bring-up.
+    /// inline fail-closed REJECTs). The guard-jump re-assert covers
+    /// BOTH families now (the v6 INPUT/OUTPUT jumps are re-seated by
+    /// the same watchdog pass — v6 guard drift no longer waits for a
+    /// flush-detected bring-up re-run); the FORWARD machinery remains
+    /// v4-scoped by design.
     fn assert_v6_bringup_layout(env: &FakeEnv) {
         let rules = state_rules(env);
         let count = |chain: &str, toks: &str| -> usize {

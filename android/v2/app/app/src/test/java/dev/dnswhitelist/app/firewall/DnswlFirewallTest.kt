@@ -196,16 +196,59 @@ class DnswlFirewallTest {
      *  AFWALL chain carries only the REJECT — the wiped state). The
      *  resolver's reply (sport :5353, any iface) must still ACCEPT at
      *  OUR layer, above AFWall's jump — the rebuild cycle cannot
-     *  blackhole the replies. The contrast row: a non-reply packet
-     *  still falls through to AFWall's REJECT. */
+     *  blackhole the replies.
+     *
+     *  The replies are uid-0-scoped now (UDP by owner, TCP by
+     *  conntrack): a non-root process emitting from sport 5353
+     *  (spoofed mDNS-style) must NOT ride the exemption. The TCP
+     *  variant keys on ESTABLISHED,RELATED because xt_owner evaluates
+     *  FALSE for TCP server-side SYN-ACK / TIME_WAIT segments
+     *  (sk_socket == NULL in owner_mt()) — conntrack matches those
+     *  kernel-generated segments while an app's outbound NEW TCP from
+     *  sport 5353 stays governed. */
     @Test
     fun reply_sport5353_acceptsAboveAfwall_despiteWipedUidReturn() {
         val ipt = systemIpt(daemonOn = true, afwall = true)
         // the resolver's replies — udp and tcp, tether and non-tether ifaces
-        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 5353, dport = 40000, outIf = "eth0")))
-        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "tcp", sport = 5353, dport = 40001, outIf = "wlan1")))
+        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 5353, dport = 40000, outIf = "eth0", uid = 0)))
+        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "tcp", sport = 5353, dport = 40001, outIf = "wlan1", uid = 0, ctstate = "ESTABLISHED")))
         // the contrast: everything else the phone emits still dies at AFWall
         assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 40000, dport = 443, outIf = "eth0")))
+        // the uid scoping is real: a non-root sport-5353 sender (udp) and
+        // an outbound NEW tcp sport-5353 flow both fall to AFWall's REJECT
+        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 5353, dport = 40000, outIf = "eth0", uid = 20000)))
+        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "tcp", sport = 5353, dport = 40001, outIf = "eth0", uid = 0, ctstate = "NEW")))
+    }
+
+    /** The off-tunnel DNS lockdown: netd/NetworkStack's connectivity
+     *  probes are PROTECTED_FROM_VPN — they bypass VpnService (Mullvad
+     *  "block connections without VPN" does not stop them) and egress
+     *  via the physical iface. The static :53/:853 REJECTs kill them
+     *  at DNS resolution, ANY uid, v4 AND v6 — before the packets hit
+     *  the wire. The contrast rows: loopback (:53 to netd's local
+     *  proxy) and the tunnel egress stay open; off-tunnel NON-DNS
+     *  (Mullvad's WireGuard handshake, DHCP renewal) is untouched. */
+    @Test
+    fun posture_offTunnelDnsKilled_probesAndLeaks() {
+        val ipt = systemIpt(daemonOn = true, afwall = true)
+        // the probe DNS dies at resolution — every uid, every off-tunnel iface
+        for (outIf in listOf("wlan0", "eth0", "rmnet0")) {
+            assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", dport = 53, sport = 40000, outIf = outIf, uid = 0)))
+            assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "tcp", dport = 53, sport = 40000, outIf = outIf, uid = 9999)))
+            assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "tcp", dport = 853, sport = 40000, outIf = outIf, uid = 9999)))
+            assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(proto = "udp", dport = 853, sport = 40000, outIf = outIf, uid = 9999)))
+        }
+        // the v6 family carries the same shape (same stream, both families)
+        assertFalse(verdict(ipt, Family.V6, "OUTPUT", Packet(proto = "udp", dport = 53, sport = 40000, outIf = "wlan0", uid = 0)))
+        assertFalse(verdict(ipt, Family.V6, "OUTPUT", Packet(proto = "tcp", dport = 853, sport = 40000, outIf = "wlan0", uid = 9999)))
+        // loopback DNS (netd's local proxy) and off-tunnel NON-DNS are
+        // untouched at OUR layer: no AFWall in the picture — the
+        // loopback RETURN and the fall-through are the proof (Mullvad's
+        // WireGuard handshake and the DHCP renewal keep flowing)
+        val bare = systemIpt(daemonOn = true, afwall = false)
+        assertTrue(verdict(bare, Family.V4, "OUTPUT", Packet(proto = "udp", dport = 53, sport = 40000, outIf = "lo", uid = 9999)))
+        assertTrue(verdict(bare, Family.V4, "OUTPUT", Packet(proto = "udp", dport = 51820, sport = 40000, outIf = "wlan0", uid = 0, ctstate = "NEW")))
+        assertTrue(verdict(bare, Family.V4, "OUTPUT", Packet(proto = "udp", sport = 68, dport = 67, outIf = "wlan0", uid = 0)))
     }
 
     // ---- the mini packet evaluator (test-only): walks a chain the way
@@ -229,6 +272,11 @@ class DnswlFirewallTest {
         val dst: String = "",
         val ctstate: String = "NEW",
         val connmark: Long = 0,
+        /** The sending process's uid (xt_owner): 0 = root (the daemon),
+         *  the default = an ordinary app uid. The DNSWL_OUTPUT
+         *  exemptions are uid-0-scoped, so a packet's uid decides
+         *  whether it rides them. */
+        val uid: Int = 20000,
     )
 
     private sealed interface Verdict {
@@ -259,6 +307,7 @@ class DnswlFirewallTest {
                 // before INPUT (the post-NAT port can never match) —
                 // the pre-NAT tuple's :53 is what the rule keys on.
                 "--ctorigdstport" -> if (p.dport != t[i + 1].toIntOrNull()) return false
+                "--uid-owner" -> if (p.uid != t[i + 1].toIntOrNull()) return false
                 "--sport" -> if (p.sport != t[i + 1].toIntOrNull()) return false
                 "-d" -> if (p.dst.isNotEmpty() && !addrMatch(p.dst, t[i + 1])) return false
                 "-s" -> if (p.src.isNotEmpty() && !addrMatch(p.src, t[i + 1])) return false
@@ -275,7 +324,7 @@ class DnswlFirewallTest {
             }
             i += when (t[i]) {
                 "-i", "-o", "-p", "--dport", "--dports", "--sport", "--sports", "-d", "-s", "--ctstate",
-                "--ctorigdstport",
+                "--ctorigdstport", "--uid-owner",
                 "--mark", "--reject-with", "--comment", "--to-ports" -> 2
                 else -> 1
             }
@@ -459,17 +508,25 @@ class DnswlFirewallTest {
         // listener. Not assertable at this model's layer.
     }
 
-    /** ON: the daemon's upstream egress rides the tunnel — the tun+
-     *  ACCEPT sits ABOVE AFWall's jump (terminal at our layer, matching
-     *  the legacy script's in-chain RETURN semantics); a NON-tunnel
-     *  send falls through to AFWall's per-app policy — the daemon is
-     *  NOT privileged. */
+    /** ON: the daemon's upstream egress rides the tunnel — the uid-0
+     *  tun+ ACCEPT sits ABOVE AFWall's jump (terminal at our layer);
+     *  a NON-root tunnel-bound send no longer rides the exemption (it
+     *  falls to AFWall's per-app policy — the all-UID bypass is
+     *  closed), and a NON-tunnel send dies at the off-tunnel :53
+     *  REJECT (previously it fell to AFWall; either way it never
+     *  leaves). */
     @Test
     fun posture_on_daemonEgressViaTunnelOnly() {
         val ipt = systemIpt(daemonOn = true, afwall = true)
-        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "tun0", proto = "udp", dport = 53, sport = 40000)))
-        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "tun0", proto = "tcp", dport = 853, sport = 40000)))
-        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "rmnet0", proto = "udp", dport = 53, sport = 40000)))
+        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "tun0", proto = "udp", dport = 53, sport = 40000, uid = 0)))
+        assertTrue(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "tun0", proto = "tcp", dport = 853, sport = 40000, uid = 0)))
+        // the off-tunnel reject (uid-independent — netd's probes included)
+        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "rmnet0", proto = "udp", dport = 53, sport = 40000, uid = 0)))
+        // the uid scoping: a non-root app's tunnel-bound :53/:443 no
+        // longer bypasses AFWall via our chain (the blanket -o tun+
+        // ACCEPTs are gone)
+        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "tun0", proto = "udp", dport = 53, sport = 40000, uid = 20000)))
+        assertFalse(verdict(ipt, Family.V4, "OUTPUT", Packet(outIf = "tun0", proto = "tcp", dport = 443, sport = 40000, uid = 20000)))
     }
 
     /** ON + paired: a whitelisted destination forwards; anything else

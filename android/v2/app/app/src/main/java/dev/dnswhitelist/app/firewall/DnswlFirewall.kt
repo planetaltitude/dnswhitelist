@@ -77,27 +77,51 @@ object DnswlFirewall {
         "-j DROP",
     )
 
-    /** The desired DNSWL_OUTPUT contents: the tunnel exemptions —
-     *  terminal ACCEPT at our layer, above AFWall's jump: tunnel-bound
-     *  53/853/443 skips AFWall's default-deny (the legacy script's
-     *  in-chain RETURN semantics — a RETURN in OUR chain would merely
-     *  hand the packet DOWN to AFWall's reject) — then the resolver
-     *  replies' ACCEPT: sport-5353 udp/tcp on ANY iface. The reply
-     *  ACCEPT is the structural AFWall-independence fix — the replies
-     *  ACCEPT in OUR chain before AFWall's jump is ever reached, so
-     *  AFWall's rebuild cycles (which wipe our uid-0 RETURN inside its
-     *  chains) cannot blackhole them. Everything else falls through to
-     *  AFWall's per-app policy (or the OS default when AFWall is
-     *  absent). No uid-0 rule: the daemon is governed like any app.
+    /** The desired DNSWL_OUTPUT contents — the static lockdown+exemption
+     *  shape (BOTH families restore the same stream):
+     *  - -o lo RETURN — netd's local proxy/IPC untouched.
+     *  - The tunnel exemptions are uid-0 ONLY (the daemon): udp/53,
+     *    tcp/53, tcp/853 terminal-ACCEPT above AFWall's jump. The
+     *    previous all-UID ACCEPTs let ANY app bypass fw_OUTPUT/
+     *    bw_OUTPUT/AFWall for :53/:853/:443 over tun+ — tcp/443 is
+     *    gone entirely (the daemon never uses it; an all-UID tun+ :443
+     *    ACCEPT was a full HTTPS firewall bypass).
+     *  - The resolver replies' ACCEPT: udp sport-5353 uid-0; tcp
+     *    sport-5353 by CONNTRACK (ESTABLISHED,RELATED) — the split is
+     *    deliberate: xt_owner evaluates FALSE for TCP server-side
+     *    SYN-ACK (TCP_NEW_SYN_RECV) and TIME_WAIT segments (sk_socket
+     *    == NULL in owner_mt()), so a uid-0 TCP rule would blackhole
+     *    every TCP DNS reply under AFWall; conntrack matches the
+     *    kernel-generated segments while an app's outbound NEW TCP
+     *    from sport 5353 stays governed. The replies still ACCEPT in
+     *    OUR chain before AFWall's jump is ever reached, so AFWall's
+     *    rebuild cycles cannot blackhole them.
+     *  - -o tun+ RETURN: everything else tunnel-bound falls DOWN to
+     *    netd/AFWall/OS policy (no bypass).
+     *  - Off-tunnel :53/:853 REJECT (ANY uid — incl. netd/NetworkStack's
+     *    PROTECTED_FROM_VPN connectivity probes, which bypass
+     *    VpnService even under Always-on + block-without-VPN; observed
+     *    live: the probe DNS hit the tether server with Mullvad ON and
+     *    blocking) — the probes die at DNS resolution, never hitting
+     *    the wire. Both families carry the same shape.
+     *  Always-on/static: captive-portal sign-in and a Mullvad API-IP
+     *  rotation while tun0 is down need manual/network workarounds —
+     *  deliberate fail-closed (documented limit, FIREWALL_DESIGN.md).
      *  Mirror of the daemon's `guard_output_rules`; locked to the
-     *  Rust side by `guard_mirror.spec`. */
+     *  Rust side by `guard_mirror.spec` (both suites assert against
+     *  it). */
     fun outputRules(): List<String> = listOf(
-        "-o tun+ -p udp --dport 53 -j ACCEPT",
-        "-o tun+ -p tcp --dport 53 -j ACCEPT",
-        "-o tun+ -p tcp --dport 853 -j ACCEPT",
-        "-o tun+ -p tcp --dport 443 -j ACCEPT",
-        "-p udp --sport 5353 -j ACCEPT",
-        "-p tcp --sport 5353 -j ACCEPT",
+        "-o lo -j RETURN",
+        "-o tun+ -m owner --uid-owner 0 -p udp --dport 53 -j ACCEPT",
+        "-o tun+ -m owner --uid-owner 0 -p tcp --dport 53 -j ACCEPT",
+        "-o tun+ -m owner --uid-owner 0 -p tcp --dport 853 -j ACCEPT",
+        "-m owner --uid-owner 0 -p udp --sport 5353 -j ACCEPT",
+        "-m conntrack --ctstate ESTABLISHED,RELATED -p tcp --sport 5353 -j ACCEPT",
+        "-o tun+ -j RETURN",
+        "-p udp --dport 53 -j REJECT",
+        "-p tcp --dport 53 -j REJECT",
+        "-p tcp --dport 853 -j REJECT",
+        "-p udp --dport 853 -j REJECT",
     )
 
     const val FWD_CONFINE_CHAIN = "DNSWL_FWD_CONFINE"

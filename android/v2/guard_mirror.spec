@@ -28,12 +28,44 @@
 -j DROP
 
 [output]
--o tun+ -p udp --dport 53 -j ACCEPT
--o tun+ -p tcp --dport 53 -j ACCEPT
--o tun+ -p tcp --dport 853 -j ACCEPT
--o tun+ -p tcp --dport 443 -j ACCEPT
--p udp --sport 5353 -j ACCEPT
--p tcp --sport 5353 -j ACCEPT
+# The static OUTPUT shape (v4 AND v6 — both families restore the same
+# stream):
+#   lo            RETURN — netd's local proxy/IPC untouched
+#   tunnel egress — uid-0 ONLY (the daemon): the previous all-UID
+#                   ACCEPTs let any app bypass fw_OUTPUT/bw_OUTPUT/
+#                   AFWall for :53/:853/:443 over tun+ — tcp/443 is
+#                   gone entirely (the daemon never uses it)
+#   :5353 replies — uid-0 (UDP) / ESTABLISHED,RELATED (TCP). The split
+#                   is deliberate: xt_owner evaluates FALSE for TCP
+#                   server-side SYN-ACK (TCP_NEW_SYN_RECV) and
+#                   TIME_WAIT packets (sk_socket == NULL in
+#                   owner_mt()), so a uid-0 TCP rule would blackhole
+#                   every TCP DNS reply under AFWall — conntrack
+#                   matches kernel-generated segments; outbound NEW
+#                   TCP from an app's sport-5353 socket stays governed
+#   non-tunnel    -o tun+ RETURN hands everything else DOWN to
+#                   netd/AFWall/OS policy (no bypass)
+#   off-tunnel    :53/:853 REJECT (v4+v6, ANY uid incl. netd/
+#                   NetworkStack) — kills the PROTECTED_FROM_VPN
+#                   connectivity-probe DNS and every other off-tunnel
+#                   DNS/DoT/DoQ leak BEFORE it hits the wire (Mullvad
+#                   "block connections without VPN" does not stop
+#                   netd's own protected probes). Always-on/static:
+#                   captive-portal sign-in and a Mullvad API-IP
+#                   rotation while tun0 is down need manual/network
+#                   workarounds — deliberate fail-closed (the
+#                   documented limit, FIREWALL_DESIGN.md)
+-o lo -j RETURN
+-o tun+ -m owner --uid-owner 0 -p udp --dport 53 -j ACCEPT
+-o tun+ -m owner --uid-owner 0 -p tcp --dport 53 -j ACCEPT
+-o tun+ -m owner --uid-owner 0 -p tcp --dport 853 -j ACCEPT
+-m owner --uid-owner 0 -p udp --sport 5353 -j ACCEPT
+-m conntrack --ctstate ESTABLISHED,RELATED -p tcp --sport 5353 -j ACCEPT
+-o tun+ -j RETURN
+-p udp --dport 53 -j REJECT
+-p tcp --dport 53 -j REJECT
+-p tcp --dport 853 -j REJECT
+-p udp --dport 853 -j REJECT
 
 [candidates]
 # The confinement-jump iface set: EVERY tether-capable candidate,

@@ -123,27 +123,50 @@ fail-open.
 ```
 OUTPUT
  └─ -j DNSWL_OUTPUT
-      ├─ -o tun+ udp :53 → ACCEPT     ◀ the daemon's upstream DNS
-      ├─ -o tun+ tcp :53 → ACCEPT
-      ├─ -o tun+ tcp :853 → ACCEPT    ◀ the daemon's upstream DoT
-      ├─ -o tun+ tcp :443 → ACCEPT
-      ├─ udp sport 5353 → ACCEPT      ◀ the resolver's replies to tether
-      ├─ tcp sport 5353 → ACCEPT      ◀ clients — ANY interface, above
-                                      ▼ AFWall's jump
-      └─ (everything else → RETURN ──▶ AFWall's per-app policy, unchanged)
+      ├─ -o lo → RETURN                 ◀ netd's local proxy/IPC
+      ├─ -o tun+ uid0 udp :53 → ACCEPT  ◀ the daemon's upstream DNS
+      ├─ -o tun+ uid0 tcp :53 → ACCEPT
+      ├─ -o tun+ uid0 tcp :853 → ACCEPT ◀ the daemon's upstream DoT
+      ├─ uid0 udp sport 5353 → ACCEPT   ◀ the resolver's replies to tether
+      ├─ ctstate EST,REL tcp sport 5353 → ACCEPT
+      │        ▼ clients — ANY interface, above AFWall's jump
+      ├─ -o tun+ → RETURN               ◀ everything else tunnel-bound
+      │        ▼ falls DOWN to netd/AFWall/OS policy
+      ├─ udp :53 → REJECT               ◀ the off-tunnel lockdown —
+      ├─ tcp :53 → REJECT                 ANY uid (netd/NetworkStack's
+      ├─ tcp :853 → REJECT                PROTECTED_FROM_VPN probes
+      └─ udp :853 → REJECT               included), v4 AND v6
 ```
 
-The `sport 5353` scoping is the narrowness guarantee: only packets from
-the resolver's port are accepted — nothing else on the phone binds that
-port, so the rule cannot open anything but the resolver's replies. The
-accept matches **before** the reverse-NAT (the de-NAT runs at
-nat-POSTROUTING, after the filter), so it holds regardless of the
-reverse-NAT's fate. The replies ACCEPT inside our chain, above AFWall's
-jump — **AFWall's rebuild cycles are structurally irrelevant to the DNS
-replies at the filter**. The
-existing tunnel exemptions (the `-o tun+` ACCEPTs) already worked this
-way for the daemon's upstream; the LAN-reply rules extend the same
-pattern to the client-facing leg.
+The `uid-owner 0` scoping is the narrowness guarantee on BOTH sides:
+the tunnel exemptions serve only the daemon (the previous all-UID
+ACCEPTs let any app bypass fw_OUTPUT/bw_OUTPUT/AFWall for :53/:853/:443
+— tcp/443 is gone entirely; the daemon never used it), and the
+sport-5353 reply accepts serve only the resolver (a non-root
+mDNS-style sport-5353 sender cannot ride them). The TCP reply accept
+keys on conntrack rather than the owner match because xt_owner
+evaluates FALSE for TCP server-side SYN-ACK (TCP_NEW_SYN_RECV) and
+TIME_WAIT segments (`sk_socket == NULL` in `owner_mt()`) — a uid-0
+TCP rule would blackhole every TCP DNS reply under AFWall; conntrack
+matches the kernel-generated segments while an app's outbound NEW TCP
+from sport 5353 stays governed. The accept still matches **before**
+the reverse-NAT (the de-NAT runs at nat-POSTROUTING after the
+filter), so it holds regardless of the reverse-NAT's fate, above
+AFWall's jump — **AFWall's rebuild cycles are structurally irrelevant
+to the DNS replies at the filter**.
+
+The off-tunnel `:53`/`:853` REJECTs are the connectivity-probe
+lockdown: Android's probes are `PROTECTED_FROM_VPN` — they bypass
+VpnService even under Always-on + "Block connections without VPN"
+(observed live: probe DNS hit the tether server with Mullvad ON and
+blocking) — so the REJECT is the only layer that actually stops them.
+Killed at DNS resolution, the probes' follow-up HTTP `generate_204`
+has no IP to reach. Both families carry the same shape. The
+always-on limit is deliberate fail-closed: with `tun0` down the phone
+cannot resolve DNS off-tunnel (captive-portal sign-in, a Mullvad
+API-IP rotation during the down window) — see the documented limits.
+The tunnel exemptions already served the daemon's upstream; the uid
+scoping tightens them to the daemon alone.
 
 ## The reply path's anatomy (per query)
 
@@ -330,6 +353,15 @@ engineering gaps:
    60s-dedup warning. Both are the spoofed-source / slow-client-herd
    guards: the per-src rate limiter bounds ONE client; the caps bound
    the herd.
+6. **The off-tunnel DNS lockdown is always-on**: the static
+   DNSWL_OUTPUT REJECTs kill off-tunnel :53/:853 in EVERY daemon
+   state (that is the point — netd's PROTECTED_FROM_VPN probes never
+   honor the VPN toggles). With `tun0` down the phone itself cannot
+   resolve DNS off-tunnel: captive-portal sign-in needs the portal
+   workaround (or a temporary teardown), and a Mullvad API-IP
+   rotation during the down window needs manual network work
+   (Mullvad's built-in relay IPs keep normal reconnects working).
+   Pinned as deliberate fail-closed, not a gap.
 
 ## The test coverage
 
