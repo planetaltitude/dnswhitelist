@@ -713,81 +713,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             style = MaterialTheme.typography.labelSmall,
         )
 
-        var enrolling by remember { mutableStateOf(false) }
-        fun launchEnrollWorker() {
-            val act = activity ?: return
-            enrolling = true
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                val outcome = runCatching {
-                    val url = remoteUrl.trim()
-                    if (url.isBlank()) throw IllegalStateException("set the remote github address first")
-                    if (dev.dnswhitelist.app.store.SyncStore.sshSource(act) !=
-                        dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY
-                    ) {
-                        dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair()
-                    }
-                    dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(act, url)
-                    dev.dnswhitelist.app.sync.SyncClient(
-                        java.io.File(act.filesDir, "sync-repo"),
-                    ).scaffoldAndPush(url)
-                    dev.dnswhitelist.app.store.SyncStore.setRemoteEnrolled(act, true)
-                    "remote enrolled — the scaffold is on $url"
-                }.getOrElse { e -> "enroll failed: ${e.message}" }
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    enrolling = false
-                    remoteStatus = outcome
-                }
-            }
-        }
-        fun doEnroll() {
-            val act = activity ?: return
-            if (dev.dnswhitelist.app.store.SyncStore.sshSource(act) ==
-                dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY
-            ) {
-                launchEnrollWorker() // YubiKey PIN + touch is the gate
-            } else {
-                // screenlock SSH key requires a fresh Gatekeeper auth
-                // (60s validity window) before JSch can sign userauth
-                Gatekeeper.authenticate(
-                    act,
-                    title = "Enroll remote",
-                    subtitle = "unlocks the screenlock SSH identity to push scaffold",
-                    onSuccess = { launchEnrollWorker() },
-                    onError = { remoteStatus = "enroll canceled: $it" },
-                )
-            }
-        }
-        var confirmEnroll by remember { mutableStateOf(false) }
-        Button(enabled = !enrolling, onClick = {
-            val act = activity ?: return@Button
-            if (dev.dnswhitelist.app.store.SyncStore.remoteEnrolled(act)) {
-                doEnroll() // the scaffold already landed — no dialogue
-            } else {
-                confirmEnroll = true // THE FIRST PUSH: confirm it
-            }
-        }) { Text(if (enrolling) "enrolling…" else "enroll remote") }
-        if (confirmEnroll) {
-            AlertDialog(
-                onDismissRequest = { confirmEnroll = false },
-                title = { Text("Enroll remote?") },
-                text = {
-                    Text(
-                        "This pushes the scaffold commit to:\n${remoteUrl.trim()}\n\n" +
-                            "The remote repository must exist and carry this " +
-                            "device's SSH key as a deploy key (write access). " +
-                            "First push — the remote branch is created now; " +
-                            "later pushes skip this dialog.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                },
-                confirmButton = {
-                    TextButton(onClick = { confirmEnroll = false; doEnroll() }) { Text("push scaffold") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { confirmEnroll = false }) { Text("cancel") }
-                },
-            )
-        }
         // Push: Rulesets / Logs — the Gatekeeper ceremony first (it IS
         // the screenlock signature's gate AND unlocks the SSH identity's
         // 60s window the push's userauth signature rides)
@@ -845,13 +770,15 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 onError = { remoteStatus = "push canceled: $it" },
             )
         }
-        Row {
-            Button(enabled = !enrolling, onClick = { pushArtifact("rulesets") }) {
-                Text("Push: rulesets")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Push:", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { pushArtifact("rulesets") }) {
+                Text("Rulesets")
             }
             Spacer(Modifier.width(8.dp))
-            Button(enabled = !enrolling, onClick = { pushArtifact("logs") }) {
-                Text("Push: logs")
+            Button(onClick = { pushArtifact("logs") }) {
+                Text("Logs")
             }
         }
         remoteStatus?.let {
