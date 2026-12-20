@@ -142,12 +142,7 @@ impl UdpServer {
         if let Err(e) = nix::sys::socket::setsockopt(&fd, sockopt::Ipv6V6Only, &true) {
             return Err(std::io::Error::from(e));
         }
-        let addr = SockaddrIn6::from(SocketAddrV6::new(
-            Ipv6Addr::UNSPECIFIED,
-            port,
-            0,
-            0,
-        ));
+        let addr = SockaddrIn6::from(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0));
         if let Err(e) = bind(fd.as_raw_fd(), &addr) {
             return Err(std::io::Error::from(e));
         }

@@ -663,7 +663,7 @@ impl<'a> Supervisor<'a> {
                         }
                     }
                 }
-                let mut insert_at = |pos: u32, target: &str| {
+                let insert_at = |pos: u32, target: &str| {
                     let mut i: Vec<String> = vec![
                         "-I".into(),
                         (*builtin).into(),

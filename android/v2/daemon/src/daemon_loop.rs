@@ -465,10 +465,9 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // dies here too; the chain itself is flushed (its -N persists for
     // the next bring-up).
     crate::iptables::set_current_v6_plane(crate::config::V6Plane { ifaces: vec![] });
-    for (family, cmd) in crate::iptables::build_ipv6_block_commands(
-        cfg,
-        &crate::config::V6Plane { ifaces: vec![] },
-    ) {
+    for (family, cmd) in
+        crate::iptables::build_ipv6_block_commands(cfg, &crate::config::V6Plane { ifaces: vec![] })
+    {
         ipt.run_gated(&(family, cmd));
     }
     for variant in [
@@ -487,7 +486,12 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // PREROUTING jump deleted — the next bring-up re-probes)
     ipt.run_gated(&(
         "v6",
-        vec!["-t".into(), "nat".into(), "-F".into(), "WHITELIST_NAT6".into()],
+        vec![
+            "-t".into(),
+            "nat".into(),
+            "-F".into(),
+            "WHITELIST_NAT6".into(),
+        ],
     ));
     ipt.run_gated(&(
         "v6",
@@ -1383,56 +1387,95 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         crate::config::V6Plane { ifaces: vec![] }
     } else {
         let log2 = log.clone();
-        v6_delivery_refine(
-            v6_candidates,
-            log.as_ref(),
-            &mut |iface, proto, gw6| {
-                // the REAL prober: the nat chain armed once, then
-                // REDIRECT (NAT66) probed, then the DNAT fallback
-                use std::cell::Cell;
-                thread_local! {
-                    static NAT_READY: Cell<bool> = const { Cell::new(false) };
-                }
-                if !NAT_READY.get() {
+        v6_delivery_refine(v6_candidates, log.as_ref(), &mut |iface, proto, gw6| {
+            // the REAL prober: the nat chain armed once, then
+            // REDIRECT (NAT66) probed, then the DNAT fallback
+            use std::cell::Cell;
+            thread_local! {
+                static NAT_READY: Cell<bool> = const { Cell::new(false) };
+            }
+            if !NAT_READY.get() {
+                ipt.run_gated(&(
+                    "v6",
+                    vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-N".into(),
+                        "WHITELIST_NAT6".into(),
+                    ],
+                ));
+                ipt.run_gated(&(
+                    "v6",
+                    vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-F".into(),
+                        "WHITELIST_NAT6".into(),
+                    ],
+                ));
+                if !ipt.run_gated(&(
+                    "v6",
+                    vec![
+                        "-t".into(),
+                        "nat".into(),
+                        "-C".into(),
+                        "PREROUTING".into(),
+                        "-j".into(),
+                        "WHITELIST_NAT6".into(),
+                    ],
+                )) {
                     ipt.run_gated(&(
-                        "v6",
-                        vec!["-t".into(), "nat".into(), "-N".into(), "WHITELIST_NAT6".into()],
-                    ));
-                    ipt.run_gated(&(
-                        "v6",
-                        vec!["-t".into(), "nat".into(), "-F".into(), "WHITELIST_NAT6".into()],
-                    ));
-                    if !ipt.run_gated(&(
                         "v6",
                         vec![
                             "-t".into(),
                             "nat".into(),
-                            "-C".into(),
+                            "-I".into(),
                             "PREROUTING".into(),
+                            "1".into(),
                             "-j".into(),
                             "WHITELIST_NAT6".into(),
                         ],
-                    )) {
-                        ipt.run_gated(&(
-                            "v6",
-                            vec![
-                                "-t".into(),
-                                "nat".into(),
-                                "-I".into(),
-                                "PREROUTING".into(),
-                                "1".into(),
-                                "-j".into(),
-                                "WHITELIST_NAT6".into(),
-                            ],
-                        ));
-                    }
-                    (log2)(format!(
-                        "[*] v6 delivery: the nat chain armed (WHITELIST_NAT6 ← PREROUTING 1)"
                     ));
-                    NAT_READY.set(true);
                 }
-                // REDIRECT (NAT66) probe: -C (present?) then -I 1
-                let red_c = vec![
+                (log2)(format!(
+                    "[*] v6 delivery: the nat chain armed (WHITELIST_NAT6 ← PREROUTING 1)"
+                ));
+                NAT_READY.set(true);
+            }
+            // REDIRECT (NAT66) probe: -C (present?) then -I 1
+            let red_c = vec![
+                "-t".into(),
+                "nat".into(),
+                "-C".into(),
+                "WHITELIST_NAT6".into(),
+                "-i".into(),
+                iface.to_string(),
+                "-p".into(),
+                proto.to_string(),
+                "--dport".into(),
+                "53".into(),
+                "-j".into(),
+                "REDIRECT".into(),
+                "--to-ports".into(),
+                "5353".into(),
+            ];
+            if ipt.run_gated(&("v6", red_c.clone())) {
+                return Some(crate::config::V6Delivery::Redirect);
+            }
+            let mut red_i = vec![
+                "-t".into(),
+                "nat".into(),
+                "-I".into(),
+                "WHITELIST_NAT6".into(),
+                "1".into(),
+            ];
+            red_i.extend(red_c.into_iter().skip(4));
+            if ipt.run_gated(&("v6", red_i)) {
+                return Some(crate::config::V6Delivery::Redirect);
+            }
+            // the DNAT fallback (needs the iface's global v6 address)
+            if let Some(gw) = gw6 {
+                let dnat_c = vec![
                     "-t".into(),
                     "nat".into(),
                     "-C".into(),
@@ -1444,60 +1487,27 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
                     "--dport".into(),
                     "53".into(),
                     "-j".into(),
-                    "REDIRECT".into(),
-                    "--to-ports".into(),
-                    "5353".into(),
+                    "DNAT".into(),
+                    "--to-destination".into(),
+                    format!("[{}]:5353", gw),
                 ];
-                if ipt.run_gated(&("v6", red_c.clone())) {
-                    return Some(crate::config::V6Delivery::Redirect);
+                if ipt.run_gated(&("v6", dnat_c.clone())) {
+                    return Some(crate::config::V6Delivery::Dnat(gw.to_string()));
                 }
-                let mut red_i = vec![
+                let mut dnat_i = vec![
                     "-t".into(),
                     "nat".into(),
                     "-I".into(),
                     "WHITELIST_NAT6".into(),
                     "1".into(),
                 ];
-                red_i.extend(red_c.into_iter().skip(4));
-                if ipt.run_gated(&("v6", red_i)) {
-                    return Some(crate::config::V6Delivery::Redirect);
+                dnat_i.extend(dnat_c.into_iter().skip(4));
+                if ipt.run_gated(&("v6", dnat_i)) {
+                    return Some(crate::config::V6Delivery::Dnat(gw.to_string()));
                 }
-                // the DNAT fallback (needs the iface's global v6 address)
-                if let Some(gw) = gw6 {
-                    let dnat_c = vec![
-                        "-t".into(),
-                        "nat".into(),
-                        "-C".into(),
-                        "WHITELIST_NAT6".into(),
-                        "-i".into(),
-                        iface.to_string(),
-                        "-p".into(),
-                        proto.to_string(),
-                        "--dport".into(),
-                        "53".into(),
-                        "-j".into(),
-                        "DNAT".into(),
-                        "--to-destination".into(),
-                        format!("[{}]:5353", gw),
-                    ];
-                    if ipt.run_gated(&("v6", dnat_c.clone())) {
-                        return Some(crate::config::V6Delivery::Dnat(gw.to_string()));
-                    }
-                    let mut dnat_i = vec![
-                        "-t".into(),
-                        "nat".into(),
-                        "-I".into(),
-                        "WHITELIST_NAT6".into(),
-                        "1".into(),
-                    ];
-                    dnat_i.extend(dnat_c.into_iter().skip(4));
-                    if ipt.run_gated(&("v6", dnat_i)) {
-                        return Some(crate::config::V6Delivery::Dnat(gw.to_string()));
-                    }
-                }
-                None
-            },
-        )
+            }
+            None
+        })
     };
     crate::iptables::set_current_v6_plane(v6_plane.clone());
 
@@ -2061,16 +2071,15 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 /// `label` distinguishes the log lines. The per-reply socket clone is
 /// the listener's own family (a v6 client gets a v6 reply socket —
 /// SO_BINDTODEVICE works on both).
-fn serve_udp_loop(
-    cfg: &Config,
-    shared: &Arc<Shared>,
-    server: UdpServer,
-    label: &str,
-) {
+fn serve_udp_loop(cfg: &Config, shared: &Arc<Shared>, server: UdpServer, label: &str) {
     shared.log(format!(
         "[*] UDP resolver listening on :{}{}",
         cfg.proxy_listen_port,
-        if label.is_empty() { String::new() } else { format!(" ({})", label) }
+        if label.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", label)
+        }
     ));
     // THREADED QUERY WORKERS (the v1.2.5 headline — re-apply of
     // ee95616, lost in 020a6e0's stale-copy re-apply): the serial
@@ -2163,8 +2172,7 @@ fn serve_udp_loop(
             log(format!(
                 "query: ← {} redirect-to={} id={} len={}",
                 src,
-                orig
-                    .as_ref()
+                orig.as_ref()
                     .map(|(ip, port)| format!("{ip}:{port}"))
                     .unwrap_or_else(|| "none".into()),
                 dns_id(&data),
@@ -2489,8 +2497,7 @@ pub fn run_query_split(
                     // default). The A extraction reads the same body
                     // either way (A records live in both shapes).
                     let v6_transport = client_ip.contains(':');
-                    let v6_serving =
-                        v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
+                    let v6_serving = v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
                     let stripped =
                         crate::dns_wire::aaaa_policy_response(&up, v6_transport, v6_serving);
                     // the reply's pair-arm handles: one per NEW pair this
@@ -2660,7 +2667,11 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
                 // (addresses + ports only) — the binary is the family.
                 // v6 pairs land in the ip6tables WHITELIST chain (the
                 // v6 plane's mirror of the v4 shapes).
-                let fam = if resolved_ip.contains(':') { "v6" } else { "v4" };
+                let fam = if resolved_ip.contains(':') {
+                    "v6"
+                } else {
+                    "v4"
+                };
                 for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
                 {
                     ipt.run_gated(&(fam, cmd));
@@ -2684,7 +2695,11 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
             } => {
                 // family routing mirrors the insert arm (an LRU eviction
                 // of a v6 pair deletes from the ip6tables chain)
-                let fam = if resolved_ip.contains(':') { "v6" } else { "v4" };
+                let fam = if resolved_ip.contains(':') {
+                    "v6"
+                } else {
+                    "v4"
+                };
                 for cmd in
                     crate::iptables::build_pair_delete_commands(&shared.cfg, client_ip, resolved_ip)
                 {

@@ -428,10 +428,7 @@ fn test_retention_deletes_pair_of_removed_domain() {
         removed[0],
         ("192.168.43.50".to_string(), "185.70.42.37".to_string())
     );
-    assert!(
-        p.dns_seen.is_empty(),
-        "removed pair must leave dedup state"
-    );
+    assert!(p.dns_seen.is_empty(), "removed pair must leave dedup state");
 }
 
 #[test]
@@ -840,7 +837,12 @@ fn v6_pair_learns_routes_through_the_shared_maps() {
     // LRU/dedup/provenance machinery, family-agnostic keys
     let mut p = make_pipeline(&["google.com"], 8);
     let mut sink = RecordingSink { pairs: vec![] };
-    match p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::6810:85e5", "google.com") {
+    match p.allow_pair(
+        &mut sink,
+        "2001:db8:aaaa::50",
+        "2606:4700::6810:85e5",
+        "google.com",
+    ) {
         PairInsert::Inserted { evicted, armed } => {
             assert!(evicted.is_none());
             assert!(armed.take().is_none(), "the test sink arms nothing");
@@ -849,14 +851,20 @@ fn v6_pair_learns_routes_through_the_shared_maps() {
     }
     // dedup: the second query is a Duplicate (the rule armed long ago)
     assert!(matches!(
-        p.allow_pair(&mut sink, "2001:db8:aaaa::50", "2606:4700::6810:85e5", "google.com"),
+        p.allow_pair(
+            &mut sink,
+            "2001:db8:aaaa::50",
+            "2606:4700::6810:85e5",
+            "google.com"
+        ),
         PairInsert::Duplicate
     ));
     // the pair is in the SAME learned map (the connmark/IP-hole
     // monitoring reads it family-agnostically)
-    assert!(p
-        .dns_seen
-        .contains_key(&("2001:db8:aaaa::50".to_string(), "2606:4700::6810:85e5".to_string())));
+    assert!(p.dns_seen.contains_key(&(
+        "2001:db8:aaaa::50".to_string(),
+        "2606:4700::6810:85e5".to_string()
+    )));
 }
 
 #[test]
@@ -866,7 +874,12 @@ fn v6_pair_family_mismatch_is_refused() {
     // is the backstop)
     let mut p = make_pipeline(&["google.com"], 8);
     let mut sink = RecordingSink { pairs: vec![] };
-    match p.allow_pair(&mut sink, "192.168.43.50", "2606:4700::6810:85e5", "google.com") {
+    match p.allow_pair(
+        &mut sink,
+        "192.168.43.50",
+        "2606:4700::6810:85e5",
+        "google.com",
+    ) {
         PairInsert::InvalidIp(reason) => {
             assert!(reason.contains("family mismatch"), "{}", reason);
         }
@@ -984,10 +997,7 @@ fn v6_lru_evicts_least_recently_used() {
         PairInsert::Inserted { evicted, .. } => {
             assert_eq!(
                 evicted,
-                Some((
-                    "2001:db8:aaaa::51".to_string(),
-                    "2606:4700::1".to_string()
-                ))
+                Some(("2001:db8:aaaa::51".to_string(), "2606:4700::1".to_string()))
             );
         }
         other => panic!("expected Inserted with eviction, got {:?}", other),
