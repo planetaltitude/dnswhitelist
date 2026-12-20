@@ -77,8 +77,10 @@ pub struct Config {
     pub ap_isolate: bool,
     /// App-lifecycle fact recorded in the signed config (the
     /// Gatekeeper-gated boot-start toggle); the daemon takes no action
-    /// on it (it cannot start its own app). Optional, default false —
-    /// pre-feature signed configs keep parsing unchanged.
+    /// on it (it cannot start its own app). Default ON — only an
+    /// explicit JSON false turns it off (mirrors ap_isolate's
+    /// default-on shape); pre-feature signed configs keep parsing
+    /// unchanged.
     pub start_at_boot: bool,
 }
 
@@ -196,13 +198,16 @@ pub fn from_slice(body: &[u8]) -> Result<Config, String> {
         ap_isolate: !matches!(get("AP_ISOLATE"), Some(crate::minijson::Json::Bool(false))),
         // START_AT_BOOT: an APP-lifecycle fact recorded in the signed config
         // for auditability (the Gatekeeper-gated boot-start toggle); the
-        // daemon itself takes no action on it. Default OFF — absent/invalid
-        // = false, so pre-feature signed configs keep parsing unchanged
-        // (not in REQUIRED_KEYS: required-izing would fail-close every
-        // existing install to embedded defaults on upgrade).
-        start_at_boot: matches!(
+        // daemon itself takes no action on it. Default ON (the safe
+        // posture: whitelist enforcement resumes after a reboot instead
+        // of silently staying off) — only an explicit JSON false turns
+        // it off, mirroring ap_isolate. Not in REQUIRED_KEYS: absent =
+        // this default, so pre-feature signed configs keep parsing
+        // unchanged (required-izing would fail-close every existing
+        // install to embedded defaults on upgrade).
+        start_at_boot: !matches!(
             get("START_AT_BOOT"),
-            Some(crate::minijson::Json::Bool(true))
+            Some(crate::minijson::Json::Bool(false))
         ),
     })
 }
@@ -237,7 +242,7 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true, // probed at startup anyway
         ap_isolate: true,
-        start_at_boot: false,
+        start_at_boot: true,
     }
 }
 
@@ -304,9 +309,10 @@ pub fn validate(pairs: &[(String, crate::minijson::Json)]) -> Vec<String> {
     int_check(&get, "RATE_LIMIT_BURST", 1, 10000, &mut errors);
     int_check(&get, "MAX_TCP_CLIENTS", 1, 4096, &mut errors);
 
-    // START_AT_BOOT: optional bool (default false). A wrong-typed value
-    // is rejected rather than silently defaulted — the signed config is
-    // the audit surface; garbage in it should be named, not ignored.
+    // START_AT_BOOT: optional bool (default ON — only an explicit false
+    // turns it off). A wrong-typed value is rejected rather than silently
+    // defaulted — the signed config is the audit surface; garbage in it
+    // should be named, not ignored.
     if let Some(v) = get("START_AT_BOOT") {
         if !matches!(v, crate::minijson::Json::Bool(_)) {
             errors.push("START_AT_BOOT: must be a bool".into());
@@ -950,7 +956,7 @@ pub fn test_cfg() -> Config {
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true,
         ap_isolate: true,
-        start_at_boot: false,
+        start_at_boot: true,
     }
 }
 

@@ -600,17 +600,18 @@ fn test_same_except_policy_resolve_divergence() {
 #[test]
 fn test_start_at_boot_parse() {
     use dns_whitelist_daemon::config::from_slice;
-    // default OFF: absent = false — pre-feature signed configs keep
-    // parsing unchanged (the key is deliberately NOT in REQUIRED_KEYS)
+    // default ON (the safe posture: enforcement resumes after a reboot):
+    // absent = true — pre-feature signed configs keep parsing unchanged
+    // (the key is deliberately NOT in REQUIRED_KEYS)
     let base = br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive"}}"#;
     let cfg = from_slice(base).expect("no START_AT_BOOT parses");
-    assert!(!cfg.start_at_boot);
+    assert!(cfg.start_at_boot, "absent START_AT_BOOT defaults ON");
     // explicit values round-trip
     let on = from_slice(
         br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":true}}"#,
     )
     .expect("START_AT_BOOT:true parses");
-    assert!(cfg.start_at_boot == false && on.start_at_boot);
+    assert!(on.start_at_boot);
     let off = from_slice(
         br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":false}}"#,
     )

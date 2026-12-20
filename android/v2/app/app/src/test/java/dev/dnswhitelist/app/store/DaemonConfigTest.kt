@@ -50,19 +50,21 @@ class DaemonConfigTest {
     }
 
     @Test
-    fun `start_at_boot defaults off and follows the toggle`() {
-        // default OFF: absent = the boot receiver holds (the daemon's
-        // parse also defaults false — pre-feature configs keep parsing)
+    fun `start_at_boot defaults on and follows the toggle`() {
+        // default ON (the safe posture: enforcement resumes after a
+        // reboot); absent = the boot receiver starts the daemon (the
+        // daemon's parse also defaults true — pre-feature configs keep
+        // parsing unchanged)
         val default = DeviceStore.daemonConfigText("/x", "fail_closed")
-        assertTrue(default.contains("\"START_AT_BOOT\": false"))
-        val on = DeviceStore.daemonConfigText("/x", "fail_closed", startAtBoot = true)
-        assertTrue(on.contains("\"START_AT_BOOT\": true"))
+        assertTrue(default.contains("\"START_AT_BOOT\": true"))
+        val off = DeviceStore.daemonConfigText("/x", "fail_closed", startAtBoot = false)
+        assertTrue(off.contains("\"START_AT_BOOT\": false"))
         // a START_AT_BOOT-only change must NOT be a firewall-shape fact:
         // the daemon hot-swaps it (no restart) — the JSON shape otherwise
         // identical is the property the hot-reload diff keys on
         assertEquals(
-            default.replace("\"START_AT_BOOT\": false", "\"START_AT_BOOT\": true"),
-            on,
+            default.replace("\"START_AT_BOOT\": true", "\"START_AT_BOOT\": false"),
+            off,
         )
     }
 

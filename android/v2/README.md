@@ -162,15 +162,17 @@ Not in the stock search — the repo must be added once.
   serving (`keep_alive` is the only close policy — the app no longer
   gates the daemon's life). To stop enforcement, use the Settings
   daemon toggle (signed flag, biometric-gated).
-- **Start at boot** (Settings toggle, opt-in, biometric-gated signed
-  `START_AT_BOOT` config key): the daemon spawns at device startup with
-  the last signed whitelist/config. It starts after the phone's first
-  unlock (the signed files live in credential-encrypted storage), only
-  while the daemon toggle is ON (a deliberate disable is never bypassed
-  by a reboot), and every boot decision is logged to daemon.log. A
-  pending Magisk su prompt at boot delays the spawn — the give-up ladder
-  retries; the supervision notification shows the resulting state
-  (running · which server, respawning, stopped).
+- **Start at boot** (Settings toggle, ON by default, biometric-gated
+  signed `START_AT_BOOT` config key): the daemon spawns at device
+  startup with the last signed whitelist/config — enforcement resumes
+  after a reboot. Turn it off to leave the tether dark until you open
+  the app. The daemon starts after the phone's first unlock (the signed
+  files live in credential-encrypted storage), only while the daemon
+  toggle is ON (a deliberate disable is never bypassed by a reboot),
+  and every boot decision is logged to daemon.log. A pending Magisk su
+  prompt at boot delays the spawn — the give-up ladder retries; the
+  supervision notification shows the resulting state (running · which
+  server, respawning, stopped).
 - Normally you never need the app open; it only manages changes.
 
 ## Editing the whitelist (all biometric-gated)

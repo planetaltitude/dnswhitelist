@@ -26,7 +26,7 @@ fn make_cfg() -> Config {
         teardown_policy: "fail_closed".to_string(),
         comment_mark: false,
         ap_isolate: true,
-        start_at_boot: false,
+        start_at_boot: true,
     }
 }
 

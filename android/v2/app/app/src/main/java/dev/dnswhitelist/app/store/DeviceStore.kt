@@ -259,7 +259,7 @@ object DeviceStore {
         val usbTether = context.getSharedPreferences("settings", 0)
             .getBoolean(USB_TETHER_PREF, false)
         val startAtBoot = context.getSharedPreferences("settings", 0)
-            .getBoolean(START_AT_BOOT_PREF, false)
+            .getBoolean(START_AT_BOOT_PREF, true)
         return daemonConfigText(
             handoff.absolutePath,
             teardownPolicy,
@@ -296,7 +296,7 @@ object DeviceStore {
         teardownPolicy: String,
         tetherInterfaces: List<String> = DEFAULT_TETHER_INTERFACES,
         apIsolate: Boolean = true,
-        startAtBoot: Boolean = false,
+        startAtBoot: Boolean = true,
     ): String {
         val ifaceJson = tetherInterfaces.joinToString(
             prefix = "[", postfix = "]",

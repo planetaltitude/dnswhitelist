@@ -309,17 +309,20 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         // stays the sole authority on enforcement.
         var startAtBoot by remember {
             mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
-                .START_AT_BOOT_PREF, false))
+                .START_AT_BOOT_PREF, true))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Start at boot", style = MaterialTheme.typography.titleMedium)
                 Text(
                     "Spawn the daemon at device startup with the last " +
-                        "signed whitelist and config (default off). The " +
-                        "daemon starts after the phone is first unlocked, " +
-                        "and only while the Daemon toggle above is on — " +
-                        "disabling the daemon also disables boot start.",
+                        "signed whitelist and config (default on — " +
+                        "enforcement resumes after a reboot; turning this " +
+                        "off leaves the tether dark until you open the " +
+                        "app). The daemon starts after the phone is " +
+                        "first unlocked, and only while the Daemon " +
+                        "toggle above is on — disabling the daemon " +
+                        "also disables boot start.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
