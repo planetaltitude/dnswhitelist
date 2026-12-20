@@ -33,6 +33,13 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 ## Requirements
 
 - Rooted device (Magisk). Grant the root prompt on first run.
+- **Sync/encryption (optional)**: the export encryption + Push
+  actions take a USB YubiKey (the OpenPGP DEC slot — the recipient
+  the exports encrypt to; any one enrolled card opens an encrypted
+  export) and a GitHub repo + deploy key (the Settings → Remote page
+  shows the SSH public key to enroll). Exports are screenlock-signed
+  regardless; the "Encrypt log file" checkbox turns the encryption on
+  (Gatekeeper-gated).
 - IPv6 is **partially** supported: the tether's whitelist-OFF forwarding
   and the daemon are IPv4 paths. One edge case to know: **a client
   phone running its own VPN while the daemon is OFF must use an IPv4

@@ -100,6 +100,33 @@ Replace the run-Termux-forever model with a single installable APK:
 
 ## 3. IPC contract (v2: signed files)
 
+## 3a. The sync/encryption layer (added post-rc9)
+
+The Settings → Encryption/Remote surface and the Push actions ride a
+self-contained crypto + sync stack (`dev.dnswhitelist.app.crypto`,
+`dev.dnswhitelist.app.sync`, `SyncStore`):
+
+| component | owns |
+|---|---|
+| `SignedExport` | the `DNSWLEXPORT1` container (screenlock-signed, self-describing pubkey) + the OpenPGP encryption to N recipients |
+| `OpenPgpCardCrypto` | the bcpg framing (SEIPD v1, MDC-fail-closed, the PKESK dispatch card-first) — the card seam is a plain lambda |
+| `YubiKeyCard` | the USB-OTG OpenPGP session (YubiKit): DEC-slot enrollment (fingerprint self-check), PSO:DEC decrypt (extended PIN verify — the op order is load-bearing), USB permission |
+| `SshKeyManager` + `SshSyncTransport` | the screenlock-gated SSH identity (Android Keystore RSA-3072) + the JGit/JSch push transport (TOFU host keys, stderr-tail diagnostics) |
+| `SyncClient` + `SyncStore` | the separate sync repo (filesDir/sync-repo — NOT the whitelist audit repo), the recipients index, the remote state |
+
+Trust notes:
+- The export container is SELF-DESCRIBING: the signer's pubkey rides
+  the bundle, so any device verifies without a prior pin (the same
+  semantics as the backup zip's per-server pubkeys).
+- Encrypted exports are opened by ANY ONE enrolled card (one PKESK per
+  recipient) — a lost card does not orphan the exports while another
+  recipient survives.
+- The card ops use the card's OWN PIN/touch as the gate (no app-level
+  prompt for decryption); the screenlock signs the exports and gates
+  the pushes.
+- The sync repo carries only what the user explicitly pushed; the
+  whitelist audit repo (JGit, local) is never pushed.
+
 Handoff files in app `filesDir` (mode 0600, `app_data_file`):
 
 | File | Content |
