@@ -146,7 +146,7 @@ object YubiKeyCard {
         return withSession(context) { session ->
             val decFp = session.applicationRelatedData.discretionary
                 .getFingerprint(KeyRef.DEC)
-            if (isBlankFingerprint(decFp)) {
+            if (decFp == null || isBlankFingerprint(decFp)) {
                 throw java.io.IOException(BLANK_CARD_MESSAGE)
             }
             (12 until 20).fold(0L) { acc, k ->
@@ -172,7 +172,7 @@ object YubiKeyCard {
         return withSession(context) { session ->
             val decFp = session.applicationRelatedData.discretionary
                 .getFingerprint(KeyRef.DEC)
-            if (isBlankFingerprint(decFp)) {
+            if (decFp == null || isBlankFingerprint(decFp)) {
                 throw java.io.IOException(BLANK_CARD_MESSAGE)
             }
             val decId = (12 until 20).fold(0L) { acc, k ->
@@ -205,7 +205,7 @@ object YubiKeyCard {
         return withSession(context) { session ->
             val decFp = session.applicationRelatedData.discretionary
                 .getFingerprint(KeyRef.DEC)
-            if (isBlankFingerprint(decFp)) {
+            if (decFp == null || isBlankFingerprint(decFp)) {
                 throw java.io.IOException(BLANK_CARD_MESSAGE)
             }
             val decId = (12 until 20).fold(0L) { acc, k ->
@@ -310,7 +310,7 @@ object YubiKeyCard {
                 // unauthenticated read; the key id = the fp's low half).
                 val decFp = session.applicationRelatedData.discretionary
                     .getFingerprint(KeyRef.DEC)
-                if (isBlankFingerprint(decFp)) {
+                if (decFp == null || isBlankFingerprint(decFp)) {
                     // A blank card cannot decrypt — name the cause
                     // instead of the later wrong-card PKESK failure.
                     val msg = BLANK_CARD_MESSAGE
