@@ -4,6 +4,9 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import dev.dnswhitelist.app.security.BackupCrypto
+import dev.dnswhitelist.app.crypto.OpenPgpCardCrypto
+import dev.dnswhitelist.app.crypto.YubiKeyCard
+import dev.dnswhitelist.app.sync.SignedExport
 import dev.dnswhitelist.app.store.Canonicalizer
 import dev.dnswhitelist.app.store.DeviceStore
 import dev.dnswhitelist.app.store.WireFormat
@@ -305,7 +308,9 @@ object ExportHelper {
         return tokens
     }
 
-    /** Full backup: zip of the servers tree (all servers). Binary-safe: the
+    /** Full backup: zip of the servers tree (all servers) — the
+     *  UNSIGNED legacy flow (kept for the pre-sync containers; the
+     *  Settings page uses [backupRepoSigned]). Binary-safe: the
      *  zip bytes flow through PendingWrite.bytes (NOT the String holder
      *  — a zip through UTF-8 round-trips corrupts it). */
     fun backupRepo(context: Context, activeServer: String) {
@@ -326,7 +331,7 @@ object ExportHelper {
 
     /** Log export: the device head's daemon.log (app-owned; plain read). */
     fun exportLog(context: Context) {
-        val activity = context as? android.app.Activity ?: return
+        val activity = context as? androidx.fragment.app.FragmentActivity ?: return
         val f: File = DeviceStore.logFile(context)
         // non-root: the daemon log lives in the app's OWN private dir —
         // the direct read always works (the old su -c cat attempt added
@@ -335,7 +340,88 @@ object ExportHelper {
             ?: "(daemon.log not created yet — the daemon has not run)"
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
-        save(activity, buildReport(context, daemonLog), "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
+        exportSigned(activity, buildReport(context, daemonLog).toByteArray(Charsets.UTF_8),
+            "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
+    }
+
+    /**
+     * The SIGNED export path (the default for every export since the
+     * sync/encryption feature): the Gatekeeper ceremony (the screenlock
+     * key refuses without a fresh auth — the prompt IS the signature's
+     * gate), then the [SignedExport] container around the payload
+     * (self-describing: the signer's pubkey rides the bundle), then —
+     * when the "encrypt log file" enrollment is ON — OpenPGP encryption
+     * to EVERY enrolled recipient (one PKESK per YubiKey; any one card
+     * opens the export).
+     *
+     * Encrypt-on with zero recipients = a loud refusal, never a silent
+     * plaintext fallback (the user asked for encryption; shipping the
+     * log unencrypted because a recipient is missing would betray that).
+     */
+    fun exportSigned(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, filename: String, mime: String) {
+        val encrypt = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)
+        dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+            activity,
+            title = "Sign export",
+            subtitle = if (encrypt) "signed + encrypted (enrolled recipients)" else "signed",
+            onSuccess = {
+                Thread {
+                    try {
+                        val bundle = buildSignedBundle(activity, content, encrypt, filename)
+                        activity.runOnUiThread {
+                            save(activity, bundle, filename, mime)
+                        }
+                    } catch (e: Exception) {
+                        val msg = e.message ?: e.javaClass.simpleName
+                        activity.runOnUiThread { PendingExportError.message = msg }
+                    }
+                }.start()
+            },
+            onError = { PendingExportError.message = "export canceled: $it" },
+        )
+    }
+
+    /** The export error surface (the settings page observes and shows). */
+    object PendingExportError {
+        @Volatile var message: String? = null
+    }
+
+    /** The signed (+ encrypted) bundle for one export payload. */
+    fun buildSignedBundle(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, encrypt: Boolean, filename: String): ByteArray {
+        val signerTag = dev.dnswhitelist.app.security.SigningKey.activeAlgoTag()
+        val signerPub = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
+            ?: throw IllegalStateException("the signing key is not enrolled (open the app first)")
+        val bundle = SignedExport.build(content, signerTag, signerPub) { message ->
+            // the message = le64(SignedExport.VERSION)||content — exactly
+            // SigningKey.sign's wire semantics
+            if (message.size != 8 + content.size) {
+                throw IllegalStateException("the sign callback received an unexpected message shape")
+            }
+            dev.dnswhitelist.app.security.SigningKey.sign(SignedExport.VERSION, content)
+        }
+        if (!encrypt) return bundle
+        val recipients = dev.dnswhitelist.app.store.SyncStore
+            .recipientArmoredKeys(activity)
+            .flatMap { (_, armored) ->
+                OpenPgpCardCrypto.loadRecipientKeys(armored.toByteArray(Charsets.ISO_8859_1))
+            }
+        if (recipients.isEmpty()) throw IllegalStateException(
+            "encryption is ON but no recipients are enrolled — add one in " +
+                "Settings → Encryption, or turn the checkbox off")
+        return SignedExport.encryptToRecipients(bundle, filename, recipients)
+    }
+
+    /** The SIGNED backup flow (the Export → rulesets button): the same
+     *  screenlock-sign (+ encrypt-to-recipients) path as the log
+     *  export, around the backup zip (the container is binary-safe —
+     *  the zip rides the content section verbatim). */
+    fun backupRepoSigned(context: Context, activeServer: String) {
+        val activity = context as? androidx.fragment.app.FragmentActivity ?: return
+        val root: File = DeviceStore.repoRoot(context)
+        val sb = java.io.ByteArrayOutputStream()
+        zipRepo(root, sb)
+        val name = "dnswhitelist-backup-$activeServer.zip"
+        exportSigned(activity, sb.toByteArray(), name, MIME_ZIP)
     }
 
     /**
@@ -418,6 +504,20 @@ object ExportHelper {
         PendingWrite.content = content
     }
 
+    /** The BINARY payload save (the signed/encrypted export bundles —
+     *  the container is binary-safe by design; a String round-trip is
+     *  not). Same SAF flow as the text save. */
+    private fun save(activity: Activity, bytes: ByteArray, suggestedName: String, mime: String) {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mime
+            putExtra(Intent.EXTRA_TITLE, suggestedName)
+        }
+        activity.startActivityForResult(intent, REQUEST_SAVE)
+        PendingWrite.bytes = bytes
+        PendingWrite.content = null
+    }
+
     /** Static holder for the SAF result flow. `content` = text payloads
      *  (ruleset/log); `bytes` = binary payloads (the backup zip) — a
      *  zip through a String round-trip corrupts it. */
@@ -431,9 +531,32 @@ object ExportHelper {
         @Volatile var uri: android.net.Uri? = null
     }
 
+    /**
+     * The import-side pre-pass: an OpenPGP-encrypted export decrypts via
+     * the plugged card (the card's own PIN + touch — no app-level
+     * prompt; "prompt it not"), a signed container verifies against its
+     * EMBEDDED pubkey (any device can verify — no prior pin needed),
+     * and a legacy plaintext file passes through unchanged. Returns the
+     * PLAIN inner content (the backup zip bytes / the ruleset text) for
+     * the existing importers, or throws with the user-facing reason.
+     */
+    fun prepareRestoreContent(activity: android.app.Activity, raw: ByteArray, pin: CharArray): ByteArray {
+        val bytes = if (SignedExport.isEncrypted(raw)) {
+            YubiKeyCard.decryptEnvelopeBytes(
+                activity, raw, pin,
+                log = { android.util.Log.i("ExportHelper", "decrypt: $it") },
+                touch = { op -> op() },
+            )
+        } else raw
+        return if (SignedExport.isContainer(bytes)) SignedExport.verifyAndExtract(bytes) else bytes
+    }
+
+    /** TRUE when the picked restore file needs the card + PIN round-trip
+     *  (the UI shows the PIN dialog before the background work). */
+    fun restoreContentNeedsCard(raw: ByteArray): Boolean = SignedExport.isEncrypted(raw)
+
     /** Restore/Enroll progress signal (AppNav observes): the interstitial
-     *  shows while [active]; the title/progress/log-tail render live.
-     *  Flipping false invokes [onComplete] (the restore path bumps the
+     *  shows while [active]; the title/progress/log-tail render live.     *  Flipping false invokes [onComplete] (the restore path bumps the
      *  AppNav store epoch — fresh scoped states; enroll leaves it unset).
      *  State writes are thread-safe (Compose snapshots) — the background
      *  rebuild/keygen threads write directly. */
