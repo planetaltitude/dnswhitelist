@@ -298,33 +298,16 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        // --- Start at boot (app-lifecycle; default OFF) ---
-        // Same signed-config flow as AP isolation/USB: the Gatekeeper
-        // gate + the START_AT_BOOT key in the signed config keep the
-        // setting in the auditable handoff history. NOT a firewall-shape
-        // fact — the daemon's hot-reload accepts it WITHOUT a restart
-        // (config.rs normalizes it out of the restart diff), so no
-        // ACTION_RESTART here. The BOOT_COMPLETED receiver consults this
-        // pref AND the signed daemon_enabled flag: the daemon toggle
-        // stays the sole authority on enforcement.
+        // --- Start at boot (a Daemon subsection — the BOOT_COMPLETED
+        // receiver consults this pref AND the signed daemon_enabled flag:
+        // the daemon toggle stays the sole authority on enforcement) ---
         var startAtBoot by remember {
             mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
                 .START_AT_BOOT_PREF, true))
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Start at boot", style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "Spawn the daemon at device startup with the last " +
-                        "signed whitelist and config (default on — " +
-                        "enforcement resumes after a reboot; turning this " +
-                        "off leaves the tether dark until you open the " +
-                        "app). The daemon starts after the phone is " +
-                        "first unlocked, and only while the Daemon " +
-                        "toggle above is on — disabling the daemon " +
-                        "also disables boot start.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Text("Start at boot", style = MaterialTheme.typography.bodyMedium)
             }
             Switch(
                 checked = startAtBoot,
@@ -815,12 +798,15 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 title = "Push $kind",
                 subtitle = "screenlock-signed (+ encrypted when the checkbox is on) → the remote",
                 onSuccess = {
+                    val encrypt = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(act)
+                    val stamp = java.text.SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+                    ExportHelper.ProgressEvents.begin("pushing $kind…", bumpEpoch = false)
                     kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                        val outcome = runCatching {
+                        try {
+                            ExportHelper.ProgressEvents.logLine("assembling the report…")
                             val url = dev.dnswhitelist.app.store.SyncStore.remoteUrl(act)
                             if (url.isBlank()) throw IllegalStateException("set the remote github address first")
-                            val stamp = java.text.SimpleDateFormat(
-                                "yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
                             val (content, filename, dir) = when (kind) {
                                 "rulesets" -> Triple(
                                     java.io.ByteArrayOutputStream().also {
@@ -829,19 +815,30 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                                     "rulesets-$activeServer-$stamp.zip", "rulesets")
                                 else -> Triple(
                                     ExportHelper.buildLogBundle(act),
-                                    "logs-$stamp.txt", "logs")
+                                    "logs-$stamp${if (encrypt) ".txt.asc" else ".txt"}", "logs")
                             }
-                            val bundle = ExportHelper.buildSignedBundle(
-                                act, content,
-                                dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(act),
-                                filename)
-                            dev.dnswhitelist.app.sync.SyncClient(
+                            ExportHelper.ProgressEvents.logLine("signing + encrypting…")
+                            val bundle = ExportHelper.buildSignedBundle(act, content, encrypt, filename)
+                            ExportHelper.ProgressEvents.logLine("committing + pushing to $url…")
+                            val client = dev.dnswhitelist.app.sync.SyncClient(
                                 java.io.File(act.filesDir, "sync-repo"),
-                            ).pushArtifact(dir, filename, bundle, url)
-                            "pushed $dir/$filename"
-                        }.getOrElse { e -> "push failed: ${e.message}" }
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                            remoteStatus = outcome
+                            )
+                            client.pushArtifact(dir, filename, bundle, url)
+                            if (!dev.dnswhitelist.app.store.SyncStore.remoteEnrolled(act)) {
+                                // the scaffold rides the same first push —
+                                // an empty remote auto-enrolls, silently
+                                dev.dnswhitelist.app.store.SyncStore.setRemoteEnrolled(act, true)
+                            }
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                ExportHelper.ProgressEvents.done()
+                                remoteStatus = "pushed $dir/$filename"
+                            }
+                        } catch (e: Exception) {
+                            val msg = e.message ?: e.javaClass.simpleName
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                ExportHelper.ProgressEvents.done()
+                                remoteStatus = "push failed: $msg"
+                            }
                         }
                     }
                 },
@@ -1003,9 +1000,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             "log + live firewall chains) to Downloads.\n" +
                             "2. Open the file, redact client IPs / domains.\n" +
                             "3. Open GitHub issue, fill in the steps, paste " +
-                            "the redacted bundle where indicated.\n" +
-                            "No GitHub account? The bundle is self-contained " +
-                            "— paste it anywhere you can reach the maintainer.",
+                            "the redacted bundle where indicated.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 },

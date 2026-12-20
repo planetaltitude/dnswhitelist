@@ -333,16 +333,15 @@ object ExportHelper {
     /** Log export: the device head's daemon.log (app-owned; plain read). */
     fun exportLog(context: Context) {
         val activity = context as? androidx.fragment.app.FragmentActivity ?: return
-        val f: File = DeviceStore.logFile(context)
-        // non-root: the daemon log lives in the app's OWN private dir —
-        // the direct read always works (the old su -c cat attempt added
-        // a root prompt for nothing)
-        val daemonLog = f.takeIf { it.exists() }?.readText()
-            ?: "(daemon.log not created yet — the daemon has not run)"
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
+        val encrypted = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)
+        val suffix = if (encrypted) ".txt.asc" else ".txt"
+        val f: File = DeviceStore.logFile(context)
+        val daemonLog = f.takeIf { it.exists() }?.readText()
+            ?: "(daemon.log not created yet — the daemon has not run)"
         exportSigned(activity, buildReport(context, daemonLog).toByteArray(Charsets.UTF_8),
-            "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
+            "dnswhitelist-logs-$stamp$suffix", MIME_TEXT)
     }
 
     /**
@@ -359,22 +358,28 @@ object ExportHelper {
      * plaintext fallback (the user asked for encryption; shipping the
      * log unencrypted because a recipient is missing would betray that).
      */
-    fun exportSigned(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, filename: String, mime: String) {
-        val encrypt = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)
+    fun exportSigned(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, filename: String, mime: String, encrypt: Boolean = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)) {
         dev.dnswhitelist.app.security.Gatekeeper.authenticate(
             activity,
             title = "Sign export",
             subtitle = if (encrypt) "signed + encrypted (enrolled recipients)" else "signed",
             onSuccess = {
+                // the signing + report assembly ride the shared interstitial
+                ProgressEvents.begin("signing export…", bumpEpoch = false)
+                ProgressEvents.logLine(if (encrypt) "signing + encrypting to the enrolled recipients…" else "signing…")
                 Thread {
                     try {
                         val bundle = buildSignedBundle(activity, content, encrypt, filename)
                         activity.runOnUiThread {
+                            ProgressEvents.done()
                             save(activity, bundle, filename, mime)
                         }
                     } catch (e: Exception) {
                         val msg = e.message ?: e.javaClass.simpleName
-                        activity.runOnUiThread { PendingExportError.message = msg }
+                        activity.runOnUiThread {
+                            ProgressEvents.done()
+                            PendingExportError.message = msg
+                        }
                     }
                 }.start()
             },
@@ -385,9 +390,7 @@ object ExportHelper {
     /** The export error surface (the settings page observes and shows). */
     object PendingExportError {
         @Volatile var message: String? = null
-    }
-
-    /** The signed (+ encrypted) bundle for one export payload. */
+    }    /** The signed (+ encrypted) bundle for one export payload. */
     fun buildSignedBundle(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, encrypt: Boolean, filename: String): ByteArray {
         val signerTag = dev.dnswhitelist.app.security.SigningKey.activeAlgoTag()
         val signerPub = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
@@ -421,8 +424,9 @@ object ExportHelper {
         val root: File = DeviceStore.repoRoot(context)
         val sb = java.io.ByteArrayOutputStream()
         zipRepo(root, sb)
-        val name = "dnswhitelist-backup-$activeServer.zip"
-        exportSigned(activity, sb.toByteArray(), name, MIME_ZIP)
+        val encrypted = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)
+        val suffix = if (encrypted) ".zip.asc" else ".zip"
+        exportSigned(activity, sb.toByteArray(), "dnswhitelist-backup-$activeServer$suffix", MIME_ZIP)
     }
 
     /** The log bundle's bytes for the PUSH flow (the same report the
@@ -685,13 +689,19 @@ object ExportHelper {
         val total = androidx.compose.runtime.mutableStateOf(0) // 0 = indeterminate (spinner)
         val lines = androidx.compose.runtime.mutableStateOf(listOf<String>())
 
+        /** Whether done() should trigger AppNav's post-epoch state reload
+         *  (the RESTORE flow bumps the store epoch; a plain export push
+         *  must NOT — the stores are untouched). */
+        @Volatile var bumpEpochOnDone: Boolean = false
+
         var onComplete: (() -> Unit)? = null
 
-        fun begin(title: String) {
+        fun begin(title: String, bumpEpoch: Boolean = false) {
             this.title.value = title
             progress.value = 0
             total.value = 0
             lines.value = emptyList()
+            bumpEpochOnDone = bumpEpoch
             active.value = true
         }
 
@@ -705,8 +715,9 @@ object ExportHelper {
 
         fun done() {
             active.value = false
-            onComplete?.invoke()
+            if (bumpEpochOnDone) onComplete?.invoke()
             onComplete = null
+            bumpEpochOnDone = false
         }
     }
 
@@ -721,8 +732,8 @@ object ExportHelper {
         // auto-enrolls via its own ceremony before calling this)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(MIME_ZIP, MIME_TEXT))
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(MIME_ZIP, MIME_TEXT, "application/pgp-encrypted", "application/pgp-signature"))
         }
         activity.startActivityForResult(intent, REQUEST_RESTORE)
         return null // picker launched; the callback continues
