@@ -538,7 +538,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         var showImportArmored by remember { mutableStateOf(false) }
         var armoredInput by remember { mutableStateOf("") }
-        var encryptionStatus by remember { mutableStateOf<String?>(null) }
+        // rememberSaveable: the interstitial's early-return in AppNav
+        // removes this page from composition while the export/push runs —
+        // plain remember would drop the status line when it re-enters.
+        var encryptionStatus by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
         var scanning by remember { mutableStateOf(false) }
         fun runYubiKeyScan(act: FragmentActivity) {
             scanning = true
@@ -810,7 +813,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         )
-        var remoteStatus by remember { mutableStateOf<String?>(null) }
+        // rememberSaveable: survives the interstitial's leave/re-enter
+        // composition round trip (see encryptionStatus above).
+        var remoteStatus by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
         Row {
             val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
             TextButton(
