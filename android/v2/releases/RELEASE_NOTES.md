@@ -12,6 +12,38 @@ upcoming release — bump the version strings when cutting a release.
 The v1.2.8 → v1.2.9 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.8 shipped 441)..
 
+### Signed + encrypted exports, the YubiKey recipients, and the git sync (the new headline)
+- **Every export is screenlock-signed by default** — the Settings →
+  Export flows (logs, rulesets) run the Gatekeeper ceremony and wrap
+  the payload in a self-describing container (`DNSWLEXPORT1`: the
+  signer's algorithm + public key + the signature ride the bundle, so
+  ANY device verifies the import without a prior pin). Tampered or
+  re-signed-by-anything-else files are refused BY NAME at import.
+- **"Encrypt log file"** (Settings → Encryption, Gatekeeper-gated):
+  when on, the WHOLE signed bundle is OpenPGP-encrypted (AES-256
+  SEIPD, armored) to EVERY enrolled recipient — **multiple YubiKeys
+  supported** (one PKESK per card; any one card opens the export).
+  Encrypt-on with zero recipients refuses loudly — never a silent
+  plaintext fallback.
+- **Card identity + scan/import** (Settings → Encryption): the
+  enrolled recipients (card serial + DEC fingerprint), added via the
+  USB card read (no PIN, no touch — the fingerprint self-check
+  refuses a mismatched key) or an armored public-key import;
+  per-recipient remove. ECDH cards supported (the curve-derived RFC
+  6637 KDF params + the self-check; gpg-exported armored keys are the
+  universal fallback). Imports of encrypted exports decrypt via the
+  PLUGGED card (the card's own PIN + touch — no app-level prompt).
+- **Remote + Push** (Settings → Remote): the remote github address +
+  the app's SSH identity (RSA-3072 in Android Keystore, screenlock-
+  gated, OpenSSH public line for the GitHub deploy key). **One-click
+  enrollment** scaffolds the sync repo and pushes the initial commit —
+  the confirm dialogue guards only the very first push. **Push:
+  rulesets / logs** commit the signed (+ encrypted) exports and push
+  over SSH; every failure surfaces GitHub's actual reason, and a
+  rejected push is never reported as success. The sync repo is
+  SEPARATE from the whitelist audit repo (the audit history stays
+  private).
+
 ### The app-managed firewall (the headline)
 - **AFWall+ becomes optional** — the supervisor applies and re-asserts
   its own firewall surface directly, layered above AFWall's chains
