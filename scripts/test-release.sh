@@ -237,13 +237,18 @@ XML
 
 RELEASES_REAL="${FDROID_RELEASES_REAL:-$HOME/3p/releases}"
 
-repo_fixture_setup() {  # <sandbox> — dist fixtures + fake shared releases checkout
+repo_fixture_setup() {  # <sandbox> [version] — dist fixtures + fake shared releases checkout
+  # The version defaults to the HYPHENATED 9.9.9-test (the sign/publish
+  # legs exercise the prerelease paths); the repo-leg tests pass the
+  # STABLE 9.9.9 — cmd_repo refuses prereleases (the F-Droid repo is
+  # stable-only), so their fixture must not be one.
   local d="$1"
+  local ver="${2:-9.9.9-test}"
   if [ ! -f "$RELEASES_REAL/update.sh" ] || [ ! -f "$RELEASES_REAL/deploy.sh" ]; then
     skip "fixture" "no shared releases checkout at $RELEASES_REAL"
     return 1
   fi
-  mkdir -p "$d/dist/v9.9.9-test"
+  mkdir -p "$d/dist/v$ver"
   local rel="$TMP/releases-fixture"
   rm -rf "$rel" "$rel-origin.git"
   mkdir -p "$rel/metadata"
@@ -269,30 +274,30 @@ CFG
   export FDROID_RELEASES_DIR="$rel"
   local vc
   vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
-  make_tiny_apk "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" "$vc" "$rel/ks.p12" \
+  make_tiny_apk "$d/dist/v$ver/dnswhitelist-v$ver-release.apk" "$vc" "$rel/ks.p12" \
     || { echo "FAIL tiny apk generation"; return 1; }
-  echo fake > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
+  echo fake > "$d/dist/v$ver/dnswhitelist-v$ver-release.apk.asc"
   return 0
 }
 
 t_repo_stages_signed_and_asc() {
   local d; d=$(new_sandbox repo-stage)
-  repo_fixture_setup "$d" || { skip "$1" "no signed fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no signed fixture"; return; }
   # a debug apk + a stray file must NOT be staged
-  mkdir -p "$d/dist/v9.9.9-test"
-  echo debug > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-debug.apk"
-  echo stray > "$d/dist/v9.9.9-test/notes.txt"
+  mkdir -p "$d/dist/v9.9.9"
+  echo debug > "$d/dist/v9.9.9/dnswhitelist-v9.9.9-debug.apk"
+  echo stray > "$d/dist/v9.9.9/notes.txt"
   load_lib "$d"
   # the split: cmd_repo builds + signs the index but must NOT deploy —
   # gh-pages only moves when repo-push runs
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo exited nonzero"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL cmd_repo exited nonzero"; return 1; }
   [ -d "$FDROID_RELEASES_DIR/gh-pages" ] \
     && { echo "FAIL cmd_repo deployed (the split leaked)"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL cmd_repo_push exited nonzero"; return 1; }
   local repo_dir="$FDROID_RELEASES_DIR/gh-pages/fdroid/repo"
-  [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk" ] \
-    && [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk.asc" ] \
-    && [ ! -f "$repo_dir/dnswhitelist-v9.9.9-test-debug.apk" ] \
+  [ -f "$repo_dir/dnswhitelist-v9.9.9-release.apk" ] \
+    && [ -f "$repo_dir/dnswhitelist-v9.9.9-release.apk.asc" ] \
+    && [ ! -f "$repo_dir/dnswhitelist-v9.9.9-debug.apk" ] \
     && [ ! -f "$repo_dir/notes.txt" ] \
     && git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "fdroid/repo/index-v1.json" \
     || { echo "FAIL repo dir: $(ls "$repo_dir" 2>&1 | tr '\n' ' ')"; return 1; }
@@ -302,11 +307,11 @@ t_repo_stages_signed_and_asc() {
 t_repo_index_gate_dies_on_unsigned() {
   local d; d=$(new_sandbox repo-gate)
   load_lib "$d"
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools for fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools for fixture"; return; }
   # a SECOND metadata app with no APK — the all-apps index gate must kill the run
   echo "License: Test" > "$FDROID_RELEASES_DIR/metadata/dev.doesnotexist.app.yml"
   local out status
-  out=$( cd "$d" && bash scripts/release.sh repo 9.9.9-test 2>&1 ) && status=0 || status=$?
+  out=$( cd "$d" && bash scripts/release.sh repo 9.9.9 2>&1 ) && status=0 || status=$?
   [ "$status" -ne 0 ] && grep -q "dev.doesnotexist.app missing from the generated index" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   git -C "$d" rev-parse -q --verify gh-pages >/dev/null \
@@ -321,11 +326,11 @@ t_repo_index_gate_dies_on_unsigned() {
 
 t_repo_deploy_idempotent() {
   local d; d=$(new_sandbox repo-idem)
-  repo_fixture_setup "$d" || { skip "$1" "no signed fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no signed fixture"; return; }
   load_lib "$d"
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first run failed"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL first run failed"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL first repo-push failed"; return 1; }
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL second run failed"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL second run failed"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL second repo-push failed"; return 1; }
   local diff_apks
   diff_apks=$(git -C "$FDROID_RELEASES_DIR/gh-pages" diff HEAD~1 HEAD --name-only -- '*.apk' | wc -l)
@@ -422,19 +427,19 @@ t_repo_fingerprint_matches_apk_signer() {
   [ -x "$APKSIGNER" ] || { skip "$1" "no apksigner"; return; }
   [ -f "$SIGNED_FIXTURE" ] || { skip "$1" "no YubiKey-signed fixture"; return; }
   local d; d=$(new_sandbox repo-card)
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools for fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools for fixture"; return; }
   # the trust-chain assertion needs the REAL YubiKey-signed apk: the
   # index (card-signed) cert must equal the APK signer cert
-  cp "$SIGNED_FIXTURE" "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk"
+  cp "$SIGNED_FIXTURE" "$d/dist/v9.9.9/dnswhitelist-v9.9.9-release.apk"
   # restore the CARD config (fixture overwrote it with a software keystore)
   cp "$RELEASES_REAL/config.yml" "$FDROID_RELEASES_DIR/config.yml"
   cp "$RELEASES_REAL/opensc.cfg" "$d/fdroidrepo/opensc.cfg"
   load_lib "$d"
   local out
-  out=$(cd "$d" && bash scripts/release.sh repo 9.9.9-test 2>&1)
+  out=$(cd "$d" && bash scripts/release.sh repo 9.9.9 2>&1)
   local index_fp apk_fp
   index_fp=$(grep -oE "this key \(SHA256\):[ 0-9A-F]+" <<<"$out" | head -1 | grep -oE "[0-9A-F]" | tr -d '[:space:]')
-  apk_fp=$("$APKSIGNER" verify --print-certs "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" 2>/dev/null \
+  apk_fp=$("$APKSIGNER" verify --print-certs "$d/dist/v9.9.9/dnswhitelist-v9.9.9-release.apk" 2>/dev/null \
     | grep -oE "SHA-256 digest: [0-9a-f]+" | head -1 | grep -oE "[0-9a-f]+$")
   [ -n "$index_fp" ] && [ "$index_fp" = "$apk_fp" ] \
     || { echo "FAIL index fp: ${index_fp:-none} != apk fp: ${apk_fp:-none}"; return 1; }
@@ -599,13 +604,13 @@ t_publish_full_sandbox() {
 
 t_repo_versioncode_mismatch_dies() {
   local d; d=$(new_sandbox repo-vc)
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools"; return; }
   load_lib "$d"
   # stage an apk whose versionCode does NOT match the release constants
   sed -i -E 's/def gitCount = [0-9]+/def gitCount = 999999/' "$d/android/v2/app/app/build.gradle"
   git -C "$d" commit -q -a --amend --no-edit
   local out status
-  out=$(cmd_repo 9.9.9-test 2>&1) && status=0 || status=$?
+  out=$(cmd_repo 9.9.9 2>&1) && status=0 || status=$?
   [ "$status" -ne 0 ] && grep -q "stale APK staged" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   ok "$1"
@@ -744,20 +749,20 @@ t_publish_reuses_tag_without_retag() {
 
 t_repo_accumulates_versions() {
   local d; d=$(new_sandbox repo-accum)
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools"; return; }
   load_lib "$d"
   # an older release alongside the current one — the repo accumulates
   local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
-  mkdir -p "$d/dist/v9.9.8-test"
-  make_tiny_apk "$d/dist/v9.9.8-test/dnswhitelist-v9.9.8-test-release.apk" $((vc - 1)) "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+  mkdir -p "$d/dist/v9.9.8"
+  make_tiny_apk "$d/dist/v9.9.8/dnswhitelist-v9.9.8-release.apk" $((vc - 1)) "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
     || { echo "FAIL old fixture"; return 1; }
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
-  cmd_repo_push 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL cmd_repo_push"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
+  cmd_repo_push 9.9.9 0.1.1-test >/dev/null 2>&1 || { echo "FAIL cmd_repo_push"; return 1; }
   local n
   n=$(git -C "$FDROID_RELEASES_DIR/gh-pages" show gh-pages:fdroid/repo/index-v1.json \
       | python3 -c "import json,sys; print(len(json.load(sys.stdin)['packages']['dev.dnswhitelist.app']))")
   [ "$n" -eq 2 ] || { echo "FAIL index has $n versions, want 2"; return 1; }
-  git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-test-release.apk" \
+  git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-release.apk" \
     || { echo "FAIL old apk not deployed"; return 1; }
   ok "$1"
 }
