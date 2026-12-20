@@ -489,7 +489,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             }
                         }
                         "USB permission requested — approve the dialog…"
-                    } else (e.message ?: "scan failed")
+                    } else {
+                        val info = dev.dnswhitelist.app.crypto.YubiKeyCard.deviceInfo(act)
+                        "${e.message ?: "scan failed"} ($info)"
+                    }
                 }.getOrDefault("scan failed")
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                     if (!outcome.startsWith("USB permission requested")) {
