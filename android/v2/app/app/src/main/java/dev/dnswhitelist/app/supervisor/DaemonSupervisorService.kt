@@ -278,9 +278,6 @@ class DaemonSupervisorService : Service() {
         return body.equals("on", ignoreCase = true)
     }
 
-    private fun activeServerName(): String =
-        dev.dnswhitelist.app.store.DeviceStore.activeServer(this)
-
     /** true = the caller may proceed (spawned, adopted, disabled-by-flag,
      *  or already running); false = ROOT REFUSED — the caller (the
      *  start path) stops the supervisor, since there is nothing to
@@ -301,6 +298,12 @@ class DaemonSupervisorService : Service() {
     private val actionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "dnswhitelist-actions").apply { isDaemon = true }
     }
+
+    /** The active server's name for the status notification (the
+     *  daemon serves THAT server's signed whitelist — the notification
+     *  names it so a multi-server install can see what's enforced). */
+    private fun activeServerName(): String =
+        dev.dnswhitelist.app.store.DeviceStore.activeServer(this)
 
     private fun spawnDaemon(): Boolean {
         synchronized(spawnLock) { return spawnDaemonLocked() }
@@ -400,7 +403,8 @@ class DaemonSupervisorService : Service() {
             // a grant problem (say so in the log; the generic notif stays)
             logToDaemonLog("[!] daemon spawn failed (supervisor; root granted, no verified pid within 2s)")
         }
-        updateNotif(if (pid != null) "Daemon running (pid $pid)" else "Daemon failed to start")
+        updateNotif(if (pid != null) DaemonStatusText.running(activeServerName(), pid)
+                    else "Daemon failed to start")
         if (pid != null) startMonitor(pid)
         // NO supervisor guard apply here anymore: the daemon's own
         // bring-up restore now carries the DNSWL_* chains (it knows
@@ -483,7 +487,7 @@ class DaemonSupervisorService : Service() {
         startMonitor(adopt)
         confirmToggle() // adopted: the (re)enable is confirmed
         logToDaemonLog("[*] adopted running daemon $adopt (no respawn)")
-        updateNotif("Daemon running (pid $adopt)")
+        updateNotif(DaemonStatusText.running(activeServerName(), adopt))
         return true
     }
 

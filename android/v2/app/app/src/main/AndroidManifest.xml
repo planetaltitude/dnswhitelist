@@ -15,6 +15,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <!-- Boot start (optional, Gatekeeper-gated signed START_AT_BOOT
+         config key + the local toggle): BOOT_COMPLETED starts the
+         supervisor with the last signed config. The receiver runs after
+         first unlock (FBE — the signed handoff files are
+         credential-encrypted), and honors the signed daemon_enabled
+         flag: a deliberate disable is never bypassed by a reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:label="DNS Whitelist"
@@ -39,5 +46,13 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="dns-whitelist-daemon-supervision" />
         </service>
+
+        <receiver
+            android:name=".supervisor.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

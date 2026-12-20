@@ -42,10 +42,28 @@ class DaemonConfigTest {
         for (key in listOf(
             "TETHER_INTERFACES", "TETHER_SUBNETS", "PROXY_LISTEN_PORT",
             "UPSTREAM_DNS", "WHITELIST_CHAIN", "MAIN_CHAIN",
-            "AFWALL_RETURN_CHAINS", "AP_ISOLATE", "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
+            "AFWALL_RETURN_CHAINS", "AP_ISOLATE", "START_AT_BOOT",
+            "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
         )) {
             assertTrue("missing $key", json.contains("\"$key\""))
         }
+    }
+
+    @Test
+    fun `start_at_boot defaults off and follows the toggle`() {
+        // default OFF: absent = the boot receiver holds (the daemon's
+        // parse also defaults false — pre-feature configs keep parsing)
+        val default = DeviceStore.daemonConfigText("/x", "fail_closed")
+        assertTrue(default.contains("\"START_AT_BOOT\": false"))
+        val on = DeviceStore.daemonConfigText("/x", "fail_closed", startAtBoot = true)
+        assertTrue(on.contains("\"START_AT_BOOT\": true"))
+        // a START_AT_BOOT-only change must NOT be a firewall-shape fact:
+        // the daemon hot-swaps it (no restart) — the JSON shape otherwise
+        // identical is the property the hot-reload diff keys on
+        assertEquals(
+            default.replace("\"START_AT_BOOT\": false", "\"START_AT_BOOT\": true"),
+            on,
+        )
     }
 
     @Test

@@ -597,6 +597,53 @@ fn test_same_except_policy_resolve_divergence() {
     );
 }
 
+#[test]
+fn test_start_at_boot_parse() {
+    use dns_whitelist_daemon::config::from_slice;
+    // default OFF: absent = false — pre-feature signed configs keep
+    // parsing unchanged (the key is deliberately NOT in REQUIRED_KEYS)
+    let base = br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive"}}"#;
+    let cfg = from_slice(base).expect("no START_AT_BOOT parses");
+    assert!(!cfg.start_at_boot);
+    // explicit values round-trip
+    let on = from_slice(
+        br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":true}}"#,
+    )
+    .expect("START_AT_BOOT:true parses");
+    assert!(cfg.start_at_boot == false && on.start_at_boot);
+    let off = from_slice(
+        br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":false}}"#,
+    )
+    .expect("START_AT_BOOT:false parses");
+    assert!(!off.start_at_boot);
+    // a wrong-typed value is REJECTED (named, not silently defaulted —
+    // the signed config is the audit surface)
+    let bad = from_slice(
+        br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":"yes"}}"#,
+    );
+    let err = bad.err().expect("string START_AT_BOOT rejected");
+    assert!(
+        err.contains("START_AT_BOOT"),
+        "error names the key: {}",
+        err
+    );
+}
+
+#[test]
+fn test_same_except_policy_ignores_start_at_boot() {
+    // START_AT_BOOT is app-lifecycle, not firewall shape: a boot-start
+    // toggle must hot-swap (the daemon takes no action on the key), never
+    // clean-restart the whitelist.
+    use dns_whitelist_daemon::config::{embedded, same_except_policy};
+    let a = embedded("/h", "/s");
+    let mut b = a.clone();
+    b.start_at_boot = !a.start_at_boot;
+    assert!(
+        same_except_policy(&a, &b),
+        "a START_AT_BOOT-only diff must not fire the restart lane"
+    );
+}
+
 /// AP_ISOLATE parse semantics: absent → true (whitelist-only default),
 /// explicit false → off, explicit true → on. Non-bool garbage → default.
 #[test]

@@ -39,6 +39,25 @@ tag (monotonic; v1.2.8 shipped 441)..
     while the confinement holds. The fail-safe: an intended-ON daemon
     crash leaves the persisting whitelist rules judging — fail-closed
     and visible.
+- **Start at boot (opt-in, Gatekeeper-gated, part of the signed
+  config)**: a Settings toggle writes `START_AT_BOOT` into the signed
+  runtime config (same biometric flow as AP isolation/USB) — at
+  `BOOT_COMPLETED` the app spawns the supervisor with the last signed
+  whitelist/config, headless. Two guards: the signed `daemon_enabled`
+  flag stays the sole authority on enforcement (a deliberate disable is
+  never bypassed by a reboot), and the daemon starts only after the
+  phone's first unlock (FBE — the signed handoff files are
+  credential-encrypted; earlier is impossible). A pending Magisk su
+  prompt at boot → the spawn fails → the give-up ladder retries, visible
+  in daemon.log; every boot decision (spawn or stand-down) is logged
+  there too. Toggling it is NOT a firewall-shape change — the daemon
+  hot-swaps the config without a restart.
+- **The supervision notification now carries live status**: the
+  daemon's running state names the ACTIVE SERVER ("Daemon running ·
+  server_default (pid N)") — a multi-server install can see which
+  whitelist set is enforced without opening the app. Spawning, respawn
+  attempts, the give-up state, and the disabled state all keep their
+  existing notifications (the disabled state removes the notification).
 - **The off-tunnel DNS lockdown (the connectivity-probe fix)**:
   Android's connectivity probes are `PROTECTED_FROM_VPN` — netd/
   NetworkStack bypass VpnService even under Always-on + "Block

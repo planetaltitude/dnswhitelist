@@ -132,7 +132,13 @@ Handoff files in app `filesDir` (mode 0600, `app_data_file`):
 3. **Logs** — live tail with prefix filter chips (`Matched` / `Blocked`
    / `Raw block` / `[!]` / `[*]`), scroll-lock, copy.
 
-Permissions: `INTERNET` (PTR only) — nothing else. Single flavor.
+Permissions: `INTERNET` (PTR only), `ACCESS_NETWORK_STATE` (the PTR
+path's usable-network check), `FOREGROUND_SERVICE` +
+`FOREGROUND_SERVICE_SPECIAL_USE` (the supervisor),
+`POST_NOTIFICATIONS` (the supervision/reopen notifications),
+`USE_BIOMETRIC` (Gatekeeper), and `RECEIVE_BOOT_COMPLETED` (the
+opt-in START_AT_BOOT toggle — the receiver starts the supervisor with
+the last signed config; it honors the signed daemon flag). Single flavor.
 
 ## 5. Inbound firewall (unchanged from v1 §5)
 

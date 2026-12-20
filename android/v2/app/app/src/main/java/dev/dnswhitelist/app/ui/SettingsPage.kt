@@ -298,6 +298,80 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
+        // --- Start at boot (app-lifecycle; default OFF) ---
+        // Same signed-config flow as AP isolation/USB: the Gatekeeper
+        // gate + the START_AT_BOOT key in the signed config keep the
+        // setting in the auditable handoff history. NOT a firewall-shape
+        // fact — the daemon's hot-reload accepts it WITHOUT a restart
+        // (config.rs normalizes it out of the restart diff), so no
+        // ACTION_RESTART here. The BOOT_COMPLETED receiver consults this
+        // pref AND the signed daemon_enabled flag: the daemon toggle
+        // stays the sole authority on enforcement.
+        var startAtBoot by remember {
+            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
+                .START_AT_BOOT_PREF, false))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Start at boot", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Spawn the daemon at device startup with the last " +
+                        "signed whitelist and config (default off). The " +
+                        "daemon starts after the phone is first unlocked, " +
+                        "and only while the Daemon toggle above is on — " +
+                        "disabling the daemon also disables boot start.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = startAtBoot,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "Start at boot: ON" else "Start at boot: OFF",
+                        onSuccess = {
+                            startAtBoot = want
+                            prefs.edit().putBoolean(
+                                dev.dnswhitelist.app.store.DeviceStore.START_AT_BOOT_PREF,
+                                want,
+                            ).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish a stale teardown_policy
+                            // through a config re-sign
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, "keep_alive")
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} start_at_boot=$want")
+                            // not a firewall-shape diff → no daemon restart;
+                            // the mtime watch logs the hot-reload
+                            message = "config v${entry.version} signed (start_at_boot=$want)"
+                        },
+                        onError = { message = "config change failed: $it" },
+                    )
+                },
+            )
+        }
+        Spacer(Modifier.height(16.dp))
+
         // --- Server switcher ---
         Text("Server (whitelist set)", style = MaterialTheme.typography.titleMedium)
         Text(

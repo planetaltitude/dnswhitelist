@@ -75,6 +75,11 @@ pub struct Config {
     /// same-BSS isolation; this guard covers cross-subnet and any
     /// routed path. Set the comment marker for dedup/reassert.
     pub ap_isolate: bool,
+    /// App-lifecycle fact recorded in the signed config (the
+    /// Gatekeeper-gated boot-start toggle); the daemon takes no action
+    /// on it (it cannot start its own app). Optional, default false —
+    /// pre-feature signed configs keep parsing unchanged.
+    pub start_at_boot: bool,
 }
 
 /// The marker string on every shared-chain rule we own.
@@ -189,6 +194,16 @@ pub fn from_slice(body: &[u8]) -> Result<Config, String> {
         // AP isolation: default ON (whitelist-only posture). Only an
         // explicit JSON false turns it off.
         ap_isolate: !matches!(get("AP_ISOLATE"), Some(crate::minijson::Json::Bool(false))),
+        // START_AT_BOOT: an APP-lifecycle fact recorded in the signed config
+        // for auditability (the Gatekeeper-gated boot-start toggle); the
+        // daemon itself takes no action on it. Default OFF — absent/invalid
+        // = false, so pre-feature signed configs keep parsing unchanged
+        // (not in REQUIRED_KEYS: required-izing would fail-close every
+        // existing install to embedded defaults on upgrade).
+        start_at_boot: matches!(
+            get("START_AT_BOOT"),
+            Some(crate::minijson::Json::Bool(true))
+        ),
     })
 }
 
@@ -222,6 +237,7 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true, // probed at startup anyway
         ap_isolate: true,
+        start_at_boot: false,
     }
 }
 
@@ -246,6 +262,9 @@ pub fn same_except_policy(a: &Config, b: &Config) -> bool {
     y.tether_interfaces = y.all_tether_interfaces.clone();
     x.tether_subnets.clear();
     y.tether_subnets.clear();
+    // START_AT_BOOT is app-lifecycle, not firewall shape — a toggle must
+    // hot-swap (the daemon takes no action on it), never clean-restart.
+    x.start_at_boot = y.start_at_boot;
     x == y
 }
 
@@ -284,6 +303,15 @@ pub fn validate(pairs: &[(String, crate::minijson::Json)]) -> Vec<String> {
     int_check(&get, "RATE_LIMIT_QPS", 0, 10000, &mut errors);
     int_check(&get, "RATE_LIMIT_BURST", 1, 10000, &mut errors);
     int_check(&get, "MAX_TCP_CLIENTS", 1, 4096, &mut errors);
+
+    // START_AT_BOOT: optional bool (default false). A wrong-typed value
+    // is rejected rather than silently defaulted — the signed config is
+    // the audit surface; garbage in it should be named, not ignored.
+    if let Some(v) = get("START_AT_BOOT") {
+        if !matches!(v, crate::minijson::Json::Bool(_)) {
+            errors.push("START_AT_BOOT: must be a bool".into());
+        }
+    }
 
     match get("TETHER_INTERFACES").and_then(|v| jarr_strings(&v)) {
         None => errors.push("TETHER_INTERFACES: missing".into()),
@@ -674,7 +702,8 @@ pub fn resolve_tether_subnets(cfg: &mut Config, log: &dyn Fn(String)) {
     // resolves AAAA, the tunnel carries no v6, the v6 egress dies at the
     // confinement tail) are only explicable with this fact in the log.
     log_iface_families(upstream.as_deref(), log);
-}/// Watchdog change detection (Stage 5): in auto-detect mode (empty
+}
+/// Watchdog change detection (Stage 5): in auto-detect mode (empty
 /// configured subnets), re-resolve the interface/subnet set and report
 /// whether it DIFFERS from the running daemon's set — empty→appeared,
 /// renumbering, interface drop. Explicit-config mode never changes.
@@ -921,6 +950,7 @@ pub fn test_cfg() -> Config {
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true,
         ap_isolate: true,
+        start_at_boot: false,
     }
 }
 
@@ -1034,7 +1064,11 @@ pub fn evaluate_v6_plane_quiet(cfg: &Config) -> V6Plane {
     let upstream_v6 = routes.iter().any(|i| !tether_set.contains(i));
     let mut ifaces = Vec::new();
     for iface in &cfg.tether_interfaces {
-        let prefix = if upstream_v6 { iface_global_v6(iface) } else { None };
+        let prefix = if upstream_v6 {
+            iface_global_v6(iface)
+        } else {
+            None
+        };
         if let Some(p) = prefix {
             if let Some(prefix_cidr) = v6_prefix_from(&p) {
                 ifaces.push(V6Iface {
@@ -1064,7 +1098,11 @@ pub fn evaluate_v6_plane(cfg: &Config, log: &dyn Fn(String)) -> V6Plane {
     ));
     let mut ifaces = Vec::new();
     for iface in &cfg.tether_interfaces {
-        let prefix = if upstream_v6 { iface_global_v6(iface) } else { None };
+        let prefix = if upstream_v6 {
+            iface_global_v6(iface)
+        } else {
+            None
+        };
         match prefix {
             Some(p) => match v6_prefix_from(&p) {
                 Some(prefix_cidr) => {
@@ -1090,7 +1128,11 @@ pub fn evaluate_v6_plane(cfg: &Config, log: &dyn Fn(String)) -> V6Plane {
                     "[*] v6 plane: {} disabled (tunnel/upstream v6 {}, iface v6 {})",
                     iface,
                     if upstream_v6 { "✓" } else { "✗" },
-                    if iface_has_global_v6(iface) { "✓" } else { "✗" },
+                    if iface_has_global_v6(iface) {
+                        "✓"
+                    } else {
+                        "✗"
+                    },
                 ));
             }
         }
