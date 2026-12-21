@@ -7,7 +7,292 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
-## v1.2.8 (pending)
+## v1.2.9 (pending)
+
+The v1.2.8 → v1.2.9 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.8 shipped 441)..
+
+### Signed + encrypted exports, the YubiKey recipients, and the git sync (the new headline)
+- **Every export is screenlock-signed by default** — the Settings →
+  Export flows (logs, rulesets) run the Gatekeeper ceremony and wrap
+  the payload in a self-describing container (`DNSWLEXPORT1`: the
+  signer's algorithm + public key + the signature ride the bundle, so
+  ANY device verifies the import without a prior pin). Tampered or
+  re-signed-by-anything-else files are refused BY NAME at import. The
+  signing/encryption work rides a progress interstitial. Encrypted
+  files name themselves `.asc` (logs → `…-logs-<stamp>.txt.asc`,
+  backups → `…-backup-<server>.zip.asc`); unencrypted keep `.txt/.zip`.
+- **"Encrypt log file"** (Settings → Encryption, Gatekeeper-gated):
+  the checkbox stays DISABLED until at least one recipient is enrolled
+  (removing the last recipient turns it off automatically). When on,
+  the WHOLE signed bundle is OpenPGP-encrypted (AES-256 SEIPD, armed)
+  to EVERY enrolled recipient — **multiple YubiKeys supported** (one
+  PKESK per card; any one card opens the export). Encrypt-on with zero
+  recipients refuses loudly — never a silent plaintext fallback.
+- **Card identity + scan/import** (Settings → Encryption): the
+  enrolled recipients list with per-card remove, added via the USB
+  card read (no PIN, no touch — the fingerprint self-check refuses a
+  mismatched key) or an armored public-key import (multi-key pastes
+  supported); RSA-2048/3072/4096, ECDH nistp256/384/521 and Curve25519
+  DEC slots supported (the curve-derived RFC 6637 KDF params + the
+  fingerprint self-check; gpg-exported armored keys are the universal
+  fallback). Imports of encrypted exports decrypt via the PLUGGED card
+  (the card's own PIN + touch — no app-level prompt).
+- **Remote + Push** (Settings → Remote): any git SSH remote
+  (`git@<host>:<path>` or `ssh://…` — GitHub, GitLab, self-hosted;
+  live-validated in the field) + the app's SSH identity (**dual
+  source**: Android Keystore RSA-3072 screenlock-gated, or the
+  YubiKey's OpenPGP AUTH slot exported as an OpenSSH line — RSA /
+  ECDSA nistp256/384/521 / Ed25519 — signing over USB with the card's
+  PIN + touch). The UI shows the SSH key's SHA256 FINGERPRINT (the
+  full line rides the copy button), with deploy-key instructions +
+  a deep link built from the remote. **Push: Rulesets / Logs** commit
+  the signed (+ encrypted) exports and push over SSH — a first push
+  to an EMPTY remote auto-enrolls it (the scaffold rides the same
+  commit, no separate action); every failure surfaces the server's
+  actual reason, and a rejected push is never reported as success.
+  The sync repo is SEPARATE from the whitelist audit repo (the audit
+  history stays private).
+- **Start at boot** returns as a Daemon subsection (default on — the
+  spawn waits for the first unlock and only while the daemon toggle
+  is on).
+
+### The app-managed firewall (the headline)
+- **AFWall+ becomes optional** — the supervisor applies and re-asserts
+  its own firewall surface directly, layered above AFWall's chains
+  when present, standing alone when not:
+  - `DNSWL_INPUT` — the phone-wide INPUT default-deny (lo,
+    established, DHCP, tether-DNS RETURNs; everything else NEW drops),
+    alive in every daemon state;
+  - `DNSWL_OUTPUT` — the static lockdown + the uid-0 exemptions
+    (above AFWall's jump, v4 AND v6): loopback RETURN; the daemon's
+    tunnel-bound upstream (udp/tcp `:53`, tcp `:853`) ACCEPT for
+    **uid 0 only** — tcp/443 is gone (an all-UID tun+ :443 ACCEPT let
+    every app bypass fw_OUTPUT/bw_OUTPUT/AFWall for all HTTPS); the
+    resolver replies' ACCEPT (udp sport-5353 by uid-0, tcp
+    sport-5353 by conntrack — xt_owner evaluates FALSE for TCP
+    server-side SYN-ACK/TIME_WAIT segments, conntrack matches them
+    while an app's outbound NEW TCP from sport 5353 stays governed);
+    everything else tunnel-bound RETURNs DOWN to netd/AFWall/OS
+    policy; and the **off-tunnel `:53`/`:853` REJECT lockdown** (any
+    uid, both families — see the probe bullet below);
+  - `DNSWL_FWD_CONFINE` — **the tether confinement: tethered clients
+    can only egress via the VPN interface, in both switch states**.
+    Daemon ON: the whitelist governs inside the tunnel (pairs,
+    fail-closed tail). Daemon OFF: the tunnel flows unfiltered (the
+    toggle's promise — the VPN's egress policy governs at the exit)
+    while the confinement holds. The fail-safe: an intended-ON daemon
+    crash leaves the persisting whitelist rules judging — fail-closed
+    and visible.
+- **Start at boot (default ON, Gatekeeper-gated, part of the signed
+  config)**: `START_AT_BOOT` in the signed runtime config (same
+  biometric flow as AP isolation/USB) — at `BOOT_COMPLETED` the app
+  spawns the supervisor with the last signed whitelist/config, headless.
+  ON by default (the safe posture: enforcement resumes after a reboot
+  instead of silently staying off; existing installs get this too —
+  turn it off in Settings if you want the old behavior). Two guards:
+  the signed `daemon_enabled` flag stays the sole authority on
+  enforcement (a deliberate disable is never bypassed by a reboot), and
+  the daemon starts only after the phone's first unlock (FBE — the
+  signed handoff files are credential-encrypted; earlier is
+  impossible). A pending Magisk su prompt at boot → the spawn fails →
+  the give-up ladder retries, visible in daemon.log; every boot
+  decision (spawn or stand-down) is logged there too. Toggling it is
+  NOT a firewall-shape change — the daemon hot-swaps the config without
+  a restart.
+- **The supervision notification now carries live status**: the
+  daemon's running state names the ACTIVE SERVER ("Daemon running ·
+  server_default (pid N)") — a multi-server install can see which
+  whitelist set is enforced without opening the app. Spawning, respawn
+  attempts, the give-up state, and the disabled state all keep their
+  existing notifications (the disabled state removes the notification).
+- **The off-tunnel DNS lockdown (the connectivity-probe fix)**:
+  Android's connectivity probes are `PROTECTED_FROM_VPN` — netd/
+  NetworkStack bypass VpnService even under Always-on + "Block
+  connections without VPN" (observed live: probe DNS hit the tether
+  server with Mullvad ON and blocking). The static `DNSWL_OUTPUT`
+  REJECTs kill off-tunnel `:53`/`:853` at DNS resolution — any uid,
+  v4 and v6 — so the probes never hit the wire and their follow-up
+  HTTP checks have no IP to reach. Always-on by design: with the
+  tunnel down the phone cannot resolve DNS off-tunnel (captive-portal
+  sign-in and a Mullvad API-IP rotation during the down window need
+  manual/network workarounds) — deliberate fail-closed, pinned as a
+  documented limit.
+- **AFWall+ custom script no longer required** — its INPUT plumbing is
+  superseded by `DNSWL_INPUT`, its tunnel RETURNs by `DNSWL_OUTPUT`,
+  and its per-iface FORWARD drops were dead rules (below VPN Hotspot's
+  accept-all). The script stays optional-legacy for daemon-down
+  hardening.
+- **The USB tethering toggle returns** (parked in v1.2.8): pure signed
+  config — the confinement and the daemon's coverage follow the iface
+  set, no AFWall chore. The candidate set gains `ncm0` (the modern NCM
+  gadget name — the RC1 device's actual iface, which the usb0/rndis0
+  rules never matched). **Unconfigured USB is a total lockdown** (rc4):
+  the confinement jump exists for every candidate iface regardless of
+  the toggle, and an unconfigured iface's DROP sits first in the chain —
+  nothing flows (not even tunnel-bound), in both conntrack states.
+
+### P2P strictly follows the AP-isolate toggle
+- **Client-to-client is governed by the AP-isolate toggle alone** —
+  the whitelist never judges local addresses (the pairs/cidrs/static
+  grants are internet-destinations-only):
+  - AP-isolate OFF: client↔client flows plainly — the whitelist
+    chain's marked early-RETURNs (per tether-subnet pair, at the chain
+    top) hand the packet out before the pairs/cidrs/tail, and the
+    confinement's tether↔tether RETURN passes it on;
+  - AP-isolate ON: blocked — no early-RETURNs (the fail-closed tail),
+    and the FORWARD-2 guard rejects the established fastpath flows.
+- An interim design (a `DNSWL_P2P` holepunch-gate chain) was built and
+  replaced by this simpler strict form during development.
+- The crash exception is structural: an intended-ON daemon that DIES
+  leaves its early-RETURNs in the kernel — the supervisor tightens the
+  confinement on the death detection, so client↔client drops (as with
+  all other traffic) until the daemon returns.
+
+### The toggle's two flavors, distinguished
+- **A deliberate OFF** (the Settings toggle) keeps the AP-isolate-
+  governed posture: tunnel-only tethering, client↔client per the
+  isolation setting.
+- **An intended-ON daemon that DIES** (a crash, a system kill) tightens
+  the confinement instead — the supervisor detects the death and the
+  fail-safe drops client↔client and direct egress until the daemon
+  returns. The distinction rides the signed flag: the supervisor knows
+  the difference between "the user turned it off" and "it broke".
+
+### The rc2→rc6 field fixes (the device walk's findings)
+- **The supervisor's guard restore never actually ran** (rc4 root
+  cause): the "restore" verb was joined into a shell pseudo-command
+  (`iptables restore <multiline-stream>`) that no iptables binary
+  understands — the guard's applies logged success while the DNSWL
+  chains never existed on-device. It is now a real
+  `iptables-restore --noflush -w 5` fed on stdin by a quoted heredoc
+  (the stream inline in the command — no temp files), and `--noflush`
+  is the contract: only the three declared chains change; the daemon's
+  WHITELIST machinery, AFWall's chains, and netd's survive every apply
+  (the rc3 walk's whole-table wipes came from the old shape).
+- **Single-writer split**: while the daemon runs, its own bring-up
+  restore carries the guard chains (it knows the flag, AP-isolate, and
+  the tether set) — the supervisor's routine iptables surface is
+  DELETED (the 30s guard pass, the state-shaped INPUT, the
+  disable-time apply); what remains is ONE narrow fail-safe write at
+  the daemon-down moments (the death-hook, the give-up ladder,
+  ACTION_STOP — the confinement tightened for the respawn gap) plus
+  the disable-residue sweep. The two processes can no longer restore
+  over each other; the daemon's watchdog re-asserts the guard's jump
+  layout (INPUT 1 / OUTPUT 1 / the confinement seat below the
+  whitelist jump) like it re-asserts its own — **in both families
+  now** (a displaced ip6tables guard jump re-seats on the same
+  watchdog pass; the v6 off-tunnel DNS REJECTs live in that chain).
+- **The tether confinement's terminal rule drops ESTABLISHED too** —
+  a `--ctstate NEW`-only tail let pre-existing conntrack entries ride
+  through a lockdown (the rc3 report: a USB client fully open on its
+  old flows).
+- **The rc2-era ANR class is closed out** by the honest guard-pass
+  logging: every apply logs its full ApplySummary (restores, jump
+  repairs, failures) — a transition-only log had hidden the entire
+  rc3 failure spiral.
+- **The handoff lock** (fcntl, both sides): the app's signed write
+  batches and the daemon's bootstrap reads serialize on
+  `servers/<id>/.handoff.lock` — a config+sig pair spans two renames,
+  and a read landing between them fail-closed to embedded defaults.
+  A held lock fails hard (the bring-up exits and the supervisor's
+  ladder retries; the app surfaces a retryable error) — no unlocked
+  mode, no indefinite wedge.
+- **The daemon.log is app-owned now** — the app pre-creates it before
+  the daemon spawns, so root's `>>` redirect appends to *our* file
+  instead of creating a root-owned one: every log write on both sides
+  is plain file IO (no shell, no quoting surface — the old
+  `echo '<line>' >> file` broke on any apostrophe in an error
+  message), and rotation is plain renames. The app's sandbox was
+  always the security boundary; root ownership only ever blocked the
+  app's own writes. One-time migration: a pre-rc4 root-owned
+  `daemon.log` is replaced at the next spawn.
+- **No shell substitutions in the supervisor's commands**: the spawn
+  no longer reports its pid via `echo $!` — the pid is derived with
+  the same pgrep + `/proc/<pid>/exe` verification the adoption path
+  uses, and every emitted command is fixed tokens plus explicit
+  values (the daemon was already pure argv).
+- **The replies are device-bound, not fwmark-marked (rc6)**: the
+  resolver's replies to tether clients are `SO_BINDTODEVICE`'d to the
+  client's interface per reply — the route follows that interface's
+  own routes, never the main table's default. The old fixed reply
+  fwmark (`0x20000` = "netId 2") only worked on the boots where the
+  tether's network happened to *be* netId 2 — netd's policy-table
+  scheme moved underneath it (the rc4/rc5 walk's "tethering works
+  sometimes"), and the per-network fwmarks are now tracked and logged
+  (`reply anchor: <iface> … (netId N, table T, via …)`) as the
+  verification points instead.
+- **The INPUT baseline is STATIC (the rc8 redesign; the previously
+  published rc's state-shaped predecessor is gone)**: both DNS ports
+  are RETURNed in INPUT at all times — `:5353` serves the daemon's
+  resolver when it runs; `--ctorigdstport 53` serves netd's proxy when
+  it doesn't (the deliberate-OFF's no-whitelist DNS). Each is harmless
+  in the state where it's "wrong", so the shape keys on NOTHING: no
+  flag-driven flip, no apply at disable-time, the same rules forever —
+  and the lockdown (the terminal DROP, NEW *and* INVALID) is
+  maintained in every state. A crash with intent-ON stays fail-closed:
+  the persisting PREROUTING REDIRECT keeps the clients' `:53`
+  intercepted to the dead `:5353` — the DNS dies visibly (no netd
+  fall-open). The disable path applies no guard write (the daemon's
+  leave-behind IS the OFF posture) but runs the **disable-residue
+  sweep** (an unclean daemon death on the disable transition must
+  leave no daemon-owned inline rule behind — the client-mode killer
+  was the per-tether-iface INPUT block-drop eating the phone's own
+  inbound DNS replies).
+- **The lifecycle + anti-thrash suite**: the enable/disable/crash/
+  restart transition chains asserted end-to-end through the simulator,
+  the re-assert cycles byte-stable (the re-assert war detector), the
+  iface-map's renumbering guard, and the duplicate-confinement-jump
+  collapse (two writers once both seated their own set and every
+  check stayed green with ten jumps).
+
+### Pre-release (RC) support in the pipeline
+- Any hyphenated version (`1.2.9-rc1`) is a semver pre-release: the
+  pipeline ships it as a **formal GitHub pre-release** (the badge,
+  `releases/latest` unaffected, the semver precedence below the
+  final), the notes map to the base version's section, and the F-Droid
+  repo **refuses** pre-releases (stable-only). v1.2.9-rc1 was cut
+  through this path.
+
+### Housekeeping
+- The stale-iface sweep: config-shape changes no longer leave orphaned
+  per-iface rules behind (the keep_alive teardown never ran on those).
+- The expected-behavior matrix: `android/v2/docs/FIREWALL_MATRIX.md` —
+  the spec the simulator tests and the on-device ladder both assert.
+- The firewall lifecycle is software-tested: an in-memory iptables
+  simulator (SimIpt — moved out of the shipped APK into the test
+  sourceset) drives the guard's apply/re-assert/teardown lifecycle,
+  the AFWall-displacement war, the crash windows, and the full
+  behavior matrix (a packet evaluator — which caught three real bugs
+  during development: a packet-escape past AFWall's reject, the
+  confinement seat's off-by-one, and a content-only placement check) —
+  ~200 app-side tests + the daemon's suite.
+- The concurrency-thrash regression suite: an order-faithful,
+  family-faithful fake iptables drives the real Supervisor watchdog
+  end-to-end, and the tests assert the re-assert cycles are **war-free**
+  (the rule state byte-stable across cycles), that displacements
+  recover in one cycle, that the confinement seat's decisions are
+  pure and covered, that the handoff lock fails hard cross-process
+  within its budget (via a `--dev-hold-handoff-lock` CLI test seam),
+  and that the guard's apply and the daemon's restore never wipe each
+  other's rules in either order.
+- The release-notes policy: the repo keeps the full living history;
+  the release artifacts carry ONLY the current release's section.
+- The versionCode at the v1.2.9-rc1 tag: 464 (monotonic; v1.2.8
+  shipped 430).
+
+### Artifacts
+- `dnswhitelist-v1.2.9-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.9-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
+## v1.2.8
 
 The v1.2.7 → v1.2.8 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.7 shipped 427).

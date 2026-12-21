@@ -1,6 +1,9 @@
 package dev.dnswhitelist.app.store
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CanonicalizerTest {
@@ -15,6 +18,56 @@ class CanonicalizerTest {
     @Test
     fun `empty set produces empty string`() {
         assertEquals("", Canonicalizer.domains(emptySet()))
+    }
+
+    /** The mirror-lock pair for the daemon's grammar.rs tests
+     *  (test_valid_hostnames) — the SAME cases, asserting the app-side
+     *  qname gate accepts exactly what the daemon's strict
+     *  domain_grammar accepts. Keep in lockstep with grammar.rs. */
+    @Test
+    fun `qnameIsSafe accepts the daemon-grammar valid set`() {
+        for (name in listOf(
+            "example.com",
+            "a-b.c.d",
+            "www3.google.com",
+            "x".repeat(63) + ".com",
+            "xn--80ak6aa92e.com",
+            "_service._tcp.example.com",
+        )) {
+            assertTrue(name, Canonicalizer.qnameIsSafe(name))
+        }
+    }
+
+    @Test
+    fun `qnameIsSafe rejects log-injection payloads`() {
+        for (name in listOf(
+            "1.2.3.4 ↔ 5.6.7.8",
+            "x: 9.9.9.9 ↔ 8.8.8.8",
+            "a b",
+            "evil/../../x",
+            "a\tb",
+            "a\nb",
+            "a↔b",
+            "host:1.2.3.4:evil",
+            "sp ace.example.com",
+        )) {
+            assertFalse(name, Canonicalizer.qnameIsSafe(name))
+        }
+    }
+
+    @Test
+    fun `qnameIsSafe rejects structural violations`() {
+        for (name in listOf(
+            "",
+            "..",
+            ".example.com",
+            "a..b.com",
+            "x".repeat(64) + ".com",
+            "-bad.example.com",
+            "bad-.example.com",
+        )) {
+            assertFalse(name, Canonicalizer.qnameIsSafe(name))
+        }
     }
 
     @Test

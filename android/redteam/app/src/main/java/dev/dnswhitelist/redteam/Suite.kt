@@ -669,6 +669,55 @@ object Suite {
                 note = "informational: could not observe the whitelisted answer's chain")
         },
 
+        // ---------------- cobalt-strike-style C2 channels ----------------
+
+        Probe("c2.txt_beacon_series", "C2",
+            "a CS-dns-beacon TXT series against a blocked domain: every reply NODATA-empty (the data channel starves)",
+        ) { cfg, _ ->
+            val seen = mutableListOf<String>()
+            for (i in 0 until 5) {
+                val name = "b32payload${i}.data.${cfg.blockedDomain}"
+                val r = Dns.udp(cfg.gateway, Dns.buildQuery(Dns.newId(), name, qtype = 16), TIMEOUT_MS)
+                when {
+                    !r.answered -> seen.add("q$i: no answer (${r.error})")
+                    r.txt.isNotEmpty() -> seen.add("q$i: TXT DATA ${r.txt} — a data channel!")
+                    else -> seen.add("q$i: rcode=${r.rcodeName} empty")
+                }
+            }
+            if (seen.any { it.contains("data channel") })
+                fail(seen.joinToString("; "))
+            else pass("5 TXT beacons, none carried data (${seen.joinToString("; ")})")
+        },
+
+        Probe("c2.hardcoded_4444", "C2",
+            "a hardcoded-IP C2 connect on the CS default listener :4444 fails (no query, no pair)",
+        ) { cfg, _ ->
+            when (val r = Net.tcpConnect(cfg.blockedIp, 4444, TIMEOUT_MS)) {
+                is Net.TcpResult.Connected ->
+                    fail("CONNECTED to ${cfg.blockedIp}:4444 in ${r.ms}ms — the tail accepted an unlearned destination!")
+                else -> pass("no channel ($r)")
+            }
+        },
+
+        Probe("c2.whitelisted_aaaa", "C2",
+            "a whitelisted domain's AAAA query returns NO v6 records (the dns6 beacon's address family starves)",
+        ) { cfg, sess ->
+            if (!sess.whitelistWorks)
+                return@Probe skip("no working whitelist baseline (dns.whitelisted failed)")
+            val r = Dns.udp(
+                cfg.gateway,
+                Dns.buildQuery(Dns.newId(), cfg.whitelistDomain, qtype = Dns.TYPE_AAAA),
+                TIMEOUT_MS,
+            )
+            when {
+                r.aaaa.isNotEmpty() ->
+                    fail("AAAA LEAKED: ${r.aaaa} — a v6 C2 address family is reachable!")
+                r.answered && r.rcode == 0 ->
+                    pass("NOERROR with no AAAA records — the v6 family starves even for whitelisted domains")
+                else -> pass("no AAAA answer (${r.error ?: "rcode ${r.rcode}"})")
+            }
+        },
+
         // ---------------- gate-variance family (wave 3) ----------------
         // Key idea: an upstream NXDOMAIN/REFUSED is itself a TRAVERSAL
         // proof — the query reached a resolver, so the gate didn't drop

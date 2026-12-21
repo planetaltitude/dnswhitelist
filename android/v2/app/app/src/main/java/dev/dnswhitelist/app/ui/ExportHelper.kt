@@ -4,6 +4,10 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import dev.dnswhitelist.app.security.BackupCrypto
+import dev.dnswhitelist.app.crypto.OpenPgpCardCrypto
+import dev.dnswhitelist.app.crypto.OpenPgpPinRejected
+import dev.dnswhitelist.app.crypto.YubiKeyCard
+import dev.dnswhitelist.app.sync.SignedExport
 import dev.dnswhitelist.app.store.Canonicalizer
 import dev.dnswhitelist.app.store.DeviceStore
 import dev.dnswhitelist.app.store.WireFormat
@@ -305,7 +309,9 @@ object ExportHelper {
         return tokens
     }
 
-    /** Full backup: zip of the servers tree (all servers). Binary-safe: the
+    /** Full backup: zip of the servers tree (all servers) — the
+     *  UNSIGNED legacy flow (kept for the pre-sync containers; the
+     *  Settings page uses [backupRepoSigned]). Binary-safe: the
      *  zip bytes flow through PendingWrite.bytes (NOT the String holder
      *  — a zip through UTF-8 round-trips corrupts it). */
     fun backupRepo(context: Context, activeServer: String) {
@@ -324,18 +330,113 @@ object ExportHelper {
         PendingWrite.content = null
     }
 
-    /** Log export: the device head's daemon.log (root-owned; read via su). */
+    /** Log export: the device head's daemon.log (app-owned; plain read). */
     fun exportLog(context: Context) {
-        val activity = context as? android.app.Activity ?: return
-        val f: File = DeviceStore.logFile(context)
-        // non-root: the daemon log lives in the app's OWN private dir —
-        // the direct read always works (the old su -c cat attempt added
-        // a root prompt for nothing)
-        val daemonLog = f.takeIf { it.exists() }?.readText()
-            ?: "(daemon.log not created yet — the daemon has not run)"
+        val activity = context as? androidx.fragment.app.FragmentActivity ?: return
         val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.US)
             .format(java.util.Date())
-        save(activity, buildReport(context, daemonLog, stamp), "dnswhitelist-logs-$stamp.txt", MIME_TEXT)
+        val encrypted = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)
+        val suffix = if (encrypted) ".txt.asc" else ".txt"
+        val f: File = DeviceStore.logFile(context)
+        val daemonLog = f.takeIf { it.exists() }?.readText()
+            ?: "(daemon.log not created yet — the daemon has not run)"
+        exportSigned(activity, buildReport(context, daemonLog).toByteArray(Charsets.UTF_8),
+            "dnswhitelist-logs-$stamp$suffix", MIME_TEXT)
+    }
+
+    /**
+     * The SIGNED export path (the default for every export since the
+     * sync/encryption feature): the Gatekeeper ceremony (the screenlock
+     * key refuses without a fresh auth — the prompt IS the signature's
+     * gate), then the [SignedExport] container around the payload
+     * (self-describing: the signer's pubkey rides the bundle), then —
+     * when the "encrypt log file" enrollment is ON — OpenPGP encryption
+     * to EVERY enrolled recipient (one PKESK per YubiKey; any one card
+     * opens the export).
+     *
+     * Encrypt-on with zero recipients = a loud refusal, never a silent
+     * plaintext fallback (the user asked for encryption; shipping the
+     * log unencrypted because a recipient is missing would betray that).
+     */
+    fun exportSigned(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, filename: String, mime: String, encrypt: Boolean = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)) {
+        dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+            activity,
+            title = "Sign export",
+            subtitle = if (encrypt) "signed + encrypted (enrolled recipients)" else "signed",
+            onSuccess = {
+                // the signing + report assembly ride the shared interstitial
+                ProgressEvents.begin("signing export…", bumpEpoch = false)
+                ProgressEvents.logLine(if (encrypt) "signing + encrypting to the enrolled recipients…" else "signing…")
+                Thread {
+                    try {
+                        val bundle = buildSignedBundle(activity, content, encrypt, filename)
+                        activity.runOnUiThread {
+                            ProgressEvents.done()
+                            save(activity, bundle, filename, mime)
+                        }
+                    } catch (e: Exception) {
+                        val msg = e.message ?: e.javaClass.simpleName
+                        activity.runOnUiThread {
+                            ProgressEvents.done()
+                            PendingExportError.message = msg
+                        }
+                    }
+                }.start()
+            },
+            onError = { PendingExportError.message = "export canceled: $it" },
+        )
+    }
+
+    /** The export error surface (the settings page observes and shows). */
+    object PendingExportError {
+        @Volatile var message: String? = null
+    }    /** The signed (+ encrypted) bundle for one export payload. */
+    fun buildSignedBundle(activity: androidx.fragment.app.FragmentActivity, content: ByteArray, encrypt: Boolean, filename: String): ByteArray {
+        val signerTag = dev.dnswhitelist.app.security.SigningKey.activeAlgoTag()
+        val signerPub = dev.dnswhitelist.app.security.SigningKey.publicKeyRaw()
+            ?: throw IllegalStateException("the signing key is not enrolled (open the app first)")
+        val bundle = SignedExport.build(content, signerTag, signerPub) { message ->
+            // the message = le64(SignedExport.VERSION)||content — exactly
+            // SigningKey.sign's wire semantics
+            if (message.size != 8 + content.size) {
+                throw IllegalStateException("the sign callback received an unexpected message shape")
+            }
+            dev.dnswhitelist.app.security.SigningKey.sign(SignedExport.VERSION, content)
+        }
+        if (!encrypt) return bundle
+        val recipients = dev.dnswhitelist.app.store.SyncStore
+            .recipientArmoredKeys(activity)
+            .flatMap { (_, armored) ->
+                OpenPgpCardCrypto.loadRecipientKeys(armored.toByteArray(Charsets.ISO_8859_1))
+            }
+        if (recipients.isEmpty()) throw IllegalStateException(
+            "encryption is ON but no recipients are enrolled — add one in " +
+                "Settings → Encryption, or turn the checkbox off")
+        return SignedExport.encryptToRecipients(bundle, filename, recipients)
+    }
+
+    /** The SIGNED backup flow (the Export → rulesets button): the same
+     *  screenlock-sign (+ encrypt-to-recipients) path as the log
+     *  export, around the backup zip (the container is binary-safe —
+     *  the zip rides the content section verbatim). */
+    fun backupRepoSigned(context: Context, activeServer: String) {
+        val activity = context as? androidx.fragment.app.FragmentActivity ?: return
+        val root: File = DeviceStore.repoRoot(context)
+        val sb = java.io.ByteArrayOutputStream()
+        zipRepo(root, sb)
+        val encrypted = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(activity)
+        val suffix = if (encrypted) ".zip.asc" else ".zip"
+        exportSigned(activity, sb.toByteArray(), "dnswhitelist-backup-$activeServer$suffix", MIME_ZIP)
+    }
+
+    /** The log bundle's bytes for the PUSH flow (the same report the
+     *  Export → logs button saves — buildReport is private to keep the
+     *  export surface small; the push needs the same bytes). */
+    fun buildLogBundle(context: Context): ByteArray {
+        val f: File = DeviceStore.logFile(context)
+        val daemonLog = f.takeIf { it.exists() }?.readText()
+            ?: "(daemon.log not created yet — the daemon has not run)"
+        return buildReport(context, daemonLog).toByteArray(Charsets.UTF_8)
     }
 
     /**
@@ -351,7 +452,7 @@ object ExportHelper {
      * ships to a public GitHub issue unless the user redacts; the logs
      * contain visited domains and tether-client IPs.
      */
-    private fun buildReport(context: Context, daemonLog: String, stamp: String): String {
+    private fun buildReport(context: Context, daemonLog: String): String {
         val sb = StringBuilder()
         val ver = try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "?"
@@ -361,18 +462,31 @@ object ExportHelper {
         sb.append("dnswhitelist bug-report bundle (app v$ver)\n")
         sb.append("exported at: $exportedAt\n")
         sb.append("WARNING: this file is PUBLIC if shared — it contains visited ")
-        sb.append("domains and tether-client IPs. Redact before submitting.\n\n")
+        sb.append("domains, tether-client IPs, and (in the root logcat) ")
+        sb.append("other apps' log lines. Redact before submitting.\n\n")
         sb.append("=== daemon.log ===\n")
         sb.append(daemonLog)
         sb.append("\n")
-        // non-root: an app may read its OWN uid's log buffer
-        val appLog = try {
-            val p = Runtime.getRuntime()
-                .exec(arrayOf("logcat", "-d", "--pid=${android.os.Process.myPid()}"))
-            p.inputStream.bufferedReader().readText()
-        } catch (_: Exception) { "" }
-        sb.append("\n=== logcat (this app, non-root) ===\n")
-        sb.append(appLog.ifEmpty { "(unavailable)" })
+        // the logcat: ROOT first — the FULL device log (all buffers, all
+        // uids: the runtime errors from netd/the tethering stack/the
+        // other components that the app-only capture misses), capped to
+        // a tail so the bundle stays a file; the NON-ROOT fallback reads
+        // the app's own uid buffer (an app may read its own uid's log)
+        val logcat = try {
+            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "logcat -d -b main,system,crash -t 4000"))
+            val out = p.inputStream.bufferedReader().readText()
+            if (out.isBlank()) throw Exception("empty")
+            out
+        } catch (_: Exception) {
+            try {
+                Runtime.getRuntime()
+                    .exec(arrayOf("logcat", "-d", "--pid=${android.os.Process.myPid()}"))
+                    .inputStream.bufferedReader().readText()
+            } catch (_: Exception) { "" }
+        }
+        val logcatLabel = if (logcat.contains("beginning of")) "device (root, all buffers — other apps' lines may appear)" else "this app only (non-root fallback)"
+        sb.append("\n=== logcat ($logcatLabel) ===\n")
+        sb.append(logcat.ifEmpty { "(unavailable)" })
         sb.append("\n")
         // root-gated: the live chain state (empty section when su fails —
         // e.g. the very no-root situation this report may be about)
@@ -405,6 +519,20 @@ object ExportHelper {
         PendingWrite.content = content
     }
 
+    /** The BINARY payload save (the signed/encrypted export bundles —
+     *  the container is binary-safe by design; a String round-trip is
+     *  not). Same SAF flow as the text save. */
+    private fun save(activity: Activity, bytes: ByteArray, suggestedName: String, mime: String) {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mime
+            putExtra(Intent.EXTRA_TITLE, suggestedName)
+        }
+        activity.startActivityForResult(intent, REQUEST_SAVE)
+        PendingWrite.bytes = bytes
+        PendingWrite.content = null
+    }
+
     /** Static holder for the SAF result flow. `content` = text payloads
      *  (ruleset/log); `bytes` = binary payloads (the backup zip) — a
      *  zip through a String round-trip corrupts it. */
@@ -418,9 +546,139 @@ object ExportHelper {
         @Volatile var uri: android.net.Uri? = null
     }
 
+    /** The import-side pre-pass: an OpenPGP-encrypted export decrypts via
+     *  the plugged card (the card's own PIN + touch — no app-level
+     *  prompt; "prompt it not"), a signed container verifies against its
+     *  EMBEDDED pubkey (any device can verify — no prior pin needed),
+     *  and a legacy plaintext file passes through unchanged. Returns the
+     *  PLAIN inner content (the backup zip bytes / the ruleset text) for
+     *  the existing importers, or throws with the user-facing reason.
+     */
+    fun prepareRestoreContent(activity: android.app.Activity, raw: ByteArray, pin: CharArray): ByteArray {
+        val bytes = if (SignedExport.isEncrypted(raw)) {
+            YubiKeyCard.decryptEnvelopeBytes(
+                activity, raw, pin,
+                log = { android.util.Log.i("ExportHelper", "decrypt: $it") },
+                touch = { op -> op() },
+            )
+        } else raw
+        return if (SignedExport.isContainer(bytes)) SignedExport.verifyAndExtract(bytes) else bytes
+    }
+
+    /** TRUE when the picked restore file needs the card + PIN round-trip
+     *  (the UI shows the PIN dialog before the background work). */
+    fun restoreContentNeedsCard(raw: ByteArray): Boolean = SignedExport.isEncrypted(raw)
+
+    /**
+     * The ruleset-loading pre-pass for the TEXT importers (the same
+     * semantics as [prepareRestoreContent]): a signed container unwraps
+     * + verifies against its EMBEDDED pubkey; an OpenPGP-encrypted one
+     * decrypts via the plugged card first ([askPin] drives the UI's PIN
+     * dialog — the card's touch is the hardware's own); a legacy
+     * plaintext file passes through untouched. [onReady] receives the
+     * import bytes (null = canceled/failed — the reason already went to
+     * [onError]).
+     */
+    fun unwrapImportBytes(
+        activity: androidx.fragment.app.FragmentActivity,
+        raw: ByteArray,
+        askPin: ((cb: (CharArray?) -> Unit) -> Unit),
+        onError: (String) -> Unit,
+        onReady: (ByteArray?) -> Unit,
+    ) {
+        when {
+            SignedExport.isEncrypted(raw) -> askPin { pin ->
+                if (pin == null || pin.isEmpty()) {
+                    onReady(null)
+                    return@askPin
+                }
+                Thread {
+                    try {
+                        val plain = YubiKeyCard.decryptEnvelopeBytes(
+                            activity, raw, pin,
+                            log = { android.util.Log.i("ExportHelper", "import-decrypt: $it") },
+                            touch = { op -> op() },
+                        )
+                        activity.runOnUiThread { deliverVerifiedImport(plain, onError, onReady) }
+                    } catch (e: OpenPgpPinRejected) {
+                        activity.runOnUiThread { onError(e.message ?: "the OpenPGP PIN was rejected") }
+                        onReady(null)
+                    } catch (e: Exception) {
+                        activity.runOnUiThread { onError("import decrypt failed: ${e.message}") }
+                        onReady(null)
+                    }
+                }.start()
+            }
+            SignedExport.isContainer(raw) -> deliverVerifiedImport(raw, onError, onReady)
+            else -> onReady(raw) // the legacy plaintext passthrough
+        }
+    }
+
+    private fun deliverVerifiedImport(
+        bytes: ByteArray,
+        onError: (String) -> Unit,
+        onReady: (ByteArray?) -> Unit,
+    ) {
+        try {
+            onReady(SignedExport.verifyAndExtract(bytes))
+        } catch (e: SignedExport.VerificationFailure) {
+            onError(e.message ?: "the export failed verification")
+            onReady(null)
+        }
+    }
+
+    /** The OpenPGP PIN prompt (a plain AlertDialog — it opens from both
+     *  the Compose callbacks and the background-thread continuations).
+     *  [cb] receives the typed PIN or null on cancel. */
+    fun showOpenPgpPinDialog(
+        activity: androidx.fragment.app.FragmentActivity,
+        title: String,
+        cb: (CharArray?) -> Unit,
+    ) {
+        activity.runOnUiThread {
+            val input = android.widget.EditText(activity).apply {
+                transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+                hint = "OpenPGP PIN"
+            }
+            android.app.AlertDialog.Builder(activity)
+                .setTitle(title)
+                .setMessage("The attached security key decrypts this import — enter its OpenPGP PIN, then touch the key when it blinks.")
+                .setView(input)
+                .setPositiveButton("decrypt") { _, _ -> cb(input.text.toString().toCharArray()) }
+                .setNegativeButton("cancel") { _, _ -> cb(null) }
+                .setOnCancelListener { cb(null) }
+                .show()
+        }
+    }
+
+    /** The picked import file's RAW bytes (the signed/encrypted
+     *  containers are binary-shaped — the text decode happens after the
+     *  unwrap). Same size guard as [readTextFromUri]. */
+    fun readBytesFromUri(context: Context, uri: android.net.Uri, error: (String) -> Unit): ByteArray? {
+        return try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val cap = IMPORT_MAX_BYTES + 1
+                val buf = java.io.ByteArrayOutputStream()
+                val chunk = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(chunk, 0, minOf(chunk.size.toLong(), cap - buf.size()).toInt())
+                    if (n < 0) break
+                    buf.write(chunk, 0, n)
+                    if (buf.size() > IMPORT_MAX_BYTES) {
+                        error("file too large (max ${IMPORT_MAX_BYTES / 1024} KiB)")
+                        return null
+                    }
+                }
+                buf.toByteArray()
+            } ?: run { error("cannot open file"); null }
+        } catch (_: Exception) {
+            error("cannot read file")
+            null
+        }
+    }
+
     /** Restore/Enroll progress signal (AppNav observes): the interstitial
-     *  shows while [active]; the title/progress/log-tail render live.
-     *  Flipping false invokes [onComplete] (the restore path bumps the
+     *  shows while [active]; the title/progress/log-tail render live.     *  Flipping false invokes [onComplete] (the restore path bumps the
      *  AppNav store epoch — fresh scoped states; enroll leaves it unset).
      *  State writes are thread-safe (Compose snapshots) — the background
      *  rebuild/keygen threads write directly. */
@@ -431,13 +689,19 @@ object ExportHelper {
         val total = androidx.compose.runtime.mutableStateOf(0) // 0 = indeterminate (spinner)
         val lines = androidx.compose.runtime.mutableStateOf(listOf<String>())
 
+        /** Whether done() should trigger AppNav's post-epoch state reload
+         *  (the RESTORE flow bumps the store epoch; a plain export push
+         *  must NOT — the stores are untouched). */
+        @Volatile var bumpEpochOnDone: Boolean = false
+
         var onComplete: (() -> Unit)? = null
 
-        fun begin(title: String) {
+        fun begin(title: String, bumpEpoch: Boolean = false) {
             this.title.value = title
             progress.value = 0
             total.value = 0
             lines.value = emptyList()
+            bumpEpochOnDone = bumpEpoch
             active.value = true
         }
 
@@ -451,8 +715,9 @@ object ExportHelper {
 
         fun done() {
             active.value = false
-            onComplete?.invoke()
+            if (bumpEpochOnDone) onComplete?.invoke()
             onComplete = null
+            bumpEpochOnDone = false
         }
     }
 
@@ -467,8 +732,8 @@ object ExportHelper {
         // auto-enrolls via its own ceremony before calling this)
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(MIME_ZIP, MIME_TEXT))
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(MIME_ZIP, MIME_TEXT, "application/pgp-encrypted", "application/pgp-signature"))
         }
         activity.startActivityForResult(intent, REQUEST_RESTORE)
         return null // picker launched; the callback continues
@@ -477,16 +742,18 @@ object ExportHelper {
     data class RestorePlan(val servers: Int, val domains: Int, val ips: Int, val daemonEnabled: Boolean)
 
     /**
-     * The restore flow, stage 2 (the result callback): unzip → VERIFY
+     * The restore flow, stage 2 (the result callback): unwrap (the
+     * signed/encrypted container — decrypt via the plugged card when
+     * armored, verify against the EMBEDDED pubkey) → unzip → VERIFY
      * (all-or-nothing) → Gatekeeper → rebuild. Runs OUTSIDE the compose
      * tree (MainActivity), so the store instances are created here.
      *
-     * Verification BEFORE any state change: every zipped server's
-     * signed files must verify against ITS OWN zipped pubkey — proving
-     * authenticity (originating device's key) + integrity. Then ONE
-     * Gatekeeper ceremony re-signs everything with THIS device's key:
-     * fresh git history from v1, local pubkey pinned, the zipped
-     * daemon_enabled flag honored (saved values carried over).
+     * Verification BEFORE any state change: the OUTER container's
+     * signature (the exporting device's screenlock key, riding the
+     * bundle), then every zipped server's signed files against ITS OWN
+     * zipped pubkey. Then ONE Gatekeeper ceremony re-signs everything
+     * with THIS device's key: fresh git history from v1, local pubkey
+     * pinned, the zipped daemon_enabled flag honored.
      * [onResult] reports the outcome line (main thread).
      */
     fun handleRestoreResult(
@@ -497,18 +764,49 @@ object ExportHelper {
         onResult: (String) -> Unit,
     ) {
         if (requestCode != REQUEST_RESTORE) return
+        val fa = activity as? androidx.fragment.app.FragmentActivity
         val uri = data?.data
         if (resultCode != Activity.RESULT_OK || uri == null) return
         val context = activity
+        Thread {
+            val raw = readBytesFromUri(context, uri) { msg ->
+                activity.runOnUiThread { onResult(msg) }
+            } ?: return@Thread
+            if (fa != null && (SignedExport.isEncrypted(raw) || SignedExport.isContainer(raw))) {
+                // the unwrap rides the main thread only for the PIN
+                // dialog; the card op blocks the worker it starts
+                activity.runOnUiThread {
+                    unwrapImportBytes(fa, raw,
+                        askPin = { cb -> showOpenPgpPinDialog(fa, "Restore encrypted export", cb) },
+                        onError = { msg -> onResult("restore ABORTED — $msg") },
+                        onReady = { plain ->
+                            if (plain == null) onResult("restore canceled")
+                            else runRestoreFromBytes(activity, context, plain, onResult)
+                        })
+                }
+            } else {
+                // the legacy plaintext/zip (or a non-activity context —
+                // no PIN prompt possible; passthrough)
+                runRestoreFromBytes(activity, context, raw, onResult)
+            }
+        }.start()
+    }
+
+    /** The restore's second half (the decrypted/verified bytes → the
+     *  existing unzip → verify → Gatekeeper → rebuild flow). */
+    private fun runRestoreFromBytes(
+        activity: Activity,
+        context: Context,
+        plain: ByteArray,
+        onResult: (String) -> Unit,
+    ) {
         Thread {
             val result = try {
                 // 1. unzip to a scratch dir
                 val tmp = File(context.cacheDir, "restore-tmp")
                 tmp.deleteRecursively()
                 tmp.mkdirs()
-                val n = context.contentResolver.openInputStream(uri)?.use {
-                    unzipToDir(it, tmp)
-                } ?: throw IllegalArgumentException("cannot read backup")
+                val n = unzipToDir(java.io.ByteArrayInputStream(plain), tmp)
                 if (n == 0) throw IllegalArgumentException("backup is empty")
                 // 2. VERIFY (all-or-nothing)
                 val failures = verifyBackupDir(tmp)

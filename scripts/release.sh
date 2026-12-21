@@ -48,8 +48,10 @@
 #      stays an intermediate (not published) unless
 #      RELEASE_STAGE_UNSIGNED=1 (the legacy "sign elsewhere" flow).
 #   2. Every staged artifact ALSO gets a detached ASCII-armored GPG
-#      signature (.asc sidecar) from the same key. Set RELEASE_GPG_KEY=
-#      <keyid/email> to pick a non-default key.
+#      signature (.asc sidecar) from the SAME OpenPGP key the card's
+#      SIG slot holds — resolved automatically from the staged APK's
+#      signer certificate (see the release-gpg-key-resolution section);
+#      RELEASE_GPG_KEY=<keyid/fpr> overrides (headless/CI).
 #
 # The `publish` step requires: a CLEAN git tree (commit the release
 # first) and `gh` authed with write access to origin. It is RESUMABLE:
@@ -119,6 +121,20 @@ resolve_app() {
 
 # -- helpers ----------------------------------------------------------------
 
+# Pre-release support: a HYPHEN in the version = a semver pre-release
+# identifier (1.2.9-rc1, 1.2.9-beta.2 — anything after the first
+# hyphen). Pre-releases ship through GitHub releases as FORMAL
+# PRE-RELEASES (--prerelease: the badge, the protected /releases/latest
+# pointer, the semver precedence below the final) and are NEVER pushed
+# to the F-Droid repo (stable-only, by design).
+is_prerelease() { case "$1" in *-*) return 0 ;; *) return 1 ;; esac; }
+
+# The living release-notes doc is keyed by the BASE version: an RC's
+# notes = the upcoming release's section (1.2.9-rc1 → the "## v1.2.9"
+# section — the RC ships the upcoming release's notes).
+notes_base_version() { echo "${1%%-*}"; }
+
+
 die() { echo "release: $*" >&2; exit 1; }
 
 require_stage() {
@@ -129,8 +145,165 @@ checksums() {
   ( cd "$STAGE" && sha256sum ./*.apk > SHA256SUMS.txt )
 }
 
-gpg_key_args() {
-  [ -n "${RELEASE_GPG_KEY:-}" ] && echo "--local-user" "$RELEASE_GPG_KEY"
+# -- release gpg key resolution ----------------------------------------------
+#
+# The .asc sidecars must come from the SAME OpenPGP key that signs the
+# APKs (android/v2/sign.sh — the PKCS11 "SIG certificate" of the
+# INSERTED YubiKey). This box's keyring carries SEVERAL OpenPGP card
+# keys (past and current YubiKeys — the 2026-12 key rotation moved the
+# release identity to a new card), and gpg's default-key pick does not
+# follow the rotation — the sign step silently picked a sibling card's
+# key. So the key is INFERRED from the artifacts themselves: the staged
+# release APK's signer certificate (apksigner --print-certs, SHA-1)
+# equals the X.509 fingerprint each plugged card reports for its SIG
+# slot (`gpg-card list`), and the matched card's OpenPGP fingerprint is
+# what gpg gets (--local-user <fpr>!). No fingerprint is hardcoded —
+# whatever card signed the APK IS the key; the next rotation needs no
+# script change.
+#
+# Priority: RELEASE_GPG_KEY override (headless/CI) → the APK-cert card
+# match → a single visible card with no cert to match against (loud
+# assumption warning) → gpg's default (warned — headless GNUPGHOME
+# sandboxes). A staged release APK whose signer cert matches NO plugged
+# card DIES (the signing card is unplugged — signing sidecars with any
+# other key is exactly the wrong-key bug), as does an ambiguous match.
+# The debug APK is never matched: it is debug-keystore-signed, a
+# different identity by design. RELEASE_CARD_LIST (a recorded
+# `gpg-card list` output) is a test seam — the parsers are unit-tested
+# without a card.
+
+apksigner_bin() {
+  local sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+  if [ -z "$sdk" ] && [ -n "${PROJ:-}" ] && [ -f "$PROJ/local.properties" ]; then
+    sdk=$(grep '^sdk.dir' "$PROJ/local.properties" | cut -d= -f2- | sed 's/\\:/:/g')
+  fi
+  if [ -n "$sdk" ] && [ -x "$sdk/build-tools/35.0.0/apksigner" ]; then
+    echo "$sdk/build-tools/35.0.0/apksigner"
+    return 0
+  fi
+  local found
+  found=$(ls "${sdk:-/nonexistent}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1)
+  [ -n "$found" ] && { echo "$found"; return 0; }
+  return 1
+}
+
+# Every signer certificate SHA-1 of one APK, lowercase, one per line
+# (a lineage-rotated APK carries two certs — both collected).
+apk_signer_sha1s() {
+  local apk="$1" apks
+  apks=$(apksigner_bin) || return 1
+  "$apks" verify --print-certs "$apk" 2>/dev/null \
+    | grep -i "certificate SHA-1 digest:" \
+    | grep -oiE "[0-9a-f]{40}" | tr 'A-F' 'a-f'
+}
+
+# gpg-card list output → one "serial<TAB>sigfpr<TAB>x509fpr" line per
+# reader (x509fpr "-" when the card reports no SIG-slot certificate).
+# Pure: stdin → stdout, unit-testable without a card. The sig fpr is
+# the Signature key section's stored fpr (guarded against the
+# Encryption/Auth sections' own fprs); the x509 fpr is the `fpr`
+# inside the `used for ...: X.509` subsection.
+parse_card_blocks() {
+  awk '
+    function val() { line = $0; sub(/^[^:]*:[ ]*/, "", line); return line }
+    function flush() {
+      if (inrec)
+        print (serno == "" ? "?" : serno) "\t" (sig == "" ? "-" : sig) "\t" (x509 == "" ? "-" : x509)
+    }
+    /^Reader [.]+:/ { flush(); inrec = 1; serno = ""; sig = ""; x509 = ""; mode = ""; next }
+    inrec && /^Displayed s\/n [.]*:/ { serno = val(); gsub(/ /, "", serno); next }
+    inrec && /^Serial number [.]*:/ {
+      if (serno == "") { serno = val(); serno = substr(serno, 1, length(serno) - 4); serno = substr(serno, length(serno) - 7) }
+      next
+    }
+    inrec && /^Signature key/ { mode = "sig"; next }
+    inrec && /^Encryption key/ { mode = "enc"; next }
+    inrec && mode != "enc" && /^ *used for [.]*:/ {
+      line = val(); mode = (line ~ /^X\.509/ ? "x509" : (line ~ /^OpenPGP/ ? "sig" : mode)); next
+    }
+    inrec && mode != "enc" && mode != "x509" && sig == "" && /^ *stored fpr [.]*:/ { sig = val(); next }
+    inrec && mode == "x509" && x509 == "" && /^ *fpr [.]*:/ { x509 = val(); next }
+    END { flush() }
+  '
+}
+
+# Sets GPG_SIGN_KEY (empty = gpg's default) + GPG_SIGN_KEY_SRC; returns
+# 0 resolved, 1 unresolvable (the caller dies with the printed reason).
+resolve_release_gpg_key() {
+  GPG_SIGN_KEY=""
+  GPG_SIGN_KEY_SRC=""
+  if [ -n "${RELEASE_GPG_KEY:-}" ]; then
+    GPG_SIGN_KEY="$RELEASE_GPG_KEY"
+    GPG_SIGN_KEY_SRC="RELEASE_GPG_KEY override"
+    return 0
+  fi
+  local cards="" release_apk="$STAGE/$PREFIX-release.apk" apk_fps=""
+  if [ -n "${RELEASE_CARD_LIST:-}" ]; then
+    cards=$(parse_card_blocks <<<"$RELEASE_CARD_LIST")
+  elif command -v gpg-card >/dev/null 2>&1; then
+    cards=$(gpg-card list 2>/dev/null | parse_card_blocks) || cards=""
+  fi
+  if [ -f "$release_apk" ]; then
+    apk_fps=$(apk_signer_sha1s "$release_apk" | sort -u) || apk_fps=""
+  fi
+  if [ -n "$apk_fps" ] && [ -n "$cards" ]; then
+    local serial sigfpr x509 match="" match_serial="" matchable=no
+    while IFS=$'\t' read -r serial sigfpr x509; do
+      [ -n "$serial" ] || continue
+      [ "$sigfpr" != "-" ] || continue
+      if [ "$x509" != "-" ]; then
+        matchable=yes
+        if grep -qiFx "$x509" <<<"$apk_fps"; then
+          if [ -n "$match" ]; then
+            echo "release: ambiguous signing identity — cards $match_serial and $serial both report an APK signer cert; set RELEASE_GPG_KEY=<fpr>" >&2
+            return 1
+          fi
+          match="$sigfpr"; match_serial="$serial"
+        fi
+      fi
+    done <<<"$cards"
+    if [ -n "$match" ]; then
+      if gpg --list-secret-keys "$match" >/dev/null 2>&1; then
+        GPG_SIGN_KEY="$match"
+        GPG_SIGN_KEY_SRC="the APK signer cert (card $match_serial)"
+        return 0
+      fi
+      echo "release: card $match_serial signed the APK but its OpenPGP key ($match) is not in this keyring — run 'gpg --card-status' to learn the card, or set RELEASE_GPG_KEY=<fpr>" >&2
+      return 1
+    fi
+    if [ "$matchable" = yes ]; then
+      echo "release: the staged APK's signer cert matches NO plugged card — the signing card is unplugged. Plug it in, or set RELEASE_GPG_KEY=<fpr>" >&2
+      return 1
+    fi
+    # every visible card lacks a SIG-slot cert (unmatchable) → fall through
+  fi
+  local count=0 only="" only_serial="" serial sigfpr x509
+  if [ -n "$cards" ]; then
+    while IFS=$'\t' read -r serial sigfpr x509; do
+      [ "$sigfpr" != "-" ] && [ -n "$sigfpr" ] || continue
+      count=$((count + 1)); only="$sigfpr"; only_serial="$serial"
+    done <<<"$cards"
+  fi
+  if [ "$count" -gt 1 ]; then
+    echo "release: $count OpenPGP cards are plugged in and the signing identity cannot be inferred — set RELEASE_GPG_KEY=<fpr>" >&2
+    return 1
+  fi
+  if [ "$count" = 1 ]; then
+    if gpg --list-secret-keys "$only" >/dev/null 2>&1; then
+      echo "[!] release gpg key: single-card assumption — the OpenPGP key of card $only_serial, WITHOUT an APK-cert match${apk_fps:+ (the staged APK signer cert matched no card — verify this is the right card)}" >&2
+      GPG_SIGN_KEY="$only"
+      GPG_SIGN_KEY_SRC="single visible card $only_serial (assumption)"
+      return 0
+    fi
+    echo "[!] release gpg key: card $only_serial is plugged in but its OpenPGP key ($only) is not in this keyring — falling back to gpg's DEFAULT key (verify who signed!)" >&2
+    GPG_SIGN_KEY=""
+    GPG_SIGN_KEY_SRC="gpg default (card key not in keyring)"
+    return 0
+  fi
+  echo "[!] release gpg key: no OpenPGP card visible — falling back to gpg's DEFAULT key (verify who signed!)" >&2
+  GPG_SIGN_KEY=""
+  GPG_SIGN_KEY_SRC="gpg default (no card)"
+  return 0
 }
 
 # The packaged .so must match the committed jniLibs binary — the daemon
@@ -300,15 +473,18 @@ cmd_build() {
   if [ "$APP" = main ]; then
     VC_NOTES="$REPO_ROOT/android/v2/releases/RELEASE_NOTES.md"
     if [ -f "$VC_NOTES" ]; then
-      # extract from "## v<ver>" to the next "## " header; strip the
-      # " (pending)" marker the living doc carries pre-release
-      awk -v pat="^## v${ver}([[:space:]]|\$)" '
+      # extract from "## v<notes-ver>" to the next "## " header; strip
+      # the " (pending)" marker. An RC maps to the BASE version's
+      # section (1.2.9-rc1 ships the v1.2.9 section — the upcoming
+      # release's notes).
+      notes_ver=$(notes_base_version "$ver")
+      awk -v pat="^## v${notes_ver}([[:space:]]|\$)" '
         $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
         found && /^## / { exit }
         found { print }
       ' "$VC_NOTES" > "$STAGE/RELEASE_NOTES.md"
       [ -s "$STAGE/RELEASE_NOTES.md" ] \
-        || die "no '## v$ver' section in $VC_NOTES — write the release notes for this version first"
+        || die "no '## v$notes_ver' section in $VC_NOTES — write the release notes for this version first"
     elif [ ! -f "$STAGE/RELEASE_NOTES.md" ] || [ "${RELEASE_RENOTES:-0}" = 1 ]; then
       cat > "$STAGE/RELEASE_NOTES.md" <<NOTES
 ## dnswhitelist v2 $VERSION
@@ -394,6 +570,13 @@ cmd_sign() {
   [ -n "$ver" ] || die "usage: scripts/release.sh sign <version> [main|redteam]"
   resolve_app "$app" "$ver"
   require_stage
+  resolve_release_gpg_key || die "cannot resolve the release gpg signing key (see the message above)"
+  local gpg_args=()
+  if [ -n "$GPG_SIGN_KEY" ]; then
+    gpg_args=(--local-user "$GPG_SIGN_KEY")
+    echo "[*] gpg signing key: $GPG_SIGN_KEY"
+    echo "    resolved from: $GPG_SIGN_KEY_SRC"
+  fi
   local found=0
   for apk in "$STAGE"/"$PREFIX"-*.apk; do
     [ -f "$apk" ] || continue
@@ -410,9 +593,22 @@ cmd_sign() {
     # --output file before the touch/pinentry). The mv is atomic within
     # the stage dir, so a concurrent verify can never see a partial sig.
     rm -f "$tmp"
-    gpg --detach-sign --armor --output "$tmp" $(gpg_key_args) "$apk"
+    gpg --detach-sign --armor --output "$tmp" "${gpg_args[@]}" "$apk"
+    # The issuer guard: a card-derived key MUST be the signature's
+    # issuer — gpg silently falling back to another key (or a primary's
+    # subkey slipping in) dies here instead of shipping a wrong-key
+    # sidecar. The override source skips the equality (the given key
+    # may be a primary whose signing subkey issues), but the issuer is
+    # printed either way so the operator sees exactly who signed.
+    local issuer
+    issuer=$(gpg --list-packets "$tmp" 2>/dev/null | grep -oE "issuer fpr v4 [0-9A-Fa-f]+" | head -1 | awk '{print tolower($4)}')
+    if [ -n "$GPG_SIGN_KEY" ] && [[ "$GPG_SIGN_KEY_SRC" != "RELEASE_GPG_KEY override" ]] \
+       && [[ "$GPG_SIGN_KEY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+      [ "$issuer" = "${GPG_SIGN_KEY,,}" ] \
+        || { rm -f "$tmp"; die "signature issuer ($issuer) != the resolved release key ($GPG_SIGN_KEY) — refusing to stage a wrong-key sidecar"; }
+    fi
     mv "$tmp" "$sig"
-    echo "signed: $(basename "$apk")"
+    echo "signed: $(basename "$apk") (issuer fpr ${issuer:-?})"
   done
   [ "$found" = 1 ] || die "no APKs staged in $STAGE"
   checksums
@@ -481,6 +677,9 @@ cmd_repo() {
   local main_ver="${1:-}" redteam_ver="${2:-}"
   [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
   [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
+  if is_prerelease "$main_ver"; then
+    die "the F-Droid repo is stable-only — pre-release versions ($main_ver) ship through GitHub releases alone; cut the final $main_ver (or a stable build) for the repo"
+  fi
   resolve_app main "$main_ver"
   local MAIN_STAGE="$STAGE"
   [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $main_ver"
@@ -524,6 +723,9 @@ cmd_repo_push() {
     main_ver=$(ls -1d "$DIST_ROOT"/v*/ 2>/dev/null | sort -V | tail -1) || main_ver=""
     main_ver=${main_ver%/}; main_ver=${main_ver##*/v}
   fi
+  if is_prerelease "$main_ver"; then
+    die "the F-Droid repo is stable-only — the newest staged release ($main_ver) is a pre-release; it ships through GitHub releases alone"
+  fi
   if [ -z "$redteam_ver" ]; then
     redteam_ver=$(ls -1d "$DIST_ROOT"/redteam-v*/ 2>/dev/null | sort -V | tail -1) || redteam_ver=""
     redteam_ver=${redteam_ver%/}; redteam_ver=${redteam_ver##*/redteam-v}
@@ -542,6 +744,14 @@ cmd_repo_push() {
 cmd_publish() {
   local main_ver="${1:-}" redteam_ver="${2:-}"
   [ -n "$main_ver" ] || main_ver="$DEFAULT_MAIN_VERSION"
+  if [ -z "$redteam_ver" ]; then
+    # The NEWEST STAGED redteam (the repo-push logic) — a bare publish
+    # must never silently attach a stale DEFAULT version's artifacts
+    # (the rc10 field case: a bare publish shipped redteam v0.1.1 — the
+    # hardcoded default — over v0.1.3, the actually-released one).
+    redteam_ver=$(ls -1d "$DIST_ROOT"/redteam-v*/ 2>/dev/null | sort -V | tail -1) || redteam_ver=""
+    redteam_ver=${redteam_ver%/}; redteam_ver=${redteam_ver##*/redteam-v}
+  fi
   [ -n "$redteam_ver" ] || redteam_ver="$DEFAULT_REDTEAM_VERSION"
   resolve_app main "$main_ver"
   local MAIN_STAGE="$STAGE" MAIN_TAG="$TAG" MAIN_VERSION="$VERSION" MAIN_PREFIX="$PREFIX"
@@ -595,18 +805,49 @@ cmd_publish() {
         git tag -a "$MAIN_TAG" -m "dnswhitelist $MAIN_TAG"
       fi
     fi
-    git push origin HEAD "$MAIN_TAG" || die "push failed — fix git auth and re-run publish (it resumes)"
+    # The push: the branch + the tag. When RELEASE_RETAG=1 the knob has
+    # already moved the local tag to HEAD — the remote's old tag and the
+    # amended branch history both need the force, or every retagged
+    # publish rejects here (the rc7 field case). Without the knob the
+    # push stays fast-forward-only (the accidental-rewrite guard).
+    local push_flags=""
+    [ "${RELEASE_RETAG:-0}" = "1" ] && push_flags="-f"
+    git push $push_flags origin HEAD "$MAIN_TAG" || die "push failed — fix git auth and re-run publish (it resumes)"
     if command -v gh >/dev/null 2>&1; then
       if gh release view "$MAIN_TAG" >/dev/null 2>&1; then
         echo "release $MAIN_TAG exists — (re-)uploading artifacts"
+        # Warn (never auto-delete) if the release already holds redteam-v*
+        # assets from another version: --clobber only replaces same-named
+        # assets, so mismatched strays stay visible for manual review.
+        local old_asset
+        while IFS= read -r old_asset; do
+          [ -n "$old_asset" ] || continue
+          case "$old_asset" in
+            "$RT_PREFIX"-*) ;;
+            *) echo "[!] warning: existing release $MAIN_TAG has mismatched redteam asset: $old_asset (not deleted automatically)" ;;
+          esac
+        done < <(gh release view "$MAIN_TAG" --json assets -q '.assets[].name' 2>/dev/null | grep '^dnswhitelist-redteam-v' || true)
         gh release upload "$MAIN_TAG" --clobber \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk.asc \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk.asc \
           "$MAIN_STAGE"/SHA256SUMS.txt "$MAIN_STAGE"/RELEASE_NOTES.md
+        # the release's title + body = the current versions + staged notes
+        gh release edit "$MAIN_TAG" \
+          --title "dnswhitelist $MAIN_TAG (incl. redteam v$RT_VERSION)" \
+          --notes-file "$MAIN_STAGE/RELEASE_NOTES.md" \
+          || echo "note: the release metadata refresh failed (non-fatal — edit manually)"
       else
-        gh release create "$MAIN_TAG" \
+        # a pre-release version (a hyphen: 1.2.9-rc1) ships as a FORMAL
+        # GitHub pre-release: the badge, the protected /releases/latest
+        # pointer, the semver precedence below the final
+        local prerelease_args=()
+        if is_prerelease "$MAIN_VERSION"; then
+          prerelease_args=(--prerelease)
+          echo "[*] pre-release version — marking the GitHub release as a pre-release (the F-Droid repo is skipped by design)"
+        fi
+        gh release create "$MAIN_TAG" "${prerelease_args[@]}" \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk \
           "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk.asc \
           "$RT_STAGE"/"$RT_PREFIX"-*.apk \

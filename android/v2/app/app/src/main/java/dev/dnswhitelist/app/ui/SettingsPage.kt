@@ -72,11 +72,19 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         var toggleBusy by remember {
             mutableStateOf(dev.dnswhitelist.app.supervisor.DaemonSupervisorService.toggleBusy)
         }
+        // the sync status lines live in SyncStore (process-wide holders) —
+        // the poll keeps local copies in sync with writes that happened
+        // while this page was out of composition (the interstitial covers
+        // it during exports/pushes)
+        var encryptionStatusShown by remember { mutableStateOf(dev.dnswhitelist.app.store.SyncStore.encryptionStatus) }
+        var remoteStatusShown by remember { mutableStateOf(dev.dnswhitelist.app.store.SyncStore.remoteStatus) }
         LaunchedEffect(Unit) {
             while (true) {
                 kotlinx.coroutines.delay(2000)
                 val svc = dev.dnswhitelist.app.supervisor.DaemonSupervisorService
                 toggleBusy = svc.busyNow(svc.toggleBusy, svc.toggleBusyAt, System.currentTimeMillis())
+                encryptionStatusShown = dev.dnswhitelist.app.store.SyncStore.encryptionStatus
+                remoteStatusShown = dev.dnswhitelist.app.store.SyncStore.remoteStatus
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -84,8 +92,13 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 Text("Daemon", style = MaterialTheme.typography.titleMedium)
                 Text(
                     if (daemonEnabled) "Running (keeps running when the app closes)." +
-                        " Disabling removes the firewall (whitelist enforcement off)."
-                    else "DISABLED — no whitelist enforcement. Enabling restarts the firewall.",
+                        " Disabling turns off whitelist enforcement — tether" +
+                        " clients keep flowing through the VPN unfiltered" +
+                        " (tunnel-only tethering)."
+                    else "DISABLED — no whitelist enforcement (tunnel-only" +
+                        " tethering: tunnel-bound traffic flows unfiltered," +
+                        " direct egress stays blocked). Enabling restores the" +
+                        " whitelist and restarts the firewall.",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -138,6 +151,66 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             message = "${entry.version}: daemon ${if (want) "enabled" else "disabled"}"
                         },
                         onError = { message = "daemon toggle failed: $it" },
+                    )
+                },
+            )
+        }
+
+        // Start at boot (a Daemon subsection — the BOOT_COMPLETED
+        // receiver consults this pref AND the signed daemon_enabled flag:
+        // the daemon toggle stays the sole authority on enforcement)
+        Spacer(Modifier.height(4.dp))
+        var startAtBoot by remember {
+            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
+                .START_AT_BOOT_PREF, true))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Start at boot", style = MaterialTheme.typography.bodyMedium)
+            }
+            Switch(
+                checked = startAtBoot,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "Start at boot: ON" else "Start at boot: OFF",
+                        onSuccess = {
+                            startAtBoot = want
+                            prefs.edit().putBoolean(
+                                dev.dnswhitelist.app.store.DeviceStore.START_AT_BOOT_PREF,
+                                want,
+                            ).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish a stale teardown_policy
+                            // through a config re-sign
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, "keep_alive")
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} start_at_boot=$want")
+                            // not a firewall-shape diff → no daemon restart;
+                            // the mtime watch logs the hot-reload
+                            message = "config v${entry.version} signed (start_at_boot=$want)"
+                        },
+                        onError = { message = "config change failed: $it" },
                     )
                 },
             )
@@ -223,26 +296,22 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             Column(Modifier.weight(1f)) {
                 Text("USB tethering", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Cover USB client interfaces (usb0/rndis0) with the " +
-                        "firewall. PARKED for this release — returns in " +
-                        "v1.2.9 with the app managing its own AFWall+ " +
-                        "rules (no custom-script paste, no manual sync). " +
-                        "Devices with the toggle already ON keep their " +
-                        "signed config; the daemon keeps covering " +
-                        "usb0/rndis0.",
+                    "Cover USB client interfaces (usb0, rndis0 on " +
+                        "Samsung/Qualcomm, or ncm0) with the firewall. Default " +
+                        "off — prefer ethernet (or Wi-Fi) tethering; USB " +
+                        "network drivers have a weaker security record, " +
+                        "and a malicious cable or accessory can present " +
+                        "itself as a tether client.",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Text(
-                    "If you use this, also uncomment the usb0/rndis0 lines " +
-                        "in the AFWall+ custom script (afwall_custom.sh) — " +
-                        "otherwise USB clients can forward past the phone-wide " +
-                        "default-deny when the daemon is off.",
+                    "The app manages the usb0/rndis0/ncm0 firewall rules " +
+                        "itself — no AFWall+ custom-script changes needed.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.tertiary,
                 )
             }
             Switch(
-                enabled = false, // parked for v1.2.8 — returns with the app-managed AFWall+ rules
                 checked = usbTether,
                 onCheckedChange = { want ->
                     val act = activity ?: return@Switch
@@ -295,6 +364,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 },
             )
         }
+        Spacer(Modifier.height(16.dp))
+
         Spacer(Modifier.height(16.dp))
 
         // --- Server switcher ---
@@ -363,24 +434,6 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Spacer(Modifier.height(16.dp))
 
-        // --- Export ---
-        Text("Export", style = MaterialTheme.typography.titleMedium)
-        Row {
-            Button(onClick = { ExportHelper.backupRepo(context, activeServer) }) {
-                Text("rulesets")
-            }
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = { ExportHelper.exportLog(context) }) {
-                Text("logs")
-            }
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "Exports go to Downloads via the system save dialog.",
-            style = MaterialTheme.typography.labelSmall,
-        )
-
-        Spacer(Modifier.height(16.dp))
         // --- Import (empty config set only) ---
         Text("Import", style = MaterialTheme.typography.titleMedium)
         // computed FRESH per recomposition (a cheap walk): a storage wipe
@@ -456,6 +509,452 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
 
         Spacer(Modifier.height(16.dp))
+        // --- Export ---
+        Text("Export", style = MaterialTheme.typography.titleMedium)
+        Row {
+            Button(onClick = { ExportHelper.backupRepoSigned(context, activeServer) }) {
+                Text("rulesets")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { ExportHelper.exportLog(context) }) {
+                Text("logs")
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Exports are screenlock-signed (+ encrypted to the enrolled " +
+                "recipients when the checkbox is on); they go to Downloads " +
+                "via the system save dialog.",
+            style = MaterialTheme.typography.labelSmall,
+        )
+
+        Spacer(Modifier.height(16.dp))
+        // --- Encryption (the sync/encryption enrollment) ---
+        // The recipients = the OpenPGP DEC slots the exports encrypt to
+        // (MULTIPLE: every export carries one PKESK per recipient — any
+        // one card opens it). "Scan or import public key" ADDS a
+        // recipient; "remove" removes exactly one. The "encrypt log
+        // file" checkbox (Gatekeeper-gated) turns the encryption ON for
+        // the exports; the signing is always on (the screenlock key).
+        Text("Encryption", style = MaterialTheme.typography.titleMedium)
+        var syncVersion by remember { mutableStateOf(0) }
+        val recipients = remember(syncVersion) {
+            dev.dnswhitelist.app.store.SyncStore.recipients(context)
+        }
+        var encryptLog by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context))
+        }
+        var showImportArmored by remember { mutableStateOf(false) }
+        var armoredInput by remember { mutableStateOf("") }
+        // encryptionStatus lives in SyncStore (process-wide) — the
+        // interstitial's early-return removes this page from composition
+        // while the export/push runs, and composable state written during
+        // the operation would be lost. Observed by the poll loop below.
+        var scanning by remember { mutableStateOf(false) }
+        fun runYubiKeyScan(act: FragmentActivity) {
+            scanning = true
+            // the USB card read: no PIN, no touch — the DEC slot's
+            // public identity + the fingerprint self-check (a
+            // mismatched key refuses the recipient)
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                val outcome = runCatching {
+                    val enrolled = dev.dnswhitelist.app.crypto.YubiKeyCard.enrollDecRecipient(act)
+                    val st = dev.dnswhitelist.app.store.SyncStore
+                    st.addRecipient(act, dev.dnswhitelist.app.store.SyncStore.Recipient(
+                        enrolled.identity.serial, enrolled.identity.keyId,
+                        enrolled.identity.fingerprintHex))
+                    st.armoredKeyFile(act, enrolled.identity.keyId).writeText(
+                        dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(enrolled.key))
+                    "enrolled card ${enrolled.identity.serial} " +
+                        "(${enrolled.identity.fingerprintHex.take(16)}…)"
+                }.recover { e ->
+                    if (e.message?.contains("USB permission") == true) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(act) { granted ->
+                                if (granted) {
+                                    runYubiKeyScan(act)
+                                } else {
+                                    scanning = false
+                                    dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "USB permission denied"
+                                }
+                            }
+                        }
+                        "USB permission requested — approve the dialog…"
+                    } else {
+                        val info = dev.dnswhitelist.app.crypto.YubiKeyCard.deviceInfo(act)
+                        "${e.message ?: "scan failed"} ($info)"
+                    }
+                }.getOrDefault("scan failed")
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    if (!outcome.startsWith("USB permission requested")) {
+                        scanning = false
+                        if (!outcome.startsWith("USB permission")) syncVersion++
+                    }
+                    dev.dnswhitelist.app.store.SyncStore.encryptionStatus = outcome
+                }
+            }
+        }
+        Row {
+            Button(enabled = !scanning, onClick = {
+                val act = activity ?: return@Button
+                runYubiKeyScan(act)
+            }) { Text(if (scanning) "scanning…" else "scan YubiKey") }
+            Spacer(Modifier.width(8.dp))
+            OutlinedButton(enabled = !scanning, onClick = {
+                armoredInput = ""
+                showImportArmored = true
+            }) { Text("import public key") }
+        }
+        // Enrolled recipients & status directly under the enroll actions
+        if (recipients.isEmpty()) {
+            Text(
+                "no recipients enrolled — exports stay signed-only",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else {
+            Text(
+                "Recipients (${recipients.size}):",
+                style = MaterialTheme.typography.labelMedium,
+            )
+            recipients.forEach { r ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        r.display(),
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(onClick = {
+                        dev.dnswhitelist.app.store.SyncStore.removeRecipient(context, r.keyId)
+                        syncVersion++
+                        // THE LAST RECIPIENT OUT = the encryption auto-off:
+                        // the checkbox must never sit ON with zero
+                        // recipients (an on-but-unusable posture)
+                        if (dev.dnswhitelist.app.store.SyncStore.recipients(context).isEmpty() &&
+                            dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context)
+                        ) {
+                            dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
+                            encryptLog = false
+                            dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "removed recipient ${r.display()} — export encryption off (no recipients left)"
+                        } else {
+                            dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "removed recipient ${r.display()}"
+                        }
+                    }) { Text("remove") }
+                }
+            }
+        }
+        encryptionStatusShown?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary)
+        }
+        if (showImportArmored) {
+            AlertDialog(
+                onDismissRequest = { showImportArmored = false },
+                title = { Text("Import OpenPGP public key") },
+                text = {
+                    OutlinedTextField(
+                        value = armoredInput,
+                        onValueChange = { armoredInput = it },
+                        label = { Text("-----BEGIN PGP PUBLIC KEY BLOCK-----") },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 220.dp),
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val raw = armoredInput.trim()
+                        showImportArmored = false
+                        val outcome = runCatching {
+                            val keys = dev.dnswhitelist.app.crypto.OpenPgpCardCrypto
+                                .loadRecipientKeys(raw.toByteArray(Charsets.ISO_8859_1))
+                            var added = 0
+                            val st = dev.dnswhitelist.app.store.SyncStore
+                            for (k in keys) {
+                                val fpr = k.fingerprint.joinToString("") { "%02X".format(it) }
+                                if (st.addRecipient(context, dev.dnswhitelist.app.store.SyncStore.Recipient(
+                                        serial = 0, keyId = k.keyID, fingerprint = fpr))) {
+                                    added++
+                                }
+                                st.armoredKeyFile(context, k.keyID).writeText(
+                                    dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(k))
+                            }
+                            syncVersion++
+                            "imported $added recipient key(s)"
+                        }.getOrElse { e -> "import key failed: ${e.message}" }
+                        dev.dnswhitelist.app.store.SyncStore.encryptionStatus = outcome
+                    }) { Text("import") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showImportArmored = false }) { Text("cancel") }
+                },
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Encrypt log file", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    if (recipients.isEmpty()) {
+                        "Enroll a recipient above to enable encryption."
+                    } else {
+                        "Exports (logs, rulesets) encrypt to the enrolled " +
+                            "recipients — any one security key opens them. " +
+                            "Signing always applies (the screenlock prompt)."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Checkbox(
+                enabled = recipients.isNotEmpty(), // no recipients = nothing to encrypt to
+                checked = encryptLog && recipients.isNotEmpty(),
+                onCheckedChange = { want ->
+                    if (!want) {
+                        dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
+                        encryptLog = false
+                        dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "export encryption off (exports stay signed)"
+                        return@Checkbox
+                    }
+                    val act = activity ?: return@Checkbox
+                    Gatekeeper.authenticate(
+                        act,
+                        title = "Enable export encryption",
+                        subtitle = "exports encrypt to the enrolled recipients",
+                        onSuccess = {
+                            dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, true)
+                            encryptLog = true
+                            dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "export encryption ON"
+                        },
+                        onError = { dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "canceled: $it" },
+                    )
+                },
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+        // --- Remote (the push target + the one-click enrollment) ---
+        Text("Remote", style = MaterialTheme.typography.titleMedium)
+        var remoteUrl by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.remoteUrl(context))
+        }
+        var remoteValid by remember(remoteUrl) {
+            mutableStateOf(runCatching {
+                dev.dnswhitelist.app.crypto.SshWire.validateRemoteUrl(remoteUrl)
+            }.isSuccess)
+        }
+        OutlinedTextField(
+            value = remoteUrl,
+            onValueChange = {
+                remoteUrl = it
+                dev.dnswhitelist.app.store.SyncStore.setRemoteUrl(context, it)
+            },
+            label = { Text("remote git address (git@host:you/repo.git)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            isError = remoteUrl.isNotBlank() && !remoteValid,
+            supportingText = {
+                if (remoteUrl.isNotBlank() && !remoteValid) {
+                    Text("the remote must be an SSH git address: git@<host>:<user>/<repo>.git")
+                }
+            },
+        )
+        // THE SSH IDENTITY SOURCE: the screenlock Keystore key (the
+        // default — pushes ride the biometric window) or the YubiKey's
+        // AUTH slot (card-bound: the card's PIN + touch per push). The
+        // display + the transport follow the same source; the GitHub
+        // deploy key must match the chosen line.
+        var sshSource by remember {
+            mutableStateOf(dev.dnswhitelist.app.store.SyncStore.sshSource(context))
+        }
+        var sshVersion by remember { mutableStateOf(0) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("SSH key from:", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(8.dp))
+            listOf(
+                dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_SCREENLOCK to "screenlock",
+                dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY to "YubiKey",
+            ).forEach { (value, label) ->
+                FilterChip(
+                    selected = sshSource == value,
+                    onClick = {
+                        sshSource = value
+                        dev.dnswhitelist.app.store.SyncStore.setSshSource(context, value)
+                        sshVersion++
+                    },
+                    label = { Text(label) },
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+        }
+        var sshLineState by remember(sshSource, sshVersion) {
+            mutableStateOf<String?>(null)
+        }
+        LaunchedEffect(sshSource, sshVersion) {
+            sshLineState = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    when (sshSource) {
+                        dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY ->
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.authSshLine(context)
+                        else ->
+                            dev.dnswhitelist.app.crypto.SshKeyManager().ensureKeyPair().openSshLine
+                    }
+                }.getOrElse { e ->
+                    if (e.message?.contains("USB permission") == true && activity != null) {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                            dev.dnswhitelist.app.crypto.YubiKeyCard.requestUsbPermission(activity) { granted ->
+                                if (granted) sshVersion++
+                            }
+                        }
+                        "USB permission requested — approve the dialog…"
+                    } else "unavailable: ${e.message}"
+                }
+            }
+        }
+        // THE UI SHOWS THE FINGERPRINT ONLY (the full line stays available
+        // through the copy button — less screen real estate, less copy noise)
+        val sshFingerprint = sshLineState?.takeIf {
+            it.startsWith("ssh-") || it.startsWith("ecdsa-")
+        }?.let { line ->
+            runCatching { dev.dnswhitelist.app.crypto.SshWire.fingerprintOf(line) }.getOrNull()
+        }
+        Text(
+            when {
+                sshFingerprint != null -> "SSH key fingerprint: $sshFingerprint"
+                else -> sshLineState ?: "resolving…"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+        )
+        // remoteStatus lives in SyncStore (process-wide) — see
+        // encryptionStatus above. Observed by the poll loop below.
+        Row {
+            val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+            TextButton(
+                enabled = sshLineState?.let { it.startsWith("ssh-") || it.startsWith("ecdsa-") } == true,
+                onClick = {
+                    sshLineState?.let {
+                        clipboard.setText(androidx.compose.ui.text.AnnotatedString(it))
+                        dev.dnswhitelist.app.store.SyncStore.remoteStatus = "copied SSH public key (paste as a deploy key with write access)"
+                    }
+                },
+            ) { Text("copy ssh key") }
+            if (sshSource == dev.dnswhitelist.app.store.SyncStore.SSH_SOURCE_YUBIKEY) {
+                TextButton(onClick = { sshVersion++ }) { Text("refresh card") }
+            }
+        }
+        // THE DEPLOY-KEY INSTRUCTIONS: a clickable deep link built from
+        // the configured remote address (GitHub: Settings → Deploy keys;
+        // GitLab: Settings → Repository → Deploy keys; self-hosted: no
+        // generic link) — shown only when the remote parses.
+        val deployKeyUrl = runCatching {
+            val u = remoteUrl.trim()
+            when {
+                u.startsWith("git@github.com:") ->
+                    "https://github.com/" + u.removePrefix("git@github.com:")
+                        .removeSuffix(".git") + "/settings/keys"
+                u.startsWith("git@gitlab.com:") ->
+                    "https://gitlab.com/" + u.removePrefix("git@gitlab.com:")
+                        .removeSuffix(".git") + "/-/settings/repository"
+                else -> null // self-hosted: no generic deep link
+            }
+        }.getOrNull()
+        if (deployKeyUrl != null &&
+            sshLineState?.let { it.startsWith("ssh-") || it.startsWith("ecdsa-") } == true
+        ) {
+            Text(
+                "Paste the copied key as a deploy key (with write access):",
+                style = MaterialTheme.typography.labelSmall,
+            )
+            androidx.compose.foundation.text.ClickableText(
+                text = androidx.compose.ui.text.AnnotatedString(deployKeyUrl),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = MaterialTheme.colorScheme.primary,
+                    textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+                ),
+                onClick = {
+                    runCatching {
+                        context.startActivity(
+                            android.content.Intent(
+                                android.content.Intent.ACTION_VIEW,
+                                android.net.Uri.parse(deployKeyUrl),
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }.onFailure { dev.dnswhitelist.app.store.SyncStore.remoteStatus = "no browser available for the deploy-key link" }
+                },
+            )
+        }
+
+        // Push: Rulesets / Logs — the Gatekeeper ceremony first (it IS
+        // the screenlock signature's gate AND unlocks the SSH identity's
+        // 60s window the push's userauth signature rides)
+        fun pushArtifact(kind: String) {
+            val act = activity ?: return
+            Gatekeeper.authenticate(
+                act,
+                title = "Push $kind",
+                subtitle = "screenlock-signed (+ encrypted when the checkbox is on) → the remote",
+                onSuccess = {
+                    val encrypt = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(act)
+                    val stamp = java.text.SimpleDateFormat(
+                        "yyyyMMdd-HHmmss", java.util.Locale.US).format(java.util.Date())
+                    ExportHelper.ProgressEvents.begin("pushing $kind…", bumpEpoch = false)
+                    kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                        try {
+                            ExportHelper.ProgressEvents.logLine("assembling the report…")
+                            val url = dev.dnswhitelist.app.store.SyncStore.remoteUrl(act)
+                            dev.dnswhitelist.app.crypto.SshWire.validateRemoteUrl(url)
+                            val (content, filename, dir) = when (kind) {
+                                "rulesets" -> Triple(
+                                    java.io.ByteArrayOutputStream().also {
+                                        ExportHelper.zipRepo(DeviceStore.repoRoot(act), it)
+                                    }.toByteArray(),
+                                    "rulesets-$activeServer-$stamp.zip", "rulesets")
+                                else -> Triple(
+                                    ExportHelper.buildLogBundle(act),
+                                    "logs-$stamp${if (encrypt) ".txt.asc" else ".txt"}", "logs")
+                            }
+                            ExportHelper.ProgressEvents.logLine("signing + encrypting…")
+                            val bundle = ExportHelper.buildSignedBundle(act, content, encrypt, filename)
+                            ExportHelper.ProgressEvents.logLine("committing + pushing to $url…")
+                            val client = dev.dnswhitelist.app.sync.SyncClient(
+                                java.io.File(act.filesDir, "sync-repo"),
+                            )
+                            client.pushArtifact(dir, filename, bundle, url)
+                            if (!dev.dnswhitelist.app.store.SyncStore.remoteEnrolled(act)) {
+                                // the scaffold rides the same first push —
+                                // an empty remote auto-enrolls, silently
+                                dev.dnswhitelist.app.store.SyncStore.setRemoteEnrolled(act, true)
+                            }
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                ExportHelper.ProgressEvents.done()
+                                dev.dnswhitelist.app.store.SyncStore.remoteStatus = "pushed $dir/$filename"
+                            }
+                        } catch (e: Exception) {
+                            val msg = e.message ?: e.javaClass.simpleName
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                ExportHelper.ProgressEvents.done()
+                                dev.dnswhitelist.app.store.SyncStore.remoteStatus = "push failed: $msg"
+                            }
+                        }
+                    }
+                },
+                onError = { dev.dnswhitelist.app.store.SyncStore.remoteStatus = "push canceled: $it" },
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Push:", style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { pushArtifact("rulesets") }) {
+                Text("Rulesets")
+            }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = { pushArtifact("logs") }) {
+                Text("Logs")
+            }
+        }
+        remoteStatusShown?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.secondary)
+        }
+
+        Spacer(Modifier.height(16.dp))
+
         // --- Submit ---
         Text("Submit", style = MaterialTheme.typography.titleMedium)
         Button(onClick = { showReportDialog = true }) {
@@ -500,13 +999,13 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             "log + live firewall chains) to Downloads.\n" +
                             "2. Open the file, redact client IPs / domains.\n" +
                             "3. Open GitHub issue, fill in the steps, paste " +
-                            "the redacted bundle where indicated.\n" +
-                            "No GitHub account? The bundle is self-contained " +
-                            "— paste it anywhere you can reach the maintainer.",
+                            "the redacted bundle where indicated.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 },
-                confirmButton = {
+                // The ACTION is the secondary slot (left): the deploy-key
+                // link; cancel stays the primary (right).
+                dismissButton = {
                     TextButton(onClick = {
                         showReportDialog = false
                         runCatching {
@@ -519,7 +1018,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         }.onFailure { message = "no browser available for the issue link" }
                     }) { Text("Open GitHub issue") }
                 },
-                dismissButton = {
+                confirmButton = {
                     TextButton(onClick = { showReportDialog = false }) { Text("cancel") }
                 },
             )
@@ -538,15 +1037,19 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         Text(
             "• VPN Hotspot (github.com/Mygod/VPNHotspot) — the tethering " +
                 "app: ethernet (eth0) or Wi-Fi (wlan1) tether. USB " +
-                "tethering (usb0/rndis0) is optional — Settings toggle, " +
-                "default off; prefer ethernet.",
+                "tethering (usb0/rndis0/ncm0) is optional — Settings " +
+                "toggle, default off; prefer ethernet. Its service must " +
+                "stay running: it provides the tether→VPN routing and " +
+                "masquerade — without it no tether client reaches the " +
+                "internet through the tunnel.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "• AFWall+ — phone-wide default-deny firewall (paste the " +
-                "custom script from the repo, afwall_custom.sh, into " +
-                "AFWall+ → Preferences → Custom script).",
+            "• AFWall+ (optional) — per-app OUTPUT policy for the " +
+                "phone's traffic. The app manages its own tether rules " +
+                "directly — no custom script needed. Legacy installs " +
+                "with the old script pasted keep working unchanged.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -579,9 +1082,11 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "tethering (VPN Hotspot) — or via USB tethering if you " +
                 "enabled it in Settings (not recommended; see that " +
                 "toggle's warning). Disable any VPN on the CLIENT " +
-                "device — this phone provides the VPN for all tethered " +
-                "clients; a client-side VPN would route its traffic " +
-                "outside the firewall and the shared tunnel.",
+                "device while the whitelist is ON — this phone provides " +
+                "the VPN for all tethered clients, and a client-side " +
+                "VPN's endpoint is not whitelisted, so the firewall " +
+                "blocks it (the whitelist is OFF: a client-side VPN " +
+                "flows unfiltered through the tunnel instead).",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
@@ -594,11 +1099,33 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            "5. Turn the firewall off with the Settings toggle " +
-                "(biometric-gated): the daemon tears down and tethering " +
-                "flows unfiltered (fail-open). Closing the app while the " +
-                "toggle is ON changes nothing — keep-alive keeps the " +
-                "supervisor (and the whitelist) enforcing.",
+            "Note: the tether client's network icon showing \"!\" " +
+                "(\"connected, no internet\") is expected while the " +
+                "whitelist is ON — the OS's connectivity-check probe " +
+                "isn't whitelisted, so the firewall blocks it; the icon " +
+                "is the filtering working (often a feature, not a " +
+                "fault). To silence it, whitelist the client OS's " +
+                "connectivity-check domain (Android: " +
+                "connectivitycheck.gstatic.com) — on a dual-network " +
+                "client that also keeps it from silently routing around " +
+                "the tether instead of using the whitelist. The DNS " +
+                "redteam app (android/redteam) can verify what the " +
+                "tether actually passes.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "5. Turn the whitelist off with the Settings toggle " +
+                "(biometric-gated): the daemon pauses, tether clients " +
+                "switch to this phone's own DNS resolvers (unfiltered " +
+                "answers), tunnel-bound traffic keeps flowing through " +
+                "the VPN unfiltered (the VPN's egress policy governs), " +
+                "direct (non-tunnel) egress stays blocked, and tether " +
+                "clients still cannot reach this phone itself. " +
+                "Re-enabling restores the whitelist DNS and filtering. " +
+                "Closing the app while the toggle is ON changes nothing — " +
+                "keep-alive keeps the supervisor (and the confinement) " +
+                "enforcing.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(10.dp))

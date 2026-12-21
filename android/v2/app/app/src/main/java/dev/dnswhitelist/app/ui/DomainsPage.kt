@@ -154,6 +154,15 @@ fun DomainsPage(state: WhitelistState, serverName: String) {
             IconButton(onClick = {
                 val d = newDomain.trim()
                 if (d.isEmpty() || activity == null) return@IconButton
+                // VISIBLE rejection before the gate: the daemon's
+                // domain_grammar is strict (one unsafe line rejects the
+                // WHOLE signed file — the entire whitelist would
+                // silently fail to apply), so an unsafe entry must be
+                // refused here, at input, where the user can see why.
+                if (!Canonicalizer.qnameIsSafe(d.lowercase().trimEnd('.'))) {
+                    message = "not a valid domain name: use letters, digits, dots and hyphens (no spaces, empty labels, or leading/trailing hyphens)"
+                    return@IconButton
+                }
                 Gatekeeper.authenticate(
                     activity,
                     title = "Add domain",
@@ -209,42 +218,57 @@ fun DomainsPage(state: WhitelistState, serverName: String) {
                 if (resultCode == android.app.Activity.RESULT_OK && data != null) {
                     val uri = data.data
                     if (uri != null) {
-                        val text = ExportHelper.readTextFromUri(
+                        // the ruleset-loading pre-pass: a signed/encrypted
+                        // export unwraps (decrypt via the plugged card —
+                        // the card's own PIN/touch, no app-level prompt —
+                        // and verify against the EMBEDDED pubkey); a
+                        // legacy plaintext file passes through
+                        val raw = ExportHelper.readBytesFromUri(
                             context, uri,
                         ) { reason -> message = reason }
-                        if (text != null) {
-                            val tokens = ExportHelper.capTokens(
-                                WhitelistState.tokenizeImport(text),
-                            ) { reason -> message = reason }
-                            if (tokens != null) {
-                                val parsed = tokens.toSet()
-                                if (parsed.isEmpty()) {
-                                    message = "no domains found in file"
-                                } else {
-                                    Gatekeeper.authenticate(
-                                        activity,
-                                        title = "Import whitelist",
-                                        subtitle = "${parsed.size} domains",
-                                        onSuccess = {
-                                            // publish+commit = JGit disk IO —
-                                            // off-main (the main-thread block
-                                            // during navigation was dropping
-                                            // the list's recomposition: blank
-                                            // until focus loss)
-                                            kotlinx.coroutines.CoroutineScope(
-                                                kotlinx.coroutines.Dispatchers.IO
-                                            ).launch {
-                                                state.import(
-                                                    parsed, emptySet(), emptySet(),
-                                                    { v, c -> WhitelistSigner.sign(v, c) }, context,
-                                                )
-                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                                                    message = "imported ${parsed.size} domains"
+                        if (raw != null) {
+                            ExportHelper.unwrapImportBytes(
+                                activity, raw,
+                                askPin = { cb ->
+                                    ExportHelper.showOpenPgpPinDialog(activity, "Import encrypted ruleset", cb)
+                                },
+                                onError = { reason -> message = reason },
+                            ) { plain ->
+                                if (plain == null) return@unwrapImportBytes
+                                val text = plain.toString(Charsets.UTF_8)
+                                val tokens = ExportHelper.capTokens(
+                                    WhitelistState.tokenizeImport(text),
+                                ) { reason -> message = reason }
+                                if (tokens != null) {
+                                    val parsed = tokens.toSet()
+                                    if (parsed.isEmpty()) {
+                                        message = "no domains found in file"
+                                    } else {
+                                        Gatekeeper.authenticate(
+                                            activity,
+                                            title = "Import whitelist",
+                                            subtitle = "${parsed.size} domains",
+                                            onSuccess = {
+                                                // publish+commit = JGit disk IO —
+                                                // off-main (the main-thread block
+                                                // during navigation was dropping
+                                                // the list's recomposition: blank
+                                                // until focus loss)
+                                                kotlinx.coroutines.CoroutineScope(
+                                                    kotlinx.coroutines.Dispatchers.IO
+                                                ).launch {
+                                                    state.import(
+                                                        parsed, emptySet(), emptySet(),
+                                                        { v, c -> WhitelistSigner.sign(v, c) }, context,
+                                                    )
+                                                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                                                        message = "imported ${parsed.size} domains"
+                                                    }
                                                 }
-                                            }
-                                        },
-                                        onError = { message = "import failed: $it" },
-                                    )
+                                            },
+                                            onError = { message = "import failed: $it" },
+                                        )
+                                    }
                                 }
                             }
                         }

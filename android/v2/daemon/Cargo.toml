@@ -19,6 +19,20 @@ codegen-units = 1
 [dependencies]
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 sha2 = { version = "0.10", default-features = false }
+# The typed Unix syscall layer: every socket/lock/signal FFI the daemon
+# used to hand-declare. nix is chosen over rustix on a verified
+# coverage basis — rustix's recvmsg DROPS unrecognized cmsg types
+# (cvt_msg → None), which would silently blind the mislabel check
+# (IP_RECVORIGDSTADDR is exactly such a cmsg); nix's decode_from keeps
+# unknown cmsgs as ControlMessageOwned::Unknown with the raw bytes.
+# The residual unsafe after adoption: the AF_PACKET socket+bind (nix
+# cannot construct a sockaddr_ll) and nix's own sigaction call — see
+# the SAFETY notes at those sites.
+nix = { version = "0.32", default-features = false, features = ["net", "signal", "fs", "uio"] }
+# Direct dep for the same reason nix re-exports it: the setsockopt_impl!
+# macro expansion references libc:: by path in THIS crate, and the
+# tapmirror's AF_PACKET socket/bind use libc's typed sockaddr_ll.
+libc = "0.2"
 # RSA-4096-PSS handoff signatures (format v2 tier 2): the verify path
 # (num-bigint-dig) is independent of the crypto-bigint chain flagged by
 # RUSTSEC-2026-0387 — unlike P-384

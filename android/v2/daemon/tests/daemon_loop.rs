@@ -20,7 +20,10 @@ fn negative_offset_rolls_date_back() {
 fn known_epoch_fixture_pst() {
     // 2023-11-14T22:13:20Z with -0700 → 15:13:20 Nov 14
     // (22:13:20 UTC - 7h = 15:13:20, same day)
-    assert_eq!(format_epoch_local(1_700_000_000, -25200), "Nov 14 15:13:20 -0700");
+    assert_eq!(
+        format_epoch_local(1_700_000_000, -25200),
+        "Nov 14 15:13:20 -0700"
+    );
 }
 
 #[test]
@@ -33,13 +36,19 @@ fn positive_offset_rolls_date_forward() {
 fn leap_year_date_formats() {
     // 2024-02-29T12:00:00Z, +0000
     // epoch: 2024-03-01T00:00:00Z minus 12h → 1709208000
-    assert_eq!(format_epoch_local(1_709_208_000, 0), "Feb 29 12:00:00 +0000");
+    assert_eq!(
+        format_epoch_local(1_709_208_000, 0),
+        "Feb 29 12:00:00 +0000"
+    );
 }
 
 #[test]
 fn year_end_boundary() {
     // 2023-12-31T23:59:59Z
-    assert_eq!(format_epoch_local(1_704_067_199, 0), "Dec 31 23:59:59 +0000");
+    assert_eq!(
+        format_epoch_local(1_704_067_199, 0),
+        "Dec 31 23:59:59 +0000"
+    );
 }
 
 #[test]
@@ -75,7 +84,9 @@ fn shape_matches_python_parity_plus_offset() {
     assert_eq!(parts[0].len(), 3);
     assert!(parts[0].chars().all(|c| c.is_alphabetic()));
     assert_eq!(parts[1].len(), 2);
-    assert!(parts[2].split(':').all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit())));
+    assert!(parts[2]
+        .split(':')
+        .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit())));
     let off = parts[3];
     assert!(off.starts_with('-') || off.starts_with('+'));
     assert_eq!(off.len(), 5);
@@ -139,7 +150,6 @@ fn test_udp_worker_cap_never_exceeded_under_storm() {
     use std::sync::Mutex;
     let counter = Arc::new(AtomicUsize::new(0));
     let held = Arc::new(Mutex::new(0usize));
-    let release = Arc::new(std::sync::Barrier::new(1));
     const CAP: usize = 64;
     let mut handles = Vec::new();
     let dropped = Arc::new(AtomicUsize::new(0));
@@ -148,15 +158,14 @@ fn test_udp_worker_cap_never_exceeded_under_storm() {
         let held = held.clone();
         let dropped = dropped.clone();
         handles.push(std::thread::spawn(move || {
-            if c
-                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                    if n < CAP {
-                        Some(n + 1)
-                    } else {
-                        None
-                    }
-                })
-                .is_ok()
+            if c.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                if n < CAP {
+                    Some(n + 1)
+                } else {
+                    None
+                }
+            })
+            .is_ok()
             {
                 *held.lock().unwrap() += 1;
                 // hold until all arrivals decided (counter never moves)
@@ -171,4 +180,90 @@ fn test_udp_worker_cap_never_exceeded_under_storm() {
     assert_eq!(held.lock().unwrap().clone(), CAP, "exactly CAP held");
     assert_eq!(dropped.load(Ordering::SeqCst), 500 - CAP, "rest dropped");
     assert_eq!(counter.load(Ordering::SeqCst), CAP, "held slots counted");
+}
+
+/// The TCP-client cap (MAX_TCP_CLIENTS, wired into serve_tcp_forever's
+/// accept loop): admit below cap, drop AT cap — the fail-closed direction
+/// (the client reconnects; DNS tolerates loss). The daemon_loop harness
+/// exercises the UDP shape (CAP=64); this pins the TCP decision that the
+/// config knob actually gates the accept loop.
+#[test]
+fn tcp_cap_admits_below_and_drops_at_config_cap() {
+    use dns_whitelist_daemon::daemon_loop::tcp_cap_admits;
+    // admit: below cap (0..cap) — Some(n+1), the CAS's next value
+    assert_eq!(tcp_cap_admits(0, 32), Some(1));
+    assert_eq!(tcp_cap_admits(31, 32), Some(32));
+    // drop: AT cap and above — None
+    assert_eq!(tcp_cap_admits(32, 32), None);
+    assert_eq!(tcp_cap_admits(33, 32), None);
+    // degenerate cap: config grammar floors at 1 — nothing is admitted
+    assert_eq!(tcp_cap_admits(0, 1), Some(1));
+    assert_eq!(tcp_cap_admits(1, 1), None);
+}
+
+// === the pair-arm gate (the reply path's bounded hold) ===
+
+use dns_whitelist_daemon::daemon_loop::{wait_for_pair_arms, PAIR_ARM_WAIT_MS};
+
+#[test]
+fn pair_arms_signaled_before_the_wait_settle_immediately() {
+    // the normal case: the pair worker completed the kernel write
+    // before the reply path even started waiting
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(()).unwrap();
+    assert_eq!(wait_for_pair_arms(vec![rx], PAIR_ARM_WAIT_MS), 0);
+}
+
+#[test]
+fn pair_arms_dropped_sender_counts_as_settled() {
+    // the queue-cap drop path: the sender dies unread — the receiver
+    // sees Disconnected and the wait ends (the pair behaves exactly as
+    // it does today; the fail-closed direction is unchanged)
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    assert_eq!(wait_for_pair_arms(vec![rx], 50), 0);
+}
+
+#[test]
+fn pair_arms_pending_at_the_deadline_time_out() {
+    // never signaled: the wait gives up at the budget (the reply sends
+    // unguarded — bounded degradation, never an unbounded hold)
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    assert_eq!(wait_for_pair_arms(vec![rx], 50), 1);
+    // the budget is honored (≈50ms — not a default-forever recv)
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+}
+
+#[test]
+fn pair_arms_share_one_deadline_across_a_multi_ip_reply() {
+    // the multi-IP case: N arms, ONE budget — the total wait is the
+    // budget, never N × budget (a per-arm wait would multiply it)
+    let mut txs: Vec<std::sync::mpsc::Sender<()>> = Vec::new(); // kept alive: a dropped sender disconnects
+    let rxs: Vec<std::sync::mpsc::Receiver<()>> = (0..3)
+        .map(|_| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            txs.push(tx);
+            rx
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    assert_eq!(wait_for_pair_arms(rxs, 60), 3);
+    assert!(started.elapsed() < std::time::Duration::from_millis(300));
+}
+
+#[test]
+fn pair_arms_firing_within_the_budget_all_settle() {
+    // staggered completions inside one budget: all counted as settled
+    let rxs: Vec<std::sync::mpsc::Receiver<()>> = (0..3)
+        .map(|i| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20 * (i + 1)));
+                let _ = tx.send(());
+            });
+            rx
+        })
+        .collect();
+    assert_eq!(wait_for_pair_arms(rxs, 200), 0);
 }

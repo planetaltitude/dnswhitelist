@@ -50,6 +50,11 @@ fi
 [ "$KEEP" = yes ] || trap 'rm -rf "$TMP"' EXIT
 
 PASS=0 FAIL=0 SKIP=0
+# the harness shell needs release.sh's PURE helpers (is_prerelease,
+# notes_base_version, …) for the light-tier tests — source the helper
+# section (everything up to the first command dispatch) once
+helpers="$(sed '/^case "${1:-}" in/,$d' "$SELF/release.sh")"
+eval "$helpers"
 # cap every JVM (keytool/jarsigner/apksigner spawned by fdroid update)
 export JAVA_TOOL_OPTIONS="-Xmx192m ${JAVA_TOOL_OPTIONS:-}"
 APKSIGNER="${ANDROID_HOME:-$HOME/android-sdk}/build-tools/35.0.0/apksigner"
@@ -71,6 +76,9 @@ new_sandbox() {
   git init -q --bare "$origin"
   git clone -q --shared "$REPO_GIT" "$d"
   git -C "$d" remote set-url origin "$origin"
+  # HEAD:main — the sandbox clone's checked-out branch follows the
+  # REPO's current HEAD (a feature branch): push whatever that is to
+  # the origin's main
   git -C "$d" push -q origin HEAD:main
   git -C "$d" config user.name tester
   git -C "$d" config user.email tester@test
@@ -229,13 +237,18 @@ XML
 
 RELEASES_REAL="${FDROID_RELEASES_REAL:-$HOME/3p/releases}"
 
-repo_fixture_setup() {  # <sandbox> — dist fixtures + fake shared releases checkout
+repo_fixture_setup() {  # <sandbox> [version] — dist fixtures + fake shared releases checkout
+  # The version defaults to the HYPHENATED 9.9.9-test (the sign/publish
+  # legs exercise the prerelease paths); the repo-leg tests pass the
+  # STABLE 9.9.9 — cmd_repo refuses prereleases (the F-Droid repo is
+  # stable-only), so their fixture must not be one.
   local d="$1"
+  local ver="${2:-9.9.9-test}"
   if [ ! -f "$RELEASES_REAL/update.sh" ] || [ ! -f "$RELEASES_REAL/deploy.sh" ]; then
     skip "fixture" "no shared releases checkout at $RELEASES_REAL"
     return 1
   fi
-  mkdir -p "$d/dist/v9.9.9-test"
+  mkdir -p "$d/dist/v$ver"
   local rel="$TMP/releases-fixture"
   rm -rf "$rel" "$rel-origin.git"
   mkdir -p "$rel/metadata"
@@ -261,30 +274,30 @@ CFG
   export FDROID_RELEASES_DIR="$rel"
   local vc
   vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
-  make_tiny_apk "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" "$vc" "$rel/ks.p12" \
+  make_tiny_apk "$d/dist/v$ver/dnswhitelist-v$ver-release.apk" "$vc" "$rel/ks.p12" \
     || { echo "FAIL tiny apk generation"; return 1; }
-  echo fake > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
+  echo fake > "$d/dist/v$ver/dnswhitelist-v$ver-release.apk.asc"
   return 0
 }
 
 t_repo_stages_signed_and_asc() {
   local d; d=$(new_sandbox repo-stage)
-  repo_fixture_setup "$d" || { skip "$1" "no signed fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no signed fixture"; return; }
   # a debug apk + a stray file must NOT be staged
-  mkdir -p "$d/dist/v9.9.9-test"
-  echo debug > "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-debug.apk"
-  echo stray > "$d/dist/v9.9.9-test/notes.txt"
+  mkdir -p "$d/dist/v9.9.9"
+  echo debug > "$d/dist/v9.9.9/dnswhitelist-v9.9.9-debug.apk"
+  echo stray > "$d/dist/v9.9.9/notes.txt"
   load_lib "$d"
   # the split: cmd_repo builds + signs the index but must NOT deploy —
   # gh-pages only moves when repo-push runs
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo exited nonzero"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL cmd_repo exited nonzero"; return 1; }
   [ -d "$FDROID_RELEASES_DIR/gh-pages" ] \
     && { echo "FAIL cmd_repo deployed (the split leaked)"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL cmd_repo_push exited nonzero"; return 1; }
   local repo_dir="$FDROID_RELEASES_DIR/gh-pages/fdroid/repo"
-  [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk" ] \
-    && [ -f "$repo_dir/dnswhitelist-v9.9.9-test-release.apk.asc" ] \
-    && [ ! -f "$repo_dir/dnswhitelist-v9.9.9-test-debug.apk" ] \
+  [ -f "$repo_dir/dnswhitelist-v9.9.9-release.apk" ] \
+    && [ -f "$repo_dir/dnswhitelist-v9.9.9-release.apk.asc" ] \
+    && [ ! -f "$repo_dir/dnswhitelist-v9.9.9-debug.apk" ] \
     && [ ! -f "$repo_dir/notes.txt" ] \
     && git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "fdroid/repo/index-v1.json" \
     || { echo "FAIL repo dir: $(ls "$repo_dir" 2>&1 | tr '\n' ' ')"; return 1; }
@@ -294,11 +307,11 @@ t_repo_stages_signed_and_asc() {
 t_repo_index_gate_dies_on_unsigned() {
   local d; d=$(new_sandbox repo-gate)
   load_lib "$d"
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools for fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools for fixture"; return; }
   # a SECOND metadata app with no APK — the all-apps index gate must kill the run
   echo "License: Test" > "$FDROID_RELEASES_DIR/metadata/dev.doesnotexist.app.yml"
   local out status
-  out=$( cd "$d" && bash scripts/release.sh repo 9.9.9-test 2>&1 ) && status=0 || status=$?
+  out=$( cd "$d" && bash scripts/release.sh repo 9.9.9 2>&1 ) && status=0 || status=$?
   [ "$status" -ne 0 ] && grep -q "dev.doesnotexist.app missing from the generated index" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   git -C "$d" rev-parse -q --verify gh-pages >/dev/null \
@@ -313,11 +326,11 @@ t_repo_index_gate_dies_on_unsigned() {
 
 t_repo_deploy_idempotent() {
   local d; d=$(new_sandbox repo-idem)
-  repo_fixture_setup "$d" || { skip "$1" "no signed fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no signed fixture"; return; }
   load_lib "$d"
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first run failed"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL first run failed"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL first repo-push failed"; return 1; }
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL second run failed"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL second run failed"; return 1; }
   cmd_repo_push >/dev/null 2>&1 || { echo "FAIL second repo-push failed"; return 1; }
   local diff_apks
   diff_apks=$(git -C "$FDROID_RELEASES_DIR/gh-pages" diff HEAD~1 HEAD --name-only -- '*.apk' | wc -l)
@@ -414,19 +427,19 @@ t_repo_fingerprint_matches_apk_signer() {
   [ -x "$APKSIGNER" ] || { skip "$1" "no apksigner"; return; }
   [ -f "$SIGNED_FIXTURE" ] || { skip "$1" "no YubiKey-signed fixture"; return; }
   local d; d=$(new_sandbox repo-card)
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools for fixture"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools for fixture"; return; }
   # the trust-chain assertion needs the REAL YubiKey-signed apk: the
   # index (card-signed) cert must equal the APK signer cert
-  cp "$SIGNED_FIXTURE" "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk"
+  cp "$SIGNED_FIXTURE" "$d/dist/v9.9.9/dnswhitelist-v9.9.9-release.apk"
   # restore the CARD config (fixture overwrote it with a software keystore)
   cp "$RELEASES_REAL/config.yml" "$FDROID_RELEASES_DIR/config.yml"
   cp "$RELEASES_REAL/opensc.cfg" "$d/fdroidrepo/opensc.cfg"
   load_lib "$d"
   local out
-  out=$(cd "$d" && bash scripts/release.sh repo 9.9.9-test 2>&1)
+  out=$(cd "$d" && bash scripts/release.sh repo 9.9.9 2>&1)
   local index_fp apk_fp
   index_fp=$(grep -oE "this key \(SHA256\):[ 0-9A-F]+" <<<"$out" | head -1 | grep -oE "[0-9A-F]" | tr -d '[:space:]')
-  apk_fp=$("$APKSIGNER" verify --print-certs "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk" 2>/dev/null \
+  apk_fp=$("$APKSIGNER" verify --print-certs "$d/dist/v9.9.9/dnswhitelist-v9.9.9-release.apk" 2>/dev/null \
     | grep -oE "SHA-256 digest: [0-9a-f]+" | head -1 | grep -oE "[0-9a-f]+$")
   [ -n "$index_fp" ] && [ "$index_fp" = "$apk_fp" ] \
     || { echo "FAIL index fp: ${index_fp:-none} != apk fp: ${apk_fp:-none}"; return 1; }
@@ -499,10 +512,21 @@ with zipfile.ZipFile('$d/fake-mismatch.apk', 'w') as z:
   ok "$1"
 }
 
+# The release gpg key is resolved from the staged APK's signer cert
+# (scripts/release.sh); these sandbox tests stage software-keystore
+# fixture APKs, so the card-inference path can never match — they pin
+# RELEASE_GPG_KEY to the throwaway key (which also exercises the
+# override path).
+harness_gpg_fpr() {
+  gpg --batch --list-secret-keys --with-colons 2>/dev/null | awk -F: '/^sec/{print $5; exit}'
+}
+
 t_sign_verify_roundtrip() {
   local d; d=$(new_sandbox sign-verify)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_sign"; return 1; }
@@ -525,6 +549,8 @@ t_sign_skips_existing_asc() {
   local d; d=$(new_sandbox sign-skip)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   rm -f "$d/dist/v9.9.9-test/dnswhitelist-v9.9.9-test-release.apk.asc"
   cmd_sign 9.9.9-test >/dev/null 2>&1 || { echo "FAIL first sign"; return 1; }
@@ -545,6 +571,8 @@ t_publish_full_sandbox() {
   local d; d=$(new_sandbox publish-full)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   # redteam stage (content irrelevant to publish; names must match)
   local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
@@ -576,13 +604,13 @@ t_publish_full_sandbox() {
 
 t_repo_versioncode_mismatch_dies() {
   local d; d=$(new_sandbox repo-vc)
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools"; return; }
   load_lib "$d"
   # stage an apk whose versionCode does NOT match the release constants
   sed -i -E 's/def gitCount = [0-9]+/def gitCount = 999999/' "$d/android/v2/app/app/build.gradle"
   git -C "$d" commit -q -a --amend --no-edit
   local out status
-  out=$(cmd_repo 9.9.9-test 2>&1) && status=0 || status=$?
+  out=$(cmd_repo 9.9.9 2>&1) && status=0 || status=$?
   [ "$status" -ne 0 ] && grep -q "stale APK staged" <<<"$out" \
     || { echo "FAIL status=$status; out: $out"; return 1; }
   ok "$1"
@@ -721,20 +749,20 @@ t_publish_reuses_tag_without_retag() {
 
 t_repo_accumulates_versions() {
   local d; d=$(new_sandbox repo-accum)
-  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  repo_fixture_setup "$d" 9.9.9 || { skip "$1" "no build-tools"; return; }
   load_lib "$d"
   # an older release alongside the current one — the repo accumulates
   local vc; vc=$(grep -oE "def gitCount = [0-9]+" "$d/android/v2/app/app/build.gradle" | grep -oE "[0-9]+")
-  mkdir -p "$d/dist/v9.9.8-test"
-  make_tiny_apk "$d/dist/v9.9.8-test/dnswhitelist-v9.9.8-test-release.apk" $((vc - 1)) "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+  mkdir -p "$d/dist/v9.9.8"
+  make_tiny_apk "$d/dist/v9.9.8/dnswhitelist-v9.9.8-release.apk" $((vc - 1)) "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
     || { echo "FAIL old fixture"; return 1; }
-  cmd_repo 9.9.9-test >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
-  cmd_repo_push 9.9.9-test 0.1.1-test >/dev/null 2>&1 || { echo "FAIL cmd_repo_push"; return 1; }
+  cmd_repo 9.9.9 >/dev/null 2>&1 || { echo "FAIL cmd_repo"; return 1; }
+  cmd_repo_push 9.9.9 0.1.1-test >/dev/null 2>&1 || { echo "FAIL cmd_repo_push"; return 1; }
   local n
   n=$(git -C "$FDROID_RELEASES_DIR/gh-pages" show gh-pages:fdroid/repo/index-v1.json \
       | python3 -c "import json,sys; print(len(json.load(sys.stdin)['packages']['dev.dnswhitelist.app']))")
   [ "$n" -eq 2 ] || { echo "FAIL index has $n versions, want 2"; return 1; }
-  git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-test-release.apk" \
+  git -C "$FDROID_RELEASES_DIR/gh-pages" ls-tree -r gh-pages --name-only | grep -q "v9.9.8-release.apk" \
     || { echo "FAIL old apk not deployed"; return 1; }
   ok "$1"
 }
@@ -743,12 +771,228 @@ t_sign_verify_redteam_leg() {
   local d; d=$(new_sandbox sign-redteam)
   repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
   ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  RELEASE_GPG_KEY=$(harness_gpg_fpr)
+  [ -n "$RELEASE_GPG_KEY" ] || { skip "$1" "no gpg key"; return; }
   load_lib "$d"
   mkdir -p "$d/dist/redteam-v0.1.1-test"
   make_tiny_apk "$d/dist/redteam-v0.1.1-test/dnswhitelist-redteam-v0.1.1-test-release.apk" 5 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
     || { echo "FAIL fixture"; return 1; }
   cmd_sign 0.1.1-test redteam >/dev/null 2>&1 || { echo "FAIL cmd_sign redteam"; return 1; }
   cmd_verify 0.1.1-test redteam >/dev/null 2>&1 || { echo "FAIL cmd_verify redteam"; return 1; }
+  ok "$1"
+}
+
+# ----------------------------------------------------------------------------
+# pre-release (RC) support: the notes mapping, the fdroid refusal, the
+# detection, the constants' hyphen round-trip
+# ----------------------------------------------------------------------------
+
+t_notes_rc_maps_to_base() {
+    # an RC version maps to the BASE version's living-doc section
+    [ "$(notes_base_version "1.2.9-rc1")" = "1.2.9" ] || { echo "FAIL base mapping"; return 1; }
+    [ "$(notes_base_version "1.2.9")" = "1.2.9" ] || { echo "FAIL stable identity"; return 1; }
+    local doc="$TMP/notes-rc.md"
+    printf '## v1.2.9 (pending)\n\nThe v1.2.9 body.\n\n## v1.2.8\n\nOld.\n' > "$doc"
+    local ver="1.2.9-rc1"
+    local notes_ver; notes_ver=$(notes_base_version "$ver")
+    local out; out=$(awk -v pat="^## v${notes_ver}([[:space:]]|$)" '
+        $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
+        found && /^## / { exit }
+        found { print }
+    ' "$doc")
+    grep -q "The v1.2.9 body" <<<"$out" || { echo "FAIL rc did not map to the base section: $out"; return 1; }
+    ok "$1"
+}
+
+t_prerelease_repo_refused() {
+    # the fdroid repo is stable-only: an RC version dies BEFORE any
+    # fdroid touch (the refusal is the first statement — no fdroid, no
+    # gradle, no device needed)
+    local d; d=$(new_sandbox prerelease-refused)
+    load_lib "$d"
+    local out status
+    out=$(cmd_repo 1.2.9-rc1 0.1.3 2>&1) && status=0 || status=$?
+    [ "$status" -ne 0 ] && grep -q "stable-only" <<<"$out"         || { echo "FAIL rc repo not refused: $out"; return 1; }
+    # repo-push with an RC STAGED: the newest staged version is an RC →
+    # refused (the built-repo guard must pass first: a stub repo)
+    mkdir -p "$d/dist/v1.2.9-rc1" "$d/fdroidrepo/repo"
+    echo '{}' > "$d/fdroidrepo/repo/index-v1.json"
+    out=$(cmd_repo_push 2>&1) && status=0 || status=$?
+    [ "$status" -ne 0 ] && grep -q "stable-only" <<<"$out"         || { echo "FAIL rc repo-push not refused: $out"; return 1; }
+    ok "$1"
+}
+
+t_prerelease_detection() {
+    is_prerelease "1.2.9-rc1" || { echo "FAIL rc not detected"; return 1; }
+    is_prerelease "1.2.9-beta.2" || { echo "FAIL beta not detected"; return 1; }
+    is_prerelease "1.2.9" && { echo "FAIL stable detected as prerelease"; return 1; }
+    [ "$(notes_base_version "1.2.9-rc1")" = "1.2.9" ] || { echo "FAIL base"; return 1; }
+    ok "$1"
+}
+
+t_constants_hyphen_roundtrip() {
+    # the gradle fallback constants carry the hyphenated versionName
+    local d; d=$(new_sandbox constants-rc)
+    load_lib "$d"
+    ensure_gradle_version "1.2.9-rc1" yes >/dev/null
+    local gn; gn=$(grep -oE 'def gitName = "[^"]+"' "$d/android/v2/app/app/build.gradle" | cut -d'"' -f2)
+    [ "$gn" = "1.2.9-rc1" ] || { echo "FAIL gitName($gn) != 1.2.9-rc1"; return 1; }
+    local describe; describe=$(git -C "$d" describe --tags --match 'v*' --always)
+    [ "$describe" = "v1.2.9-rc1" ] || { echo "FAIL describe($describe)"; return 1; }
+    ok "$1"
+}
+
+# ----------------------------------------------------------------------------
+# the release gpg key resolution (the card/APK-cert inference)
+# ----------------------------------------------------------------------------
+
+t_parse_card_blocks_multi() {
+  # two readers: one WITH the X.509 SIG cert, one without — the parser
+  # must return one TSV line per reader, sig fpr from the Signature key
+  # section (NOT the Encryption/Auth sections' own fprs), x509 fpr from
+  # the `used for ...: X.509` subsection.
+  local out line1 line2
+  out=$(parse_card_blocks <<'EOF'
+Reader ...........: Yubico YubiKey OTP FIDO CCID 00 00
+Card type ........: yubikey
+Serial number ....: D2760001240100000006263326850000
+Displayed s/n ....: 26 332 685
+Signature key ....: 328469E5CC68A424F0C7C6983CA35A93C29C4B02
+      keyref .....: OPENPGP.1  (sign,cert)
+      algorithm ..: nistp384
+      stored fpr .: 8B13078537DFF10165DCC3D25B901EC2413110C6
+      created ....: 2026-12-18 23:14:00
+      used for ...: OpenPGP
+        main key .: <this>
+        fpr ......: 8B13078537DFF10165DCC3D25B901EC2413110C6
+        user id ..: Tombo T. <ki.say899+tombo@passmail.net>
+      used for ...: X.509
+        fpr ......: 2B5E4168DF1F867CDE83B6861F90D6C3BAD9ED9D
+        created ..: 2026-12-19 00:04:13
+        user id ..: CN=Planet Altitude Android Signer
+Encryption key....: 568C206523327BADA1AF0522EFF5FA048FEEC05C
+      keyref .....: OPENPGP.2  (encr)
+      stored fpr .: FEDA5057F5B6B6E40C434CA9A52388EE86CD63CC
+      used for ...: OpenPGP
+        fpr ......: FEDA5057F5B6B6E40C434CA9A52388EE86CD63CC
+Reader ...........: Yubico YubiKey OTP FIDO CCID 00 01
+Displayed s/n ....: 22 699 826
+Signature key ....: 0B45C2FC5F4A8FD3D8F04B4CC8F4AEE13C3FA96E
+      stored fpr .: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+      used for ...: OpenPGP
+        fpr ......: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+EOF
+)
+  line1=$(sed -n 1p <<<"$out"); line2=$(sed -n 2p <<<"$out")
+  [ "$(sed -n 3p <<<"$out")" = "" ] || { echo "FAIL extra lines: $out"; return 1; }
+  [ "$line1" = $'26332685\t8B13078537DFF10165DCC3D25B901EC2413110C6\t2B5E4168DF1F867CDE83B6861F90D6C3BAD9ED9D' ] \
+    || { echo "FAIL line1: $line1"; return 1; }
+  [ "$line2" = $'22699826\tFA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E\t-' ] \
+    || { echo "FAIL line2: $line2"; return 1; }
+  ok "$1"
+}
+
+t_apk_signer_sha1s() {
+  # the extraction equals apksigner's own printed SHA-1 (lowercase)
+  local d; d=$(new_sandbox asha1)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  load_lib "$d"
+  make_tiny_apk "$d/t.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  local mine expect apks
+  mine=$(apk_signer_sha1s "$d/t.apk")
+  apks=$(apksigner_bin) || { skip "$1" "no apksigner"; return; }
+  expect=$("$apks" verify --print-certs "$d/t.apk" 2>/dev/null \
+    | grep -i "certificate SHA-1 digest:" | grep -oiE "[0-9a-f]{40}" | tr 'A-F' 'a-f')
+  [ -n "$mine" ] && [ "$mine" = "$expect" ] \
+    || { echo "FAIL mine=[$mine] expect=[$expect]"; return 1; }
+  ok "$1"
+}
+
+t_resolve_card_match() {
+  # the inference end-to-end: a recorded card list (the test seam)
+  # whose SIG slot holds the throwaway key and whose X.509 cert equals
+  # the fixture APK's signer cert → that key, with the card serial in
+  # the source label.
+  local d; d=$(new_sandbox resolve-match)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  resolve_app main 9.9.9-test
+  local kf; kf=$(harness_gpg_fpr)
+  [ -n "$kf" ] || { skip "$1" "no gpg key"; return; }
+  make_tiny_apk "$STAGE/$PREFIX-release.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  local sha1; sha1=$(apk_signer_sha1s "$STAGE/$PREFIX-release.apk" | head -1)
+  [ -n "$sha1" ] || { echo "FAIL no signer sha1"; return 1; }
+  unset RELEASE_GPG_KEY
+  RELEASE_CARD_LIST="Reader ...........: Test Reader 00 00
+Displayed s/n ....: 12 34 56 78
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112233
+      stored fpr .: $kf
+      used for ...: OpenPGP
+        fpr ......: $kf
+      used for ...: X.509
+        fpr ......: ${sha1^^}
+Encryption key....: 00112233445566778899AABBCCDDEEFF00112234"
+  resolve_release_gpg_key || { echo "FAIL resolve failed"; return 1; }
+  [ "$GPG_SIGN_KEY" = "$kf" ] || { echo "FAIL key: $GPG_SIGN_KEY != $kf"; return 1; }
+  grep -q "card 12345678" <<<"$GPG_SIGN_KEY_SRC" \
+    || { echo "FAIL src: $GPG_SIGN_KEY_SRC"; return 1; }
+  ok "$1"
+}
+
+t_resolve_ambiguous_dies() {
+  # two cards both report the APK's signer cert → un-decidable → die
+  local d; d=$(new_sandbox resolve-ambig)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  resolve_app main 9.9.9-test
+  local kf; kf=$(harness_gpg_fpr)
+  make_tiny_apk "$STAGE/$PREFIX-release.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  local sha1; sha1=$(apk_signer_sha1s "$STAGE/$PREFIX-release.apk" | head -1)
+  unset RELEASE_GPG_KEY
+  RELEASE_CARD_LIST="Reader ...........: Test Reader A
+Displayed s/n ....: 12 34 56 78
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112233
+      stored fpr .: $kf
+      used for ...: X.509
+        fpr ......: ${sha1^^}
+Reader ...........: Test Reader B
+Displayed s/n ....: 87 65 43 21
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112244
+      stored fpr .: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+      used for ...: X.509
+        fpr ......: ${sha1^^}"
+  local out status; out=$(resolve_release_gpg_key 2>&1) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "ambiguous" <<<"$out" \
+    || { echo "FAIL status=$status; out: $out"; return 1; }
+  ok "$1"
+}
+
+t_resolve_no_match_dies() {
+  # the staged APK's signer cert matches no visible card (the signing
+  # card is unplugged) → die, never silently sign with another key
+  local d; d=$(new_sandbox resolve-nomatch)
+  repo_fixture_setup "$d" || { skip "$1" "no build-tools"; return; }
+  ensure_gpg_key || { skip "$1" "gpg keygen failed"; return; }
+  load_lib "$d"
+  resolve_app main 9.9.9-test
+  local kf; kf=$(harness_gpg_fpr)
+  make_tiny_apk "$STAGE/$PREFIX-release.apk" 1 "$FDROID_RELEASES_DIR/ks.p12" >/dev/null \
+    || { skip "$1" "no ks fixture"; return; }
+  unset RELEASE_GPG_KEY
+  RELEASE_CARD_LIST="Reader ...........: Wrong Card
+Displayed s/n ....: 99 88 77 66
+Signature key ....: 00112233445566778899AABBCCDDEEFF00112255
+      stored fpr .: FA5C12E6730724E2B9877F8CC8F4AEE13C3FA96E
+      used for ...: X.509
+        fpr ......: 0000000000000000000000000000000000000000"
+  local out status; out=$(resolve_release_gpg_key 2>&1) && status=0 || status=$?
+  [ "$status" -ne 0 ] && grep -q "matches NO plugged card" <<<"$out" \
+    || { echo "FAIL status=$status; out: $out"; return 1; }
   ok "$1"
 }
 
@@ -768,10 +1012,15 @@ main() {
     "t_sign_buildtools_discovery sign_buildtools_discovery"
     "t_repo_push_dispatch_routed repo_push_dispatch_routed"
     "t_notes_only_current_section notes_only_current_section"
+    "t_notes_rc_maps_to_base notes_rc_maps_to_base"
+    "t_prerelease_repo_refused prerelease_repo_refused"
+    "t_prerelease_detection prerelease_detection"
+    "t_constants_hyphen_roundtrip constants_hyphen_roundtrip"
     "t_daemon_reproducible_across_paths daemon_reproducible_across_paths"
     "t_daemon_cargo_tests daemon_cargo_tests"
     "t_trust_chain_case_insensitive trust_chain_case_insensitive"
     "t_index_fp_extraction index_fp_extraction"
+    "t_parse_card_blocks_multi parse_card_blocks_multi"
   )
   # gpg+java tier: fdroid update / jarsigner — a few hundred MB of
   # headroom; enable with --repo (or --card, which implies it)
@@ -787,6 +1036,10 @@ main() {
     "t_publish_reuses_tag_without_retag publish_reuses_tag_without_retag"
     "t_repo_accumulates_versions repo_accumulates_versions"
     "t_sign_verify_redteam_leg sign_verify_redteam_leg"
+    "t_apk_signer_sha1s apk_signer_sha1s"
+    "t_resolve_card_match resolve_card_match"
+    "t_resolve_ambiguous_dies resolve_ambiguous_dies"
+    "t_resolve_no_match_dies resolve_no_match_dies"
   )
   local t
   if [ -n "$only" ]; then

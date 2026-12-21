@@ -12,7 +12,7 @@ use dns_whitelist_daemon::daemon_loop::{load_signed_config, Shared};
 use dns_whitelist_daemon::listeners::StopFlag;
 use dns_whitelist_daemon::pipeline::Pipeline;
 use dns_whitelist_daemon::rate_limiter::RateLimiter;
-use dns_whitelist_daemon::signed_files::{config_grammar, Poller};
+use dns_whitelist_daemon::signed_files::Poller;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,9 @@ mod key {
 
     impl TestSigner {
         pub fn new() -> Self {
-            TestSigner { key: SigningKey::random(&mut OsRng) }
+            TestSigner {
+                key: SigningKey::random(&mut OsRng),
+            }
         }
         pub fn sign(&self, version: u64, content: &[u8]) -> String {
             let mut msg = Vec::with_capacity(8 + content.len());
@@ -50,8 +52,11 @@ mod key {
             dns_whitelist_daemon::signed_files::b64_encode(sig.to_der().as_bytes())
         }
         pub fn pubkey_raw(&self) -> Vec<u8> {
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
-            self.key.verifying_key().to_encoded_point(false).as_bytes().to_vec()
+            self.key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes()
+                .to_vec()
         }
     }
 }
@@ -101,10 +106,6 @@ struct H {
     poller: Poller,
     signer: TestSigner,
     shared: Arc<Shared>,
-    /// both sinks: the poller's own log AND Shared.log (the hot-reload
-    /// lines and reject reasons go to Shared.log, poll lines to the
-    /// poller's sink)
-    logs: Arc<Mutex<Vec<String>>>,
 }
 
 fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
@@ -123,12 +124,16 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         firewall_ready: Arc::new(AtomicBool::new(true)),
         ipsets: Arc::new(Mutex::new(dns_whitelist_daemon::iptables::Ipsets::empty())),
         teardown_policy: Mutex::new("fail_closed".to_string()),
-        pair_queue: std::sync::Arc::new(std::sync::Mutex::new(
-            std::collections::VecDeque::new(),
-        )),
+        pair_queue: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
-                udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        v6_plane: std::sync::Mutex::new(dns_whitelist_daemon::config::V6Plane { ifaces: vec![] }),
+        v6_plane_active: std::sync::atomic::AtomicBool::new(false),
+        v6_udp: std::sync::Mutex::new(None),
+        udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        iface_map: Vec::new(),
     });
     (shared, log_lines)
 }
@@ -143,7 +148,12 @@ fn make_harness(shared: Arc<Shared>, shared_logs: Arc<Mutex<Vec<String>>>) -> H 
         Arc::new(move |line: String| rl.lock().unwrap().push(line)),
     );
     let signer = TestSigner::new();
-    let h = H { handoff, poller, signer, shared, logs: shared_logs };
+    let h = H {
+        handoff,
+        poller,
+        signer,
+        shared,
+    };
     // pair: the pubkey file is the TOFU target
     std::fs::write(h.handoff.join("pubkey"), h.signer.pubkey_raw()).unwrap();
     h
@@ -188,7 +198,11 @@ fn policy_only_diff_hot_swaps_without_restart() {
     h.reload();
     assert_eq!("keep_alive", h.policy());
     assert!(!shared.stop.is_set(), "policy diff must NOT restart");
-    assert!(logs.lock().unwrap().iter().any(|l| l.contains("teardown policy: keep_alive")));
+    assert!(logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("teardown policy: keep_alive")));
 }
 
 #[test]
@@ -219,7 +233,11 @@ fn rejected_config_keeps_last_verified() {
     h.reload();
     assert_eq!("fail_closed", h.policy(), "rejected config must not apply");
     assert!(!shared.stop.is_set());
-    assert!(logs.lock().unwrap().iter().any(|l| l.contains("config rejected")));
+    assert!(logs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("config rejected")));
 }
 
 #[test]
@@ -237,7 +255,10 @@ fn same_version_republish_never_restarts() {
     h.publish(1, &config_body("fail_closed", &["wlan1", "eth0"]), false);
     std::thread::sleep(std::time::Duration::from_millis(15));
     h.reload();
-    assert!(!shared.stop.is_set(), "same-version republish must not restart");
+    assert!(
+        !shared.stop.is_set(),
+        "same-version republish must not restart"
+    );
 }
 
 #[test]
@@ -258,7 +279,11 @@ fn version_floors_are_per_server_isolated() {
     // server B: version 1 (fresh repo history) — must be ACCEPTED
     hb.publish(1, &config_body("keep_alive", &["wlan1", "eth0"]), false);
     hb.reload();
-    assert_eq!("keep_alive", hb.policy(), "server B v1 must not be a rollback");
+    assert_eq!(
+        "keep_alive",
+        hb.policy(),
+        "server B v1 must not be a rollback"
+    );
     assert!(!shared_b.stop.is_set());
 
     // and server A's floor does not apply to B's later pushes either

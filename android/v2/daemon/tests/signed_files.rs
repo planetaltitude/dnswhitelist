@@ -4,7 +4,7 @@
 
 use dns_whitelist_daemon::signed_files::*;
 use p256::ecdsa::signature::Signer;
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+use p256::ecdsa::{Signature, SigningKey};
 use p256::SecretKey;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,10 @@ fn tempdir(name: &str) -> PathBuf {
 fn make_logger() -> (Arc<dyn Fn(String) + Send + Sync>, Arc<Mutex<Vec<String>>>) {
     let v = Arc::new(Mutex::new(Vec::new()));
     let v2 = v.clone();
-    (std::sync::Arc::new(move |msg: String| v2.lock().unwrap().push(msg)), v)
+    (
+        std::sync::Arc::new(move |msg: String| v2.lock().unwrap().push(msg)),
+        v,
+    )
 }
 
 /// Test signer: mirrors what the AndroidKeyStore app will do — sign
@@ -35,8 +38,11 @@ impl TestSigner {
     }
     fn pubkey_raw(&self) -> Vec<u8> {
         // SEC1 uncompressed point (what the app writes)
-        use p256::elliptic_curve::sec1::ToEncodedPoint;
-        self.0.verifying_key().to_encoded_point(false).as_bytes().to_vec()
+        self.0
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
     }
     fn sign(&self, version: u64, content: &[u8]) -> String {
         let mut msg = Vec::with_capacity(8 + content.len());
@@ -58,12 +64,22 @@ impl TestSigner {
     }
 }
 
-fn write_handoff_signed(dir: &PathBuf, signer: &TestSigner, base: &str, version: u64, content: &[u8]) {
+fn write_handoff_signed(
+    dir: &PathBuf,
+    signer: &TestSigner,
+    base: &str,
+    version: u64,
+    content: &[u8],
+) {
     let mut msg = Vec::with_capacity(8 + content.len());
     msg.extend_from_slice(&version.to_le_bytes());
     msg.extend_from_slice(content);
     std::fs::write(dir.join(base), &msg).unwrap();
-    std::fs::write(dir.join(format!("{}.sig", base)), signer.sign(version, content)).unwrap();
+    std::fs::write(
+        dir.join(format!("{}.sig", base)),
+        signer.sign(version, content),
+    )
+    .unwrap();
     std::fs::write(dir.join("pubkey"), signer.pubkey_raw()).unwrap();
 }
 
@@ -121,7 +137,11 @@ fn test_wrong_key_rejected() {
     }
     // state unchanged
     assert_eq!(state.as_ref().unwrap().version, 1);
-    assert!(!log.lock().unwrap().iter().any(|l| l.contains("evil.com verified")));
+    assert!(!log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|l| l.contains("evil.com verified")));
 }
 
 #[test]
@@ -153,7 +173,13 @@ fn test_grammar_gate_after_signature() {
     let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     // validly signed but grammar-invalid content
-    write_handoff_signed(&dir, &signer, "whitelist", 1, b"bad domain with spaces.com\n");
+    write_handoff_signed(
+        &dir,
+        &signer,
+        "whitelist",
+        1,
+        b"bad domain with spaces.com\n",
+    );
     let mut state = None;
     let (o, _) = poller.poll("whitelist", &mut state, &domain_check);
     match o {
@@ -183,7 +209,9 @@ fn test_version_persisted_across_restart() {
     let mut state2 = None;
     let (o, _) = poller2.poll("whitelist", &mut state2, &domain_check);
     match o {
-        LoadOutcome::Rejected(r) => assert!(r.contains("rollback") || r.contains("version"), "{}", r),
+        LoadOutcome::Rejected(r) => {
+            assert!(r.contains("rollback") || r.contains("version"), "{}", r)
+        }
         other => panic!("expected rejection, got {:?}", other),
     }
 }
@@ -232,9 +260,10 @@ fn test_pubkey_parse_sec1_and_spki() {
     let raw = signer.pubkey_raw();
     assert!(parse_pubkey(&raw).is_some());
     // SPKI-wrapped: 26-byte header + point
-    let mut spki = vec![0x30u8, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce,
-                        0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a,
-                        0x03, 0x42, 0x00];
+    let mut spki = vec![
+        0x30u8, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05,
+        0x2b, 0x81, 0x04, 0x00, 0x0a, 0x03, 0x42, 0x00,
+    ];
     spki.extend_from_slice(&raw);
     assert!(parse_pubkey(&spki).is_some());
 }
@@ -296,7 +325,7 @@ fn test_signed_config_tamper_rejected() {
     let dir = tempdir("cfg_tamper");
     let state_dir = tempdir("cfg_tamper_state");
     let (logger, _log) = make_logger();
-    let poller = Poller::new(dir.clone(), state_dir.clone(), logger);
+    let _poller = Poller::new(dir.clone(), state_dir.clone(), logger);
     let signer = TestSigner::new();
     // sign the honest body, then flip UPSTREAM_DNS to an attacker resolver
     let honest = config_body();
@@ -339,7 +368,11 @@ fn test_signed_config_wrong_key_rejected() {
     msg.extend_from_slice(&3u64.to_le_bytes());
     msg.extend_from_slice(&config_body());
     std::fs::write(dir.join("config"), &msg).unwrap();
-    std::fs::write(dir.join("config.sig"), TestSigner::sign_wrong_key(3, &config_body())).unwrap();
+    std::fs::write(
+        dir.join("config.sig"),
+        TestSigner::sign_wrong_key(3, &config_body()),
+    )
+    .unwrap();
     std::fs::write(dir.join("pubkey"), signer.pubkey_raw()).unwrap();
     let mut state = None;
     let (outcome, loaded) = poller.poll("config", &mut state, &config_grammar);
@@ -408,7 +441,10 @@ fn poll_detects_same_mtime_size_changes() {
         size: meta.len(), // stale size ≠ new file size
     });
     let (outcome, loaded) = poller.poll("whitelist", &mut stale_state, &domain_grammar);
-    assert!(matches!(outcome, LoadOutcome::Loaded), "size change must be loaded");
+    assert!(
+        matches!(outcome, LoadOutcome::Loaded),
+        "size change must be loaded"
+    );
     assert!(loaded.is_some());
     std::fs::remove_dir_all(&dir).ok();
     std::fs::remove_dir_all(&state_dir).ok();
@@ -418,7 +454,7 @@ fn poll_detects_same_mtime_size_changes() {
 
 #[test]
 fn test_pubkey_v2_tag_parsing() {
-    use dns_whitelist_daemon::signed_files::{parse_pubkey_v2, SigAlgo};
+    use dns_whitelist_daemon::signed_files::parse_pubkey_v2;
 
     // well-formed ecdsa-p256 file (65-byte SEC1 point)
     let key = vec![0x04u8; 65];
@@ -439,19 +475,25 @@ fn test_pubkey_v2_tag_parsing() {
 
     // retired tags must NOT come back as valid (assume-P256-broken policy
     // extends to anything we explicitly retire)
-    assert_eq!(parse_pubkey_v2(file.as_bytes()).unwrap().0.tag(), "ecdsa-p256");
+    assert_eq!(
+        parse_pubkey_v2(file.as_bytes()).unwrap().0.tag(),
+        "ecdsa-p256"
+    );
 }
 
 #[test]
 fn test_pubkey_file_legacy_fallback_still_pins() {
     // an untagged raw SEC1 key (older deployments) must still pin as P-256
-    use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
-    use p256::ecdsa::signature::Signer;
+    use dns_whitelist_daemon::signed_files::parse_pubkey_file;
     use p256::ecdsa::SigningKey;
     use p256::SecretKey;
     let secret = SecretKey::from_slice(&[9u8; 32]).unwrap();
     let sk = SigningKey::from(&secret);
-    let point = sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+    let point = sk
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .to_vec();
     let (key, fp_source) = parse_pubkey_file(&point).unwrap();
     assert_eq!(key.algo().tag(), "ecdsa-p256");
     assert_eq!(fp_source, point);
@@ -460,7 +502,7 @@ fn test_pubkey_file_legacy_fallback_still_pins() {
 #[cfg(feature = "mldsa")]
 #[test]
 fn test_pubkey_v2_mldsa87_shape_rejects_wrong_length() {
-    use dns_whitelist_daemon::signed_files::{parse_pubkey_file, SigAlgo};
+    use dns_whitelist_daemon::signed_files::parse_pubkey_file;
     // an mldsa87 tag with a 2591-byte key must not pin (2592 expected);
     // the RAW 2592-byte vk pins (the app strips SPKI client-side)
     let bad = format!(
@@ -499,4 +541,3 @@ fn test_sig_algo_ladder_tags() {
     assert_eq!(SigAlgo::from_tag("ecdsa-p256"), Some(SigAlgo::EcdsaP256));
     assert_eq!(SigAlgo::from_tag("ed25519"), None); // retired tag: rejected
 }
-

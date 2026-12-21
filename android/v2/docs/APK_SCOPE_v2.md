@@ -100,6 +100,34 @@ Replace the run-Termux-forever model with a single installable APK:
 
 ## 3. IPC contract (v2: signed files)
 
+## 3a. The sync/encryption layer (added post-rc9)
+
+The Settings → Encryption/Remote surface and the Push actions ride a
+self-contained crypto + sync stack (`dev.dnswhitelist.app.crypto`,
+`dev.dnswhitelist.app.sync`, `SyncStore`):
+
+| component | owns |
+|---|---|
+| `SignedExport` | the `DNSWLEXPORT1` container (screenlock-signed, self-describing pubkey) + the OpenPGP encryption to N recipients |
+| `OpenPgpCardCrypto` | the bcpg framing (SEIPD v1, MDC-fail-closed, the PKESK dispatch card-first) — the card seam is a plain lambda |
+| `YubiKeyCard` | the USB-OTG OpenPGP session (YubiKit): DEC-slot enrollment (fingerprint self-check), PSO:DEC decrypt (extended PIN verify — the op order is load-bearing), AUTH-slot OpenSSH line export + INTERNAL AUTHENTICATE SSH userauth, USB permission |
+| `SshKeyManager` + `SshSyncTransport` | the dual-source SSH identity (Android Keystore RSA-3072 screenlock-gated, or YubiKey AUTH slot over USB) + the JGit/JSch push transport (TOFU `known_hosts`, stderr-tail diagnostics) |
+| `SshWire` + `SshRsaPkcs1` | RFC 4253/5656 OpenSSH line & ECDSA `mpint r \|\| mpint s` sig formatting + DigestInfo framing/stripping |
+| `SyncClient` + `SyncStore` | the separate sync repo (filesDir/sync-repo — NOT the whitelist audit repo), the recipients index, the remote state |
+
+Trust notes:
+- The export container is SELF-DESCRIBING: the signer's pubkey rides
+  the bundle, so any device verifies without a prior pin (the same
+  semantics as the backup zip's per-server pubkeys).
+- Encrypted exports are opened by ANY ONE enrolled card (one PKESK per
+  recipient) — a lost card does not orphan the exports while another
+  recipient survives.
+- The card ops use the card's OWN PIN/touch as the gate (no app-level
+  prompt for decryption); the screenlock signs the exports and gates
+  the pushes.
+- The sync repo carries only what the user explicitly pushed; the
+  whitelist audit repo (JGit, local) is never pushed.
+
 Handoff files in app `filesDir` (mode 0600, `app_data_file`):
 
 | File | Content |
@@ -132,7 +160,13 @@ Handoff files in app `filesDir` (mode 0600, `app_data_file`):
 3. **Logs** — live tail with prefix filter chips (`Matched` / `Blocked`
    / `Raw block` / `[!]` / `[*]`), scroll-lock, copy.
 
-Permissions: `INTERNET` (PTR only) — nothing else. Single flavor.
+Permissions: `INTERNET` (PTR only), `ACCESS_NETWORK_STATE` (the PTR
+path's usable-network check), `FOREGROUND_SERVICE` +
+`FOREGROUND_SERVICE_SPECIAL_USE` (the supervisor),
+`POST_NOTIFICATIONS` (the supervision/reopen notifications),
+`USE_BIOMETRIC` (Gatekeeper), and `RECEIVE_BOOT_COMPLETED` (the
+opt-in START_AT_BOOT toggle — the receiver starts the supervisor with
+the last signed config; it honors the signed daemon flag). Single flavor.
 
 ## 5. Inbound firewall (unchanged from v1 §5)
 
@@ -146,7 +180,9 @@ it remains accurate; the Rust port reproduces it.
 | Phase | Task | Status |
 |---|---|---|
 | 0 | Branch `android/v2`, FLOWS.md, this revision | done 2026-10-27 |
-| 1 | Rust daemon: pure-logic port + parity tests → I/O (listeners, upstream, NFLOG, file poll + p256 verify + version persistence) → supervision (watchdog, reassert, parent-death) → parity gate (`--check` diff 192/192 identical) | code complete (live harness staged for maintenance window) |
+| 1 | Rust daemon: pure-logic port + parity tests → I/O (listeners, upstream, NFLOG, file poll + p256 verify + version persistence) → supervision (watchdog, reassert, parent-death) → parity gate (`--check`: byte-identical 192/192 at the 2026-10-27
+milestone; re-characterized 2026-12-19 as a structural gate — the
+byte deltas are the documented v2 divergences, see TEST_PLAN_v2 Stage 2) | code complete (live harness staged for maintenance window) |
 | 2 | Kotlin scaffold + FGS supervisor (libsu, log capture, lifecycle) | |
 | 3 | Signing key + Gatekeeper (per-change CryptoObject) + canonical writer + pubkey export + JGit repo | |
 | 4 | UI pages (§4) | |

@@ -23,7 +23,9 @@ mod key {
 
     impl TestSigner {
         pub fn new() -> Self {
-            TestSigner { key: SigningKey::random(&mut OsRng) }
+            TestSigner {
+                key: SigningKey::random(&mut OsRng),
+            }
         }
         /// Sign version_le64 || content → base64 DER text (handoff wire).
         pub fn sign(&self, version: u64, content: &[u8]) -> String {
@@ -35,7 +37,6 @@ mod key {
         }
         /// SEC1-uncompressed pubkey bytes (the daemon pins this).
         pub fn pubkey_sec1(&self) -> String {
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
             let point = self.key.verifying_key().to_encoded_point(false);
             dns_whitelist_daemon::signed_files::b64_encode(point.as_bytes())
         }
@@ -82,16 +83,15 @@ fn make_harness() -> H2 {
         restarts,
         log_lines,
         signer: TestSigner::new(),
-        ipsets: Arc::new(Mutex::new(
-            dns_whitelist_daemon::iptables::Ipsets::empty(),
-        )),
+        ipsets: Arc::new(Mutex::new(dns_whitelist_daemon::iptables::Ipsets::empty())),
     }
 }
 
 impl H2 {
     /// Write a signed whitelist handoff at the given version + content,
     /// plus empty ip files (grammar-clean).
-    fn publish(&self, version: u64, body: &str) {        let mut msg = Vec::with_capacity(8 + body.len());
+    fn publish(&self, version: u64, body: &str) {
+        let mut msg = Vec::with_capacity(8 + body.len());
         msg.extend_from_slice(&version.to_le_bytes());
         msg.extend_from_slice(body.as_bytes());
         std::fs::write(self.handoff.join("whitelist"), &msg).unwrap();
@@ -113,9 +113,10 @@ impl H2 {
         // whitelist version bumps don't bump the ipset files' versions:
         // the ipset restart lane is independent (exact-count assertions)
         if !self.handoff.join("tcp/whitelist_cidrs").exists() {
-            for (dir, base) in
-                [("tcp", "tcp/whitelist_cidrs"), ("udp", "udp/whitelist_cidrs")]
-            {
+            for (dir, base) in [
+                ("tcp", "tcp/whitelist_cidrs"),
+                ("udp", "udp/whitelist_cidrs"),
+            ] {
                 std::fs::create_dir_all(self.handoff.join(dir)).unwrap();
                 let mut empty = Vec::with_capacity(8);
                 empty.extend_from_slice(&version.to_le_bytes());
@@ -143,35 +144,16 @@ impl H2 {
         .unwrap();
     }
 
-    fn load(&self) {
-        let mut pipeline = Pipeline::new(std::collections::HashSet::new(), 64);
-        let log = self.log_lines.clone();
-        let logfn: Arc<dyn Fn(String) + Send + Sync> =
-            Arc::new(move |line: String| log.lock().unwrap().push(line));
-        let counter = AtomicU64::new(0); // injectable: isolated per test
-        load_signed_state_once(
-            &self.poller,
-            &mut pipeline,
-            &self.ipsets,
-            &logfn,
-            &AtomicBool::new(false),
-            &counter,
-            &AtomicU64::new(0),
-            &AtomicU64::new(0),
-            &|| {
-                self.restarts.fetch_add(1, Ordering::SeqCst);
-            },
-            None,
-            None,
-        );
-    }
-
     fn restart_count(&self) -> u64 {
         self.restarts.load(Ordering::SeqCst)
     }
 
     fn log_contains(&self, needle: &str) -> bool {
-        self.log_lines.lock().unwrap().iter().any(|l| l.contains(needle))
+        self.log_lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains(needle))
     }
 }
 
@@ -196,9 +178,7 @@ fn helper_version_change_restarts() {
 #[test]
 fn signer_roundtrip_matches_daemon_b64() {
     let raw = b"\x0f\x02\x21 hello";
-    let decoded = dns_whitelist_daemon::signed_files::b64_decode(
-        &TestSignerRoundtrip::encode(raw),
-    );
+    let decoded = dns_whitelist_daemon::signed_files::b64_decode(&TestSignerRoundtrip::encode(raw));
     assert_eq!(decoded.as_deref(), Some(&raw[..]));
 }
 
@@ -212,8 +192,6 @@ impl TestSignerRoundtrip {
 #[test]
 fn loader_integration_restart_on_version_change() {
     let h = make_harness();
-    // fresh counter per harness: 0 = first load in THIS test's lifetime
-    let counter = std::cell::Cell::new(0u64);
     // NOTE: load() creates a fresh AtomicU64(0) each call — that makes
     // every call a "first load". For version tracking across calls the
     // test needs a persistent counter; rebuild load to take one.
@@ -226,18 +204,42 @@ fn loader_integration_restart_on_version_change() {
 
     // first load: v5 — no restart (fresh process, fresh state)
     h.publish(5, "bing.com\n");
-    load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
-        h.restarts.fetch_add(1, Ordering::SeqCst);
-    }, None, None);
+    load_signed_state_once(
+        &h.poller,
+        &mut pipeline,
+        &h.ipsets,
+        &logfn,
+        &AtomicBool::new(false),
+        &shared_counter,
+        &AtomicU64::new(0),
+        &AtomicU64::new(0),
+        &|| {
+            h.restarts.fetch_add(1, Ordering::SeqCst);
+        },
+        None,
+        None,
+    );
     assert_eq!(0, h.restart_count(), "first load must not restart");
     assert!(h.log_contains("v5 loaded"));
 
     // same version re-load (mtime changed, same version): no restart
     h.publish(5, "bing.com\n");
     std::thread::sleep(std::time::Duration::from_millis(15)); // mtime tick
-    load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
-        h.restarts.fetch_add(1, Ordering::SeqCst);
-    }, None, None);
+    load_signed_state_once(
+        &h.poller,
+        &mut pipeline,
+        &h.ipsets,
+        &logfn,
+        &AtomicBool::new(false),
+        &shared_counter,
+        &AtomicU64::new(0),
+        &AtomicU64::new(0),
+        &|| {
+            h.restarts.fetch_add(1, Ordering::SeqCst);
+        },
+        None,
+        None,
+    );
     assert_eq!(0, h.restart_count(), "same-version reload must not restart");
 
     // version change: v5 → v6 — NO restart (pair-retention hot-swap):
@@ -246,19 +248,47 @@ fn loader_integration_restart_on_version_change() {
     // rest. Restart-on-whitelist-change was the cached-IP stall bug.
     h.publish(6, "bing.com\ngithub.com\n");
     std::thread::sleep(std::time::Duration::from_millis(15));
-    load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
-        h.restarts.fetch_add(1, Ordering::SeqCst);
-    }, None, None);
-    assert_eq!(0, h.restart_count(), "version change must hot-swap, not restart");
+    load_signed_state_once(
+        &h.poller,
+        &mut pipeline,
+        &h.ipsets,
+        &logfn,
+        &AtomicBool::new(false),
+        &shared_counter,
+        &AtomicU64::new(0),
+        &AtomicU64::new(0),
+        &|| {
+            h.restarts.fetch_add(1, Ordering::SeqCst);
+        },
+        None,
+        None,
+    );
+    assert_eq!(
+        0,
+        h.restart_count(),
+        "version change must hot-swap, not restart"
+    );
     eprintln!("LOG: {:?}", h.log_lines.lock().unwrap());
     assert!(h.log_contains("pair retention hot-swap"));
 
     // another change: v6 → v7 — still no restart
     h.publish(7, "github.com\n");
     std::thread::sleep(std::time::Duration::from_millis(15));
-    load_signed_state_once(&h.poller, &mut pipeline, &h.ipsets, &logfn, &AtomicBool::new(false), &shared_counter, &AtomicU64::new(0), &AtomicU64::new(0), &|| {
-        h.restarts.fetch_add(1, Ordering::SeqCst);
-    }, None, None);
+    load_signed_state_once(
+        &h.poller,
+        &mut pipeline,
+        &h.ipsets,
+        &logfn,
+        &AtomicBool::new(false),
+        &shared_counter,
+        &AtomicU64::new(0),
+        &AtomicU64::new(0),
+        &|| {
+            h.restarts.fetch_add(1, Ordering::SeqCst);
+        },
+        None,
+        None,
+    );
     assert_eq!(0, h.restart_count());
 }
 
@@ -269,10 +299,6 @@ fn loader_integration_restart_on_version_change() {
 fn loader_integration_ipset_first_load_swaps_state_without_restart() {
     let h = make_harness();
     let mut pipeline = Pipeline::new(std::collections::HashSet::new(), 64);
-    let logfn: Arc<dyn Fn(String) + Send + Sync> = {
-        let log = h.log_lines.clone();
-        Arc::new(move |line: String| log.lock().unwrap().push(line))
-    };
     let wl_counter = AtomicU64::new(0);
     let ip_tcp_counter = AtomicU64::new(0);
     let ip_udp_counter = AtomicU64::new(0);
@@ -299,18 +325,27 @@ fn loader_integration_ipset_first_load_swaps_state_without_restart() {
     };
 
     h.publish(5, "bing.com\n");
-    h.publish_ipset(
-        "tcp/whitelist_cidrs",
-        6,
-        "151.101.3.42\n198.51.100.0/24\n",
+    h.publish_ipset("tcp/whitelist_cidrs", 6, "151.101.3.42\n198.51.100.0/24\n");
+    load(
+        &h,
+        &mut pipeline,
+        &wl_counter,
+        &ip_tcp_counter,
+        &ip_udp_counter,
     );
-    load(&h, &mut pipeline, &wl_counter, &ip_tcp_counter, &ip_udp_counter);
 
-    assert_eq!(0, h.restart_count(), "first load of either lane must not restart");
+    assert_eq!(
+        0,
+        h.restart_count(),
+        "first load of either lane must not restart"
+    );
     {
         let ip = h.ipsets.lock().unwrap();
         assert_eq!(2, ip.tcp.len(), "tcp nets loaded");
-        assert!(ip.tcp.contains("151.101.3.42/32"), "host form normalized to /32");
+        assert!(
+            ip.tcp.contains("151.101.3.42/32"),
+            "host form normalized to /32"
+        );
         assert!(ip.tcp.contains("198.51.100.0/24"));
         assert!(ip.udp.is_empty(), "udp lane untouched");
     }
@@ -350,20 +385,46 @@ fn loader_integration_ipset_version_change_restarts() {
 
     // baseline: whitelist v5, ipset files at v5 (empty)
     h.publish(5, "bing.com\n");
-    load(&h, &mut pipeline, &wl_counter, &ip_tcp_counter, &ip_udp_counter);
+    load(
+        &h,
+        &mut pipeline,
+        &wl_counter,
+        &ip_tcp_counter,
+        &ip_udp_counter,
+    );
     assert_eq!(0, h.restart_count());
 
     // ipset version change 5 → 6: restart requested, state swapped
     h.publish_ipset("tcp/whitelist_cidrs", 6, "151.101.3.42\n");
     std::thread::sleep(std::time::Duration::from_millis(15)); // mtime tick
-    load(&h, &mut pipeline, &wl_counter, &ip_tcp_counter, &ip_udp_counter);
-    assert_eq!(1, h.restart_count(), "ipset version change must request restart");
+    load(
+        &h,
+        &mut pipeline,
+        &wl_counter,
+        &ip_tcp_counter,
+        &ip_udp_counter,
+    );
+    assert_eq!(
+        1,
+        h.restart_count(),
+        "ipset version change must request restart"
+    );
     assert!(h.log_contains("tcp/whitelist_cidrs changed v5 → v6"));
     assert!(h.ipsets.lock().unwrap().tcp.contains("151.101.3.42/32"));
 
     // same-version reload: no restart
     h.publish_ipset("tcp/whitelist_cidrs", 6, "151.101.3.42\n");
     std::thread::sleep(std::time::Duration::from_millis(15));
-    load(&h, &mut pipeline, &wl_counter, &ip_tcp_counter, &ip_udp_counter);
-    assert_eq!(1, h.restart_count(), "same-version ipset reload must not restart");
+    load(
+        &h,
+        &mut pipeline,
+        &wl_counter,
+        &ip_tcp_counter,
+        &ip_udp_counter,
+    );
+    assert_eq!(
+        1,
+        h.restart_count(),
+        "same-version ipset reload must not restart"
+    );
 }

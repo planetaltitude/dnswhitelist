@@ -33,6 +33,21 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 ## Requirements
 
 - Rooted device (Magisk). Grant the root prompt on first run.
+- **Sync/encryption (optional)**: the export encryption + Push
+  actions take a USB YubiKey (the OpenPGP DEC slot — the recipient
+  the exports encrypt to; any one enrolled card opens an encrypted
+  export) and a GitHub repo + deploy key (the Settings → Remote page
+  shows the SSH public key to enroll). Exports are screenlock-signed
+  regardless; the "Encrypt log file" checkbox turns the encryption on
+  (Gatekeeper-gated).
+- IPv6 is **partially** supported: the tether's whitelist-OFF forwarding
+  and the daemon are IPv4 paths. One edge case to know: **a client
+  phone running its own VPN while the daemon is OFF must use an IPv4
+  VPN** — an endpoint that resolves an AAAA (Mullvad's auto-v6) dies at
+  the tether confinement's v6 direct-egress drop, because the tunnel
+  carries no v6 route for it (set that client VPN's Mullvad to IPv4
+  only instead of auto). The VPN on the SAME phone as the app has no
+  such restriction.
 - FLOSS [vpnhotspot](https://github.com/Mygod/VPNHotspot) for tethering
   (USB `eth0` / Wi-Fi `wlan1`). Interfaces are fixed by the app's config
   (`TETHER_INTERFACES`); subnets are always
@@ -40,8 +55,7 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
   re-detected by the watchdog when vpnhotspot renumbers — never configured
   statically (a drifted static subnet blackholes that interface's DNS).
   USB tethering (`usb0`/`rndis0`) is OFF by default — a Settings toggle
-  (signed config change, daemon restarts) plus uncommenting the matching
-  lines in `afwall_custom.sh`. Prefer ethernet tethering when you have
+  (signed config change, daemon restarts). Prefer ethernet tethering when you have
   the choice: USB network drivers have a weaker security record, and a
   malicious cable/accessory can present itself as a tether client.
 - Android 10+ with biometric hardware or a screen-lock PIN (the signing
@@ -49,10 +63,38 @@ Compose app; every whitelist change requires biometric/PIN confirmation.
 - An upstream DNS resolver on the LAN the daemon forwards whitelisted
   queries to (`UPSTREAM_DNS`, default `10.64.0.1` — a SIGNED config
   change, i.e. one screenlock confirmation, if your network differs).
-- AFWall+ as the phone-wide default-deny firewall. On new installs, paste
-  the contents of [`afwall_custom.sh`](afwall_custom.sh) verbatim into
-  AFWall+ → Preferences → "Custom script" (see that file's header for
-  what each block does and what to keep in sync).
+- AFWall+ is OPTIONAL: per-app OUTPUT policy for the phone's own
+  traffic, configured entirely in its UI — no custom script. The app
+  manages its own firewall surface directly (the `DNSWL_INPUT` INPUT
+  default-deny + the `DNSWL_OUTPUT` uid-0 tunnel exemptions and the
+  off-tunnel `:53`/`:853` REJECT lockdown, applied and
+  re-asserted by the supervisor above AFWall's chains), with or
+  without AFWall+ present. [`afwall_custom.sh`](afwall_custom.sh) is
+  optional-legacy: extra daemon-down hardening for installs that want
+  it (its per-iface FORWARD drops sit below VPN Hotspot's accept-all
+  and only matter while the daemon is off). AFWall+'s own **startup
+  script** option is a separate hazard: ticking it may soft-brick a
+  GrapheneOS phone at boot (cause unclear, possibly unrelated to
+  dnswhitelist — treat it as unticked on GrapheneOS). **Recovery if
+  bricked**: boot into safe mode → uninstall AFWall+ → boot back to
+  normal mode (root intact) → reinstall → tick/untick the
+  startup-script option once, which triggers AFWall+'s own
+  startup-script cleanup path.
+- **Running this app on the tether CLIENT phone: fixed in 1.2.9-rc8.**
+  The 1.2.8-era failure — the client phone's own firewall aimed its
+  tether-plane rules at its UPSTREAM iface, whose inline INPUT
+  block-drop sits directly below the static chain's
+  ESTABLISHED,RELATED RETURN and ate the phone's own inbound DNS
+  replies (queries transmit fine, answers are silently dropped — "DNS
+  answered, page dead" — and the symptom reads exactly like a
+  server-side fault; diagnosed the long way on 2026-12-16: the
+  server's walk-instrument showed perfectly-formed replies, raw
+  socket `src=<iface>:53`, leaving the phone while the client's
+  firewall ate every one of them) — is closed: the role exclusion
+  (the default-route iface never enters the tether set) now runs in
+  BOTH config modes, explicit subnets included, so the client's
+  upstream gets zero tether-plane rules. **On 1.2.8-era builds**:
+  restart the phone and leave DNS Whitelist closed on the client side.
 
 ## Install
 
@@ -90,6 +132,16 @@ Not in the stock search — the repo must be added once.
    `pm install -r dnswhitelist-v<version>-release.apk` / adb).
 3. Updates are manual — check the releases page (or add the F-Droid
    repo above and stop thinking about it).
+4. **After an update, the running daemon is still the old binary** — the
+   update swaps the APK (and the packed daemon `.so`), but the daemon
+   process picks up the new build only when it restarts. Toggling the
+   daemon off/on in Settings (or restarting the phone) does it; the app
+   also detects the mismatch itself — a running daemon built by a
+   different app version is logged and automatically respawned at the
+   next enable. Every bring-up line in `daemon.log` names the app
+   version and the system uptime, so a stale daemon is visible in the
+   log rather than silently testing the wrong build.
+
 2. Open the app → grant the Magisk superuser prompt when asked.
 3. First run: the app creates the signing key automatically, then starts
    the daemon unpaired — the tether is intentionally DARK until a
@@ -117,6 +169,17 @@ Not in the stock search — the repo must be added once.
   serving (`keep_alive` is the only close policy — the app no longer
   gates the daemon's life). To stop enforcement, use the Settings
   daemon toggle (signed flag, biometric-gated).
+- **Start at boot** (Settings toggle, ON by default, biometric-gated
+  signed `START_AT_BOOT` config key): the daemon spawns at device
+  startup with the last signed whitelist/config — enforcement resumes
+  after a reboot. Turn it off to leave the tether dark until you open
+  the app. The daemon starts after the phone's first unlock (the signed
+  files live in credential-encrypted storage), only while the daemon
+  toggle is ON (a deliberate disable is never bypassed by a reboot),
+  and every boot decision is logged to daemon.log. A pending Magisk su
+  prompt at boot delays the spawn — the give-up ladder retries; the
+  supervision notification shows the resulting state (running · which
+  server, respawning, stopped).
 - Normally you never need the app open; it only manages changes.
 
 ## Editing the whitelist (all biometric-gated)
@@ -165,10 +228,11 @@ Not in the stock search — the repo must be added once.
 
 | Symptom | Check |
 |---|---|
+| Client shows "!" ("no internet") | Expected while the whitelist is ON — the OS's connectivity-check probe isn't whitelisted, so the firewall blocks it (often a feature, not a fault). Silence: whitelist the client OS's check domain (Android: `connectivitycheck.gstatic.com`); on a dual-network client that also prevents silent route-around. Verify what the tether passes with the DNS redteam app (`android/redteam`). |
 | Clients have no connectivity | Is the app running (foreground-service notification)? Whitelist imported? `whitelist not loaded` in the log = unpaired/rejected. |
 | Domain doesn't resolve | Is it in the whitelist (Domains page)? Check the Logs page for `[-] Blocked:` — use the inline whitelist button. |
 | "Daemon keeps exiting" notification | Open the app to retry; check Logs for the failure. |
-| VPN on a client | Unsupported — clients must use plain DNS + HTTP(S). |
+| VPN on a client | Whitelist ON: blocked — a client-side VPN's endpoint is not whitelisted, so the fail-closed tail rejects it (expected). Whitelist OFF: forwards unfiltered through the tunnel (the toggle's promise) — but the client's VPN must be an **IPv4** VPN: an endpoint that resolves an AAAA (Mullvad's auto-v6) dies at the confinement's v6 direct-egress drop, since the tunnel carries no v6 route for it — set that client's Mullvad to IPv4 only instead of auto (edge case; the VPN on the same phone as the app has no such restriction). Keep the client VPN off for whitelist-ON use. |
 | New fingerprint enrolled | Expected freeze (see Security model); re-pair to recover. |
 | Tether subnet changed (vpnhotspot) | Automatic — detected at daemon start. |
 
@@ -194,6 +258,14 @@ versionCode/versionName are gradle-derived from git (rev-list count /
 `git describe`); the first `build` of a version auto-bumps the gradle
 fallback constants (the static values no-git builds and F-Droid's
 index machinery read) and cuts the tag before compiling.
+
+**Release candidates**: any hyphenated version (`1.2.9-rc1` — anything
+after the first hyphen is a semver pre-release) ships as a FORMAL
+GitHub pre-release (`--prerelease`: the badge, `releases/latest`
+unaffected, the semver precedence below the final) and is NEVER pushed
+to the F-Droid repo (the repo commands refuse pre-releases — stable
+only). Same pipeline otherwise: `build 1.2.9-rc1` → sign → restage →
+gpg → verify → `publish 1.2.9-rc1 0.1.3` → **skip the repo steps**.
 
 The build now compiles the daemon from source automatically: `preBuild`
 runs `daemon/build-daemon.sh`, which is platform-aware — on a desktop

@@ -60,10 +60,15 @@ fn test_structural_rejections() {
 #[test]
 fn test_length_bound() {
     // 253 total chars across valid (<=63) labels is fine
-    let last = 253 - 63 * 3 - 3 - 1;
-    let name = format!("{}.{}.{}.{}.{}", "x".repeat(63), "x".repeat(63), "x".repeat(63), "x".repeat(last), "com");
-    // rebuild to match python: ".".join(["x"*63]*3) + "." + "x"*(253-63*3-3-1)
-    let name_py = format!("{}.{}.{}.{}", "x".repeat(63), "x".repeat(63), "x".repeat(63), "x".repeat(253 - 63 * 3 - 3 - 1));
+    // 253 total chars across valid (<=63) labels: ".".join(["x"*63]*3)
+    // + "." + "x"*(253-63*3-3-1)
+    let name_py = format!(
+        "{}.{}.{}.{}",
+        "x".repeat(63),
+        "x".repeat(63),
+        "x".repeat(63),
+        "x".repeat(253 - 63 * 3 - 3 - 1)
+    );
     assert_eq!(name_py.chars().count(), 252);
     assert!(qname_is_safe(&name_py));
     assert!(!qname_is_safe(&"x".repeat(254)));
@@ -98,10 +103,19 @@ fn test_rejects_injection_and_garbage() {
 
 #[test]
 fn test_cidr_normalization() {
-    assert_eq!(valid_ipv4_or_cidr("192.0.2.10"), Some("192.0.2.10/32".to_string()));
-    assert_eq!(valid_ipv4_or_cidr("198.51.100.0/24"), Some("198.51.100.0/24".to_string()));
+    assert_eq!(
+        valid_ipv4_or_cidr("192.0.2.10"),
+        Some("192.0.2.10/32".to_string())
+    );
+    assert_eq!(
+        valid_ipv4_or_cidr("198.51.100.0/24"),
+        Some("198.51.100.0/24".to_string())
+    );
     // host bits masked (strict=False)
-    assert_eq!(valid_ipv4_or_cidr("198.51.100.77/24"), Some("198.51.100.0/24".to_string()));
+    assert_eq!(
+        valid_ipv4_or_cidr("198.51.100.77/24"),
+        Some("198.51.100.0/24".to_string())
+    );
     assert_eq!(valid_ipv4_or_cidr("garbage"), None);
     assert_eq!(valid_ipv4_or_cidr("1.2.3.4/33"), None);
     assert_eq!(valid_ipv4_or_cidr("1.2.3.4 -j ACCEPT"), None);
@@ -174,4 +188,60 @@ fn test_canonical_domain_list_sorted_unique() {
 fn test_gateway_from_subnet() {
     assert_eq!(gateway_from_subnet("10.231.221.198/24"), "10.231.221.198");
     assert_eq!(gateway_from_subnet("10.0.0.1"), "10.0.0.1");
+}
+
+// === the v6 grammar (the IPv6 spec's stage 2) ===
+
+#[test]
+fn valid_ipv6_accepts_canonical_forms() {
+    assert!(valid_ipv6("::1"));
+    assert!(valid_ipv6("2001:db8::1"));
+    assert!(valid_ipv6("fe80::1"));
+    // both languages keep the RFC5952 v4-mapped dotted form
+    assert!(valid_ipv6("::ffff:1.2.3.4"));
+    assert!(valid_ipv6("::"));
+}
+
+#[test]
+fn valid_ipv6_rejects_non_canonical_and_foreign_shapes() {
+    // uppercase: the canonical form is lowercase — roundtrip fails
+    assert!(!valid_ipv6("2001:DB8::1"));
+    // leading zeros: canonical drops them
+    assert!(!valid_ipv6("2001:0db8::1"));
+    // scoped addresses: python's IPv6Address rejects them too
+    assert!(!valid_ipv6("fe80::1%eth0"));
+    // bare v4 is not a v6 address
+    assert!(!valid_ipv6("1.2.3.4"));
+    assert!(!valid_ipv6(""));
+    assert!(!valid_ipv6("2001:db8:::1"));
+}
+
+#[test]
+fn valid_ipv6_or_cidr_masks_host_bits() {
+    assert_eq!(
+        valid_ipv6_or_cidr("2001:db8::1/64"),
+        Some("2001:db8::/64".to_string())
+    );
+    // already-canonical network passes through
+    assert_eq!(
+        valid_ipv6_or_cidr("2001:db8::/64"),
+        Some("2001:db8::/64".to_string())
+    );
+    // hosts get /128 (the /32-for-hosts v4 convention)
+    assert_eq!(valid_ipv6_or_cidr("::1"), Some("::1/128".to_string()));
+    assert_eq!(valid_ipv6_or_cidr("::1/128"), Some("::1/128".to_string()));
+    // the /0 network
+    assert_eq!(
+        valid_ipv6_or_cidr("2001:db8::1/0"),
+        Some("::/0".to_string())
+    );
+}
+
+#[test]
+fn valid_ipv6_or_cidr_rejects_garbage() {
+    assert!(valid_ipv6_or_cidr("2001:db8::1/129").is_none());
+    assert!(valid_ipv6_or_cidr("2001:DB8::1/64").is_none());
+    assert!(valid_ipv6_or_cidr("1.2.3.4/64").is_none());
+    assert!(valid_ipv6_or_cidr("").is_none());
+    assert!(valid_ipv6_or_cidr("2001:db8::1/-1").is_none());
 }

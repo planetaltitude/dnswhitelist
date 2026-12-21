@@ -134,7 +134,11 @@ impl AllowState {
         };
         let a = u32::from(addr);
         self.tether_subnets.iter().any(|(net, plen)| {
-            let mask = if *plen == 0 { 0 } else { u32::MAX << (32 - plen) };
+            let mask = if *plen == 0 {
+                0
+            } else {
+                u32::MAX << (32 - plen)
+            };
             a & mask == u32::from(*net) & mask
         })
     }
@@ -154,6 +158,12 @@ impl AllowState {
 /// the table in-memory before the kernel rules exist).
 pub fn is_blocked_candidate(e: &CtEntry, allow: &AllowState) -> bool {
     if !allow.in_tether(&e.src) {
+        return false;
+    }
+    // the phone's own addrs AS THE SOURCE: the :53-sourced reply socket's
+    // phantom entries (each reply is a fresh un-NAT'd flow) — our own
+    // egress, never a blocked client flow
+    if allow.self_addrs.contains(&e.src) {
         return false;
     }
     // the server's own addrs: the client's DNS/infra flows to the
@@ -196,7 +206,10 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
             Ok(t) => t,
             Err(_) => {
                 // procfs unavailable (fastpath seccomp? ns?): degrade to 10s
-                (shared.log)("[!] conntrack poller: procfs read failed; degrading to 10s cadence".to_string());
+                (shared.log)(
+                    "[!] conntrack poller: procfs read failed; degrading to 10s cadence"
+                        .to_string(),
+                );
                 std::thread::sleep(std::time::Duration::from_secs(10));
                 continue;
             }
@@ -210,9 +223,7 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
                 ));
                 warned_oversize = true;
             }
-            std::thread::sleep(std::time::Duration::from_secs(
-                CADENCE_BACKOFF_SECS,
-            ));
+            std::thread::sleep(std::time::Duration::from_secs(CADENCE_BACKOFF_SECS));
             continue;
         }
         warned_oversize = false;
@@ -240,9 +251,7 @@ pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
             .map(|e| (e.src.clone(), e.dst.clone(), e.proto.clone()))
             .collect();
 
-        std::thread::sleep(std::time::Duration::from_secs(cadence_secs(
-            entries.len(),
-        )));
+        std::thread::sleep(std::time::Duration::from_secs(cadence_secs(entries.len())));
     }
 }
 
@@ -264,11 +273,7 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
         tether_subnets,
         ipsets_tcp: ipsets.tcp,
         ipsets_udp: ipsets.udp,
-        dns_pairs: pipeline
-            .dns_seen_v4
-            .keys()
-            .cloned()
-            .collect(),
+        dns_pairs: pipeline.dns_seen.keys().cloned().collect(),
         self_addrs: local_iface_addrs(),
     }
 }
@@ -276,20 +281,38 @@ pub fn snapshot_allow(shared: &Arc<Shared>) -> AllowState {
 /// The local machine's own IPv4 addrs (one procfs read per cycle: the
 /// gateway's iface addrs move with vpnhotspot renumbering).
 fn local_iface_addrs() -> HashSet<String> {
+    std::fs::read_to_string("/proc/net/fib_trie")
+        .map(|t| local_addrs_from_trie(&t))
+        .unwrap_or_default()
+}
+
+/// Parse the fib_trie LOCAL table's host addresses. The trie prints
+/// each host address on its OWN line (after the tree-draw prefix) with
+/// the "/32 host LOCAL" marker on the FOLLOWING line — the previous
+/// draft read the ip token from the marker line itself (whose first
+/// token is "/32"), which parsed nothing and left the set EMPTY: the
+/// poller's dst-side self-addr exclusion never fired and the daemon's
+/// own flows logged as blocked candidates. Pure; testable without
+/// procfs.
+#[doc(hidden)]
+pub fn local_addrs_from_trie(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
-    if let Ok(text) = std::fs::read_to_string("/proc/net/fib_trie") {
-        // the fib_trie's LOCAL table hosts the iface addrs: the
-        // "x.x.x.x /32 host LOCAL" lines — parse the ip token
-        for line in text.lines() {
-            let l = line.trim();
-            if l.contains("/32 host LOCAL") {
-                if let Some(ip) = l.split_whitespace().next() {
-                    if ip.parse::<std::net::Ipv4Addr>().is_ok()
-                        && !ip.starts_with("127.")
-                    {
-                        out.insert(ip.to_string());
-                    }
+    let mut prev_ip: Option<String> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        if l.contains("/32 host LOCAL") {
+            if let Some(ip) = &prev_ip {
+                if !ip.starts_with("127.") {
+                    out.insert(ip.clone());
                 }
+            }
+            prev_ip = None;
+        } else if let Some(tok) = l.split_whitespace().nth(1) {
+            // the address lines: "<draw> <ip>" — the tree-draw prefix
+            // ("|--") is token 0. Prefix lines ("x.x.x.x/24") fail the
+            // bare-IP parse and leave prev_ip untouched.
+            if tok.parse::<std::net::Ipv4Addr>().is_ok() {
+                prev_ip = Some(tok.to_string());
             }
         }
     }
@@ -311,7 +334,10 @@ pub fn cycle_cost_check(text: &str, budget: std::time::Duration) -> bool {
         dns_pairs: HashSet::new(),
         self_addrs: HashSet::new(),
     };
-    let n_blocked = entries.iter().filter(|e| is_blocked_candidate(e, &allow)).count();
+    let n_blocked = entries
+        .iter()
+        .filter(|e| is_blocked_candidate(e, &allow))
+        .count();
     let _ = n_blocked;
     start.elapsed() < budget
 }

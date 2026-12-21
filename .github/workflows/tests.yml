@@ -40,6 +40,15 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Cache the Gradle state
+        # the redteam job downloads its whole dependency set cold —
+        # Maven Central rate-limited a cold run with HTTP 429 on every
+        # POM fetch (the kotlin-gradle-plugin classpath, errorprone,
+        # stdlib) and the job died in configuration. The cache turns
+        # the dependency set into a first-run cost.
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
       - name: Gradle unit tests
         # wrapper downloads from services.gradle.org fail on hosted runners
         # when the JVM tries the AAAA address first (no v6 route)

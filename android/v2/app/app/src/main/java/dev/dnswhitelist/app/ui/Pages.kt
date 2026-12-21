@@ -54,7 +54,7 @@ object LogLineParser {
  * allow.
  */
 @Composable
-fun LogsPage(handoff: dev.dnswhitelist.app.store.HandoffStore, state: WhitelistState) {
+fun LogsPage(state: WhitelistState) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
     val scope = rememberCoroutineScope()
@@ -163,12 +163,25 @@ fun LogsPage(handoff: dev.dnswhitelist.app.store.HandoffStore, state: WhitelistS
                                     title = "Whitelist domain",
                                     subtitle = blocked.qname,
                                     onSuccess = {
-                                        state.addDomain(
-                                            blocked.qname,
-                                            { v, c -> WhitelistSigner.sign(v, c) },
-                                            context,
-                                        )
-                                        message = "added ${blocked.qname}"
+                                        // the daemon-originated qname is
+                                        // usually grammar-clean, but a
+                                        // crafted query must not reach the
+                                        // signed file either (one unsafe
+                                        // line rejects the WHOLE file)
+                                        val safe =
+                                            dev.dnswhitelist.app.store.Canonicalizer.qnameIsSafe(
+                                                blocked.qname.lowercase().trimEnd('.')
+                                            )
+                                        if (safe) {
+                                            state.addDomain(
+                                                blocked.qname,
+                                                { v, c -> WhitelistSigner.sign(v, c) },
+                                                context,
+                                            )
+                                            message = "added ${blocked.qname}"
+                                        } else {
+                                            message = "not a valid domain name: ${blocked.qname}"
+                                        }
                                     },
                                     onError = { message = "add failed: $it" },
                                 )

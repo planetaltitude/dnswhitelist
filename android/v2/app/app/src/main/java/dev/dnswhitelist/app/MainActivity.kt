@@ -22,6 +22,15 @@ import dev.dnswhitelist.app.ui.ExportHelper
 class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // The sync transport's identity hooks: the card ops take a
+        // Context; the OpenPGP PIN prompt must open on Main while the
+        // SSH handshake blocks its worker thread.
+        dev.dnswhitelist.app.crypto.SshSyncTransport.appContext = applicationContext
+        dev.dnswhitelist.app.crypto.SshSyncTransport.uiRunner = { r -> runOnUiThread(r) }
+        dev.dnswhitelist.app.crypto.SshSyncTransport.pinPrompt = { cb ->
+            dev.dnswhitelist.app.ui.ExportHelper.showOpenPgpPinDialog(
+                this, "OpenPGP PIN — the security key signs the push", cb)
+        }
         setContent {
             MaterialTheme {
                 Surface { AppNav() }
@@ -41,6 +50,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
+    @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         ExportHelper.handleSaveResult(this, requestCode, data)

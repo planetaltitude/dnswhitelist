@@ -22,8 +22,6 @@ class RawPtrTest {
         // qname: 6.253.202.34.in-addr.arpa (octets REVERSED), then root,
         // then QTYPE=12 (PTR), QCLASS=1 (IN)
         val tail = String(q, 12, q.size - 12, Charsets.US_ASCII)
-        val expectedTail = "\u00016\u00001253\u00013\u0001202\u00013\u000134" +
-            "\u0007in-addr\u0004arpa\u0000\u0000\u000c\u0000\u0001"
         // build it the readable way: length-prefixed labels
         val expected = buildString {
             for (label in listOf("6", "253", "202", "34")) {

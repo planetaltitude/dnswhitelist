@@ -40,7 +40,11 @@ fn test_invalid_port_named() {
     pairs.retain(|(k, _)| k != "PROXY_LISTEN_PORT");
     pairs.push(("PROXY_LISTEN_PORT".into(), Json::Str("abc".into())));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
-    assert!(errors.iter().any(|e| e.contains("PROXY_LISTEN_PORT")), "{:?}", errors);
+    assert!(
+        errors.iter().any(|e| e.contains("PROXY_LISTEN_PORT")),
+        "{:?}",
+        errors
+    );
 }
 
 #[test]
@@ -58,7 +62,10 @@ fn test_malformed_subnet_named() {
     pairs.retain(|(k, _)| k != "TETHER_SUBNETS");
     pairs.push((
         "TETHER_SUBNETS".into(),
-        Json::Arr(vec![Json::Str("10.0.0.0/24".into()), Json::Str("not-a-subnet".into())]),
+        Json::Arr(vec![
+            Json::Str("10.0.0.0/24".into()),
+            Json::Str("not-a-subnet".into()),
+        ]),
     ));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
     assert!(errors.iter().any(|e| e.contains("TETHER_SUBNETS")));
@@ -83,10 +90,15 @@ fn test_subnet_interface_address_form_required() {
     pairs.retain(|(k, _)| k != "TETHER_SUBNETS");
     pairs.push((
         "TETHER_SUBNETS".into(),
-        Json::Arr(vec![Json::Str("10.0.0.0/24".into()), Json::Str("10.0.1.0/24".into())]),
+        Json::Arr(vec![
+            Json::Str("10.0.0.0/24".into()),
+            Json::Str("10.0.1.0/24".into()),
+        ]),
     ));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
-    assert!(errors.iter().any(|e| e.contains("network-address form") || e.contains("interface ADDRESS form")));
+    assert!(errors
+        .iter()
+        .any(|e| e.contains("network-address form") || e.contains("interface ADDRESS form")));
 }
 
 #[test]
@@ -104,7 +116,10 @@ fn test_invalid_iface_name_named() {
     pairs.retain(|(k, _)| k != "TETHER_INTERFACES");
     pairs.push((
         "TETHER_INTERFACES".into(),
-        Json::Arr(vec![Json::Str("eth0".into()), Json::Str("bad iface;name".into())]),
+        Json::Arr(vec![
+            Json::Str("eth0".into()),
+            Json::Str("bad iface;name".into()),
+        ]),
     ));
     let errors = dns_whitelist_daemon::config::validate(&pairs);
     assert!(errors.iter().any(|e| e.contains("TETHER_INTERFACES")));
@@ -132,12 +147,18 @@ fn test_load_full_config() {
     let cfg = dns_whitelist_daemon::config::load("config.json").unwrap();
     // the dev fixture carries the full 4-iface set (base pair + the USB
     // tether names) — exercises multi-interface parsing
-    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0", "usb0", "rndis0"]);
+    assert_eq!(
+        cfg.tether_interfaces,
+        vec!["wlan1", "eth0", "usb0", "rndis0"]
+    );
     assert_eq!(cfg.proxy_listen_port, 5353);
     assert_eq!(cfg.upstream_dns.to_string(), "10.64.0.1:53");
     assert_eq!(cfg.rate_limit_qps, 25);
     assert_eq!(cfg.rate_limit_burst, 10);
-    assert_eq!(cfg.afwall_return_chains, vec!["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]);
+    assert_eq!(
+        cfg.afwall_return_chains,
+        vec!["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"]
+    );
 }
 
 #[test]
@@ -155,7 +176,10 @@ fn test_minijson_roundtrip() {
 
 // === Tether subnet auto-detect (Stage 5: vpnhotspot renumbering) ===
 
-use dns_whitelist_daemon::config::{parse_ip_addr_output, resolve_tether_subnets, test_cfg};
+use dns_whitelist_daemon::config::{
+    parse_default_route_ifaces, parse_ip_addr_output, resolve_tether_subnets,
+    resolve_tether_subnets_core, test_cfg,
+};
 
 #[test]
 fn test_parse_ip_addr_output_extracts_v4() {
@@ -193,20 +217,146 @@ fn test_parse_no_address_yields_empty() {
 }
 
 #[test]
-fn test_resolve_keeps_explicit_subnets() {
+fn test_parse_default_route_ifaces_dedupes_in_order() {
+    let text = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+wlan0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0
+rmnet0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0
+wlan1\t00AA00A0\t00000000\t0001\t0\t0\t0\t000FFFF8\t0\t0\t0
+wlan0\t00000000\t00000000\t0003\t0\t0\t0\t00000000\t0\t0\t0
+";
+    // every 00000000 row, deduped, first-wins order (wlan1's row is a
+    // gateway route, not a default route)
+    assert_eq!(parse_default_route_ifaces(text), vec!["wlan0", "rmnet0"]);
+}
+
+#[test]
+fn test_parse_default_route_ifaces_empty_on_bare_table() {
+    let text = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\nwlan1\t00AA00A0\t00000000\t0001\t0\t0\t0\t000FFFF8\t0\t0\t0\n";
+    assert!(parse_default_route_ifaces(text).is_empty());
+}
+
+#[test]
+fn test_resolve_core_explicit_excludes_upstream() {
+    // THE BOTH-ENDS REGRESSION: an explicit config on a client-mode
+    // phone (its usb iface IS the default route) must not tether-
+    // classify the upstream — the pre-fix explicit early-return
+    // bypassed the role check and the daemon's inline INPUT block-drop
+    // on the upstream iface ate the phone's own inbound DNS replies
+    // (server sent, client never received, BOTH daemon states).
     let mut cfg = test_cfg();
-    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let c2 = calls.clone();
-    resolve_tether_subnets(&mut cfg, &move |m: String| {
-        c2.borrow_mut().push(m);
-    });
-    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24", "192.168.42.1/24"]);
-    // explicit mode emits exactly one line: the self-heal-disabled warning
-    // (a drifted subnet silently blackholes its tether's DNS otherwise)
-    let logged = calls.borrow();
-    assert_eq!(logged.len(), 1, "one warning, no detection: {:?}", *logged);
-    assert!(logged[0].contains("explicit TETHER_SUBNETS"));
-    assert!(logged[0].contains("self-heal disabled"));
+    cfg.tether_interfaces = vec!["usb0".into(), "wlan1".into()];
+    cfg.tether_subnets = vec!["192.168.42.1/24".into(), "192.168.43.33/24".into()];
+    cfg.subnets_explicit = true;
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("usb0"),
+        &["usb0".to_string()],
+        &|_i| Vec::new(),
+        &{
+            let l = lines.clone();
+            move |m: String| l.borrow_mut().push(m)
+        },
+    );
+    // the upstream is out; the lists stay parallel
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(
+        joined.contains("iface verdict: usb0 = UPSTREAM"),
+        "{}",
+        joined
+    );
+    assert!(!joined.contains("usb0 = TETHER"), "{}", joined);
+    assert!(
+        joined.contains(
+            "final tether config: upstream=usb0 tether=[wlan1:192.168.43.33/24] excluded=[usb0]"
+        ),
+        "{}",
+        joined
+    );
+}
+
+#[test]
+fn test_resolve_core_explicit_without_upstream_collision_untouched() {
+    // a server-mode phone: its upstream (rmnet0) is not a tether
+    // candidate — the explicit lists pass through verbatim
+    let mut cfg = test_cfg();
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    resolve_tether_subnets_core(
+        &mut cfg,
+        Some("rmnet0"),
+        &["rmnet0".to_string()],
+        &|_i| Vec::new(),
+        &{
+            let l = lines.clone();
+            move |m: String| l.borrow_mut().push(m)
+        },
+    );
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1", "eth0"]);
+    assert_eq!(
+        cfg.tether_subnets,
+        vec!["192.168.43.33/24", "192.168.42.1/24"]
+    );
+    let joined = lines.borrow().join("\n");
+    assert!(
+        joined.contains("wlan1 = TETHER 192.168.43.33/24 (explicit)"),
+        "{}",
+        joined
+    );
+    assert!(
+        joined.contains("eth0 = TETHER 192.168.42.1/24 (explicit)"),
+        "{}",
+        joined
+    );
+    assert!(
+        !joined.contains("UPSTREAM (the default route's device) — excluded"),
+        "{}",
+        joined
+    );
+}
+
+#[test]
+fn test_resolve_core_auto_skips_unaddressed_and_logs_verdicts() {
+    let mut cfg = test_cfg();
+    cfg.subnets_explicit = false;
+    cfg.tether_subnets = vec![];
+    let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    resolve_tether_subnets_core(
+        &mut cfg,
+        None,
+        &[],
+        &|i| {
+            if i == "wlan1" {
+                vec!["192.168.43.33/24".to_string()]
+            } else {
+                Vec::new()
+            }
+        },
+        &{
+            let l = lines.clone();
+            move |m: String| l.borrow_mut().push(m)
+        },
+    );
+    // iface/subnet lists stay parallel and every subnet is addr-form
+    assert_eq!(cfg.tether_interfaces, vec!["wlan1"]);
+    assert_eq!(cfg.tether_subnets, vec!["192.168.43.33/24"]);
+    let joined = lines.borrow().join("\n");
+    assert!(joined.contains("no default route"), "{}", joined);
+    assert!(
+        joined.contains("wlan1 = TETHER 192.168.43.33/24"),
+        "{}",
+        joined
+    );
+    assert!(joined.contains("eth0 = SKIPPED"), "{}", joined);
+    assert!(
+        joined.contains(
+            "final tether config: upstream=none tether=[wlan1:192.168.43.33/24] skipped=[eth0]"
+        ),
+        "{}",
+        joined
+    );
 }
 
 #[test]
@@ -273,7 +423,10 @@ fn subnet_change_same_set_is_false() {
             ("eth0".to_string(), "10.75.238.144/24".to_string()),
         ],
         &["eth0".to_string(), "wlan1".to_string()],
-        &["10.75.238.144/24".to_string(), "10.30.241.33/24".to_string()],
+        &[
+            "10.75.238.144/24".to_string(),
+            "10.30.241.33/24".to_string()
+        ],
     ));
     // renumber detected
     assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
@@ -285,13 +438,18 @@ fn subnet_change_same_set_is_false() {
     assert!(dns_whitelist_daemon::config::iface_subnet_sets_differ(
         &[("wlan1".to_string(), "10.30.241.33/24".to_string())],
         &["wlan1".to_string(), "eth0".to_string()],
-        &["10.30.241.33/24".to_string(), "10.75.238.144/24".to_string()],
+        &[
+            "10.30.241.33/24".to_string(),
+            "10.75.238.144/24".to_string()
+        ],
     ));
     // explicit mode never changes regardless of inputs
     let mut explicit = test_cfg();
     explicit.tether_subnets = vec!["10.0.0.1/24".into()];
     assert!(!dns_whitelist_daemon::config::subnet_set_changed(
-        &explicit, &[], &[]
+        &explicit,
+        &[],
+        &[]
     ));
 }
 
@@ -439,6 +597,54 @@ fn test_same_except_policy_resolve_divergence() {
     );
 }
 
+#[test]
+fn test_start_at_boot_parse() {
+    use dns_whitelist_daemon::config::from_slice;
+    // default ON (the safe posture: enforcement resumes after a reboot):
+    // absent = true — pre-feature signed configs keep parsing unchanged
+    // (the key is deliberately NOT in REQUIRED_KEYS)
+    let base = br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive"}}"#;
+    let cfg = from_slice(base).expect("no START_AT_BOOT parses");
+    assert!(cfg.start_at_boot, "absent START_AT_BOOT defaults ON");
+    // explicit values round-trip
+    let on = from_slice(
+        br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":true}}"#,
+    )
+    .expect("START_AT_BOOT:true parses");
+    assert!(on.start_at_boot);
+    let off = from_slice(
+        br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":false}}"#,
+    )
+    .expect("START_AT_BOOT:false parses");
+    assert!(!off.start_at_boot);
+    // a wrong-typed value is REJECTED (named, not silently defaulted —
+    // the signed config is the audit surface)
+    let bad = from_slice(
+        br#"{"dns_whitelist_daemon":{"TETHER_INTERFACES":["eth0"],"TETHER_SUBNETS":[],"PROXY_LISTEN_PORT":5353,"UPSTREAM_DNS":"10.64.0.1","WHITELIST_CHAIN":"WHITELIST","MAIN_CHAIN":"FORWARD","HANDOFF_DIR":"/h","STATE_DIR":"/s","TEARDOWN_POLICY":"keep_alive","START_AT_BOOT":"yes"}}"#,
+    );
+    let err = bad.err().expect("string START_AT_BOOT rejected");
+    assert!(
+        err.contains("START_AT_BOOT"),
+        "error names the key: {}",
+        err
+    );
+}
+
+#[test]
+fn test_same_except_policy_ignores_start_at_boot() {
+    // START_AT_BOOT is app-lifecycle, not firewall shape: a boot-start
+    // toggle must hot-swap (the daemon takes no action on the key), never
+    // clean-restart the whitelist.
+    use dns_whitelist_daemon::config::{embedded, same_except_policy};
+    let a = embedded("/h", "/s");
+    let mut b = a.clone();
+    b.start_at_boot = !a.start_at_boot;
+    assert!(
+        same_except_policy(&a, &b),
+        "a START_AT_BOOT-only diff must not fire the restart lane"
+    );
+}
+
 /// AP_ISOLATE parse semantics: absent → true (whitelist-only default),
 /// explicit false → off, explicit true → on. Non-bool garbage → default.
 #[test]
@@ -459,7 +665,9 @@ fn test_ap_isolate_parse() {
         )
     };
     let cfg_absent = from_slice(
-        body("true").replace(" \"AP_ISOLATE\": true,", "").as_bytes(),
+        body("true")
+            .replace(" \"AP_ISOLATE\": true,", "")
+            .as_bytes(),
     )
     .unwrap();
     assert!(cfg_absent.ap_isolate, "absent key defaults ON");
@@ -469,4 +677,90 @@ fn test_ap_isolate_parse() {
     // string "false" still defaults ON (same lenient pattern as
     // RESOURCE_LIMITS)
     assert!(from_slice(body("\"false\"").as_bytes()).unwrap().ap_isolate);
+}
+
+// === the v6 plane's capability signals (stage 1: detection + logging) ===
+
+use dns_whitelist_daemon::config::{parse_default_v6_route_ifaces, v6_plane_verdict};
+
+#[test]
+fn parse_v6_default_routes_dedupes_in_order() {
+    // /proc/net/ipv6_route: dst(32) dstlen src srclen nexthop metric
+    // refcnt use flags dev — the default route = all-zero dst /00
+    let text = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 000003e8 00000000 00000000 00000002 wlan0
+fe800000000000000000000000000000 40 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 00000102 00000000 00000000 00000000 wlan1
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+fe80000000000000000000000000020a 000003e8 00000000 00000000 00000003 rmnet0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 000003e8 00000000 00000000 00000002 wlan0
+";
+    // the two default routes, deduped (wlan0's second row), in order;
+    // the fe80 subnets and the link route are NOT defaults
+    assert_eq!(parse_default_v6_route_ifaces(text), vec!["wlan0", "rmnet0"]);
+}
+
+#[test]
+fn parse_v6_default_routes_empty_on_bare_table() {
+    let text = "\
+fe800000000000000000000000000000 40 00000000000000000000000000000000 00 \
+00000000000000000000000000000000 00000102 00000000 00000000 00000000 wlan1
+";
+    assert!(parse_default_v6_route_ifaces(text).is_empty());
+}
+
+#[test]
+fn v6_plane_verdict_requires_both_legs() {
+    // the ladder's core: BOTH legs or the fail-closed REJECT plane
+    assert!(v6_plane_verdict(true, true));
+    assert!(!v6_plane_verdict(true, false));
+    assert!(!v6_plane_verdict(false, true));
+    assert!(!v6_plane_verdict(false, false));
+}
+
+// === the rate-limit / tcp-cap validation contract (python
+// test_daemon_security.py: test_burst_validated_when_present + the
+// named-error shapes) — validate() covers QPS/BURST/TCP_CLIENTS; these
+// pin all three ===
+
+#[test]
+fn test_burst_validated_when_present() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "RATE_LIMIT_BURST");
+    pairs.push(("RATE_LIMIT_BURST".into(), Json::Str("fast".into())));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(
+        errors.iter().any(|e| e.contains("RATE_LIMIT_BURST")),
+        "{:?}",
+        errors
+    );
+}
+
+#[test]
+fn test_qps_validated_when_present() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "RATE_LIMIT_QPS");
+    pairs.push(("RATE_LIMIT_QPS".into(), Json::Num(-1.0)));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(errors.iter().any(|e| e.contains("RATE_LIMIT_QPS")));
+}
+
+#[test]
+fn test_burst_out_of_range() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "RATE_LIMIT_BURST");
+    pairs.push(("RATE_LIMIT_BURST".into(), Json::Num(99999.0)));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(errors.iter().any(|e| e.contains("RATE_LIMIT_BURST")));
+}
+
+#[test]
+fn test_tcp_clients_validated_when_present() {
+    let mut pairs = base_pairs();
+    pairs.retain(|(k, _)| k != "MAX_TCP_CLIENTS");
+    pairs.push(("MAX_TCP_CLIENTS".into(), Json::Num(0.0)));
+    let errors = dns_whitelist_daemon::config::validate(&pairs);
+    assert!(errors.iter().any(|e| e.contains("MAX_TCP_CLIENTS")));
 }

@@ -35,8 +35,10 @@ object DeviceStore {
 
     /**
      * Optional USB tether interfaces (Settings toggle, default OFF).
-     * The client-facing gadget iface is `usb0` (most devices) or
-     * `rndis0` (Samsung/Qualcomm) — same role, vendor-dependent name.
+     * The client-facing gadget iface is vendor-dependent: `usb0`
+     * (most devices), `rndis0` (Samsung/Qualcomm legacy RNDIS),
+     * `ncm0` (the modern NCM class — the name RC1's device actually
+     * presented; the RC1 logs' usb0/rndis0 rules never matched it).
      * Off by default on purpose: USB network drivers have a weaker
      * security record than ethernet, and a malicious cable or USB
      * accessory can present itself as a tether client. With the toggle
@@ -44,12 +46,36 @@ object DeviceStore {
      * the unused names (no IPv4 → no rules) — they are inert.
      */
     const val USB_TETHER_PREF = "usb_tether"
-    val USB_TETHER_INTERFACES = listOf("usb0", "rndis0")
+    const val AP_ISOLATE_PREF = "ap_isolate"
+    const val START_AT_BOOT_PREF = "start_at_boot"
+    val USB_TETHER_INTERFACES = listOf("usb0", "rndis0", "ncm0")
+
+    /**
+     * The CONFINEMENT-JUMP set (row E of the firewall matrix): every
+     * tether-capable iface gets a `DNSWL_FWD_CONFINE` jump REGARDLESS
+     * of the USB toggle — an unconfigured-but-plugged USB iface is
+     * LOCKED DOWN (no passthrough, no DNS), never unruled. The jump
+     * set is a constant; only the CONFINEMENT CONTENTS (the loose
+     * form's per-iface RETURNs) follow the toggle via
+     * [configuredTetherInterfaces].
+     */
+    val CANDIDATE_TETHER_INTERFACES: List<String> =
+        DEFAULT_TETHER_INTERFACES + USB_TETHER_INTERFACES
 
     /** The list the signed config carries: base + USB when opted in. */
     fun effectiveTetherInterfaces(usbTetherEnabled: Boolean): List<String> =
         if (usbTetherEnabled) DEFAULT_TETHER_INTERFACES + USB_TETHER_INTERFACES
         else DEFAULT_TETHER_INTERFACES
+
+    /** The list the signed config carries: base + USB when opted in —
+     *  also the loose confinement's passthrough set. Single source:
+     *  the service's guard, the config writer, and the daemon's
+     *  coverage all read this shape. */
+    fun configuredTetherInterfaces(context: Context): List<String> =
+        effectiveTetherInterfaces(
+            context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .getBoolean(USB_TETHER_PREF, false),
+        )
 
     /** Sanitize a user-entered name to a folder-safe id. */
     fun sanitize(name: String): String =
@@ -63,12 +89,6 @@ object DeviceStore {
     fun deviceName(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return prefs.getString("device", null) ?: DEFAULT_DEVICE
-    }
-
-    /** One-time device naming (migration prompt). */
-    fun setDeviceName(context: Context, name: String) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString("device", sanitize(name)).apply()
     }
 
     fun deviceDir(context: Context): File =
@@ -238,11 +258,14 @@ object DeviceStore {
             .getBoolean("ap_isolate", true)
         val usbTether = context.getSharedPreferences("settings", 0)
             .getBoolean(USB_TETHER_PREF, false)
+        val startAtBoot = context.getSharedPreferences("settings", 0)
+            .getBoolean(START_AT_BOOT_PREF, true)
         return daemonConfigText(
             handoff.absolutePath,
             teardownPolicy,
             tetherInterfaces = effectiveTetherInterfaces(usbTether),
             apIsolate = apIsolate,
+            startAtBoot = startAtBoot,
         )
     }
 
@@ -273,6 +296,7 @@ object DeviceStore {
         teardownPolicy: String,
         tetherInterfaces: List<String> = DEFAULT_TETHER_INTERFACES,
         apIsolate: Boolean = true,
+        startAtBoot: Boolean = true,
     ): String {
         val ifaceJson = tetherInterfaces.joinToString(
             prefix = "[", postfix = "]",
@@ -289,6 +313,7 @@ object DeviceStore {
             "MAIN_CHAIN": "FORWARD",
             "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
             "AP_ISOLATE": $apIsolate,
+            "START_AT_BOOT": $startAtBoot,
             "HANDOFF_DIR": "$handoffPath",
             "STATE_DIR": "$handoffPath",
             "TEARDOWN_POLICY": "$teardownPolicy"

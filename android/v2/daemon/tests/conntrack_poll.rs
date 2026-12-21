@@ -28,7 +28,10 @@ fn allow(subnets: &[&str], tcp: &[&str], udp: &[&str], pairs: &[(&str, &str)]) -
 
 #[test]
 fn parser_reads_real_procfs_lines() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/nf_conntrack_sample.txt");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/nf_conntrack_sample.txt"
+    );
     let text = std::fs::read_to_string(path).unwrap();
     let entries = parse_table(&text);
     // the sample has 5 rows: 4 v4 + 1 v6 (v6 row filtered)
@@ -54,7 +57,7 @@ fn parser_skips_malformed_lines() {
     assert!(parse_entry("garbage").is_none());
     assert!(parse_entry("ipv4 2 tcp 6 ESTABLISHED").is_none()); // no src
     assert!(parse_entry("ipv6 10 tcp 6 ESTABLISHED src=::1 dst=::2").is_none()); // v6
-    // no mark field defaults to 0
+                                                                                 // no mark field defaults to 0
     let e = parse_entry("ipv4 2 udp 17 30 UNREPLIED src=1.2.3.4 dst=5.6.7.8").unwrap();
     assert_eq!(e.connmark, 0);
     assert!(!e.assured);
@@ -66,32 +69,63 @@ fn predicate_truth_table() {
     // the phone itself is NOT in the tether subnets => never a candidate
     let a = allow(&subnets, &[], &[], &[]);
     assert!(!is_blocked_candidate(
-        &CtEntry { src: "10.132.92.92".into(), dst: "1.1.1.1".into(),
-                   proto: "icmp".into(), connmark: 0, assured: false },
+        &CtEntry {
+            src: "10.132.92.92".into(),
+            dst: "1.1.1.1".into(),
+            proto: "icmp".into(),
+            connmark: 0,
+            assured: false
+        },
         &a
     ));
     // client + unlearned dst + mark 0 + UNREPLIED = BLOCKED CANDIDATE
-    let ping = CtEntry { src: "172.18.175.128".into(), dst: "151.101.3.42".into(),
-                         proto: "icmp".into(), connmark: 0, assured: false };
+    let ping = CtEntry {
+        src: "172.18.175.128".into(),
+        dst: "151.101.3.42".into(),
+        proto: "icmp".into(),
+        connmark: 0,
+        assured: false,
+    };
     assert!(is_blocked_candidate(&ping, &a));
     // ASSURED = reply traffic seen = NOT blocked
-    let mut ok = ping.clone(); ok.assured = true;
+    let mut ok = ping.clone();
+    ok.assured = true;
     assert!(!is_blocked_candidate(&ok, &a));
     // connmark != 0 = another producer's grant = NOT ours to log
-    let mut marked = ping.clone(); marked.connmark = 131072;
+    let mut marked = ping.clone();
+    marked.connmark = 131072;
     assert!(!is_blocked_candidate(&marked, &a));
     // learned DNS pair = allowed = NOT blocked
     let a_pair = allow(&subnets, &[], &[], &[("172.18.175.128", "151.101.3.42")]);
     assert!(!is_blocked_candidate(&ping, &a_pair));
     // static ipset grant (tcp/udp per-proto) = NOT blocked
-    let mut tcp_flow = ping.clone(); tcp_flow.proto = "tcp".into();
+    let mut tcp_flow = ping.clone();
+    tcp_flow.proto = "tcp".into();
     let a_tcp = allow(&subnets, &["151.101.3.42"], &[], &[]);
     assert!(is_blocked_candidate(&tcp_flow, &a)); // icmp: tcp grant doesn't cover
-    let mut udp_flow = ping.clone(); udp_flow.proto = "udp".into();
+    let mut udp_flow = ping.clone();
+    udp_flow.proto = "udp".into();
     let a_udp = allow(&subnets, &[], &["151.101.3.42"], &[]);
     assert!(!is_blocked_candidate(&udp_flow, &a_udp));
     // ipset grant is per-proto: tcp set doesn't cover udp
     assert!(is_blocked_candidate(&udp_flow, &a_tcp));
+    // the phone's OWN address as the SOURCE = the :53-sourced reply
+    // socket's phantom entries (each reply is a fresh un-NAT'd flow) —
+    // our own egress, never a blocked client flow
+    let mut a_self = allow(&subnets, &[], &[], &[]);
+    a_self.self_addrs.insert("172.18.175.1".to_string());
+    let reply_phantom = CtEntry {
+        src: "172.18.175.1".into(),
+        dst: "172.18.175.128".into(),
+        proto: "udp".into(),
+        connmark: 0,
+        assured: false,
+    };
+    assert!(!is_blocked_candidate(&reply_phantom, &a_self));
+    // and the same flow WITHOUT the self-addr registered would have been
+    // a candidate (the exclusion is what suppresses it)
+    let a_noself = allow(&subnets, &[], &[], &[]);
+    assert!(is_blocked_candidate(&reply_phantom, &a_noself));
 }
 
 #[test]
@@ -128,8 +162,11 @@ fn cycle_cost_gate_10k_entries_under_budget() {
             "ipv4 2 tcp 6 {t} ESTABLISHED src={client} dst={dst} sport={} dport=443 \
              src={dst} dst={client} sport=443 dport={} [ASSURED] mark=0 \
              secctx=u:object_r:unlabeled:s0 use=2\n",
-            20000 + (i % 20000), 20000 + (i % 20000), t = 400 + (i % 400),
-            client = client, dst = dst,
+            20000 + (i % 20000),
+            20000 + (i % 20000),
+            t = 400 + (i % 400),
+            client = client,
+            dst = dst,
         ));
     }
     // 600ms debug-mode budget (a phone under load; release runs ~10x
@@ -146,8 +183,11 @@ fn cycle_cost_gate_10k_entries_under_budget() {
 fn diff_emits_only_new_flows() {
     let a = allow(&["172.18.175.0/24"], &[], &[], &[]);
     let mk = |dst: &str| CtEntry {
-        src: "172.18.175.128".into(), dst: dst.into(),
-        proto: "icmp".into(), connmark: 0, assured: false,
+        src: "172.18.175.128".into(),
+        dst: dst.into(),
+        proto: "icmp".into(),
+        connmark: 0,
+        assured: false,
     };
     let mut prev: HashSet<(String, String, String)> = HashSet::new();
     let flow_a = mk("151.101.3.42");
@@ -155,25 +195,59 @@ fn diff_emits_only_new_flows() {
     let mut cycle = vec![flow_a.clone()];
     let emitted = cycle
         .iter()
-        .filter(|e| is_blocked_candidate(e, &a)
-            && !prev.contains(&(e.src.clone(), e.dst.clone(), e.proto.clone())))
+        .filter(|e| {
+            is_blocked_candidate(e, &a)
+                && !prev.contains(&(e.src.clone(), e.dst.clone(), e.proto.clone()))
+        })
         .count();
     assert_eq!(emitted, 1);
-    prev = cycle.iter().map(|e| (e.src.clone(), e.dst.clone(), e.proto.clone())).collect();
+    prev = cycle
+        .iter()
+        .map(|e| (e.src.clone(), e.dst.clone(), e.proto.clone()))
+        .collect();
     // cycle 2: same flow (still UNREPLIED in conntrack) → suppressed
     let emitted2 = cycle
         .iter()
-        .filter(|e| is_blocked_candidate(e, &a)
-            && !prev.contains(&(e.src.clone(), e.dst.clone(), e.proto.clone())))
+        .filter(|e| {
+            is_blocked_candidate(e, &a)
+                && !prev.contains(&(e.src.clone(), e.dst.clone(), e.proto.clone()))
+        })
         .count();
     assert_eq!(emitted2, 0);
     // cycle 3: a DIFFERENT dst appears alongside → only the new one emits
     cycle.push(mk("1.1.1.1"));
     let new: Vec<_> = cycle
         .iter()
-        .filter(|e| is_blocked_candidate(e, &a)
-            && !prev.contains(&(e.src.clone(), e.dst.clone(), e.proto.clone())))
+        .filter(|e| {
+            is_blocked_candidate(e, &a)
+                && !prev.contains(&(e.src.clone(), e.dst.clone(), e.proto.clone()))
+        })
         .collect();
     assert_eq!(new.len(), 1);
     assert_eq!(new[0].dst, "1.1.1.1");
+}
+
+/// The fib_trie LOCAL-table parse: the host ip lives on the line
+/// BEFORE its "/32 host LOCAL" marker — the previous draft read the
+/// marker line's first token ("/32"), parsed nothing, and the
+/// self-addr set came up EMPTY (the poller's dst-side exclusion never
+/// fired; the daemon's own flows logged as blocked candidates).
+#[test]
+fn local_addrs_from_trie_parses_the_preceding_line() {
+    let trie = "\
+Local:\n\
+  (lo)\n\
+    |-- 127.0.0.0\n\
+               /32 host LOCAL\n\
+    |-- 10.131.216.164\n\
+               /32 host LOCAL\n\
+  (eth0)\n\
+    |-- 10.131.216.0/24\n\
+    |-- 10.131.216.164\n\
+               /32 host LOCAL\n\
+";
+    let addrs = dns_whitelist_daemon::conntrack_poll::local_addrs_from_trie(trie);
+    assert!(addrs.contains("10.131.216.164"), "{addrs:?}");
+    assert!(!addrs.contains("127.0.0.1"), "loopback excluded: {addrs:?}");
+    assert_eq!(addrs.len(), 1, "{addrs:?}");
 }

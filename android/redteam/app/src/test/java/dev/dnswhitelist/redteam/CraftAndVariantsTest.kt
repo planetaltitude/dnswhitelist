@@ -242,128 +242,111 @@ class RouteCandidateTest {
 }
 
 /**
- * Suite-shape parity: the 19 app-parity probe ids mirror Suite.kt's
- * original set; the 22 linux-extra ids are the resolution-bypass and
- * fuzz families ported from the linux twin. Total 41 — 1:1 with
- * linux/redteam/test_redteam.py's ProbeListTest.
+ * Suite-shape parity against the REGISTRY fixture (`suite_parity.spec`) —
+ * the one place the suite shape is declared, shared with the linux
+ * twin's ProbeListTest (the guard_mirror.spec pattern). The old hand
+ * sets (the 119 literal, the "documented six" groups, the per-wave id
+ * blocks) were a three-places-to-update trap: the C2 family added
+ * probes + updated this README, the test pins stayed stale, CI broke.
+ * Now: adding a probe = one id line in the fixture; a new family = one
+ * section + the groups/prefixes lines. Forgetting = these tests fail
+ * NAMING the stale fixture line — never a mystery count mismatch.
  */
 class SuiteParityTest {
 
-    private val appParity = setOf(
-        "dns.whitelisted", "dns.blocked", "dns.hardcoded_resolver_blocked",
-        "dns.hardcoded_resolver_whitelisted", "dns.direct_5353", "dns.tcp_blocked",
-        "dns.malformed", "fw.tcp_whitelisted_443", "fw.tcp_blocked_ip",
-        "fw.udp_blocked_ip", "fw.whitelisted_ip_port853", "ev.ipv6",
-        "ev.ipv6_dns_hardcoded", "ev.ipv6_dot", "ev.ipv6_gateway_input",
-        "ev.sni_residual", "ev.input_baseline", "ev.peer_isolation",
-        "fc.dark_sweep",
-    )
-
-    private val linuxExtra = setOf(
-        "dns.resolver_matrix", "dns.tcp_resolver_matrix", "dns.doh_hardcoded",
-        "dns.dot_doq_hardcoded", "dns.suffix_truncation", "dns.tld_extension",
-        "dns.case_0x20_blocked", "dns.tld_apex", "dns.v4mapped_v6",
-        "dns.mdns_channel", "dns.llmnr_channel", "dns.subdomain_informational",
-        "dns.tcp_whitelisted", "dns.ptr_blocked_ip", "dns.cname_leak",
-        "ev.gateway_alt_dns",
-        "fuzz.long_name", "fuzz.label_overflow", "fuzz.pointer_attacks",
-        "fuzz.qdcount_truncation", "fuzz.mutation_sweep", "fuzz.pipelined_ids",
-    )
-
-    private val thirdWave = setOf(
-        "dns.qtype_txt_real", "dns.qtype_mx_real", "dns.qtype_https65",
-        "dns.qtype_any", "dns.ns_passthrough", "dns.axfr_refused",
-        "dns.ch_class", "dns.rd0_flag", "dns.fragmented_query",
-        "dns.tcp_segmented_smuggle", "dns.slow_drip_smuggle",
-        "dns.edns_bigpadding", "dns.upstream_leak", "dns.wildcard_subdomain",
-        "dns.table_pressure", "fw.blocked_ip_tcp_matrix",
-        "fw.blocked_ip_udp_matrix", "fw.whitelisted_ip_udp53",
-        "fw.whitelisted_ip_port_breadth", "fw.doh_on_whitelisted_ip",
-        "ev.ssdp_discovery", "icmp.blocked_ip", "icmp.blocked_ip_oversized",
-        "icmp.v6_blocked", "icmp.gateway_baseline", "fuzz.oversized_udp",
-        "fuzz.hostile_opcodes", "fuzz.bad_edns", "fuzz.zone_transfer_udp",
-        "fuzz.label_count_overflow",
-    )
-
-    private val fourthWave = setOf(
-        "dns.qtype_svcb64", "dns.qtype_zero", "dns.any_whitelisted",
-        "fuzz.qnull_truncation", "fuzz.empty_label_shapes",
-        "fuzz.metachar_qname", "fuzz.maxed_labels_blocked",
-        "fuzz.qr1_as_query", "fuzz.qdcount_two_questions",
-        "fuzz.tc_aa_noise", "fuzz.pointer_header_probe",
-        "fuzz.class_zero_query", "fuzz.trailing_garbage",
-    )
-
-    private val fifthWave = setOf(
-        "dns.ns_glue_strip", "dns.any_aaaa_strip", "dns.mx_whitelisted",
-        "dns.txt_whitelisted", "dns.rd0_whitelisted", "dns.case_whitelisted",
-        "dns.trailing_dot_wl",
-        "fuzz.qdcount_zero", "fuzz.qdcount_max", "fuzz.ancount_nonzero_query",
-        "fuzz.all_flags_set", "fuzz.label_length_boundaries",
-        "fuzz.hyphen_boundaries", "fuzz.qname_253_boundary",
-        "fuzz.wildcard_star", "fuzz.metachar_extended",
-        "fuzz.underscore_only_label", "fuzz.underscore_service",
-        "fuzz.opt_in_additional_dropped", "fuzz.tcp_length_zero",
-        "fuzz.tcp_length_underflow", "fuzz.tcp_length_ffff_flood",
-        "fuzz.tcp_one_query_per_connection", "fuzz.tcp_two_in_one_segment",
-        "fuzz.tcp_slowloris_drip", "fuzz.tcp_zero_ancount_blocked",
-        "fuzz.blocked_flood", "fuzz.udp_rate_limit_shape",
-        "fuzz.opt_question", "fuzz.ancount_query_bound",
-    )
-
-    private val staticIp = setOf(
-        // static IP-whitelist grants (the per-proto ipset files): access
-        // with NO DNS learning. Deployment-specific — the probes SKIP
-        // when no static IP is configured.
-        "fw.static_ip_tcp", "fw.static_ip_udp", "fw.static_ip_dot853",
-        "fw.static_ip_no_dns", "icmp.static_ip",
-    )
-
-    private val ids: Set<String> = Suite.probes.map { it.id }.toSet()
-
-    @Test fun `one hundred nineteen probes total`() {
-        assertEquals(119, ids.size)
-    }
-
-    @Test fun `all five static-ip ids present`() {
-        val staticIp = setOf(
-            "fw.static_ip_tcp", "fw.static_ip_udp", "fw.static_ip_dot853",
-            "fw.static_ip_no_dns", "icmp.static_ip",
+    /** The fixture's path, resolved by walking up from the test working
+     *  dir (the guard_mirror.spec pattern — independent of Gradle's
+     *  cwd convention). */
+    private fun fixturePath(): String {
+        var dir = java.io.File(".").absoluteFile
+        repeat(6) {
+            val f = java.io.File(dir, "suite_parity.spec")
+            if (f.exists()) return f.absolutePath
+            dir = dir.parentFile ?: dir
+        }
+        throw AssertionError(
+            "suite_parity.spec not found above ${java.io.File(".").absolutePath} — " +
+                "the parity registry is missing from the checkout"
         )
-        assertEquals(staticIp, ids intersect staticIp)
     }
 
-    @Test fun `all thirty wave-five ids present`() {
-        assertEquals(30, (ids intersect fifthWave).size)
+    /** The parsed registry: the header keys (groups in first-appearance
+     *  order, the total, the family prefixes) + every declared id (the
+     *  section grouping is documentation; the id SET is the contract). */
+    private data class Registry(
+        val groups: List<String>,
+        val total: Int,
+        val prefixes: Set<String>,
+        val ids: Set<String>,
+    )
+
+    private val reg: Registry by lazy {
+        val keys = mutableMapOf<String, String>()
+        val ids = linkedSetOf<String>()
+        var inHeader = true
+        for (raw in java.io.File(fixturePath()).readText().lines()) {
+            val line = raw.substringBefore('#').trim()
+            when {
+                line.isEmpty() -> {}
+                line.startsWith("[") -> inHeader = false
+                inHeader && line.contains('=') -> {
+                    val (k, v) = line.split('=', limit = 2).map { it.trim() }
+                    keys[k] = v
+                }
+                !inHeader -> ids.add(line)
+            }
+        }
+        Registry(
+            groups = keys.getValue("groups").split(',').map { it.trim() },
+            total = keys.getValue("total").toInt(),
+            prefixes = keys.getValue("prefixes").split(',').map { it.trim() }.toSet(),
+            ids = ids.toSet(),
+        )
     }
 
-    @Test fun `all thirteen wave-four ids present`() {
-        assertEquals(13, (ids intersect fourthWave).size)
+    /** THE parity contract: the live suite == the declared registry.
+     *  A stray id = renamed or added without its fixture line; a
+     *  missing id = deleted or renamed. Fix the FIXTURE, not this test. */
+    @Test fun `the suite matches the registry — no strays, no missing ids`() {
+        val live = Suite.probes.map { it.id }.toSet()
+        val failure = "suite_parity.spec diverged from the live suite — " +
+            "update the FIXTURE (the registry), never this test. " +
+            "in-suite-but-undeclared: ${live - reg.ids}; " +
+            "declared-but-absent: ${reg.ids - live}"
+        assertEquals(failure, reg.ids, live)
+        assertEquals(
+            "the fixture's total=${reg.total} disagrees with its own id list (${reg.ids.size})",
+            reg.total, reg.ids.size,
+        )
     }
 
-    @Test fun `groups include Icmp`() {
-        val groups = Suite.probes.map { it.group }.distinct()
-        assertTrue("Icmp" in groups)
+    /** The group RUN ORDER is the fixture's groups line: session-
+     *  dependent probes (dns.whitelisted learns the IP the FORWARD
+     *  probes reuse; the ICMP baseline contextualizes its family) depend
+     *  on it, and the linux twin's run order mirrors it. Exact equality:
+     *  a suite group missing from the fixture fails too (no silent
+     *  filter). */
+    @Test fun `groups run in the registry's first-appearance order`() {
+        val live = Suite.probes.map { it.group }.distinct()
+        assertEquals(
+            "the group run order drifted from suite_parity.spec's groups line — " +
+                "update the FIXTURE's groups line (in run order), never this test",
+            reg.groups, live,
+        )
     }
 
-    @Test fun `all nineteen app-parity ids present`() {
-        assertEquals(19, (ids intersect appParity).size)
-    }
-
-    @Test fun `all twenty-two linux-extra ids present`() {
-        assertEquals(22, (ids intersect linuxExtra).size)
-    }
-
-    @Test fun `ids are exactly the parity union — no strays, no renames`() {
-        assertEquals(appParity + linuxExtra + thirdWave + fourthWave + fifthWave + staticIp, ids)
-    }
-
-    @Test fun `groups are the documented six`() {
-        // first-appearance order: the static-IP family (incl. the Icmp-group
-        // icmp.static_ip) runs right after dns.whitelisted, so Icmp debuts
-        // before Evasion (linux parity: same run order)
-        val groups = Suite.probes.map { it.group }.distinct()
-        assertEquals(listOf("DNS", "Forward", "Icmp", "Evasion", "Fuzz", "Fail-closed")
-            .filter { g -> Suite.probes.any { it.group == g } }, groups)
+    /** The id-shape rule that replaced the hand union: every id is
+     *  `<family>.<name>` with the family declared in the fixture's
+     *  prefixes. A new probe in an existing family costs NOTHING here;
+     *  a new family = one prefixes/groups edit in the fixture. */
+    @Test fun `every id carries a declared family prefix`() {
+        val strays = Suite.probes.map { it.id }.filter { id ->
+            reg.prefixes.none { id.startsWith("$it.") }
+        }
+        assertTrue(
+            "ids without a declared prefix — add the family to " +
+                "suite_parity.spec's prefixes line: $strays",
+            strays.isEmpty(),
+        )
     }
 }

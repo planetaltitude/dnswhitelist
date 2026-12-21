@@ -42,10 +42,30 @@ class DaemonConfigTest {
         for (key in listOf(
             "TETHER_INTERFACES", "TETHER_SUBNETS", "PROXY_LISTEN_PORT",
             "UPSTREAM_DNS", "WHITELIST_CHAIN", "MAIN_CHAIN",
-            "AFWALL_RETURN_CHAINS", "AP_ISOLATE", "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
+            "AFWALL_RETURN_CHAINS", "AP_ISOLATE", "START_AT_BOOT",
+            "HANDOFF_DIR", "STATE_DIR", "TEARDOWN_POLICY",
         )) {
             assertTrue("missing $key", json.contains("\"$key\""))
         }
+    }
+
+    @Test
+    fun `start_at_boot defaults on and follows the toggle`() {
+        // default ON (the safe posture: enforcement resumes after a
+        // reboot); absent = the boot receiver starts the daemon (the
+        // daemon's parse also defaults true — pre-feature configs keep
+        // parsing unchanged)
+        val default = DeviceStore.daemonConfigText("/x", "fail_closed")
+        assertTrue(default.contains("\"START_AT_BOOT\": true"))
+        val off = DeviceStore.daemonConfigText("/x", "fail_closed", startAtBoot = false)
+        assertTrue(off.contains("\"START_AT_BOOT\": false"))
+        // a START_AT_BOOT-only change must NOT be a firewall-shape fact:
+        // the daemon hot-swaps it (no restart) — the JSON shape otherwise
+        // identical is the property the hot-reload diff keys on
+        assertEquals(
+            default.replace("\"START_AT_BOOT\": true", "\"START_AT_BOOT\": false"),
+            off,
+        )
     }
 
     @Test
@@ -71,20 +91,22 @@ class DaemonConfigTest {
     }
 
     @Test
-    fun `usb tether toggle appends usb0 and rndis0 only when on`() {
+    fun `usb tether toggle appends the gadget names only when on`() {
         // OFF (default): the config carries the base list unchanged
         assertEquals(
             DeviceStore.effectiveTetherInterfaces(false),
             DeviceStore.DEFAULT_TETHER_INTERFACES,
         )
-        // ON: usb0/rndis0 appended after the base pair
+        // ON: the USB gadget names appended after the base pair —
+        // vendor-dependent (usb0, rndis0, ncm0: RC1's device presented
+        // NCM and the usb0/rndis0 rules never matched it)
         val json = DeviceStore.daemonConfigText(
             "/x", "fail_closed",
             tetherInterfaces = DeviceStore.effectiveTetherInterfaces(true),
         )
         assertTrue(
             json.contains(
-                "\"TETHER_INTERFACES\": [\"wlan1\", \"eth0\", \"usb0\", \"rndis0\"]",
+                "\"TETHER_INTERFACES\": [\"wlan1\", \"eth0\", \"usb0\", \"rndis0\", \"ncm0\"]",
             ),
         )
         assertTrue(json.contains("\"TETHER_SUBNETS\": [],"))

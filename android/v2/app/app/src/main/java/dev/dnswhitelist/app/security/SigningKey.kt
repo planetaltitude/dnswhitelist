@@ -166,6 +166,11 @@ object SigningKey {
     fun activeAlgo(): HandoffAlgo = existingAlgo()
         ?: throw IllegalStateException("signing key missing (not enrolled)")
 
+    /** The handoff algorithm TAG ("rsa2048-pss", …) — the export
+     *  container's signer-alg header (BackupCrypto.verify's router).
+     *  Throws like [activeAlgo] when no key exists. */
+    fun activeAlgoTag(): String = activeAlgo().tag
+
     /** True when a key exists and is usable (not invalidated). */
     fun exists(): Boolean {
         val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
@@ -192,7 +197,9 @@ object SigningKey {
     }
 
     private fun generateKey(context: Context, algo: HandoffAlgo) {
-        val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        // the load has the side effect the generator needs (the keystore
+        // initialized); the instance itself is not referenced after
+        KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
         val generator = KeyPairGenerator.getInstance(keystoreAlg(algo), ANDROID_KEYSTORE)
         val spec = KeyGenParameterSpec.Builder(
             KEY_ALIAS,

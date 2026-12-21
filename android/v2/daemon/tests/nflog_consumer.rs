@@ -88,13 +88,25 @@ fn test_build_mode_config_layout() {
     // cfg attrs: NFULA_CFG_CMD(1)=[1] then NFULA_CFG_MODE(2)=[range BE, mode]
     // netlink length field = 4 + payload (unpadded); the buffer pads to 4.
     let body = &msg[20..];
-    assert_eq!(u16::from_le_bytes([body[0], body[1]]), 5, "CMD attr len: 4+1");
+    assert_eq!(
+        u16::from_le_bytes([body[0], body[1]]),
+        5,
+        "CMD attr len: 4+1"
+    );
     assert_eq!(&body[2..4], &[1, 0], "type 1 (LE)");
     assert_eq!(body[4], 1, "NFULNL_CFG_CMD_MODE");
     let mode_off = 8; // CMD attr total = 4 hdr + 1 val + 3 pad = 8
-    assert_eq!(u16::from_le_bytes([body[mode_off], body[mode_off + 1]]), 9, "MODE attr len: 4+5");
+    assert_eq!(
+        u16::from_le_bytes([body[mode_off], body[mode_off + 1]]),
+        9,
+        "MODE attr len: 4+5"
+    );
     assert_eq!(&body[mode_off + 2..mode_off + 4], &[2, 0], "type 2 (LE)");
-    assert_eq!(&body[mode_off + 4..mode_off + 8], &0xFFFFu32.to_be_bytes(), "copy_range BE");
+    assert_eq!(
+        &body[mode_off + 4..mode_off + 8],
+        &0xFFFFu32.to_be_bytes(),
+        "copy_range BE"
+    );
     assert_eq!(body[mode_off + 8], 2, "copy_mode = PACKET");
 }
 

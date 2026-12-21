@@ -53,7 +53,16 @@ object BackupCrypto {
                 // provider-default PSS verification is a portability trap.
                 val kf = java.security.KeyFactory.getInstance("RSA")
                 val pubKey = kf.generatePublic(java.security.spec.X509EncodedKeySpec(pub.raw))
-                val sig = java.security.Signature.getInstance("SHA384withRSA/PSS")
+                // The Android Keystore-era algorithm name; the HOST JVM
+                // (unit tests) only carries the standard "RSASSA-PSS" —
+                // the fallback gets the explicit PSS params (the same
+                // scheme: SHA-384, MGF1-SHA384, salt 48), so the verify
+                // semantics are identical wherever it runs.
+                val sig = try {
+                    java.security.Signature.getInstance("SHA384withRSA/PSS")
+                } catch (e: java.security.NoSuchAlgorithmException) {
+                    java.security.Signature.getInstance("RSASSA-PSS")
+                }
                 sig.setParameter(
                     java.security.spec.PSSParameterSpec(
                         "SHA-384", "MGF1", MGF1_SHA384,
