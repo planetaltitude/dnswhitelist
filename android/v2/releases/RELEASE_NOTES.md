@@ -7,7 +7,49 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
-## v1.2.9 (pending)
+## v1.2.10 (pending)
+
+The v1.2.9 → v1.2.10 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.9 shipped 612).
+
+### The off-tunnel DNS lockdown toggle (the headline)
+- **"Block off-tunnel phone traffic"** (Daemon subsection,
+  Gatekeeper-gated signed `BLOCK_OFF_TUNNEL_DNS`, default ON): REJECTs
+  the phone's OWN DNS/DoT (`:53`/`:853`, any uid, v4+v6) over any
+  non-VPN iface — netd/NetworkStack's `PROTECTED_FROM_VPN`
+  connectivity probes bypass VpnService even under Always-on +
+  block-without-VPN, so only an iptables layer stops them. OFF = the
+  client-without-VPN role: the phone's own DNS rides its upstream
+  (`eth0`/`wlan0`) through the tether server's whitelist resolver.
+  Toggling is a firewall-shape diff → the daemon clean-restarts.
+  With a VPN on the phone the traffic rides `tun+` (the `tun+ RETURN`
+  precedes the REJECTs), so ON is safe there.
+
+### Release-pipeline hygiene
+- **Stable releases build from source** — `./gradlew --stop` before
+  every stable assemble (kills running daemons) and `--no-daemon
+  --no-build-cache` on the assemble: a stale incremental cache could
+  silently ship stale classes. RC-era builds keep the warm daemon for
+  iteration speed.
+- **`publish` defaults to the newest staged redteam** (never the stale
+  hardcoded constant) and WARNS on mismatched `redteam-v*` assets from
+  earlier publishes on the same tag — never auto-deletes.
+- The release GPG key is inferred from the staged APK's signer
+  certificate (`--local-user <fpr>` resolved per artifact) — a sibling
+  card's key can no longer silently sign the sidecars.
+
+### Artifacts
+- `dnswhitelist-v1.2.10-rc0-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.10-rc0-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
+## v1.2.9
 
 The v1.2.8 → v1.2.9 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.8 shipped 441)..
@@ -29,6 +71,17 @@ tag (monotonic; v1.2.8 shipped 441)..
   to EVERY enrolled recipient — **multiple YubiKeys supported** (one
   PKESK per card; any one card opens the export). Encrypt-on with zero
   recipients refuses loudly — never a silent plaintext fallback.
+- **"Block off-tunnel phone traffic"** (Daemon subsection,
+  Gatekeeper-gated signed `BLOCK_OFF_TUNNEL_DNS`, default ON): REJECTs
+  the phone's OWN DNS/DoT (`:53`/`:853`, any uid, v4+v6) over any
+  non-VPN iface — netd/NetworkStack's `PROTECTED_FROM_VPN`
+  connectivity probes bypass VpnService even under Always-on +
+  block-without-VPN, so only an iptables layer stops them. OFF = the
+  client-without-VPN role: the phone's own DNS rides its upstream
+  (`eth0`/`wlan0`) through the tether server's whitelist resolver.
+  Toggling is a firewall-shape diff → the daemon clean-restarts.
+  With a VPN on the phone the traffic rides `tun+` (the `tun+ RETURN`
+  precedes the REJECTs), so ON is safe there.
 - **Card identity + scan/import** (Settings → Encryption): the
   enrolled recipients list with per-card remove, added via the USB
   card read (no PIN, no touch — the fingerprint self-check refuses a
@@ -44,18 +97,29 @@ tag (monotonic; v1.2.8 shipped 441)..
   source**: Android Keystore RSA-3072 screenlock-gated, or the
   YubiKey's OpenPGP AUTH slot exported as an OpenSSH line — RSA /
   ECDSA nistp256/384/521 / Ed25519 — signing over USB with the card's
-  PIN + touch). The UI shows the SSH key's SHA256 FINGERPRINT (the
-  full line rides the copy button), with deploy-key instructions +
-  a deep link built from the remote. **Push: Rulesets / Logs** commit
-  the signed (+ encrypted) exports and push over SSH — a first push
-  to an EMPTY remote auto-enrolls it (the scaffold rides the same
-  commit, no separate action); every failure surfaces the server's
-  actual reason, and a rejected push is never reported as success.
-  The sync repo is SEPARATE from the whitelist audit repo (the audit
-  history stays private).
+  PIN + touch). The UI shows the SSH key's SHA256 FINGERPRINT only
+  (the full line rides the copy button), with deploy-key instructions
+  and a CLICKABLE deep link built from the remote (GitHub
+  settings/keys, GitLab repository settings; self-hosted = no generic
+  link). **Push: Rulesets / Logs** commit the signed (+ encrypted)
+  exports and push over SSH — a first push to an EMPTY remote
+  auto-enrolls it (the scaffold rides the same commit, no separate
+  action); the signing/encryption/push work rides the progress
+  interstitial, and the per-section STATUS LINES persist across it
+  (process-wide holders — the "pushed …" result is still visible when
+  the interstitial drops). Every failure surfaces the server's actual
+  reason, and a rejected push is never reported as success. The sync
+  repo is SEPARATE from the whitelist audit repo (the audit history
+  stays private).
 - **Start at boot** returns as a Daemon subsection (default on — the
   spawn waits for the first unlock and only while the daemon toggle
   is on).
+- **Settings reorder + polish**: section order now Daemon (+ the
+  Start-at-boot subsection) → AP isolation → USB → Server → Import →
+  Export → Encryption → Remote → Submit; the bug-report dialog's
+  actions swapped sides ("Open GitHub issue" left, cancel right) and
+  the "No GitHub account?" fallback removed (GitHub issues are the
+  supported path).
 
 ### The app-managed firewall (the headline)
 - **AFWall+ becomes optional** — the supervisor applies and re-asserts
