@@ -1106,7 +1106,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "toggle, default off; prefer ethernet. Its service must " +
                 "stay running: it provides the tether→VPN routing and " +
                 "masquerade — without it no tether client reaches the " +
-                "internet through the tunnel.",
+                "internet through the tunnel. Make sure the VPN uplink " +
+                "is set to a tun entry (tun0 or tun1) in its settings — " +
+                "not the uplink interface itself.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))

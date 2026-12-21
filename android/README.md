@@ -198,6 +198,10 @@ daemon start if your network differs.
 4. Uplink note: the uplink selection is per-session — after any VPN change
    (toggled off/on, reconnect, Double VPN switch) re-check/re-apply it in
    VPN Hotspot before clients can reach the tunnel again (Settings -> Upstream network interface -> tun0 or tun1).
+   The uplink MUST be a tun entry (`tun0`/`tun1`) — never the physical
+   uplink interface (it shows as `--`/dne when the wrong iface is
+   selected): tethering over the physical uplink bypasses the tunnel
+   AND the whitelist entirely.
 5. Tether subnets themselves are auto-detected from the live interfaces at
    daemon startup, including after vpnhotspot renumbers the network — the
    daemon needs no per-session configuration.
