@@ -69,7 +69,7 @@ Fingerprint: d273 3ce2 223b d171 79b6 e4c5 e64a 4f89 7489 b30d
              a781 cc9e 9ad6 c97c 5984 0be0
 ```
 
-or click the link: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
+or direct from Github releases: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
 
 > **This Github repo is the only authoritative source for DNS Whitelist — copies on
 > other servers may be dangerous.**
