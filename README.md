@@ -39,14 +39,19 @@ change requires biometric/PIN confirmation.
 - `android/v2/README.md` — app architecture, security model, troubleshooting
 - `android/v2/docs/` — APK scope, flows, test plan, the firewall
   behavior matrix (`FIREWALL_MATRIX.md`), the release-candidate runbook
-  (`RELEASE_CANDIDATES.md`)
+  (`RELEASE_CANDIDATES.md`), and the daily-use walkthrough
+  (`GETTING_STARTED.md`: Ethernet tether, whitelisting, encrypted
+  exports to a YubiKey + git remote)
 - Releases: `scripts/release.sh` (build → YubiKey sign → GPG → publish → F-Droid repo; pre-releases = any hyphenated version, GitHub pre-release only, never the F-Droid repo — see the runbook)
 
 ### Getting started
 
 **You need:** a rooted phone (Magisk), [AFWall+](https://github.com/ukanth/afwall),
 [VPN Hotspot](https://github.com/Mygod/VPNHotspot) and a VPN client
-(Mullvad, Tailscale or similar).
+(Mullvad, Tailscale or similar). A full step-by-step daily-use
+walkthrough — Ethernet tethering, whitelisting, encrypted exports to a
+YubiKey + git remote — is in
+[`android/v2/docs/GETTING_STARTED.md`](android/v2/docs/GETTING_STARTED.md).
 
 **Install** — F-Droid client: Repositories → ➕ → scan:
 
