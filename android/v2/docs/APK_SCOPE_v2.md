@@ -109,6 +109,7 @@ self-contained crypto + sync stack (`dev.dnswhitelist.app.crypto`,
 | component | owns |
 |---|---|
 | `SignedExport` | the `DNSWLEXPORT1` container (screenlock-signed, self-describing pubkey) + the OpenPGP encryption to N recipients |
+| the off-tunnel DNS lockdown | `BLOCK_OFF_TUNNEL_DNS` (signed config, default ON): the DNSWL_OUTPUT `:53`/`:853` REJECTs for ANY uid (v4+v6) — the probe lockdown. OFF = the client-without-VPN role (shape diff → clean restart) |
 | `OpenPgpCardCrypto` | the bcpg framing (SEIPD v1, MDC-fail-closed, the PKESK dispatch card-first) — the card seam is a plain lambda |
 | `YubiKeyCard` | the USB-OTG OpenPGP session (YubiKit): DEC-slot enrollment (fingerprint self-check), PSO:DEC decrypt (extended PIN verify — the op order is load-bearing), AUTH-slot OpenSSH line export + INTERNAL AUTHENTICATE SSH userauth, USB permission |
 | `SshKeyManager` + `SshSyncTransport` | the dual-source SSH identity (Android Keystore RSA-3072 screenlock-gated, or YubiKey AUTH slot over USB) + the JGit/JSch push transport (TOFU `known_hosts`, stderr-tail diagnostics) |
