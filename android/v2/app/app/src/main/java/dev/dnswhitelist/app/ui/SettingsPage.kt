@@ -72,11 +72,19 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         var toggleBusy by remember {
             mutableStateOf(dev.dnswhitelist.app.supervisor.DaemonSupervisorService.toggleBusy)
         }
+        // the sync status lines live in SyncStore (process-wide holders) —
+        // the poll keeps local copies in sync with writes that happened
+        // while this page was out of composition (the interstitial covers
+        // it during exports/pushes)
+        var encryptionStatusShown by remember { mutableStateOf(dev.dnswhitelist.app.store.SyncStore.encryptionStatus) }
+        var remoteStatusShown by remember { mutableStateOf(dev.dnswhitelist.app.store.SyncStore.remoteStatus) }
         LaunchedEffect(Unit) {
             while (true) {
                 kotlinx.coroutines.delay(2000)
                 val svc = dev.dnswhitelist.app.supervisor.DaemonSupervisorService
                 toggleBusy = svc.busyNow(svc.toggleBusy, svc.toggleBusyAt, System.currentTimeMillis())
+                encryptionStatusShown = dev.dnswhitelist.app.store.SyncStore.encryptionStatus
+                remoteStatusShown = dev.dnswhitelist.app.store.SyncStore.remoteStatus
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -538,10 +546,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         var showImportArmored by remember { mutableStateOf(false) }
         var armoredInput by remember { mutableStateOf("") }
-        // rememberSaveable: the interstitial's early-return in AppNav
-        // removes this page from composition while the export/push runs —
-        // plain remember would drop the status line when it re-enters.
-        var encryptionStatus by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+        // encryptionStatus lives in SyncStore (process-wide) — the
+        // interstitial's early-return removes this page from composition
+        // while the export/push runs, and composable state written during
+        // the operation would be lost. Observed by the poll loop below.
         var scanning by remember { mutableStateOf(false) }
         fun runYubiKeyScan(act: FragmentActivity) {
             scanning = true
@@ -567,7 +575,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                                     runYubiKeyScan(act)
                                 } else {
                                     scanning = false
-                                    encryptionStatus = "USB permission denied"
+                                    dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "USB permission denied"
                                 }
                             }
                         }
@@ -582,7 +590,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         scanning = false
                         if (!outcome.startsWith("USB permission")) syncVersion++
                     }
-                    encryptionStatus = outcome
+                    dev.dnswhitelist.app.store.SyncStore.encryptionStatus = outcome
                 }
             }
         }
@@ -626,15 +634,15 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         ) {
                             dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
                             encryptLog = false
-                            encryptionStatus = "removed recipient ${r.display()} — export encryption off (no recipients left)"
+                            dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "removed recipient ${r.display()} — export encryption off (no recipients left)"
                         } else {
-                            encryptionStatus = "removed recipient ${r.display()}"
+                            dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "removed recipient ${r.display()}"
                         }
                     }) { Text("remove") }
                 }
             }
         }
-        encryptionStatus?.let {
+        encryptionStatusShown?.let {
             Text(it, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary)
         }
@@ -671,7 +679,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             syncVersion++
                             "imported $added recipient key(s)"
                         }.getOrElse { e -> "import key failed: ${e.message}" }
-                        encryptionStatus = outcome
+                        dev.dnswhitelist.app.store.SyncStore.encryptionStatus = outcome
                     }) { Text("import") }
                 },
                 dismissButton = {
@@ -700,7 +708,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     if (!want) {
                         dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, false)
                         encryptLog = false
-                        encryptionStatus = "export encryption off (exports stay signed)"
+                        dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "export encryption off (exports stay signed)"
                         return@Checkbox
                     }
                     val act = activity ?: return@Checkbox
@@ -711,9 +719,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                         onSuccess = {
                             dev.dnswhitelist.app.store.SyncStore.setEncryptLogEnabled(context, true)
                             encryptLog = true
-                            encryptionStatus = "export encryption ON"
+                            dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "export encryption ON"
                         },
-                        onError = { encryptionStatus = "canceled: $it" },
+                        onError = { dev.dnswhitelist.app.store.SyncStore.encryptionStatus = "canceled: $it" },
                     )
                 },
             )
@@ -813,9 +821,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             style = MaterialTheme.typography.bodySmall,
             fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
         )
-        // rememberSaveable: survives the interstitial's leave/re-enter
-        // composition round trip (see encryptionStatus above).
-        var remoteStatus by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+        // remoteStatus lives in SyncStore (process-wide) — see
+        // encryptionStatus above. Observed by the poll loop below.
         Row {
             val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
             TextButton(
@@ -823,7 +830,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 onClick = {
                     sshLineState?.let {
                         clipboard.setText(androidx.compose.ui.text.AnnotatedString(it))
-                        remoteStatus = "copied SSH public key (paste as a deploy key with write access)"
+                        dev.dnswhitelist.app.store.SyncStore.remoteStatus = "copied SSH public key (paste as a deploy key with write access)"
                     }
                 },
             ) { Text("copy ssh key") }
@@ -868,7 +875,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                                 android.net.Uri.parse(deployKeyUrl),
                             ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
                         )
-                    }.onFailure { remoteStatus = "no browser available for the deploy-key link" }
+                    }.onFailure { dev.dnswhitelist.app.store.SyncStore.remoteStatus = "no browser available for the deploy-key link" }
                 },
             )
         }
@@ -916,18 +923,18 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                             }
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                                 ExportHelper.ProgressEvents.done()
-                                remoteStatus = "pushed $dir/$filename"
+                                dev.dnswhitelist.app.store.SyncStore.remoteStatus = "pushed $dir/$filename"
                             }
                         } catch (e: Exception) {
                             val msg = e.message ?: e.javaClass.simpleName
                             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                                 ExportHelper.ProgressEvents.done()
-                                remoteStatus = "push failed: $msg"
+                                dev.dnswhitelist.app.store.SyncStore.remoteStatus = "push failed: $msg"
                             }
                         }
                     }
                 },
-                onError = { remoteStatus = "push canceled: $it" },
+                onError = { dev.dnswhitelist.app.store.SyncStore.remoteStatus = "push canceled: $it" },
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -941,7 +948,7 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 Text("Logs")
             }
         }
-        remoteStatus?.let {
+        remoteStatusShown?.let {
             Text(it, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.secondary)
         }

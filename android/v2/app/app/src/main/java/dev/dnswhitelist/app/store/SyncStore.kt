@@ -63,6 +63,21 @@ object SyncStore {
         prefs(context).edit().putBoolean(PREF_ENCRYPT, on).apply()
     }
 
+    // ── the section status lines (survive composition) ─────────────
+    //
+    // The interstitial's early-return in AppNav removes SettingsPage
+    // from composition while an export/push runs — composable state
+    // (remember/rememberSaveable) written DURING the operation is
+    // lost or restored stale. These process-wide holders are the
+    // status lines' source of truth; the Settings page observes them
+    // with a lightweight poll.
+
+    /** The last Encryption-section event (scan/import/remove result). */
+    @Volatile var encryptionStatus: String? = null
+
+    /** The last Remote-section event (copy/push/enroll result). */
+    @Volatile var remoteStatus: String? = null
+
     // ── the recipients ──────────────────────────────────────────────
 
     fun recipients(context: Context): List<Recipient> {
