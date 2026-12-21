@@ -176,7 +176,10 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 Text(
                     "This also blocks connectivity checks which can leak " +
                         "outside the VPN tunnel even in VPN lockdown modes " +
-                        "in other apps.",
+                        "in other apps. Turn off if you need to connect to " +
+                        "an upstream that does not support VPNs (e.g. " +
+                        "running as a client of another DNS Whitelist " +
+                        "phone).",
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
