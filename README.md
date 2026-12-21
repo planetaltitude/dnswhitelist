@@ -77,8 +77,9 @@ or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/rele
 > **This Github repo is the only authoritative source for DNS Whitelist — copies on
 > other servers may be dangerous.**
 
-Install + first-run walkthrough (whitelist import, AFWall+ coexistence,
-daily use): [`android/README.md`](android/README.md).
+Getting started as a DNS Whitelist user: [`android/v2/docs/GETTING_STARTED.md`](android/v2/docs/GETTING_STARTED.md).
+
+Detailed architecture and development guides at [`android/README.md`](android/README.md).
 
 ### Red-team verifier (`android/redteam/`)
 
