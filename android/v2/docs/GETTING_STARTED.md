@@ -21,8 +21,8 @@ Ethernet cable, and up to two USB-C Ethernet adapters.
 
 ## Basic connectivity
 
-1. On the server phone, set a screen-lock PIN (Settings -> Search → Device unlock → Screen lock).
-2. Set a screen-lock fingerprint (Settings -> Search → Device unlock →
+1. On the server phone, set a screen-lock PIN (Settings → Search → Device unlock → Screen lock).
+2. Set a screen-lock fingerprint (Settings → Search → Device unlock →
    Fingerprint).
 3. Connect the server phone to your upstream (cellular or Wi-Fi network).
 4. Open your VPN app (Mullvad, Tailscale, etc.) and connect it.
@@ -43,7 +43,7 @@ Ethernet cable, and up to two USB-C Ethernet adapters.
    interfaces. If you don't see a client, try re-plugging the Ethernet
    cable on the client side: that can trigger the client's
    DNS/network code to re-scan its interfaces and initiate DHCP. Note, by default Graphene uses per-connection mac addresses which may appear
-   as multiple clients in VPN Hotspot, however, only one should have active traffic at a time (you can also toggle Graphene to use per-link mac
+   as multiple clients in VPN Hotspot, however, only one should have active traffic at a time (you can also toggle Graphene on the client to use per-link mac
    addresses which avoid this problem).
 12. Return to DNS Whitelist and verify that you now see client DNS
     requests in the logs. You don't have any domains whitelisted yet, so
@@ -123,6 +123,7 @@ Ethernet cable, and up to two USB-C Ethernet adapters.
 2. Enable daemon on and start at boot in Settings.
 3. Disable USB connectivity in settings (prefer either Ethernet or Wifi links).
 4. Enable AP isolated unless you need P2P client applications connecting on your LAN.
+5. Keep `Block off-tunnel DNS` enabled unless you need to connect to your upstream without a VPN (this provides slightly stronger tunnel lockdown re: connectivity checks than even most VPN apps).
 
 Congratulations — you're now a pro DNS Whitelist user! Take the time to
 explore the router and give feedback on
