@@ -68,11 +68,8 @@ first add — verify it matches):
 Fingerprint: d273 3ce2 223b d171 79b6 e4c5 e64a 4f89 7489 b30d
              a781 cc9e 9ad6 c97c 5984 0be0
 ```
-(rotated at v1.2.9 from `d3d5 7795 … 637f b2a3` via APK v3 lineage —
-existing installs upgrade in place; F-Droid clients re-pin the new
-fingerprint)
 
-or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
+or click the link: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
 
 > **This Github repo is the only authoritative source for DNS Whitelist — copies on
 > other servers may be dangerous.**
