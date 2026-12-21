@@ -172,7 +172,13 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Block off-tunnel phone traffic", style = MaterialTheme.typography.bodyMedium)
+                Text("Block connections without a VPN", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "This also blocks connectivity checks which can leak " +
+                        "outside the VPN tunnel even in VPN lockdown modes " +
+                        "in other apps.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
             Switch(
                 checked = blockOffTunnelDns,
