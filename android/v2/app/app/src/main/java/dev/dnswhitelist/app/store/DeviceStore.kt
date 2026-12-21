@@ -48,6 +48,7 @@ object DeviceStore {
     const val USB_TETHER_PREF = "usb_tether"
     const val AP_ISOLATE_PREF = "ap_isolate"
     const val START_AT_BOOT_PREF = "start_at_boot"
+    const val BLOCK_OFF_TUNNEL_DNS_PREF = "block_off_tunnel_dns"
     val USB_TETHER_INTERFACES = listOf("usb0", "rndis0", "ncm0")
 
     /**
@@ -260,12 +261,15 @@ object DeviceStore {
             .getBoolean(USB_TETHER_PREF, false)
         val startAtBoot = context.getSharedPreferences("settings", 0)
             .getBoolean(START_AT_BOOT_PREF, true)
+        val blockOffTunnelDns = context.getSharedPreferences("settings", 0)
+            .getBoolean(BLOCK_OFF_TUNNEL_DNS_PREF, true)
         return daemonConfigText(
             handoff.absolutePath,
             teardownPolicy,
             tetherInterfaces = effectiveTetherInterfaces(usbTether),
             apIsolate = apIsolate,
             startAtBoot = startAtBoot,
+            blockOffTunnelDns = blockOffTunnelDns,
         )
     }
 
@@ -297,6 +301,7 @@ object DeviceStore {
         tetherInterfaces: List<String> = DEFAULT_TETHER_INTERFACES,
         apIsolate: Boolean = true,
         startAtBoot: Boolean = true,
+        blockOffTunnelDns: Boolean = true,
     ): String {
         val ifaceJson = tetherInterfaces.joinToString(
             prefix = "[", postfix = "]",
@@ -314,6 +319,7 @@ object DeviceStore {
             "AFWALL_RETURN_CHAINS": ["afwall-wifi-lan", "afwall-tether", "afwall-wifi-postcustom"],
             "AP_ISOLATE": $apIsolate,
             "START_AT_BOOT": $startAtBoot,
+            "BLOCK_OFF_TUNNEL_DNS": $blockOffTunnelDns,
             "HANDOFF_DIR": "$handoffPath",
             "STATE_DIR": "$handoffPath",
             "TEARDOWN_POLICY": "$teardownPolicy"

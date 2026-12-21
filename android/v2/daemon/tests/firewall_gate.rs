@@ -276,6 +276,7 @@ exit 0
             comment_mark: false,
             ap_isolate: true,
             start_at_boot: true,
+            block_off_tunnel_dns: true,
         }
     }
 

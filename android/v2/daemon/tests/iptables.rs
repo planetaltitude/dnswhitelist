@@ -27,6 +27,7 @@ fn make_cfg() -> Config {
         comment_mark: false,
         ap_isolate: true,
         start_at_boot: true,
+        block_off_tunnel_dns: true,
     }
 }
 
@@ -1866,7 +1867,7 @@ fn guard_builders_match_mirror_fixture() {
          update the builder AND the fixture together, never one alone"
     );
     assert_eq!(
-        guard_output_rules(),
+        guard_output_rules(true),
         sections["output"],
         "the daemon's DNSWL_OUTPUT drifted from guard_mirror.spec — \
          update the builder AND the fixture together, never one alone"

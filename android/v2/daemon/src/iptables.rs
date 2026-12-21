@@ -197,13 +197,16 @@ pub fn guard_input_rules() -> Vec<Vec<String>> {
 ///     PROTECTED_FROM_VPN connectivity probes, which bypass VpnService
 ///     even under Always-on + block-without-VPN) — the probes die at
 ///     DNS resolution, never hitting the wire; v4 AND v6 both carry
-///     the same shape
-/// Always-on/static: captive-portal sign-in and a Mullvad API-IP
-/// rotation while tun0 is down need manual/network workarounds —
-/// deliberate fail-closed (documented limit, FIREWALL_DESIGN.md).
+///     the same shape. GATED by [block_off_tunnel_dns]: OFF (the
+///     client-without-VPN role) omits exactly these four REJECTs — the
+///     phone's own DNS rides its upstream through the tether server's
+///     whitelist resolver (with a VPN on the phone the traffic rides
+///     tun+ anyway, so ON is safe there).
 /// Mirror of `DnswlFirewall.outputRules`; locked to the Kotlin side by
-/// `guard_mirror.spec` (both suites assert against it).
-pub fn guard_output_rules() -> Vec<Vec<String>> {
+/// `guard_mirror.spec` (the spec carries the ON/default shape; the OFF
+/// variant = the spec minus exactly the four REJECT lines, asserted in
+/// the mirror tests).
+pub fn guard_output_rules(block_off_tunnel_dns: bool) -> Vec<Vec<String>> {
     vec![
         v(&["-o", "lo", "-j", "RETURN"]),
         v(&[
@@ -273,11 +276,19 @@ pub fn guard_output_rules() -> Vec<Vec<String>> {
             "ACCEPT",
         ]),
         v(&["-o", "tun+", "-j", "RETURN"]),
-        v(&["-p", "udp", "--dport", "53", "-j", "REJECT"]),
-        v(&["-p", "tcp", "--dport", "53", "-j", "REJECT"]),
-        v(&["-p", "tcp", "--dport", "853", "-j", "REJECT"]),
-        v(&["-p", "udp", "--dport", "853", "-j", "REJECT"]),
     ]
+    .into_iter()
+    .chain(if block_off_tunnel_dns {
+        vec![
+            v(&["-p", "udp", "--dport", "53", "-j", "REJECT"]),
+            v(&["-p", "tcp", "--dport", "53", "-j", "REJECT"]),
+            v(&["-p", "tcp", "--dport", "853", "-j", "REJECT"]),
+            v(&["-p", "udp", "--dport", "853", "-j", "REJECT"]),
+        ]
+    } else {
+        vec![]
+    })
+    .collect::<Vec<_>>()
 }
 
 /// DNSWL_FWD_CONFINE's contents: the tethered clients may only egress
@@ -374,7 +385,7 @@ pub fn build_guard_stream_ops(cfg: &Config, is_v6: bool) -> Vec<String> {
         }
     };
     push_rules(GUARD_INPUT_CHAIN, &guard_input_rules());
-    push_rules(GUARD_OUTPUT_CHAIN, &guard_output_rules());
+    push_rules(GUARD_OUTPUT_CHAIN, &guard_output_rules(cfg.block_off_tunnel_dns));
     push_rules(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
     // the built-in jumps: INPUT/OUTPUT at position 1 (emitted after the
     // daemon's own INPUT jump above — the later -I 1 wins position 1)
@@ -420,7 +431,7 @@ pub fn build_guard_commands(cfg: &Config) -> Vec<FamilyArgv> {
             }
         };
         push(GUARD_INPUT_CHAIN, &guard_input_rules());
-        push(GUARD_OUTPUT_CHAIN, &guard_output_rules());
+        push(GUARD_OUTPUT_CHAIN, &guard_output_rules(cfg.block_off_tunnel_dns));
         push(GUARD_FWD_CONFINE_CHAIN, &guard_confine_rules(cfg));
         // the built-in jumps, marked like every shared-chain rule (the
         // jump_line semantics — v4 and v6 render identically)

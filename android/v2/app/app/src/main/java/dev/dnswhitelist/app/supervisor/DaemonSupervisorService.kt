@@ -78,8 +78,13 @@ class DaemonSupervisorService : Service() {
         val flagOn = dev.dnswhitelist.app.store.DeviceStore.readDaemonEnabled(this)
         val isolate = getSharedPreferences("settings", 0)
             .getBoolean(dev.dnswhitelist.app.store.DeviceStore.AP_ISOLATE_PREF, true)
+        val blockOffTunnelDns = getSharedPreferences("settings", 0)
+            .getBoolean(dev.dnswhitelist.app.store.DeviceStore.BLOCK_OFF_TUNNEL_DNS_PREF, true)
         val summary = runCatching {
-            DnswlFirewall.apply(ShellIpt(), ifaces, flagOn, daemonPid == null, isolate)
+            DnswlFirewall.apply(
+                ShellIpt(), ifaces, flagOn, daemonPid == null, isolate,
+                blockOffTunnelDns,
+            )
         }.getOrNull()
         val line = when {
             summary == null -> "[!] firewall guard (daemon down): apply threw"
@@ -199,7 +204,13 @@ class DaemonSupervisorService : Service() {
                 // (an enabled plane's demotion + a swept v6 whitelist
                 // jump would otherwise leave tether v6 riding the
                 // confinement's tun+ RETURN unfiltered — fail-open)
-                runCatching { DnswlFirewall.restoreV6RejectPlane(ShellIpt()) }
+                runCatching {
+                    DnswlFirewall.restoreV6RejectPlane(
+                        ShellIpt(),
+                        getSharedPreferences("settings", 0).getBoolean(
+                            dev.dnswhitelist.app.store.DeviceStore.BLOCK_OFF_TUNNEL_DNS_PREF, true),
+                    )
+                }
                     .onFailure { logToDaemonLog("[!] firewall disable: the v6 REJECT restore threw — ${it.message}") }
                 confirmToggle() // the disable is confirmed: the daemon's own
                 // fail_open teardown left the confinement and the static

@@ -75,6 +75,19 @@ pub struct Config {
     /// same-BSS isolation; this guard covers cross-subnet and any
     /// routed path. Set the comment marker for dedup/reassert.
     pub ap_isolate: bool,
+    /// The off-tunnel DNS lockdown (DNSWL_OUTPUT's `:53`/`:853` REJECTs
+    /// for ANY uid, v4+v6): REJECT the phone's OWN dns egress over any
+    /// non-loopback, non-tunnel iface — netd/NetworkStack's
+    /// PROTECTED_FROM_VPN connectivity probes bypass VpnService even
+    /// under Always-on + block-without-VPN, so only an iptables layer
+    /// stops them. Default TRUE (the server posture). Toggle OFF for
+    /// the CLIENT-without-VPN role: the phone's own DNS then rides its
+    /// upstream (eth0/wlan0) through the tether server's whitelist
+    /// resolver. Firewall SHAPE: toggling clean-restarts the daemon
+    /// (NOT normalized in same_except_policy — the DNSWL_OUTPUT
+    /// contents change). Default ON; only an explicit JSON false turns
+    /// it off (mirrors ap_isolate's default-on shape).
+    pub block_off_tunnel_dns: bool,
     /// App-lifecycle fact recorded in the signed config (the
     /// Gatekeeper-gated boot-start toggle); the daemon takes no action
     /// on it (it cannot start its own app). Default ON — only an
@@ -196,6 +209,14 @@ pub fn from_slice(body: &[u8]) -> Result<Config, String> {
         // AP isolation: default ON (whitelist-only posture). Only an
         // explicit JSON false turns it off.
         ap_isolate: !matches!(get("AP_ISOLATE"), Some(crate::minijson::Json::Bool(false))),
+        // The off-tunnel DNS lockdown: default ON (the server posture).
+        // Only an explicit JSON false turns it off (the client-without-
+        // VPN role: the phone's own DNS rides its upstream through the
+        // server's whitelist resolver).
+        block_off_tunnel_dns: !matches!(
+            get("BLOCK_OFF_TUNNEL_DNS"),
+            Some(crate::minijson::Json::Bool(false))
+        ),
         // START_AT_BOOT: an APP-lifecycle fact recorded in the signed config
         // for auditability (the Gatekeeper-gated boot-start toggle); the
         // daemon itself takes no action on it. Default ON (the safe
@@ -243,6 +264,7 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         comment_mark: true, // probed at startup anyway
         ap_isolate: true,
         start_at_boot: true,
+        block_off_tunnel_dns: true,
     }
 }
 
@@ -957,6 +979,7 @@ pub fn test_cfg() -> Config {
         comment_mark: true,
         ap_isolate: true,
         start_at_boot: true,
+        block_off_tunnel_dns: true,
     }
 }
 

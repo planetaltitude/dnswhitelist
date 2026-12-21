@@ -1287,6 +1287,16 @@ class DnswlFirewallTest {
                 "update the builder AND the fixture together, never one alone",
             sections["output"], DnswlFirewall.outputRules(),
         )
+        // the toggle's OFF variant: ON minus exactly the four off-tunnel
+        // REJECTs (the client-without-VPN role)
+        assertEquals(
+            "the app's DNSWL_OUTPUT OFF variant drifted — the OFF shape " +
+                "must be the ON shape minus exactly the four REJECTs",
+            sections.getValue("output").filter {
+                    !it.endsWith("--dport 53 -j REJECT") && !it.endsWith("--dport 853 -j REJECT")
+                },
+            DnswlFirewall.outputRules(blockOffTunnelDns = false),
+        )
         assertEquals(
             "the app's confinement-candidate set drifted from " +
                 "guard_mirror.spec — update the list AND the fixture " +

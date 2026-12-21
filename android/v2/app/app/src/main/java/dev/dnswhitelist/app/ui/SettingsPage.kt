@@ -164,6 +164,63 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
                 .START_AT_BOOT_PREF, true))
         }
+        // The off-tunnel DNS lockdown row (directly under Start at boot):
+        // ON = the server posture. OFF = the client-without-VPN role.
+        var blockOffTunnelDns by remember {
+            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
+                .BLOCK_OFF_TUNNEL_DNS_PREF, true))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Block off-tunnel phone traffic", style = MaterialTheme.typography.bodyMedium)
+            }
+            Switch(
+                checked = blockOffTunnelDns,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "Off-tunnel lockdown: ON" else "Off-tunnel lockdown: OFF",
+                        onSuccess = {
+                            blockOffTunnelDns = want
+                            prefs.edit().putBoolean(
+                                dev.dnswhitelist.app.store.DeviceStore.BLOCK_OFF_TUNNEL_DNS_PREF,
+                                want,
+                            ).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish a stale teardown_policy
+                            // through a config re-sign
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, "keep_alive")
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} block_off_tunnel_dns=$want")
+                            // firewall SHAPE (DNSWL_OUTPUT contents change):
+                            // the daemon clean-restarts for fresh rules
+                            message = "config v${entry.version} signed (block_off_tunnel_dns=$want; daemon restarts)"
+                        },
+                        onError = { message = "config change failed: $it" },
+                    )
+                },
+            )
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Start at boot", style = MaterialTheme.typography.bodyMedium)
@@ -364,6 +421,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 },
             )
         }
+        Spacer(Modifier.height(16.dp))
+
         Spacer(Modifier.height(16.dp))
 
         Spacer(Modifier.height(16.dp))
