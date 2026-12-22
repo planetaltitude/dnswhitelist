@@ -1337,3 +1337,80 @@ mod integration {
         let _ = server2.join();
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════
+// THE PRODUCTION GOLDEN VECTORS: IANA's PUBLISHED root keys. The
+// root-anchors.xml (fetched live, 2026-12-22 — the day the validator's
+// anchor list gained KSK-2024) publishes each KSK's DNSKEY PublicKey,
+// its key tag, and its DS digest. Those three facts together pin
+// key_tag(), the DS digest input construction (canonical root name ++
+// rdata), the DNSKEY rdata assembly, AND the anchor list contents —
+// against the authoritative source, with no synthetic keys involved.
+// P2 note: RFC 4034 Appendix B has NO worked numeric example (only the
+// reference C code, which key_tag mirrors) — these published vectors
+// are strictly stronger pins.
+// ═════════════════════════════════════════════════════════════════════
+
+/// A minimal base64 decoder (RFC 4648, standard alphabet) — the daemon
+/// carries no base64 dependency and the vectors are self-contained.
+fn b64decode(s: &str) -> Vec<u8> {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let vals: Vec<usize> = s
+        .bytes()
+        .filter(|b| !(b" \n\r\t".contains(b) || *b == b'='))
+        .map(|b| alphabet.iter().position(|a| *a == b).expect("valid base64"))
+        .collect();
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let b3 = chunk.get(3).copied().unwrap_or(0) as u32;
+        let n = (b0 << 18) | (b1 << 12) | (b2 << 6) | b3;
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 { out.push(n as u8); }
+    }
+    out
+}
+
+#[test]
+fn the_root_anchors_published_keys_verify_tag_and_digest() {
+    // (label, key tag, the PUBLISHED PublicKey base64, the PUBLISHED DS digest)
+    let vectors: &[(&str, u16, &str, &str)] = &[
+        ("KSK-20326", 20326, "AwEAAaz/tAm8yTn4Mfeh5eyI96WSVexTBAvkMgJzkKTOiW1vkIbzxeF3+/4RgWOq7HrxRixHlFlExOLAJr5emLvN7SWXgnLh4+B5xQlNVz8Og8kvArMtNROxVQuCaSnIDdD5LKyWbRd2n9WGe2R8PzgCmr3EgVLrjyBxWezF0jLHwVN8efS3rCj/EWgvIWgb9tarpVUDK/b58Da+sqqls3eNbuv7pr+eoZG+SrDK6nWeL3c6H5Apxz7LjVc1uTIdsIXxuOLYA4/ilBmSVIzuDWfdRUfhHdY6+cn8HFRm+2hM8AnXGXws9555KrUB5qihylGa8subX2Nn6UwNR1AkUTV74bU=", "e06d44b80b8f1d39a95c0b0d7c65d08458e880409bbc683457104237c7f8ec8d"),
+        ("KSK-38696", 38696, "AwEAAa96jeuknZlaeSrvyAJj6ZHv28hhOKkx3rLGXVaC6rXTsDc449/cidltpkyGwCJNnOAlFNKF2jBosZBU5eeHspaQWOmOElZsjICMQMC3aeHbGiShvZsx4wMYSjH8e7Vrhbu6irwCzVBApESjbUdpWWmEnhathWu1jo+siFUiRAAxm9qyJNg/wOZqqzL/dL/q8PkcRU5oUKEpUge71M3ej2/7CPqpdVwuMoTvoB+ZOT4YeGyxMvHmbrxlFzGOHOijtzN+u1TQNatX2XBuzZNQ1K+s2CXkPIZo7s6JgZyvaBevYtxPvYLw4z9mR7K2vaF18UYH9Z9GNUUeayffKC73PYc=", "683d2d0acb8c9b712a1948b27f741219298d0a450d612c483af444a4c0fb2b16"),
+    ];
+    for (name, want_tag, pubkey_b64, want_digest) in vectors {
+        // DNSKEY rdata = flags(257=SEP|zone) | protocol(3) | algorithm(8) | pubkey
+        let pubkey = b64decode(pubkey_b64);
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&257u16.to_be_bytes());
+        rdata.push(3);
+        rdata.push(8);
+        rdata.extend_from_slice(&pubkey);
+        let key = parse_dnskey(&rdata).expect("the published key must parse");
+        assert_eq!(key.flags, 257);
+        assert_eq!(key.algorithm, ALG_RSASHA256);
+        assert_eq!(key_tag(&rdata), *want_tag, "{name}: the published key tag");
+        let ds = DsRecord {
+            key_tag: *want_tag,
+            algorithm: ALG_RSASHA256,
+            digest_type: 2,
+            digest: unhex(want_digest),
+        };
+        assert!(
+            ds_digest_matches(".", &key, &ds),
+            "{name}: the published DS digest must match the computed one"
+        );
+        // AND the production anchor list must carry exactly this key
+        assert!(
+            ROOT_ANCHORS.iter().any(|(t, alg, d)| {
+                *t == *want_tag
+                    && *alg == ALG_RSASHA256
+                    && d[..] == ds.digest[..]
+            }),
+            "{name}: the embedded anchor list must carry the published key"
+        );
+    }
+}
