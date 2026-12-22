@@ -504,7 +504,7 @@ fn rsa_verify(rrsig: &Rrsig, data: &[u8], key: &DnskeyRecord, sha512: bool) -> R
     if nbits < 512 {
         return Err(format!("rsa modulus {nbits} bits < 512"));
     }
-    let pub_key = rsa::RsaPublicKey::new(n, e).map_err(|err| format!("rsa key rejected: {err}"))?;
+    let pub_key = rsa::PublicKey::new(n, e).map_err(|err| format!("rsa key rejected: {err}"))?;
     let sig = rsa::pkcs1v15::Signature::try_from(rrsig.signature.as_slice())
         .map_err(|_| "rsa signature parse failed".to_string())?;
     // rsa 0.10 dropped the auto-hashing Verifier — hash here, verify prehashed
