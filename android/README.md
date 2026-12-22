@@ -10,6 +10,10 @@ Full app documentation (architecture, security model, troubleshooting,
 test plan): [`v2/README.md`](v2/README.md) and
 [`v2/docs/`](v2/docs/).
 
+New here? The step-by-step daily-use walkthrough (Ethernet tether +
+enrolling a security key for encrypted exports) lives in
+[`v2/docs/GETTING_STARTED.md`](v2/docs/GETTING_STARTED.md).
+
 This README is the end-to-end device guide: how to build the rooted phone,
 what to install on it, and how the pieces are developed.
 
