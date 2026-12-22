@@ -479,6 +479,28 @@ cmd_build() {
       SIGNED=""
     fi
   fi
+  # Apps WITHOUT a bundled daemon (the redteam) have no content hash to
+  # compare — use TIME: a signed APK older than THIS build's unsigned
+  # output was signed for DIFFERENT bytes. (Caught live: the v0.1.4
+  # build restaged the Dec-15 signed rc1 APK — a valid YubiKey
+  # signature over the OLD suite — as the new version's release
+  # artifact.)
+  if [ -f "$SIGNED" ] && [ -z "$JNILIBS_SO" ] && [ -f "$UNSIGNED" ] \
+     && [ "$SIGNED" -ot "$UNSIGNED" ]; then
+    echo "[!] $SIGNED predates this build's unsigned APK (signed for DIFFERENT bytes) — stale; not staging it."
+    echo "    Run: cd android/v2 && ./sign.sh $APP   (sign the FRESH unsigned apk), then re-run this build."
+    SIGNED=""
+  fi
+  # A DECLINED release APK must not linger: a previous build's staged
+  # release.apk (and its sidecar) would otherwise survive in the stage
+  # AND be hashed into SHA256SUMS.txt — the stage advertising checksums
+  # for bytes the pipeline just refused to stage. (Caught live on the
+  # redteam v0.1.4 stage.) NOTE: $SIGNED is always a PATH (set by
+  # resolve_app whether or not the file exists) — the purge condition
+  # is file-existence, not string emptiness.
+  if [ ! -f "$SIGNED" ]; then
+    rm -f "$STAGE/$PREFIX-release.apk" "$STAGE/$PREFIX-release.apk.asc"
+  fi
   if [ -f "$SIGNED" ]; then
     cp "$SIGNED" "$STAGE/$PREFIX-release.apk"
     rm -f "$STAGE/$PREFIX-release.apk.asc"
