@@ -788,15 +788,36 @@ cmd_publish() {
   local RT_STAGE="$STAGE" RT_VERSION="$VERSION" RT_PREFIX="$PREFIX"
   [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $MAIN_VERSION"
   [ -d "$RT_STAGE" ] || die "$RT_STAGE missing — run: scripts/release.sh build $RT_VERSION redteam"
-  # The staged notes must be NON-EMPTY: a 0-byte RELEASE_NOTES.md here is
-  # the leftover of a build that died at the notes-extraction guard (the
-  # awk redirect creates the file before the die). GitHub rejects empty
-  # asset uploads with the cryptic "HTTP 400: Bad Content-Length" — die
-  # here with the actual cause instead.
+  # THE NOTES SELF-HEAL: the tracked living doc is the source of truth
+  # (the build step's comment says the same) — publish RE-EXTRACTS the
+  # version's section instead of trusting a possibly-stale staged copy.
+  # The stale-stage case that forced this: a build dies at the notes
+  # guard, its awk redirect leaves a 0-byte staged file, and a
+  # subsequent RELEASE_RETAG=1 publish uploads it — GitHub rejects
+  # empty asset uploads with the cryptic "HTTP 400: Bad Content-Length".
+  # Extraction empty → the staged file stands (the RELEASE_RENOTES seed
+  # path); BOTH empty → die with the actual cause.
+  VC_NOTES="$REPO_ROOT/android/v2/releases/RELEASE_NOTES.md"
+  if [ -f "$VC_NOTES" ]; then
+    local extracted="$MAIN_STAGE/.RELEASE_NOTES.extracted"
+    awk -v pat="^## v$(notes_base_version "$main_ver")([[:space:]]|\$)" '
+      $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
+      found && /^## / { exit }
+      found { print }
+    ' "$VC_NOTES" > "$extracted"
+    if [ -s "$extracted" ]; then
+      mv "$extracted" "$MAIN_STAGE/RELEASE_NOTES.md"
+      echo "[+] publish re-extracted the v$(notes_base_version "$main_ver") notes from the living doc (stale-stage self-heal)"
+    else
+      rm -f "$extracted"
+      echo "[!] warning: no '## v$(notes_base_version "$main_ver")' section in $VC_NOTES — keeping the staged notes as-is"
+    fi
+  fi
+  # Last line of defense (both sources empty = nothing to upload):
   if [ -f "$MAIN_STAGE/RELEASE_NOTES.md" ] && [ ! -s "$MAIN_STAGE/RELEASE_NOTES.md" ]; then
-    die "$MAIN_STAGE/RELEASE_NOTES.md is EMPTY (a stale stage from a failed build) — \
-re-run: scripts/release.sh build $MAIN_VERSION (the notes for v$(notes_base_version "$main_ver") \
-must exist in android/v2/releases/RELEASE_NOTES.md)"
+    die "$MAIN_STAGE/RELEASE_NOTES.md is EMPTY — write the v$(notes_base_version "$main_ver") notes \
+in android/v2/releases/RELEASE_NOTES.md (or seed the stage; GitHub rejects empty \
+asset uploads with 'HTTP 400: Bad Content-Length')"
   fi
   local n_main n_rt
   n_main=$(ls -1 "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk 2>/dev/null | wc -l)
