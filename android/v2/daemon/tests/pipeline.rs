@@ -1064,3 +1064,106 @@ fn v6_retention_sweep_matches_the_v4_rules() {
     let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS + 2);
     assert_eq!((kept, removed.len()), (0, 1));
 }
+
+// ---------------- THE BOGON GATE (DNS-learned destinations) ----------------
+// A poisoned upstream or a whitelisted zone publishing private space must
+// never earn a FORWARD hole into private networks. Static IP-grant entries
+// (user-typed) bypass this deliberately — these tests pin the learned path.
+
+#[test]
+fn allow_pair_refuses_private_v4_destinations() {
+    for ip in [
+        "192.168.1.1",   // the phone's own LAN is the classic prize
+        "10.1.2.3",
+        "172.16.9.9",
+        "172.31.255.254",
+        "100.64.0.9",    // CGNAT — also the Tailscale plane
+        "169.254.169.254", // cloud metadata shape
+        "127.0.0.2",     // loopback
+        "0.0.0.1",
+        "224.0.0.5",
+        "255.255.255.254",
+    ] {
+        let mut p = make_pipeline(&["example.test"], 8);
+        let mut sink = RecordingSink { pairs: Vec::new() };
+        match p.allow_pair(&mut sink, "192.168.43.9", ip, "example.test") {
+            PairInsert::InvalidIp(msg) => {
+                assert!(
+                    msg.contains("bogon destination"),
+                    "{}: wrong refusal text {:?}",
+                    ip,
+                    msg
+                );
+            }
+            other => panic!("{} must NOT learn a pair, got {:?}", ip, other),
+        }
+        assert!(
+            sink.pairs.is_empty(),
+            "{} reached the kernel sink!",
+            ip
+        );
+        assert!(p.dns_seen.is_empty(), "{} entered dns_seen!", ip);
+    }
+}
+
+#[test]
+fn allow_pair_refuses_private_v6_destinations() {
+    for (client, ip) in [
+        ("2001:db8::9", "::1"),
+        ("2001:db8::9", "fe80::1"),
+        ("2001:db8::9", "fc00::9"),
+        ("2001:db8::9", "fd12:3456:789a::1"),
+        ("2001:db8::9", "ff02::1"),
+        ("2001:db8::9", "::ffff:10.0.0.1"),  // v4-mapped private
+        ("2001:db8::9", "64:ff9b::c0a8:101"), // NAT64 → 192.168.1.1
+    ] {
+        let mut p = make_pipeline(&["example.test"], 8);
+        let mut sink = RecordingSink { pairs: Vec::new() };
+        match p.allow_pair(&mut sink, client, ip, "example.test") {
+            PairInsert::InvalidIp(msg) => {
+                assert!(
+                    msg.contains("bogon destination"),
+                    "{}: wrong refusal text {:?}",
+                    ip,
+                    msg
+                );
+            }
+            other => panic!("{} must NOT learn a pair, got {:?}", ip, other),
+        }
+        assert!(p.dns_seen.is_empty(), "{} entered dns_seen!", ip);
+    }
+}
+
+#[test]
+fn allow_pair_still_accepts_public_destinations_and_real_clients() {
+    let mut p = make_pipeline(&["example.test"], 8);
+    let mut sink = RecordingSink { pairs: Vec::new() };
+    for (client, ip) in [
+        ("192.168.43.9", "1.2.3.4"),        // the classic pair
+        ("192.168.43.9", "8.8.8.8"),
+        ("192.168.43.9", "198.51.100.7"),   // TEST-NET: unroutable, NOT a bogon
+        ("2001:db8::9", "2606:4700::1111"), // v6 pair stays open
+        ("2001:db8::9", "::ffff:8.8.8.8"),  // v4-mapped public
+        ("2001:db8::9", "64:ff9b::808:808"), // NAT64 → 8.8.8.8
+    ] {
+        match p.allow_pair(&mut sink, client, ip, "example.test") {
+            PairInsert::Inserted { .. } => {}
+            other => panic!("({},{}) must still insert, got {:?}", client, ip, other),
+        }
+    }
+    assert_eq!(p.dns_seen.len(), 6);
+}
+
+#[test]
+fn self_pair_check_still_precedes_the_bogon_gate() {
+    // client == resolved (tether subnet shape): SelfPair, not a bogon
+    // refusal — the outcome is the same (no pair), the classification
+    // is pinned so the ordering can't silently flip.
+    let mut p = make_pipeline(&["example.test"], 8);
+    let mut sink = RecordingSink { pairs: Vec::new() };
+    assert!(matches!(
+        p.allow_pair(&mut sink, "192.168.43.9", "192.168.43.9", "example.test"),
+        PairInsert::SelfPair
+    ));
+    assert!(p.dns_seen.is_empty());
+}

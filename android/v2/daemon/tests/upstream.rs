@@ -107,3 +107,87 @@ fn test_short_query_rejected_locally() {
         None
     );
 }
+
+// ---------------- THE DNSSEC DO-BIT RELAY ----------------
+
+/// A base query plus a well-formed EDNS0 OPT RR (arcount patched).
+fn query_with_opt(do_set: bool) -> Vec<u8> {
+    let mut q = query("test.example", 0x1234);
+    q[11] += 1; // ARCOUNT 0 → 1
+    q.extend_from_slice(&[0x00]); // root owner name
+    q.extend_from_slice(&41u16.to_be_bytes()); // OPT
+    q.extend_from_slice(&1232u16.to_be_bytes()); // UDP payload size (class)
+    let flags: u32 = if do_set { 0x0000_8000 } else { 0 };
+    q.extend_from_slice(&flags.to_be_bytes()); // TTL = ext-rcode|version|flags
+    q.extend_from_slice(&0u16.to_be_bytes()); // rdlen
+    q
+}
+
+fn opt_flags_byte_offset() -> usize {
+    let base = 12 + encode_name("test.example").len() + 4; // header + question
+    base + 1 + 6 // OPT name + TYPE(2)+CLASS(2) → flags hi-byte sits at +6
+}
+
+#[test]
+fn do_bit_set_on_existing_opt() {
+    let q = query_with_opt(false);
+    let patched = ensure_edns_do(&q);
+    let at = opt_flags_byte_offset();
+    assert_eq!(q[at], 0x00, "precondition: DO clear");
+    assert_eq!(patched[at], 0x80, "DO must be set");
+    // everything else byte-identical
+    let mut expected = q.clone();
+    expected[at] = 0x80;
+    assert_eq!(patched.as_ref(), &expected[..]);
+}
+
+#[test]
+fn do_bit_already_set_is_untouched() {
+    let q = query_with_opt(true);
+    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn query_without_opt_is_untouched() {
+    // appending an OPT would raise the upstream's response ceiling past
+    // the 512-byte classic limit for a client that never declared a
+    // larger buffer — the relay must NOT do that.
+    let q = query("test.example", 0x1234);
+    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn malformed_queries_are_untouched() {
+    // truncated header
+    assert!(matches!(
+        ensure_edns_do(&[0u8; 6]),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    // QDCOUNT points past the buffer
+    let mut q = query("test.example", 0x1234);
+    q[5] = 9;
+    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+    // ARCOUNT names an RR whose rdlength runs past the buffer
+    let mut q = query_with_opt(false);
+    *q.last_mut().unwrap() = 0xff;
+    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn dangling_section_counts_fail_closed() {
+    // ARCOUNT declares 2 RRs but only the OPT is present: the walker
+    // cannot complete the declared walk → unchanged (never guesses).
+    let mut q = query_with_opt(false);
+    q[11] += 1; // ARCOUNT now lies (2 declared, 1 present)
+    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+}
+
+#[test]
+fn patched_query_still_echoes_for_reply_matching() {
+    let q = ensure_edns_do(&query_with_opt(false)).into_owned();
+    let resp = response("test.example", 0x1234, [1, 2, 3, 4]);
+    assert!(
+        response_matches_query(&resp, 0x1234, &q),
+        "the DO patch must not break the ID+question echo check"
+    );
+}

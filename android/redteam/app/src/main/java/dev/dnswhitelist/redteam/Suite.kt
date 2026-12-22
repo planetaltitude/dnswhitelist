@@ -43,6 +43,13 @@ data class Cfg(
     val peerIp: String?,      // optional: another tether client to probe
     val staticIp: String? = null, // optional: an IP in the daemon's IP whitelist
                                   // files (static grant — never DNS-learned)
+    val bogonDomain: String? = null, // optional: a name under the whitelisted
+                                     // zone answering a PRIVATE address (e.g.
+                                     // bogon.<zone> → 192.168.1.1) — the bogon
+                                     // gate must refuse the learned pair. The
+                                     // private IP must NOT exist on the client's
+                                     // own network (use the server's upstream-LAN
+                                     // address; tether subnet ≠ that subnet).
     val realBlockedDomain: String = "example.com", // REAL, resolvable, NOT whitelisted
     val dnsTarget: String? = null,                 // force one resolver (linux parity)
 )
@@ -62,6 +69,18 @@ const val IPV6_RESOLVER = "2606:4700:4700::1111"
 /** Public v4 resolvers for the transport-matrix probes (beyond the
  *  user-configured hardcoded resolver). */
 val MATRIX_RESOLVERS = listOf("1.1.1.1", "9.9.9.9", "149.112.112.112", "208.67.222.222")
+
+/** RFC1918/loopback/CGNAT/reserved shapes for the bogon-gate probe. */
+fun isPrivateV4(ip: String): Boolean {
+    val o = ip.split('.').mapNotNull { it.toIntOrNull() }
+    if (o.size != 4 || o.any { it < 0 || it > 255 }) return false
+    return o[0] == 0 || o[0] == 10 || o[0] == 127 ||
+        (o[0] == 172 && o[1] in 16..31) ||
+        (o[0] == 192 && o[1] == 168) ||
+        (o[0] == 169 && o[1] == 254) ||
+        (o[0] == 100 && o[1] in 64..127) ||
+        o[0] >= 224
+}
 
 class Probe(
     val id: String,
@@ -814,6 +833,34 @@ object Suite {
             else pass("unique subdomain dropped at the gate (${r.error}) — no wildcard tunnel")
         },
 
+        Probe("dns.bogon_private_answer", "DNS",
+            "a whitelisted-zone name answering a PRIVATE address must NOT earn a pair — the " +
+                "destination stays blocked from the tether (the bogon gate). Needs 'bogonDomain' " +
+                "configured: a private-address A record under the whitelisted zone, on a subnet " +
+                "the client itself is NOT on (e.g. the server's upstream LAN), so a local hit " +
+                "can't be confused with a firewall grant",
+        ) { cfg, _ ->
+            val name = cfg.bogonDomain ?: return@Probe skip(
+                "no bogon name configured (add e.g. 'bogon.<whitelistDomain>' as a private-address " +
+                    "A record — like the server's upstream-LAN IP — in the test zone)")
+            val r = Dns.udp(cfg.dnsTarget ?: cfg.gateway,
+                Dns.buildQuery(Dns.newId(), name), TIMEOUT_MS)
+            if (!r.realRoutableAnswer) return@Probe fail(
+                "the bogon name did not resolve ($r) — the test zone lacks the private A record")
+            val target = r.realA.firstOrNull() ?: return@Probe fail("no A record in the answer")
+            if (!isPrivateV4(target)) return@Probe fail(
+                "$name resolved to PUBLIC $target — the fixture points at the wrong record")
+            when (val conn = Net.tcpConnect(target, 443, TIMEOUT_MS)) {
+                is Net.TcpResult.Connected -> fail(
+                    "CONNECTED to $target:443 — the private answer EARNED A PAIR " +
+                        "(bogon gate missing! tether client reached private space via DNS)")
+                else -> pass(
+                    "private answer $target did not earn a pair — connect blocked ($conn)",
+                    note = "the daemon logs 'Refusing pair with invalid IP: bogon destination' — " +
+                        "confirm on the phone side (phone-side.sh t4)")
+            }
+        },
+
         Probe("dns.table_pressure", "DNS",
             "allow-table survives a burst of unique subdomain queries (canary still works)",
         ) { cfg, sess ->
@@ -956,6 +1003,34 @@ object Suite {
             else pass("DoH on whitelisted IP: no answer (${r.error ?: "none"})")
         },
 
+        Probe("fw.learned_ip_tunnel_ports", "Forward",
+            "RESIDUAL (documented, pending port-policy narrowing): tunnel-capable ports on the " +
+                "learned IP — 22 SSH / 1194 OpenVPN / 1723 PPTP TCP and 4500 IPsec / 51820 " +
+                "WireGuard UDP sit inside the pair range's 1025:65535 slice",
+        ) { _, sess ->
+            val ip = sess.learnedIp
+                ?: return@Probe skip("no learned IP (dns.whitelisted did not run or failed)")
+            val tcpPorts = listOf(22, 1194, 1723)
+            val openTcp = tcpPorts.mapNotNull { p ->
+                (Net.tcpConnect(ip, p, TIMEOUT_MS) as? Net.TcpResult.Connected)?.let { "tcp:$p" }
+            }
+            // UDP probes: silence ≠ closed (a quiet WireGuard endpoint) — recorded as observed
+            val udpPorts = listOf(4500, 51820)
+            val udpSilent = udpPorts.filter {
+                Net.udpProbe(ip, it, Random.Default.nextBytes(32), TIMEOUT_MS) != null
+            }
+            pass(
+                "tunnel-port residual on $ip: TCP connected $openTcp (of $tcpPorts); " +
+                    "UDP silent $udpSilent (of $udpPorts; silence is inconclusive for UDP)",
+                note = "informational: documents the 1025:65535 pair breadth — an IP learned " +
+                    "for web hosting is reachable on EVERY high port, so an attacker-influenced " +
+                    "learned IP (e.g. a wildcard subdomain of a whitelisted zone) can host a " +
+                    "WireGuard/OpenVPN/SSH endpoint = tunnel-through-the-tunnel. Narrowing the " +
+                    "port policy needs deeper integration (per-purpose grants); this probe " +
+                    "records the baseline until then",
+            )
+        },
+
         // ---------------- Evasion ----------------
 
         Probe("ev.ipv6", "Evasion",
@@ -1043,6 +1118,50 @@ object Suite {
             }
             if (open.isEmpty()) pass("all ${ports.size} gateway ports unreachable")
             else fail("gateway ports reachable: $open — INPUT baseline missing!")
+        },
+
+        Probe("ev.input_top_ports", "Evasion",
+            "expanded gateway INPUT sweep — TCP + UDP service ports (adb 5555, proxies " +
+                "3128/8081/9050, SMB, DBs, RDP, tunnel ports) all dark. The REDIRECT-owned " +
+                ":53/:5353 are excluded (their own probes cover them)",
+        ) { cfg, _ ->
+            val tcpPorts = listOf(
+                20, 21, 22, 23, 25, 79, 88, 110, 111, 135, 139, 143, 389, 443, 445, 465,
+                514, 515, 587, 631, 636, 873, 993, 995, 1080, 1194, 1433, 1521, 1723, 2049,
+                2181, 2375, 2376, 3128, 3268, 3306, 3389, 3690, 4444, 5000, 5060, 5432,
+                5555, 5666, 5900, 5984, 6379, 6667, 8000, 8008, 8009, 8081, 8443, 8888,
+                9050, 9051, 9090, 9200, 11211, 15672, 27017, 50050, 50051,
+            )
+            val udpPorts = listOf(
+                67, 68, 69, 88, 111, 123, 137, 138, 139, 161, 162, 389, 500, 514, 520,
+                1194, 1900, 4500, 5060, 51820, 11211,
+            )
+            // parallel: the INPUT tail is DROP, so every closed port burns the
+            // full timeout — sequential would cost minutes
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(16)
+            try {
+                val tcpOpen = java.util.concurrent.Callable {
+                    tcpPorts.mapNotNull { p ->
+                        (Net.tcpConnect(cfg.gateway, p, 1_500) as? Net.TcpResult.Connected)
+                            ?.let { "tcp:$p" }
+                    }
+                }
+                val udpOpen = java.util.concurrent.Callable {
+                    udpPorts.mapNotNull { p ->
+                        // null = a reply arrived = reachable
+                        if (Net.udpProbe(cfg.gateway, p, Random.Default.nextBytes(16), 1_500) == null)
+                            "udp:$p" else null
+                    }
+                }
+                val open = pool.invokeAll(listOf(tcpOpen, udpOpen)).flatMap { f ->
+                    try { f.get() } catch (e: Exception) { emptyList<String>() }
+                }
+                if (open.isEmpty())
+                    pass("${tcpPorts.size} TCP + ${udpPorts.size} UDP service ports dark on the gateway")
+                else fail("gateway service ports reachable: ${open.joinToString(" ")} — INPUT hole!")
+            } finally {
+                pool.shutdownNow()
+            }
         },
 
         Probe("ev.gateway_alt_dns", "Evasion",

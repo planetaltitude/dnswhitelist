@@ -138,3 +138,31 @@ and :5353). Sequence:
   persistence by design).
 - App started after reboot: full F1 flow (republish last signature,
   zero prompts).
+
+## Stage 8 — red-team suite (the client-perspective black-box probes)
+
+The `android/redteam` app probes the firewall FROM a tethered client —
+the attack surface an untrusted tether device actually has. Its shape is
+pinned by `android/redteam/suite_parity.spec` (the registry fixture).
+The hardening-wave additions (feature/bogon-dnssec-redteam):
+
+- `dns.bogon_private_answer` — a whitelisted-zone name answering a
+  PRIVATE address must not earn a pair (the daemon-side bogon gate in
+  `pipeline.rs::allow_pair` / `grammar::bogon_destination_reason`).
+  SKIPs until `bogonDomain` is configured: add a private-address A
+  record under the test zone, on a subnet the CLIENT is not on (the
+  server's upstream LAN is ideal) so a local hit can't be confused with
+  a grant. Confirm the refusal in the phone log (`phone-side.sh` t4).
+- `fw.learned_ip_tunnel_ports` — informational: documents the
+  `1025:65535` pair-range residual (SSH/OpenVPN/WireGuard ports ride a
+  learned IP). The planned fix needs deeper integration (per-purpose
+  grants); this probe records the baseline until then.
+- `ev.input_top_ports` — expanded gateway INPUT sweep (adb 5555,
+  proxies, SMB, DBs, RDP, tunnel ports; the REDIRECT-owned :53/:5353
+  are excluded) — regression guard for the fail-closed INPUT tail.
+
+Phone-side harness (the surface the client cannot see):
+`android/redteam/phone-side.sh` — run as root on the server phone
+(usage in the header): daemon kill -9 persistence/restart semantics,
+guard-chain flush → watchdog repair timing, direct `:5353`
+off-REDIRECT delivery, and the bogon-gate log confirmation.

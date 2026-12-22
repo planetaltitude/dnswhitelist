@@ -2487,7 +2487,12 @@ pub fn run_query_split(
             crate::dns_wire::build_blocked_response(id, &qname, qtype)
         }
         crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {
-            match crate::upstream::query_upstream(upstream, query) {
+            // DNSSEC DO-bit relay (advisory — see upstream::ensure_edns_do):
+            // when the client's query already carries EDNS0, request the
+            // upstream's DNSSEC material; responses without it are served
+            // exactly as before (no validation, no requirement).
+            let query = crate::upstream::ensure_edns_do(query);
+            match crate::upstream::query_upstream(upstream, &query) {
                 Some(up) => {
                     // THE V6 AAAA POLICY: AAAA answers are served only to
                     // v6-transport queries (the client's v6 source is the

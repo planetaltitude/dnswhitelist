@@ -193,6 +193,17 @@ impl Pipeline {
         } else if !(valid_ipv4(client_ip) && valid_ipv4(resolved_ip)) {
             return PairInsert::InvalidIp(format!("{} <-> {}", client_ip, resolved_ip));
         }
+        // THE BOGON GATE (resolved leg only — the client leg is the
+        // tether's own RFC1918 subnet by design): a DNS-learned answer
+        // must never open private space. Static IP-grant entries are
+        // user-typed config and bypass this deliberately (see
+        // grammar::bogon_destination_reason).
+        if let Some(reason) = crate::grammar::bogon_destination_reason(resolved_ip) {
+            return PairInsert::InvalidIp(format!(
+                "bogon destination {} ({})",
+                resolved_ip, reason
+            ));
+        }
         let key = (client_ip.to_string(), resolved_ip.to_string());
         self.lru_clock += 1;
         if self.dns_seen.contains_key(&key) {

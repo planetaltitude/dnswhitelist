@@ -5,7 +5,7 @@
 # Adding a family: a new section + the groups/prefixes lines.
 # Forgetting = the shape tests fail naming the stale line.
 groups = DNS,Forward,Icmp,C2,Evasion,Fuzz,Fail-closed  # first-appearance = run order
-total = 122
+total = 125
 prefixes = dns,fw,ev,fc,icmp,fuzz,c2
 
 [app-parity]  # 19 — 1:1 with Suite.kt's original set (the linux twin's APP_PARITY_IDS)
@@ -143,3 +143,8 @@ icmp.static_ip
 c2.txt_beacon_series
 c2.hardcoded_4444
 c2.whitelisted_aaaa
+
+[hardening-wave]  # 3 — the bogon gate + residual documentation (feature/bogon-dnssec-redteam)
+dns.bogon_private_answer     # SKIPs until 'bogonDomain' is configured (private A record in the test zone)
+fw.learned_ip_tunnel_ports   # informational: the 1025:65535 residual — tunnel ports ride learned pairs
+ev.input_top_ports           # expanded gateway INPUT sweep (adb/proxy/SMB/DB/tunnel ports)

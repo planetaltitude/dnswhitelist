@@ -41,3 +41,103 @@ pub fn query_upstream(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
     }
     None
 }
+
+/// THE DNSSEC DO-BIT RELAY — request, never require. When the CLIENT's
+/// query already carries an EDNS0 OPT RR, its DO flag is set before the
+/// query is forwarded, so a DNSSEC-signing upstream returns the
+/// signature material alongside the answers. The daemon never VALIDATES
+/// (no RRSIG checking): DNSSEC here is advisory hardening groundwork —
+/// the whitelist gate remains the IP-plane, and a response without
+/// DNSSEC data is served exactly as before (no requirement, no
+/// behavioral change on the answer path; RRSIG/OPT records are skipped
+/// by the A/AAAA extractors).
+///
+/// Queries WITHOUT an OPT pass through untouched: appending one would
+/// raise the upstream's response ceiling past the classic 512-byte
+/// limit on a path whose client never declared a larger buffer (a
+/// truncation/fragmentation hazard we deliberately avoid). Malformed
+/// input is returned unchanged — never panics, never blocks the
+/// resolve path.
+pub fn ensure_edns_do(query: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if query.len() < 12 {
+        return std::borrow::Cow::Borrowed(query);
+    }
+    let qdcount = u16::from_be_bytes([query[4], query[5]]) as usize;
+    let rr_total = u16::from_be_bytes([query[6], query[7]]) as usize
+        + u16::from_be_bytes([query[8], query[9]]) as usize
+        + u16::from_be_bytes([query[10], query[11]]) as usize;
+    // walk the question section
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        match skip_name(query, offset) {
+            Some(next) => offset = next,
+            None => return std::borrow::Cow::Borrowed(query),
+        }
+        offset += 4; // qtype + qclass
+        if offset > query.len() {
+            return std::borrow::Cow::Borrowed(query);
+        }
+    }
+    // walk answer/authority/additional, find the FIRST OPT RR (EDNS0:
+    // at most one OPT per message; first-match is sufficient)
+    let mut opt_flags_byte: Option<usize> = None;
+    for _ in 0..rr_total {
+        let after_name = match skip_name(query, offset) {
+            Some(next) => next,
+            None => return std::borrow::Cow::Borrowed(query),
+        };
+        if after_name + 10 > query.len() {
+            return std::borrow::Cow::Borrowed(query);
+        }
+        let rr_type = u16::from_be_bytes([query[after_name], query[after_name + 1]]);
+        let rdlength = u16::from_be_bytes([query[after_name + 8], query[after_name + 9]]) as usize;
+        if rr_type == 41 && opt_flags_byte.is_none() {
+            // RR wire: NAME TYPE CLASS TTL RDLEN — the TTL's flags half
+            // spans after_name+6..+8; DO is the high bit of byte +6.
+            opt_flags_byte = Some(after_name + 6);
+        }
+        offset = after_name + 10 + rdlength;
+        if offset > query.len() {
+            return std::borrow::Cow::Borrowed(query);
+        }
+    }
+    match opt_flags_byte {
+        Some(at) if query[at] & 0x80 == 0 => {
+            let mut patched = query.to_vec();
+            patched[at] |= 0x80; // DO (DNSSEC OK) flag
+            std::borrow::Cow::Owned(patched)
+        }
+        // absent OPT, DO already set, or unparseable → unchanged
+        _ => std::borrow::Cow::Borrowed(query),
+    }
+}
+
+/// Skip a wire-format name (labels or compression pointers) with the
+/// standard jump guard; returns the offset PAST the name. Local to this
+/// module — dns_wire's walkers are private and return parsed names we
+/// don't need here.
+fn skip_name(data: &[u8], start: usize) -> Option<usize> {
+    let mut offset = start;
+    let mut jumps = 0usize;
+    loop {
+        if offset >= data.len() {
+            return None;
+        }
+        let len = data[offset] as usize;
+        if len & 0xC0 == 0xC0 {
+            if offset + 2 > data.len() {
+                return None;
+            }
+            let ptr = ((len & 0x3F) << 8) | data[offset + 1] as usize;
+            if ptr >= offset || jumps > 32 {
+                return None; // forward/self pointer or loop
+            }
+            offset = ptr;
+            jumps += 1;
+        } else if len == 0 {
+            return Some(offset + 1);
+        } else {
+            offset += 1 + len;
+        }
+    }
+}
