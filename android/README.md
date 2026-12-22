@@ -210,6 +210,28 @@ daemon start if your network differs.
    daemon startup, including after vpnhotspot renumbers the network — the
    daemon needs no per-session configuration.
 
+### Trust boundaries and phone-side hygiene
+
+The whitelist is a TETHER-plane control — know what it does NOT cover:
+
+- **Phone-local apps are outside the whitelist plane.** Pair rules are
+  FORWARD-only (tether clients); the phone's own apps resolve via the
+  in-tunnel resolver and are governed by AFWall+ and GrapheneOS
+  permissions, not the whitelist. Deny unvetted apps in AFWall+, and
+  run untrusted apps in a secondary GrapheneOS user profile.
+- **A malicious app can capture the VPN slot.** Android has one VPN
+  slot: a shady "free VPN" install becomes the upstream for the phone
+  AND the tether — and the daemon's trusted DNS upstream moves with
+  it. This is why app-install hygiene is part of the security model.
+  (The DNSSEC validation layer — when enabled — closes the poisoning
+  chain for signed zones; see `v2/docs/`.)
+- **Root-plane hygiene is procedural.** Any su grant or Magisk module
+  is arbitrary root code: it can flush the `DNSWL_*`/`WHITELIST*`
+  chains or kill the daemon. The watchdog re-asserts rules and the
+  `firewall_ready` gate keeps queries dark mid-flush
+  (`android/redteam/phone-side.sh` t2 measures the window) — but the
+  hygiene rule stands: audit `su` grants, install no unvetted modules.
+
 ### DNS Whitelist
 
 1. Install the app — either channel carries the SAME YubiKey-signed APK:

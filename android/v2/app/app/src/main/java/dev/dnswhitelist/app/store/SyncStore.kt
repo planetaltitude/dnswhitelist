@@ -56,8 +56,17 @@ object SyncStore {
 
     // ── the checkbox ────────────────────────────────────────────────
 
+    /**
+     * The export-encryption default. AUTO-ON when recipients are
+     * enrolled (the whole point of enrolling a security key is
+     * encrypted exports — plaintext exports of whitelist + logs in
+     * Downloads are readable by any storage app) and OFF otherwise
+     * (an on-but-unusable posture). An explicit checkbox toggle
+     * always wins: setEncryptLogEnabled persists the user's choice
+     * and this default only applies when the pref is absent.
+     */
     fun encryptLogEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(PREF_ENCRYPT, false)
+        prefs(context).getBoolean(PREF_ENCRYPT, recipients(context).isNotEmpty())
 
     fun setEncryptLogEnabled(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean(PREF_ENCRYPT, on).apply()

@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.topjohnwu.superuser.Shell
@@ -62,6 +63,9 @@ fun LogsPage(state: WhitelistState) {
     var lines by remember { mutableStateOf<List<String>>(emptyList()) }
     var chip by remember { mutableStateOf("All") }
     var message by remember { mutableStateOf<String?>(null) }
+    // the whitelist-confirm dialog's pending candidate (see the
+    // confused-deputy guard at the whitelist button)
+    var confirmDomain by remember { mutableStateOf<String?>(null) }
 
     val listState = rememberLazyListState()
     // last user scroll position across page re-entries (process-lifetime)
@@ -158,37 +162,90 @@ fun LogsPage(state: WhitelistState) {
                         if (blocked != null) {
                             TextButton(onClick = {
                                 if (activity == null) return@TextButton
-                                Gatekeeper.authenticate(
-                                    activity,
-                                    title = "Whitelist domain",
-                                    subtitle = blocked.qname,
-                                    onSuccess = {
-                                        // the daemon-originated qname is
-                                        // usually grammar-clean, but a
-                                        // crafted query must not reach the
-                                        // signed file either (one unsafe
-                                        // line rejects the WHOLE file)
-                                        val safe =
-                                            dev.dnswhitelist.app.store.Canonicalizer.qnameIsSafe(
-                                                blocked.qname.lowercase().trimEnd('.')
-                                            )
-                                        if (safe) {
-                                            state.addDomain(
-                                                blocked.qname,
-                                                { v, c -> WhitelistSigner.sign(v, c) },
-                                                context,
-                                            )
-                                            message = "added ${blocked.qname}"
-                                        } else {
-                                            message = "not a valid domain name: ${blocked.qname}"
-                                        }
-                                    },
-                                    onError = { message = "add failed: $it" },
-                                )
+                                // THE CONFUSED-DEPUTY GUARD: the qname is
+                                // attacker-influenced text (a compromised
+                                // tether client floods the log with
+                                // lookalikes). Confirm on a dedicated
+                                // dialog — the FULL domain prominent + a
+                                // lookalike warning against the live
+                                // whitelist — BEFORE the biometric
+                                // ceremony; the tap-through risk is the
+                                // human, not the matcher.
+                                confirmDomain = blocked.qname.lowercase().trimEnd('.')
                             }) { Text("whitelist", style = MaterialTheme.typography.labelSmall) }
                         }
                     }
                 }
+            }
+            confirmDomain?.let { candidate ->
+                val lookalike = state.domainList()
+                    .filter { it != candidate }
+                    .minByOrNull { levenshtein(it, candidate) }
+                    ?.takeIf { levenshtein(it, candidate) <= 2 }
+                AlertDialog(
+                    onDismissRequest = { confirmDomain = null },
+                    title = { Text("Whitelist this domain?") },
+                    text = {
+                        Column {
+                            Text(
+                                candidate,
+                                style = MaterialTheme.typography.titleLarge,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            if (lookalike != null) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "⚠ very similar to whitelisted \"$lookalike\" — " +
+                                        "check for lookalikes character by character",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Adds the domain to the signed whitelist (biometric " +
+                                    "confirmation next).",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDomain = null
+                            val act = activity ?: return@TextButton
+                            Gatekeeper.authenticate(
+                                act,
+                                title = "Whitelist domain",
+                                subtitle = candidate,
+                                onSuccess = {
+                                    // the daemon-originated qname is
+                                    // usually grammar-clean, but a
+                                    // crafted query must not reach the
+                                    // signed file either (one unsafe
+                                    // line rejects the WHOLE file)
+                                    val safe =
+                                        dev.dnswhitelist.app.store.Canonicalizer.qnameIsSafe(
+                                            candidate
+                                        )
+                                    if (safe) {
+                                        state.addDomain(
+                                            candidate,
+                                            { v, c -> WhitelistSigner.sign(v, c) },
+                                            context,
+                                        )
+                                        message = "added $candidate"
+                                    } else {
+                                        message = "not a valid domain name: $candidate"
+                                    }
+                                },
+                                onError = { message = "add failed: $it" },
+                            )
+                        }) { Text("Continue") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmDomain = null }) { Text("Cancel") }
+                    },
+                )
             }
             if (!atBottom) {
                 ExtendedFloatingActionButton(
@@ -211,4 +268,22 @@ fun LogsPage(state: WhitelistState) {
         }
         Text("${filtered.size} lines", style = MaterialTheme.typography.labelSmall)
     }
+}
+
+/** Plain Levenshtein distance — the lookalike detector behind the
+ *  whitelist-confirm dialog (distance ≤ 2 against any existing entry
+ *  triggers the warning: `mullvad.net` vs `mullvad-net.com` is 2). */
+private fun levenshtein(a: String, b: String): Int {
+    if (a == b) return 0
+    var prev = IntArray(b.length + 1) { it }
+    var cur = IntArray(b.length + 1)
+    for (i in 1..a.length) {
+        cur[0] = i
+        for (j in 1..b.length) {
+            val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+            cur[j] = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        }
+        val tmp = prev; prev = cur; cur = tmp
+    }
+    return prev[b.length]
 }

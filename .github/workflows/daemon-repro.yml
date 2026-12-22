@@ -1,0 +1,75 @@
+name: daemon-repro
+
+# The daemon binary is COMMITTED (jniLibs/arm64-v8a/libdnsdaemon.so) and
+# shipped inside the APK. This workflow rebuilds it from source at the
+# pushed commit and compares — byte-identical or the job fails. That
+# pins "the committed binary really is the build of the committed
+# source" for every change to android/v2/daemon.
+#
+# Byte-identity requires the SAME toolchain both sides:
+#   - rustc: pinned by android/v2/daemon/rust-toolchain.toml (1.98.1)
+#   - NDK: the same version locally and in CI (this workflow's
+#     ndk-version input; byte-identity is a property of the desktop NDK
+#     distribution path — see build-daemon.sh's header: Termux
+#     on-device builds are functional, not reproducible-bytes)
+#   - Cargo.lock: committed (cargo --locked)
+# If a committed binary predates this pipeline (e.g. a Termux build),
+# the job fails with that exact diagnosis — rebuild on a desktop with
+# the pinned toolchain + NDK and re-commit the .so.
+
+on:
+  push:
+    paths:
+      - "android/v2/daemon/**"
+      - "android/v2/app/app/src/main/jniLibs/**"
+      - ".github/workflows/daemon-repro.yml"
+  workflow_dispatch:
+    inputs:
+      ndk-version:
+        description: "Android NDK version (must match the local build's)"
+        default: "27.2.12479018"
+
+jobs:
+  rebuild-and-compare:
+    name: Rebuild daemon == committed jniLibs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned toolchain + android target
+        run: |
+          rustup toolchain install 1.98.1
+          rustup default 1.98.1
+          rustup target add aarch64-linux-android
+
+      - name: Install the Android NDK
+        run: |
+          ver="${{ github.event.inputs.ndk-version || '27.2.12479018' }}"
+          wget -q "https://dl.google.com/android/repository/android-ndk-${ver}-linux.zip"
+          unzip -q "android-ndk-${ver}-linux.zip"
+          echo "NDK_DIR=$PWD/android-ndk-${ver}" >> "$GITHUB_ENV"
+
+      - name: Rebuild the daemon from source (deterministic flags)
+        run: |
+          export NDK_DIR
+          cd android/v2/daemon
+          ./build-daemon.sh
+          echo "fresh=$(sha256sum target/aarch64-linux-android/release/dns_whitelist_daemon | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+        id: rebuild
+
+      - name: Compare against the committed jniLibs binary
+        run: |
+          committed="android/v2/app/app/src/main/jniLibs/arm64-v8a/libdnsdaemon.so"
+          fresh="${{ steps.rebuild.outputs.fresh }}"
+          csha="$(sha256sum "$committed" | cut -d' ' -f1)"
+          echo "committed: $csha"
+          echo "rebuilt:   $fresh"
+          if [ "$csha" != "$fresh" ]; then
+            echo "::error::The committed libdnsdaemon.so is NOT the byte-identical build of this commit's source."
+            echo "Either the source changed without re-building+re-committing the .so, or the binary"
+            echo "was built with a different rustc/NDK (Termux on-device builds are NOT reproducible-bytes)."
+            echo "Fix: desktop build via android/v2/daemon/build-daemon.sh with rustc 1.98.1 + the pinned NDK,"
+            echo "then commit the refreshed jniLibs binary."
+            exit 1
+          fi
+          echo "OK: committed binary == rebuilt-from-source"

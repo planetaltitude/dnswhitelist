@@ -401,6 +401,28 @@ cmd_build() {
     echo "[+] seeded $PROJ/local.properties from the main app"
   fi
   [ -f "$PROJ/local.properties" ] || die "$PROJ/local.properties missing — point sdk.dir at the Android SDK"
+  # ── supply-chain guardrails (before any code is packaged) ──
+  # 1. cargo audit on the daemon's Cargo.lock: the daemon runs as ROOT,
+  #    so a vulnerable/poisoned crate is root RCE via a routine update.
+  #    Missing tool = loud skip (install: cargo install cargo-audit);
+  #    findings = the build dies.
+  if command -v cargo-audit >/dev/null 2>&1; then
+    echo "[*] Supply-chain audit (cargo audit on the daemon's Cargo.lock)..."
+    ( cd "$REPO_ROOT/android/v2/daemon" && cargo audit ) \
+      || die "cargo audit flagged the daemon's dependencies — resolve before releasing"
+  else
+    echo "[!] cargo-audit not installed — supply-chain audit SKIPPED (install: cargo install cargo-audit)"
+  fi
+  # 2. gradle-wrapper.jar pin: the wrapper jar is executed code that
+  #    came from the network at clone time — its bytes are pinned in a
+  #    committed sidecar and every release build verifies them.
+  WJ="$REPO_ROOT/android/v2/app/gradle/wrapper/gradle-wrapper.jar"
+  WF="$WJ.sha256"
+  [ -f "$WF" ] || die "gradle-wrapper.jar.sha256 missing — pin the wrapper jar first"
+  actual="$(sha256sum "$WJ" | cut -d' ' -f1)"
+  [ "$actual" = "$(cat "$WF")" ] \
+    || die "gradle-wrapper.jar hash mismatch ($actual != $(cat "$WF")) — the wrapper jar changed without re-pinning"
+  echo "[+] wrapper jar hash verified"
   echo "[*] Building the $APP release + debug APKs (./gradlew assembleRelease assembleDebug)..."
   # a memory container: a runaway gradle must die ALONE in its scope,
   # not take the Crostini VM (and every other agent on it) down — this
