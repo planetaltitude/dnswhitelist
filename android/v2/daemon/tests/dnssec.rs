@@ -110,7 +110,17 @@ fn a_answer_bare(name: &str, ip: [u8; 4]) -> Vec<u8> {
 
 // ── the chain fixture ───────────────────────────────────────────────
 
-const NOW: u32 = 1_800_000_000; // a fixed "now" inside the validity window
+/// The fixture's "now": derived from the REAL system clock at first
+/// use, so the signature validity windows stay relative to it forever
+/// (a fixed epoch becomes stale — the integration test's
+/// run_query_split path reads the actual clock, and a future-dated
+/// inception is Bogus by design).
+fn now_secs() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as u32)
+        .unwrap_or(1_800_000_000)
+}
 const TTL: u32 = 3600;
 
 /// Build the whole hierarchy: root KSK (anchored), test zone KSK+ZSK,
@@ -118,6 +128,9 @@ const TTL: u32 = 3600;
 struct Fixture {
     validator: DnssecValidator,
     answers: HashMap<String, Vec<u8>>, // "name|qtype" → canned response
+    /// the anchor DS the fixture's root was built against — the
+    /// integration test's Shared validator must trust the SAME root
+    anchor: DsRecord,
 }
 
 /// Uncompressed P-256 public key as DNSKEY alg-13 wire (X||Y, 64 bytes).
@@ -166,7 +179,7 @@ fn build_fixture() -> Fixture {
      -> Vec<u8> {
         let mut sig = sign_rrset(
             sk,
-            (covered, ALG_ECDSAP256SHA256, labels, TTL, expiry, NOW - 1000, key_tag(key_rdata)),
+            (covered, ALG_ECDSAP256SHA256, labels, TTL, expiry, now_secs() - 1000, key_tag(key_rdata)),
             signer,
             rrset,
         );
@@ -176,7 +189,7 @@ fn build_fixture() -> Fixture {
         out.push(labels);
         out.extend_from_slice(&TTL.to_be_bytes());
         out.extend_from_slice(&expiry.to_be_bytes());
-        out.extend_from_slice(&(NOW - 1000).to_be_bytes());
+        out.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
         out.extend_from_slice(&key_tag(key_rdata).to_be_bytes());
         out.extend_from_slice(&encode_name_canonical(signer));
         out.append(&mut sig);
@@ -185,7 +198,7 @@ fn build_fixture() -> Fixture {
 
     // the root's DNSKEY RRset + self-signature
     let root_rrset = vec![("".to_string(), TYPE_DNSKEY, root_key_rdata.clone())];
-    let root_sig = rrsig_rdata(&root_sk, "", TYPE_DNSKEY, 0, &root_rrset, &root_key_rdata, NOW + 100_000);
+    let root_sig = rrsig_rdata(&root_sk, "", TYPE_DNSKEY, 0, &root_rrset, &root_key_rdata, now_secs() + 100_000);
     let mut root_dnskey_resp = header(2);
     root_dnskey_resp.extend_from_slice(&question(".", TYPE_DNSKEY));
     root_dnskey_resp.extend_from_slice(&wire_rr(".", TYPE_DNSKEY, TTL, &root_key_rdata));
@@ -197,7 +210,7 @@ fn build_fixture() -> Fixture {
         ("test".to_string(), TYPE_DNSKEY, test_ksk_rdata.clone()),
         ("test".to_string(), TYPE_DNSKEY, test_zsk_rdata.clone()),
     ];
-    let test_dnskey_sig = rrsig_rdata(&test_sk, "test", TYPE_DNSKEY, 1, &test_keys_rrset, &test_ksk_rdata, NOW + 100_000);
+    let test_dnskey_sig = rrsig_rdata(&test_sk, "test", TYPE_DNSKEY, 1, &test_keys_rrset, &test_ksk_rdata, now_secs() + 100_000);
     let mut test_dnskey_resp = header(3);
     test_dnskey_resp.extend_from_slice(&question("test", TYPE_DNSKEY));
     test_dnskey_resp.extend_from_slice(&wire_rr("test", TYPE_DNSKEY, TTL, &test_ksk_rdata));
@@ -205,7 +218,7 @@ fn build_fixture() -> Fixture {
     test_dnskey_resp.extend_from_slice(&wire_rr("test", TYPE_RRSIG, TTL, &test_dnskey_sig));
 
     let test_ds_rrset = vec![("test".to_string(), TYPE_DS, ds_record("test", &test_ksk_rdata))];
-    let test_ds_sig = rrsig_rdata(&root_sk, "", TYPE_DS, 1, &test_ds_rrset, &root_key_rdata, NOW + 100_000);
+    let test_ds_sig = rrsig_rdata(&root_sk, "", TYPE_DS, 1, &test_ds_rrset, &root_key_rdata, now_secs() + 100_000);
     let mut test_ds_resp = header(2);
     test_ds_resp.extend_from_slice(&question("test", TYPE_DS));
     test_ds_resp.extend_from_slice(&wire_rr("test", TYPE_DS, TTL, &test_ds_rrset[0].2));
@@ -216,7 +229,7 @@ fn build_fixture() -> Fixture {
         ("example.test".to_string(), TYPE_DNSKEY, ex_ksk_rdata.clone()),
         ("example.test".to_string(), TYPE_DNSKEY, ex_zsk_rdata.clone()),
     ];
-    let ex_dnskey_sig = rrsig_rdata(&example_sk, "example.test", TYPE_DNSKEY, 2, &ex_keys_rrset, &ex_ksk_rdata, NOW + 100_000);
+    let ex_dnskey_sig = rrsig_rdata(&example_sk, "example.test", TYPE_DNSKEY, 2, &ex_keys_rrset, &ex_ksk_rdata, now_secs() + 100_000);
     let mut ex_dnskey_resp = header(3);
     ex_dnskey_resp.extend_from_slice(&question("example.test", TYPE_DNSKEY));
     ex_dnskey_resp.extend_from_slice(&wire_rr("example.test", TYPE_DNSKEY, TTL, &ex_ksk_rdata));
@@ -224,7 +237,7 @@ fn build_fixture() -> Fixture {
     ex_dnskey_resp.extend_from_slice(&wire_rr("example.test", TYPE_RRSIG, TTL, &ex_dnskey_sig));
 
     let ex_ds_rrset = vec![("example.test".to_string(), TYPE_DS, ds_record("example.test", &ex_ksk_rdata))];
-    let ex_ds_sig = rrsig_rdata(&test_zsk, "test", TYPE_DS, 2, &ex_ds_rrset, &test_zsk_rdata, NOW + 100_000);
+    let ex_ds_sig = rrsig_rdata(&test_zsk, "test", TYPE_DS, 2, &ex_ds_rrset, &test_zsk_rdata, now_secs() + 100_000);
     let mut ex_ds_resp = header(2);
     ex_ds_resp.extend_from_slice(&question("example.test", TYPE_DS));
     ex_ds_resp.extend_from_slice(&wire_rr("example.test", TYPE_DS, TTL, &ex_ds_rrset[0].2));
@@ -247,8 +260,9 @@ fn build_fixture() -> Fixture {
     answers.insert("example.test|43".to_string(), ex_ds_resp);
 
     Fixture {
-        validator: DnssecValidator::new_with_anchor(anchor),
+        validator: DnssecValidator::new_with_anchor(anchor.clone()),
         answers,
+        anchor,
     }
 }
 
@@ -272,13 +286,13 @@ fn example_a_rrsig(_fx: &Fixture, ip: [u8; 4]) -> Vec<u8> {
     out.push(ALG_ECDSAP256SHA256);
     out.push(3); // labels: www.example.test
     out.extend_from_slice(&TTL.to_be_bytes());
-    out.extend_from_slice(&(NOW + 100_000).to_be_bytes());
-    out.extend_from_slice(&(NOW - 1000).to_be_bytes());
+    out.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    out.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
     out.extend_from_slice(&key_tag(&zsk_rdata).to_be_bytes());
     out.extend_from_slice(&encode_name_canonical("example.test"));
     out.extend_from_slice(&sign_rrset(
         &p256_key([0xCD; 32]),
-        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, NOW + 100_000, NOW - 1000, key_tag(&zsk_rdata)),
+        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&zsk_rdata)),
         "example.test",
         &rrset,
     ));
@@ -292,7 +306,7 @@ fn valid_signature_verifies_end_to_end() {
     let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch),
+        fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
         Verdict::Secure,
         "a fully valid two-level chain must validate"
     );
@@ -311,7 +325,7 @@ fn tampered_answer_record_is_bogus() {
         .expect("the answer IP is in the stream");
     tampered[pos] ^= 0x01;
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&tampered, "www.example.test", NOW, &mut fetch) {
+    match fx.validator.validate(&tampered, "www.example.test", now_secs(), &mut fetch) {
         Verdict::Bogus(_) => {}
         other => panic!("a flipped IP byte must be Bogus, got {:?}", other),
     }
@@ -325,12 +339,12 @@ fn stripped_rrsig_on_a_known_signed_zone_is_bogus() {
     let good = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&good, "www.example.test", NOW, &mut fetch),
+        fx.validator.validate(&good, "www.example.test", now_secs(), &mut fetch),
         Verdict::Secure
     );
     // 2. the strip attack: same zone, NO signatures
     let bare = a_answer_bare("other.example.test", [1, 2, 3, 4]);
-    match fx.validator.validate(&bare, "other.example.test", NOW, &mut fetch) {
+    match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut fetch) {
         Verdict::Bogus(why) => {
             assert!(
                 why.contains("without signatures"),
@@ -351,7 +365,7 @@ fn unsigned_zone_learns_insecure() {
     // the fixture lacks unsigned.test entirely: DS fetch = None → the
     // zone's chain is Unknown → the validator's soft leg → Insecure is
     // WRONG here; the Unknown verdict is the honest one. Pin THAT.
-    match fx.validator.validate(&resp, "host.unsigned.test", NOW, &mut fetch) {
+    match fx.validator.validate(&resp, "host.unsigned.test", now_secs(), &mut fetch) {
         Verdict::Insecure => {}
         Verdict::Unknown(_) => {}
         other => panic!("an unknown/insecure zone must not be Bogus, got {:?}", other),
@@ -362,15 +376,15 @@ fn unsigned_zone_learns_insecure() {
 fn expired_signature_is_bogus() {
     let fx = build_fixture();
     let ip = [93, 184, 216, 34];
-    // a signature valid in the PAST (expired long before NOW)
+    // a signature valid in the PAST (expired long before now_secs())
     let mut rrsig = example_a_rrsig(&fx, ip);
-    // expiration field sits at rdata bytes 8..12 — wind it back below NOW
+    // expiration field sits at rdata bytes 8..12 — wind it back below now_secs()
     let exp_pos = 8;
-    let expired: u32 = NOW - 10;
+    let expired: u32 = now_secs() - 10;
     rrsig[exp_pos..exp_pos + 4].copy_from_slice(&expired.to_be_bytes());
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
         Verdict::Bogus(why) => assert!(
             why.contains("validity window"),
             "wrong refusal: {why}"
@@ -388,7 +402,7 @@ fn label_count_mismatch_is_bogus() {
     rrsig[3] = 2; // labels field
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
         Verdict::Bogus(why) => assert!(
             why.contains("labels") || why.contains("invalid"),
             "wrong refusal: {why}"
@@ -405,7 +419,7 @@ fn chain_probe_marks_a_proven_signed_zone() {
     // Secure → the bare answer is a strip attack → Bogus.
     let mut fetch = |q: &[u8]| fx.fetch(q);
     let bare = a_answer_bare("fresh.example.test", [9, 9, 9, 9]);
-    match fx.validator.validate(&bare, "fresh.example.test", NOW, &mut fetch) {
+    match fx.validator.validate(&bare, "fresh.example.test", now_secs(), &mut fetch) {
         Verdict::Bogus(why) => assert!(
             why.contains("signed"),
             "wrong refusal: {why}"
@@ -426,7 +440,7 @@ fn validator_cache_makes_repeat_validation_fetch_free() {
             fx.fetch(q)
         };
         assert_eq!(
-            fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch),
+            fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
             Verdict::Secure
         );
     }
@@ -437,7 +451,7 @@ fn validator_cache_makes_repeat_validation_fetch_free() {
         fx.fetch(q)
     };
     assert_eq!(
-        fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch2),
+        fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch2),
         Verdict::Secure
     );
     assert_eq!(fetches, first, "the cached chain must not re-fetch");
@@ -521,7 +535,7 @@ fn wrong_anchor_refuses_and_names_the_served_keys() {
     let ip = [93, 184, 216, 34];
     let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match v.validate(&resp, "www.example.test", NOW, &mut fetch) {
+    match v.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
         Verdict::Bogus(why) => {
             assert!(
                 why.contains("root anchor mismatch") && why.contains("tags/algs"),
@@ -551,7 +565,7 @@ fn missing_ds_chain_learns_soft_not_refused() {
     rrsig[signer_at..signer_at + new.len()].copy_from_slice(&new);
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
         Verdict::Unknown(why) => assert!(
             why.contains("soft leg"),
             "the soft leg must be explicit: {why}"
@@ -584,7 +598,7 @@ fn bad_ds_signature_is_data_evidence_and_refuses() {
     let ds_rrset = vec![("bad.test".to_string(), TYPE_DS, ds_rdata.clone())];
     let bad_sig = sign_rrset(
         &sk,
-        (TYPE_DS, ALG_ECDSAP256SHA256, 2, TTL, NOW + 100_000, NOW - 1000, key_tag(&signer_rdata)),
+        (TYPE_DS, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&signer_rdata)),
         "bad.test",
         &ds_rrset,
     );
@@ -593,8 +607,8 @@ fn bad_ds_signature_is_data_evidence_and_refuses() {
     ds_rrsig_rdata.push(ALG_ECDSAP256SHA256);
     ds_rrsig_rdata.push(2);
     ds_rrsig_rdata.extend_from_slice(&TTL.to_be_bytes());
-    ds_rrsig_rdata.extend_from_slice(&(NOW + 100_000).to_be_bytes());
-    ds_rrsig_rdata.extend_from_slice(&(NOW - 1000).to_be_bytes());
+    ds_rrsig_rdata.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    ds_rrsig_rdata.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
     ds_rrsig_rdata.extend_from_slice(&key_tag(&signer_rdata).to_be_bytes());
     ds_rrsig_rdata.extend_from_slice(&encode_name_canonical("bad.test"));
     ds_rrsig_rdata.extend_from_slice(&bad_sig);
@@ -611,18 +625,715 @@ fn bad_ds_signature_is_data_evidence_and_refuses() {
     a_rrsig.push(ALG_ECDSAP256SHA256);
     a_rrsig.push(3); // labels: x.bad.test — ALL labels of the owner
     a_rrsig.extend_from_slice(&TTL.to_be_bytes());
-    a_rrsig.extend_from_slice(&(NOW + 100_000).to_be_bytes());
-    a_rrsig.extend_from_slice(&(NOW - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
     a_rrsig.extend_from_slice(&12345u16.to_be_bytes());
     a_rrsig.extend_from_slice(&encode_name_canonical("bad.test"));
     a_rrsig.extend_from_slice(&[0u8; 64]);
     let resp = a_answer("x.bad.test", [7, 7, 7, 7], &a_rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "x.bad.test", NOW, &mut fetch) {
+    match fx.validator.validate(&resp, "x.bad.test", now_secs(), &mut fetch) {
         Verdict::Bogus(why) => assert!(
             why.contains("bad.test"),
             "the refusal should trace to the bogus zone: {why}"
         ),
         other => panic!("a forged DS RRset is data evidence: {:?}", other),
+    }
+}
+const K65537_N_ZEROPREFIX: &str = "00a306a9065e9be5fc7c2207b98cdf456dd287f13c9db9b2c6f0e4384674032c89df0c5364e14d5775731de1b6194374829b3ebb2793e8e866b5748bc8ec2e62806256500f11bea71338ee6d38cedc253d38def0218a9cb543eabd3ff4d789087b9ee6b1b52d15c7dba275e5a92b22e14141e3f98b1c7b3a9d56b6e00bb3b6207c4d0a3ae18a3c7fa68f00cac5229a3ac620eb5bab48a5307ed2a409ad7d5045ae1c11ef0e4db27ad4f17e9ff05540e09f9c3acfc4856923bd2694cb6cb0e467ec6c5ebc5b5ffc77376f8663af6351099427bb44ce5b0cc9335d1265207f1dbf7c1e1f59c4d617af1a820a80a46653ec55a40cb5dc8958b50a9ec45843ba236867";
+const K65537_N: &str = "a306a9065e9be5fc7c2207b98cdf456dd287f13c9db9b2c6f0e4384674032c89df0c5364e14d5775731de1b6194374829b3ebb2793e8e866b5748bc8ec2e62806256500f11bea71338ee6d38cedc253d38def0218a9cb543eabd3ff4d789087b9ee6b1b52d15c7dba275e5a92b22e14141e3f98b1c7b3a9d56b6e00bb3b6207c4d0a3ae18a3c7fa68f00cac5229a3ac620eb5bab48a5307ed2a409ad7d5045ae1c11ef0e4db27ad4f17e9ff05540e09f9c3acfc4856923bd2694cb6cb0e467ec6c5ebc5b5ffc77376f8663af6351099427bb44ce5b0cc9335d1265207f1dbf7c1e1f59c4d617af1a820a80a46653ec55a40cb5dc8958b50a9ec45843ba236867";
+const K65537_E: &str = "010001";
+const K65537_D: &str = "4fb698fd395387602e9e4122b44413e1c038a2775e3407bb88dc3ebc0c4be5024122f8bff1fe6c4e4c8c86ea106e5050f071faf73e367b348573484a6559c4e63baf32943bbbfa5bc6d1a66c4991914fdf37fb389b5b46b2bfdbeba2dfa4ec95edbba5970e458124deca4112b7b9e564904055ab74b0b89768682122f7ab8d3412776ba9a13930eaf9ce9bce1816da7222d8e0168c6f86aa805ebbbfdee96f9c9f824bed51547282c1680bc9d5117bcb2844703ea2ace16cd27edac51afaa2cd0e2c43700779e09d02408e5cf66a7168a883762759ca7dc7621ced6e1f9089c12d5d9f296fa9c00e69a62822e35712f6294a1c52fe2c55f02ddf20ac3e2f23a1";
+const K65537_P: &str = "00ceb7b91dde5daec63dd4bb7fa6625d5d67a767bdf0614b14ba5033d1e4ada3d7b20abcda24462ad2b3f7622bbbec4e1a8beadb9ba2b9283415b6372b9d40472370d27998b29d69ad9073b1c71f215f1777e3e75eada1a18811951068683ad3a6c9341bf66f4cfba6083a85d914d972d41f28d9c9905f1681694a7babd0f23331";
+const K65537_Q: &str = "00c9e45f6b948548e1d4435999ed653eaa15df01df43af8107029487071f29e4ce917823469d225eaaa0d27e70207b55be7e95a0af3bb3be95609165c494f0fd5f943c108e84eed37401d7f6f12ae810662091dd89a0183606a3a8bac4666ee9ef2ca62eacd172c5593873a7bc12684c3b51df243224082a7aa38f0b2622d3ff17";
+const K3_N_ZEROPREFIX: &str = "00ab6c9b233b48c646b22d8be7e2133a3837275565f1c7cb9afbee4695abc60682f50048b79d46133121d658da714acc4aa0725008521990fe1ac17d94dcb73acadd1e627ae96e9b78bf244cb91d7b3e630b2ff7f15c95a46a095e09f1eb401384eccf7ecc57bfb18f7c68f83297097bf7d607c7f1455c81c645fff58ea794f4ecb3bd350b3212242009994f1895e9a584eac3a6b5d5d890d04b68a68b20436b1af4f2b641cd10db453d5a402c62327e494dcdc9210465c4c25ab8a62b8ec77c4d0bd0cfc049ef19603c918057c7d56251d4b17178ac41563610e0fc96ecf01ddab93fd5c449685fb0e7f1085ec771fdd97e08eace67431030c85cae350b8f58db";
+const K3_N: &str = "ab6c9b233b48c646b22d8be7e2133a3837275565f1c7cb9afbee4695abc60682f50048b79d46133121d658da714acc4aa0725008521990fe1ac17d94dcb73acadd1e627ae96e9b78bf244cb91d7b3e630b2ff7f15c95a46a095e09f1eb401384eccf7ecc57bfb18f7c68f83297097bf7d607c7f1455c81c645fff58ea794f4ecb3bd350b3212242009994f1895e9a584eac3a6b5d5d890d04b68a68b20436b1af4f2b641cd10db453d5a402c62327e494dcdc9210465c4c25ab8a62b8ec77c4d0bd0cfc049ef19603c918057c7d56251d4b17178ac41563610e0fc96ecf01ddab93fd5c449685fb0e7f1085ec771fdd97e08eace67431030c85cae350b8f58db";
+const K3_E: &str = "03";
+const K3_D: &str = "7248676cd230842f2173b29a96b77c257a1a38eea12fdd11fd498463c7d959aca35585cfbe2eb776168ee5e6f631dd8715a18ab036bbb5febc80fe633dcf7c873e1441a74649bcfb2a18332613a77eecb21ffaa0e863c2f15b9406a147800d03488a54883a7fcbb4fd9b5021ba0652a5395a854b8393012ed9554e5f1a634df20b1580a0c651e3a366c98e9ba4dea3bc1e9cfb511627e1847c02329c310ba9afd46d426dc37ad8fcd7ffd3c86143c9b985f4d39d0f4e6e4e0d47e89444a6e8cc1a3496be2480d4b361fe7c837dfa2b0aacc3377995e8b401c53ae0d737c85b40195df49cc1c2f11ab03c3b6f09eeba1a648b8b67713759975c69638a0ef148eb";
+const K3_P: &str = "00d6f92c952153dce042dbfc1e3c51d8604031955317c5fddd34823d428a54e7d7148a7b2de0eb32659f216da094394e2f822d43fcb3e7e258fd4b4086536cb307521fa7d40ac197b88e23c9a80a98fccd9465c30271299d4f5639e1ca47bb13afce5aba9aabce3c104e8ca18f567a3a12ee7b86a053ea71d4a8990c828bf44c8b";
+const K3_Q: &str = "00cc23c784e74371caac8efd10e249d78a7ca698691cd6c0ac5ce31d5e4c5d04bc21c4576f46ed63645a3914df3c13818382b147b8b9883cf4498188c6d4606c13926245cf086c429a9b6ffbea804524f43d26db3fda3aaae412cec989d188814ac4d82c3e7af5b9f8910a0da8e211ac9ef8bc1312e98597f915258c6369311ef1";
+
+// ═════════════════════════════════════════════════════════════════════
+// THE RSA PATH (alg 8/10) — the production algorithms. The REAL root
+// anchors are RSA-2048 (KSK-2017/KSK-2024, alg 8): every chain in the
+// P-256 fixture tests the orchestration but never exercised the RSA
+// wire/verify machinery. The fixture keys are openssl-generated ONCE
+// and embedded (deterministic, no keygen per run, no RNG dep):
+//   - K65537: e=65537 → the RFC 3110 THREE-byte exponent-length form
+//   - K3:     e=3     → the ONE-byte form
+//   - both moduli carry a leading 0x00 in DER → the
+//     from_be_slice_truncated strip path is exercised by construction
+//     (and explicitly re-tested with a zero-prefixed DNSKEY modulus).
+// ═════════════════════════════════════════════════════════════════════
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+fn bx(hex: &str) -> rsa::BoxedUint {
+    let bytes = unhex(hex);
+    rsa::BoxedUint::from_be_slice_truncated(&bytes, (bytes.len() * 8) as u32)
+}
+
+/// Rebuild the private key from the embedded components (the CRT primes
+/// ride the DER form — from_be_slice_truncated strips the sign padding).
+fn rsa_private(key: &str) -> rsa::RsaPrivateKey {
+    let (n, e, d, p, q) = match key {
+        "k65537" => (K65537_N, K65537_E, K65537_D, K65537_P, K65537_Q),
+        "k3" => (K3_N, K3_E, K3_D, K3_P, K3_Q),
+        _ => unreachable!(),
+    };
+    rsa::RsaPrivateKey::from_components(bx(n), bx(e), bx(d), vec![bx(p), bx(q)]).unwrap()
+}
+
+/// RFC 3110 DNSKEY rdata: flags | protocol | algorithm | exp_len(1|3) exp mod.
+fn rsa_dnskey_rdata(n_hex: &str, e_hex: &str, prefix_zero: bool) -> DnskeyRecord {
+    rsa_dnskey_rdata_alg(n_hex, e_hex, prefix_zero, 8)
+}
+
+fn rsa_dnskey_rdata_alg(n_hex: &str, e_hex: &str, prefix_zero: bool, alg: u8) -> DnskeyRecord {
+    let exp = unhex(e_hex);
+    let mut n = unhex(n_hex);
+    if prefix_zero {
+        n.insert(0, 0x00);
+    }
+    let mut pubkey = Vec::new();
+    if exp.len() < 256 {
+        pubkey.push(exp.len() as u8);
+    } else {
+        pubkey.push(0);
+        pubkey.extend_from_slice(&(exp.len() as u16).to_be_bytes());
+    }
+    pubkey.extend_from_slice(&exp);
+    pubkey.extend_from_slice(&n);
+    DnskeyRecord {
+        flags: 256, // zone key (ZSK — the DNSSEC signer of an RRset)
+        protocol: 3,
+        algorithm: alg,
+        pubkey,
+    }
+}
+
+/// Sign an RRset with the RSA key (PKCS1v15 + the given digest) — the
+/// exact DNSSEC RSASHA256/RSASHA512 signature shape.
+fn rsa_sign(key: &str, rrsig_fields: (u16, u8, u32, u32, u32, u16), signer: &str,
+            rrset: &[(String, u16, Vec<u8>)], sha512: bool) -> Vec<u8> {
+    use rsa::signature::{SignatureEncoding, hazmat::PrehashSigner};
+    let (type_covered, labels, orig_ttl, expiration, inception, key_tag) = rrsig_fields;
+    let algorithm = if sha512 { ALG_RSASHA512 } else { ALG_RSASHA256 };
+    let rrsig = Rrsig {
+        type_covered,
+        algorithm,
+        labels,
+        orig_ttl,
+        expiration,
+        inception,
+        key_tag,
+        signer: signer.to_string(),
+        signature: vec![],
+    };
+    let data = signed_data(&rrsig, rrset);
+    let priv_key = rsa_private(key);
+    let sig = if sha512 {
+        use rsa::sha2::{Digest, Sha512};
+        rsa::pkcs1v15::SigningKey::<Sha512>::new(priv_key)
+            .sign_prehash(&Sha512::digest(&data)).unwrap()
+    } else {
+        use rsa::sha2::{Digest, Sha256};
+        rsa::pkcs1v15::SigningKey::<Sha256>::new(priv_key)
+            .sign_prehash(&Sha256::digest(&data)).unwrap()
+    };
+    sig.to_vec()
+}
+
+#[test]
+fn rsa_alg8_sha256_verifies_end_to_end() {
+    let key = rsa_dnskey_rdata(K65537_N, K65537_E, false);
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let sig = rsa_sign("k65537",
+        (TYPE_A, 3, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&key.rdata())),
+        "example.test", &rrset, false);
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_RSASHA256, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_ok(),
+        "alg 8 (RSASHA256) must verify — the REAL root anchors are alg 8");
+}
+
+#[test]
+fn rsa_alg8_wrong_signature_is_invalid() {
+    let key = rsa_dnskey_rdata(K65537_N, K65537_E, false);
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let mut sig = rsa_sign("k65537",
+        (TYPE_A, 3, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&key.rdata())),
+        "example.test", &rrset, false);
+    sig[10] ^= 0xFF;
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_RSASHA256, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_err());
+}
+
+#[test]
+fn rsa_alg10_sha512_verifies() {
+    // the DNSKEY's algorithm byte is part of the key identity (the key
+    // tag covers it): an alg-10 key + an alg-10 RRSIG must agree
+    let key = rsa_dnskey_rdata_alg(K65537_N, K65537_E, false, ALG_RSASHA512);
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let sig = rsa_sign("k65537",
+        (TYPE_A, 3, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&key.rdata())),
+        "example.test", &rrset, true);
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_RSASHA512, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_ok(), "alg 10 (RSASHA512) must verify");
+}
+
+#[test]
+fn rsa_single_byte_exponent_form() {
+    // e=3: the RFC 3110 ONE-byte exponent length path (exp_len byte = 1)
+    let key = rsa_dnskey_rdata(K3_N, K3_E, false);
+    assert_eq!(key.pubkey[0], 1, "the exp length byte must be 1");
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let sig = rsa_sign("k3",
+        (TYPE_A, 3, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&key.rdata())),
+        "example.test", &rrset, false);
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_RSASHA256, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_ok());
+}
+
+#[test]
+fn rsa_leading_zero_modulus_is_stripped() {
+    // a DNSKEY whose modulus carries a redundant leading 0x00 (both
+    // fixture keys' DER form has one): the value-preserving strip must
+    // yield the SAME integer (BoxedUint equality), and a signature made
+    // over the padded wire form — whose key tag covers the padded
+    // bytes, since the tag is computed over the received rdata — must
+    // verify through the stripped value.
+    let stripped_val = bx(K65537_N);
+    let padded_val = bx(K65537_N_ZEROPREFIX);
+    assert_eq!(stripped_val, padded_val, "the strip must preserve the value");
+    let key = rsa_dnskey_rdata(K65537_N_ZEROPREFIX, K65537_E, false);
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let sig = rsa_sign("k65537",
+        (TYPE_A, 3, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(&key.rdata())),
+        "example.test", &rrset, false);
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_RSASHA256, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_ok(),
+        "the padded wire form must verify through the stripped modulus");
+}
+
+#[test]
+fn rsa_undersized_modulus_is_refused() {
+    // a 512-bit-looking modulus below the floor (truncate the DNSKEY's
+    // modulus bytes): verify_rrsig must refuse with the size reason
+    let key = rsa_dnskey_rdata(K65537_N, K65537_E, false);
+    let mut short = key.clone();
+    short.pubkey.truncate(key.pubkey.len() - 200); // ~96-byte modulus ≈ 768 bits
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_RSASHA256, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&short.rdata()), signer: "example.test".to_string(),
+        signature: vec![0u8; 256],
+    };
+    let err = verify_rrsig(&rrsig, &rrset, &short).unwrap_err();
+    assert!(err.contains("bits < 512") || err.contains("truncated"), "{err}");
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// RRSET SHAPES: multi-IP answers, ordering, dedup, inception, CNAME
+// chains, RRSIG rollover, cache expiry.
+// ═════════════════════════════════════════════════════════════════════
+
+/// An A answer with SEVERAL A records (the CDN shape) + its RRSIG.
+fn a_answer_multi(name: &str, ips: &[[u8; 4]], rrsig_rdata: &[u8]) -> Vec<u8> {
+    let mut out = header((ips.len() + 1) as u16);
+    out.extend_from_slice(&question(name, TYPE_A));
+    for ip in ips {
+        out.extend_from_slice(&wire_rr(name, TYPE_A, 300, ip));
+    }
+    out.extend_from_slice(&wire_rr(name, TYPE_RRSIG, 300, rrsig_rdata));
+    out
+}
+
+#[test]
+fn multi_ip_answer_verifies_and_tampering_one_ip_is_bogus() {
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]); // the example ZSK
+    let ips = [[93u8, 184, 216, 34], [151, 101, 1, 5], [104, 18, 32, 7]];
+    let rrset: Vec<(String, u16, Vec<u8>)> = ips
+        .iter()
+        .map(|ip| ("cdn.example.test".to_string(), TYPE_A, ip.to_vec()))
+        .collect();
+    let mut rrsig = Vec::new();
+    rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    rrsig.push(ALG_ECDSAP256SHA256);
+    rrsig.push(3);
+    rrsig.extend_from_slice(&TTL.to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig.extend_from_slice(&key_tag(&dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    })).to_be_bytes());
+    rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    rrsig.extend_from_slice(&sign_rrset(&sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000,
+         key_tag(&dnskey_rdata(256, &{
+             let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+             pt.as_bytes()[1..].to_vec()
+         }))),
+        "example.test", &rrset));
+    // the FULL multi-IP answer verifies (sort + dedup over 3 records)
+    let resp = a_answer_multi("cdn.example.test", &ips, &rrsig);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&resp, "cdn.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "a 3-IP CDN answer must verify"
+    );
+    // tamper ONE of the three IPs (the middle one) → the RRset no longer
+    // matches the signature → Bogus
+    let mut tampered = resp.clone();
+    let pos = tampered
+        .windows(4)
+        .position(|w| w == ips[1])
+        .expect("the middle IP is in the stream");
+    tampered[pos] ^= 0x01;
+    match fx.validator.validate(&tampered, "cdn.example.test", now_secs(), &mut fetch) {
+        Verdict::Bogus(_) => {}
+        other => panic!("one flipped byte out of three must be Bogus, got {:?}", other),
+    }
+}
+
+#[test]
+fn rrset_order_independence_the_wire_may_reorder() {
+    // the canonical form SORTS: a server may emit the records in any
+    // order — verification must not depend on the wire order
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let ips = [[93u8, 184, 216, 34], [151, 101, 1, 5]];
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let tag = key_tag(&zsk_rdata);
+    let rrset: Vec<(String, u16, Vec<u8>)> = ips
+        .iter()
+        .map(|ip| ("cdn.example.test".to_string(), TYPE_A, ip.to_vec()))
+        .collect();
+    // sign the canonical order
+    let sig = sign_rrset(&sk, (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let mut rrsig = Vec::new();
+    rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    rrsig.push(ALG_ECDSAP256SHA256);
+    rrsig.push(3);
+    rrsig.extend_from_slice(&TTL.to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig.extend_from_slice(&tag.to_be_bytes());
+    rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    rrsig.extend_from_slice(&sig);
+    // serve REVERSED
+    let mut out = header(3);
+    out.extend_from_slice(&question("cdn.example.test", TYPE_A));
+    out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_A, 300, &ips[1]));
+    out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_A, 300, &ips[0]));
+    out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_RRSIG, 300, &rrsig));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&out, "cdn.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "wire order must not matter (the canonical sort normalizes)"
+    );
+}
+
+#[test]
+fn duplicate_records_are_deduped_like_the_signer_did() {
+    // a server echoing the same A record twice (ancount 3): the signer
+    // signed the DEDUPED RRset — the canonical builder must dedup too
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let tag = key_tag(&zsk_rdata);
+    let rrset = vec![("cdn.example.test".to_string(), TYPE_A, [93, 184, 216, 34].to_vec())];
+    let sig = sign_rrset(&sk, (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let mut rrsig = Vec::new();
+    rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    rrsig.push(ALG_ECDSAP256SHA256);
+    rrsig.push(3);
+    rrsig.extend_from_slice(&TTL.to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig.extend_from_slice(&tag.to_be_bytes());
+    rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    rrsig.extend_from_slice(&sig);
+    let mut out = header(3); // THREE answers: the A twice + the RRSIG
+    out.extend_from_slice(&question("cdn.example.test", TYPE_A));
+    out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_A, 300, &[93, 184, 216, 34]));
+    out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_A, 300, &[93, 184, 216, 34]));
+    out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_RRSIG, 300, &rrsig));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&out, "cdn.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "a duplicated record must dedup to the signed RRset"
+    );
+}
+
+#[test]
+fn inception_in_the_future_is_bogus() {
+    let fx = build_fixture();
+    let ip = [93, 184, 216, 34];
+    let mut rrsig = example_a_rrsig(&fx, ip);
+    // inception sits at rdata bytes 12..16 — push it AFTER now
+    let inc: u32 = now_secs() + 500;
+    rrsig[12..16].copy_from_slice(&inc.to_be_bytes());
+    let resp = a_answer("www.example.test", ip, &rrsig);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
+        Verdict::Bogus(why) => assert!(
+            why.contains("validity window"),
+            "wrong refusal: {why}"
+        ),
+        other => panic!("a not-yet-valid signature must be Bogus, got {:?}", other),
+    }
+}
+
+#[test]
+fn cname_chain_answer_adjudicates_on_the_a_rrset() {
+    // The pair-learn path honors CNAME targets: the answer is
+    // qname CNAME target; target A + RRSIG(target,A). The validator
+    // adjudicates on the A records' OWN signer zone — the owner
+    // mismatch with the qname must not matter, and the target's
+    // signature validates exactly like a direct answer (the unsigned
+    // CNAME link is a v1 accepted gap: the A RRset's signature is what
+    // binds the IPs).
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let tag = key_tag(&zsk_rdata);
+    let ip = [93, 184, 216, 34];
+    let target = "real.example.test";
+    let rrset = vec![(target.to_string(), TYPE_A, ip.to_vec())];
+    let sig = sign_rrset(&sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let mut rrsig = Vec::new();
+    rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    rrsig.push(ALG_ECDSAP256SHA256);
+    rrsig.push(3);
+    rrsig.extend_from_slice(&TTL.to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig.extend_from_slice(&tag.to_be_bytes());
+    rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    rrsig.extend_from_slice(&sig);
+    let mut out = header(3);
+    out.extend_from_slice(&question("www.example.test", TYPE_A));
+    out.extend_from_slice(&wire_rr("www.example.test", 5 /*CNAME*/, 300,
+        &encode_name_canonical(target)));
+    out.extend_from_slice(&wire_rr(target, TYPE_A, 300, &ip));
+    out.extend_from_slice(&wire_rr(target, TYPE_RRSIG, 300, &rrsig));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&out, "www.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "a CNAME-shaped answer must adjudicate on the target's A RRset"
+    );
+}
+
+#[test]
+fn second_rrsig_rescues_a_broken_first() {
+    // RRSIG rollover: two signatures over the same RRset — the first
+    // signed by a DIFFERENT key (tag mismatch), the second valid — the
+    // loop must try both and return Secure
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let tag = key_tag(&zsk_rdata);
+    let ip = [93, 184, 216, 34];
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, ip.to_vec())];
+    let good_sig = sign_rrset(&sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let rrsig_rdata = |key_tag: u16, sig_bytes: &[u8]| {
+        let mut v = Vec::new();
+        v.extend_from_slice(&TYPE_A.to_be_bytes());
+        v.push(ALG_ECDSAP256SHA256);
+        v.push(3);
+        v.extend_from_slice(&TTL.to_be_bytes());
+        v.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+        v.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+        v.extend_from_slice(&key_tag.to_be_bytes());
+        v.extend_from_slice(&encode_name_canonical("example.test"));
+        v.extend_from_slice(sig_bytes);
+        v
+    };
+    let sig1 = rrsig_rdata(4242, &[0u8; 64]); // a key tag nobody has
+    let sig2 = rrsig_rdata(tag, &good_sig);
+    let mut out = header(3); // A + TWO RRSIGs
+    out.extend_from_slice(&question("www.example.test", TYPE_A));
+    out.extend_from_slice(&wire_rr("www.example.test", TYPE_A, 300, &ip));
+    out.extend_from_slice(&wire_rr("www.example.test", TYPE_RRSIG, 300, &sig1));
+    out.extend_from_slice(&wire_rr("www.example.test", TYPE_RRSIG, 300, &sig2));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&out, "www.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "the rollover fallback must reach the second signature"
+    );
+}
+
+#[test]
+fn force_expiry_re_resolves_instead_of_serving_stale_keys() {
+    let fx = build_fixture();
+    let ip = [93, 184, 216, 34];
+    let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
+    let mut fetches = 0u32;
+    {
+        let mut fetch = |q: &[u8]| { fetches += 1; fx.fetch(q) };
+        assert_eq!(fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
+            Verdict::Secure);
+    }
+    let warm = fetches;
+    assert!(warm >= 2);
+    fx.validator.force_expire();
+    {
+        let mut fetch = |q: &[u8]| { fetches += 1; fx.fetch(q) };
+        assert_eq!(fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
+            Verdict::Secure);
+    }
+    assert!(fetches > warm, "after force-expiry the chain must RE-RESOLVE");
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// THE INTEGRATION: run_query_split with a REAL fake upstream socket —
+// the on-device semantic, pinned: a VALIDLY signed answer learns its
+// pair; a TAMPERED answer is still SERVED (the client gets DNS) but
+// earns NO pair (fail-closed). The chain queries ride the same socket
+// (the daemon's real topology: one upstream, all transports).
+// ═════════════════════════════════════════════════════════════════════
+
+mod integration {
+    use super::*;
+    use dns_whitelist_daemon::config;
+    use dns_whitelist_daemon::daemon_loop::{run_query_split, Shared};
+    use dns_whitelist_daemon::listeners::StopFlag;
+    use std::thread;
+    use dns_whitelist_daemon::pipeline::{Arm, PairSink, Pipeline};
+    use dns_whitelist_daemon::rate_limiter::RateLimiter;
+    use std::collections::{HashMap, HashSet};
+    use std::net::{SocketAddr, UdpSocket};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    struct RecordingSink {
+        pairs: Vec<(String, String)>,
+    }
+    impl PairSink for RecordingSink {
+        fn insert_pair(&mut self, client: &str, resolved: &str) -> Arm {
+            self.pairs.push((client.to_string(), resolved.to_string()));
+            Arm::none()
+        }
+    }
+
+    fn make_shared(anchor: DsRecord) -> Arc<Shared> {
+        let cfg = config::embedded("/h", "/s");
+        Arc::new(Shared {
+            cfg,
+            stop: StopFlag::new(),
+            log: Arc::new(|line| {
+                if line.contains("DNSSEC") {
+                    eprintln!("    [daemon] {line}");
+                }
+            }),
+            pipeline: std::sync::Mutex::new(Pipeline::new(
+                HashSet::from(["www.example.test".to_string()]),
+                100,
+            )),
+            rate_limiter_udp: Arc::new(RateLimiter::new(1000, 1000)),
+            rate_limiter_tcp: Arc::new(RateLimiter::new(1000, 1000)),
+            firewall_ready: Arc::new(AtomicBool::new(true)),
+            ipsets: std::sync::Arc::new(std::sync::Mutex::new(
+                dns_whitelist_daemon::iptables::Ipsets::empty(),
+            )),
+            teardown_policy: std::sync::Mutex::new("fail_closed".to_string()),
+            pair_queue: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+            pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
+            v6_plane: std::sync::Mutex::new(config::V6Plane { ifaces: vec![] }),
+            v6_plane_active: AtomicBool::new(false),
+            v6_udp: std::sync::Mutex::new(None),
+            udp_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            udp_worker_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tcp_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            tcp_client_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dnssec: DnssecValidator::new_with_anchor(anchor),
+            iface_map: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn valid_signed_answer_learns_and_tampered_answer_serves_without_pairs() {
+        let fx = build_fixture();
+        let anchor = fx.anchor.clone();
+        let ip = [93, 184, 216, 34];
+
+        // the fake upstream: ONE socket serving BOTH the client-forwarded
+        // A answer AND the validator's chain queries (dispatch by
+        // qname/qtype, echoing the received ID — response_matches_query
+        // enforces it on the daemon side)
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let upstream: SocketAddr = sock.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let done1 = done.clone();
+        let canned: HashMap<String, Vec<u8>> = fx
+            .answers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(std::iter::once((
+                "www.example.test|1".to_string(),
+                a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip)),
+            )))
+            .collect();
+        let saw_forced_opt = Arc::new(AtomicBool::new(false));
+        let saw2 = saw_forced_opt.clone();
+        let server = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            sock.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+            loop {
+                if done1.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (n, src) = match sock.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let q = &buf[..n];
+                let Some(parsed) = parse_query(q) else { continue };
+                let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+                if parsed.qtype == TYPE_A {
+                    // THE DO-FORCED RELAY: a non-EDNS client query must
+                    // reach the upstream carrying an OPT (arcount >= 1)
+                    if q[11] >= 1 {
+                        saw2.store(true, Ordering::Relaxed);
+                    }
+                }
+                let Some(resp) = canned.get(&format!("{}|{}", name, parsed.qtype)) else {
+                    continue;
+                };
+                let mut out = resp.clone();
+                out[0] = q[0];
+                out[1] = q[1];
+                let _ = sock.send_to(&out, src);
+            }
+        });
+
+        // ── the VALID answer: learns the pair ──
+        let shared = make_shared(anchor.clone());
+        // a plain client QUERY (RD set, one question, NO EDNS — the
+        // forced-OPT relay is what the server-side assertion checks)
+        let query = {
+            let mut q = header(0);
+            q[2] = 0x01; // RD
+            q[3] = 0x00;
+            q.extend_from_slice(&question("www.example.test", TYPE_A));
+            q
+        };
+        let mut sink = RecordingSink { pairs: Vec::new() };
+        let reply = run_query_split(&shared, &query, "192.168.43.9", upstream, &mut sink);
+        assert!(reply.is_some(), "the client still gets its DNS answer");
+        assert_eq!(
+            sink.pairs,
+            vec![("192.168.43.9".to_string(), "93.184.216.34".to_string())],
+            "a fully valid signed answer must learn its pair"
+        );
+        assert!(saw_forced_opt.load(Ordering::Relaxed),
+            "the forwarded A query must carry the forced EDNS0 OPT (DO relay)");
+
+        // ── the TAMPERED answer: served, but NO pair ──
+        let shared = make_shared(anchor);
+        let mut poisoned = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
+        let pos = poisoned
+            .windows(4)
+            .position(|w| w == ip)
+            .expect("the answer IP is in the stream");
+        poisoned[pos] ^= 0x01;
+        let canned2: HashMap<String, Vec<u8>> = fx
+            .answers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .chain(std::iter::once((
+                "www.example.test|1".to_string(),
+                poisoned,
+            )))
+            .collect();
+        // swap the server's table: stop it and restart with the poisoned A
+        done.store(true, Ordering::Relaxed);
+        let _ = server.join();
+        let sock2 = UdpSocket::bind(upstream).unwrap();
+        let done3 = done.clone();
+        let server2 = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                if done3.load(Ordering::Relaxed) {
+                    return;
+                }
+                sock2.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+                let (n, src) = match sock2.recv_from(&mut buf) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let q = &buf[..n];
+                let Some(parsed) = parse_query(q) else { continue };
+                let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+                let Some(resp) = canned2.get(&format!("{}|{}", name, parsed.qtype)) else {
+                    continue;
+                };
+                let mut out = resp.clone();
+                out[0] = q[0];
+                out[1] = q[1];
+                let _ = sock2.send_to(&out, src);
+            }
+        });
+        let mut sink2 = RecordingSink { pairs: Vec::new() };
+        let reply = run_query_split(&shared, &query, "192.168.43.9", upstream, &mut sink2);
+        assert!(reply.is_some(), "the client STILL gets its DNS answer (the firewall is what DNSSEC modulates)");
+        assert!(
+            sink2.pairs.is_empty(),
+            "a tampered answer must earn NO pair (fail-closed)"
+        );
+        done.store(true, Ordering::Relaxed);
+        let _ = server2.join();
     }
 }

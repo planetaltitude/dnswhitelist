@@ -657,6 +657,24 @@ impl DnssecValidator {
         self.zones.lock().unwrap().clear();
     }
 
+    /// Shift every cached entry's expiry into the past WITHOUT dropping
+    /// the entries: the next zone_trust re-resolves each zone from the
+    /// wire (fresh keys, fresh verdicts). Public because the integration
+    /// tests live outside this crate — and a legitimate admin escape
+    /// hatch for "re-validate everything now".
+    pub fn force_expire(&self) {
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        let mut map = self.zones.lock().unwrap();
+        for cached in map.values_mut() {
+            match cached {
+                CachedZone::Secure { until, .. }
+                | CachedZone::Insecure { until }
+                | CachedZone::Unresolved { until }
+                | CachedZone::Bogus { until } => *until = past,
+            }
+        }
+    }
+
     fn cached(&self, zone: &str) -> Option<CachedZone> {
         let map = self.zones.lock().unwrap();
         match map.get(zone) {
