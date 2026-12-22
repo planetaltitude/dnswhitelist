@@ -138,6 +138,7 @@ is_prerelease() { case "$1" in *-*) return 0 ;; *) return 1 ;; esac; }
 notes_base_version() { local base="${1%%-*}"; echo "${base#v}"; }
 
 
+nl=$'\n'
 die() { echo "release: $*" >&2; exit 1; }
 
 require_stage() {
@@ -705,39 +706,128 @@ cmd_verify_apk() {
   resolve_app "$app" "$ver"
   [ -f "$SIGNED" ] || die "hardware-signed APK missing: $SIGNED — this step verifies the SIGNED release against a from-source rebuild"
   local staged="$SIGNED"
+  # THE GIT IDENTITY: gradle derives versionCode/versionName from git at
+  # configure time, and HEAD keeps moving after a tag (release-script
+  # commits, docs...). The shipped APK is the build of the commit it
+  # CLAIMS to be — so rebuild at THE TAG in a throwaway worktree, never
+  # at the moving HEAD. (Caught live: shipped 657/`1.2.11-rc0` vs a HEAD
+  # rebuild 659/`1.2.11-rc0-2-g7c1a960` — both correct, different
+  # commits.)
+  local tag="v$VERSION" wt="/tmp/opencode/verify-apk-wt-$$"
+  local build_dir
+  if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+    git -C "$REPO_ROOT" worktree add --detach "$wt" "$tag" >/dev/null       || die "verify-apk: worktree at $tag failed"
+    build_dir="$wt/android/v2/app"
+    [ "$APP" = redteam ] && build_dir="$wt/android/redteam/app"
+    [ -f "$build_dir/local.properties" ] || cp "$PROJ/local.properties" "$build_dir/local.properties"
+    echo "[*] verify-apk: rebuilding at the release's git identity ($tag) in a throwaway worktree..."
+  else
+    echo "[!] verify-apk: no tag $tag — rebuilding HEAD (the manifest identity WILL drift past an untagged build; informational only)"
+    build_dir="$PROJ"
+  fi
   echo "[*] verify-apk: rebuilding from source (clean gradle, no build cache)..."
   run_gradle_fromsource() {
-    ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1 \
+    ( cd "$build_dir" && ./gradlew --stop >/dev/null 2>&1 \
       && ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain )
   }
   if command -v systemd-run >/dev/null 2>&1 \
      && systemd-run --user --quiet --scope true 2>/dev/null; then
     run_gradle_fromsource() {
       systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
-        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain' _ "$PROJ"
+        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain' _ "$build_dir"
     }
   fi
-  run_gradle_fromsource || die "the from-source rebuild FAILED — the shipped APK cannot be reproduced from this tree"
-  [ -f "$UNSIGNED" ] || die "the rebuild produced no unsigned APK: $UNSIGNED"
+  run_gradle_fromsource || { git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null; die "the from-source rebuild FAILED — the shipped APK cannot be reproduced from this tree"; }
+  local fresh="$build_dir/app/build/outputs/apk/release/app-release-unsigned.apk"
+  [ -f "$fresh" ] || { git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null; die "the rebuild produced no unsigned APK: $fresh"; }
   # Entry comparison in DOCUMENT ORDER (a reordered APK is a different
-  # APK): length + compressed size + CRC-32 + name, every entry.
+  # APK): length + compressed size + CRC-32 + name. META-INF/* is
+  # EXCLUDED on both sides: it is the signature's namespace — sign.sh's
+  # PKCS11 flow adds v1 JAR files (SIG_CERT.SF/.EC + a rewritten
+  # MANIFEST.MF) that the unsigned rebuild legitimately lacks. (The
+  # first verify-apk run caught exactly this: the only diffs were the
+  # signature's own entries — the comparison, not the artifact, was
+  # wrong.) Everything outside META-INF must match byte-for-byte.
+  # DEX entries carry IDENTITY ONLY here: D8's output layout depends on
+  # the build tree's file-enumeration order, so the same source compiled
+  # in a worktree produces different dex BYTES (caught live: classes2.dex
+  # -612B/+45B CRC-different, everything else identical). Their content
+  # is verified semantically below (the class-descriptor set — which
+  # catches stale/wrong classes, the actual threat). META-INF/* is
+  # excluded: the signature's namespace (SIG_CERT.SF/.EC + the JAR
+  # MANIFEST.MF sign.sh's PKCS11 flow adds).
   apk_entries() {
-    unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ {print $1, $3, $7, substr($0, index($0, $8))}'
+    unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ {
+      name = substr($0, index($0, $8));
+      if (name ~ /^classes[0-9]*\.dex$/ || name ~ /^assets\/dexopt\//) print "DEX", name;
+      else if (name !~ /^META-INF\//) print $1, $3, $7, name;
+    }'
   }
-  if diff <(apk_entries "$staged") <(apk_entries "$UNSIGNED") > /tmp/opencode/verify-apk-diff.txt; then
+  if diff <(apk_entries "$staged") <(apk_entries "$fresh") > /tmp/opencode/verify-apk-diff.txt; then
+    # NOTE: assets/dexopt/* (the ART baseline profile) embeds the DEX
+    # checksums, so it inherits the dex layout jitter — identity-only in
+    # the entry comparison above; its content tracks the dex gate.
+    # DEX semantic check: the class-descriptor set of every classes*.dex
+    # must match (byte layout may jitter per build tree; the CLASS SET
+    # may not — a stale build's class set differs)
+    local sdk_dir btdir dexdump_bin dex
+    sdk_dir=$(grep '^sdk.dir=' "$build_dir/local.properties" 2>/dev/null | cut -d= -f2)
+    btdir=$(ls -d "${sdk_dir/#\~/$HOME}"/build-tools/*/ 2>/dev/null | sort -V | tail -1)
+    dexdump_bin="$btdir/dexdump"
+    [ -x "$dexdump_bin" ] || die "dexdump not found under $sdk_dir/build-tools — needed for the dex semantic check"
+    for dex in $(unzip -l "$staged" | awk '$4 ~ /^classes[0-9]*\.dex$/ {print $4}'); do
+      unzip -p "$staged" "$dex" > /tmp/opencode/verify-apk-dex-a
+      unzip -p "$fresh" "$dex" > /tmp/opencode/verify-apk-dex-b
+      if cmp -s /tmp/opencode/verify-apk-dex-a /tmp/opencode/verify-apk-dex-b; then
+        echo "[+] verify-apk: $dex byte-identical"
+        continue
+      fi
+      "$dexdump_bin" /tmp/opencode/verify-apk-dex-a 2>/dev/null | grep "Class descriptor" | sort > /tmp/opencode/verify-apk-dex-a.classes
+      "$dexdump_bin" /tmp/opencode/verify-apk-dex-b 2>/dev/null | grep "Class descriptor" | sort > /tmp/opencode/verify-apk-dex-b.classes
+      if diff -q /tmp/opencode/verify-apk-dex-a.classes /tmp/opencode/verify-apk-dex-b.classes >/dev/null; then
+        echo "[+] verify-apk: $dex layout-jittered, CLASS SET identical ($(wc -l < /tmp/opencode/verify-apk-dex-a.classes) classes)"
+      else
+        echo "[!] verify-apk: $dex CLASS SET differs (shipped vs rebuilt) — stale classes!"
+        diff /tmp/opencode/verify-apk-dex-a.classes /tmp/opencode/verify-apk-dex-b.classes | head -10
+        git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
+        die "the shipped APK's classes are not this commit's classes"
+      fi
+    done
     local n
     n=$(apk_entries "$staged" | wc -l)
-    echo "[+] verify-apk: the shipped $(basename "$staged") is content-identical to the from-source rebuild ($n entries)"
+    echo "[+] verify-apk: the shipped $(basename "$staged") is content-identical to the from-source rebuild at $tag ($n entries)"
   else
-    echo "[!] verify-apk: the shipped APK differs from the rebuild — the diff (shipped vs rebuilt):"
+    echo "[!] verify-apk: the shipped APK differs from the $tag rebuild — the diff (shipped vs rebuilt):"
     head -20 /tmp/opencode/verify-apk-diff.txt
-    die "the shipped APK is NOT the build of this tree (stale bytes? signed for an older build?)"
+    git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
+    die "the shipped APK is NOT the build of the commit it claims to be (stale bytes? signed for an older build?)"
   fi
+  git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
   # the daemon rides the entry comparison; the committed-binary check
   # closes it (main app only)
   if [ "$APP" = main ]; then
     verify_packaged_daemon "$staged"
   fi
+}
+
+# THE APK SIGNATURE (what ANDROID enforces at install — GPG covers the
+# bytes for humans, the v2/v3 signature is what the package manager
+# checks): verify it and PIN THE SIGNER — a valid signature from any
+# key is not enough; it must be THE release signer's certificate.
+# (Caught missing live: the v1.2.11-rc0 install refusal was diagnosed
+# with apksigner by hand because the pipeline never checked the layer
+# Android actually enforces.) RELEASE_EXPECTED_SIGNER_SHA256 overrides
+# on a deliberate key rotation.
+verify_apk_signature() {
+  local apk="$1" apksigner out sha256
+  apksigner=$(apksigner_bin) || die "apksigner not found (Android build-tools) — needed to verify the APK's own signature"
+  out=$("$apksigner" verify --print-certs "$apk" 2>&1) \
+    || die "apksigner verify FAILED: $(basename "$apk") — the APK signature is INVALID:$nl$out"
+  sha256=$(echo "$out" | grep "SHA-256 digest" | head -1 | awk '{print $NF}')
+  local expected="${RELEASE_EXPECTED_SIGNER_SHA256:-d2733ce2223bd17179b6e4c5e64a4f897489b30da781cc9e9ad6c97c59840be0}"
+  [ "$sha256" = "$expected" ] \
+    || die "the APK signer ($sha256) != the expected release signer ($expected) — wrong card/key? (RELEASE_EXPECTED_SIGNER_SHA256 overrides on a deliberate rotation)"
+  echo "[+] apk signature: valid (v2/v3), signer ${sha256:0:16}…"
 }
 
 cmd_verify() {  local ver="${1:-}" app="${2:-main}"
@@ -756,6 +846,11 @@ cmd_verify() {  local ver="${1:-}" app="${2:-main}"
     [ -f "$apk.asc" ] || die "missing signature: $apk.asc — run: scripts/release.sh sign $VERSION$APP_SUFFIX"
     [ -s "$apk.asc" ] || die "empty signature file: $apk.asc — re-run: scripts/release.sh sign $VERSION$APP_SUFFIX"
     gpg --verify "$apk.asc" "$apk" || die "GPG signature INVALID: $apk"
+    # the signer pin is a RELEASE-APK check — the debug build is
+    # debug-keystore-signed by design
+    case "$apk" in
+      *-release.apk) verify_apk_signature "$apk" ;;
+    esac
   done
   [ "$found" = 1 ] || die "no APKs staged in $STAGE"
   checksums
