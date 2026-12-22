@@ -73,9 +73,10 @@ or direct from Github releases: [releases/latest](https://github.com/planetaltit
 > **This Github repo is the only authoritative source for DNS Whitelist — copies on
 > other servers may be dangerous.**
 
-**Getting started as a DNS Whitelist user:**
+**Get started as a user:**
 [`android/v2/docs/GETTING_STARTED.md`](android/v2/docs/GETTING_STARTED.md).
 
+**Get started as a developer:**
 Detailed architecture and development guides at [`android/README.md`](android/README.md).
 
 ### Red-team verifier (`android/redteam/`)
