@@ -7,7 +7,8 @@
 //!   - An answer RRset carrying RRSIGs is cryptographically verified
 //!     (ECDSA-P256 alg 13, RSA/SHA-256 alg 8, RSA/SHA-512 alg 10)
 //!     against a DS→DNSKEY chain that terminates at the root trust
-//!     anchor. Bogus ⇒ the pair is REFUSED (fail-closed).
+//!     anchors (KSK-2017 + KSK-2024 — ROOT_ANCHORS). Bogus ⇒ the pair
+//!     is REFUSED (fail-closed).
 //!   - A signed zone (one we have validated at least once, pinned in
 //!     the cache) answering WITHOUT its RRSIGs ⇒ pair refused — the
 //!     strip-the-signatures downgrade is caught for every zone the
@@ -19,9 +20,18 @@
 //!   - Chain-unreachable / fetch failures are SOFT (learn + log):
 //!     a hostile upstream can starve the DS chain, and fail-closing
 //!     on that would let a network outage silence the tether. The
-//!     residual: a fully-hostile upstream that has NEVER let a chain
-//!     through can downgrade unknown zones (needs authenticated
+//!     on-device mullvad.net outage (2026-12-22) was exactly the
+//!     missing soft leg escalated by a transport bug — both fixed.
+//!     The residual: a fully-hostile upstream that has NEVER let a
+//!     chain through can downgrade unknown zones (needs authenticated
 //!     denial — NSEC/NSEC3 — which is stage 2).
+//!
+//! TRANSPORT: the chain queries run through upstream::query_chain —
+//! UDP first, TC-truncated replies retried over TCP (RFC 7766). The
+//! root DNSKEY RRset (two KSKs + the ZSK + the signature) exceeds the
+//! 1232-byte EDNS payload the chain queries declare; without the TCP
+//! fallback the walk saw an incomplete root key set and failed the
+//! anchor check against a set that was simply not all there.
 //!
 //! PERFORMANCE: steady-state cost is ZERO for cached zones (hash-map
 //! hit with TTL). A first-seen zone costs 2-4 extra upstream queries
@@ -50,21 +60,34 @@ const DNSKEY_PROTOCOL: u8 = 3;
 
 const CLASS_IN: u16 = 1;
 
-/// The root zone trust anchor: the KSK-2017 DS (key tag 20326,
-/// RSASHA256, SHA-256 digest). Source: IANA root-anchors.xml
-/// (https://data.iana.org/root-anchors/root-anchors.xml). THIS MACHINE
-/// CANNOT FETCH IANA (the whitelist sinkholes it — dogfooding), so the
-/// constant is embedded; on a KSK rollover add the new DS here AND
-/// re-verify against IANA's published file. A WRONG anchor degrades
-/// gracefully: chains never validate → the policy's soft legs keep
-/// serving and the log fills with "chain unresolvable" — visible, not
-/// silent, and never worse than DNSSEC-off.
-const ROOT_ANCHOR_KEY_TAG: u16 = 20326;
-const ROOT_ANCHOR_ALGORITHM: u8 = ALG_RSASHA256;
-const ROOT_ANCHOR_DIGEST: [u8; 32] = [
-    0xE0, 0x6D, 0x44, 0xB8, 0x0B, 0x8F, 0x1D, 0x39, 0xA9, 0x5C, 0x0B, 0x0D, 0x7C, 0x65, 0xD0,
-    0x84, 0x58, 0xE8, 0x80, 0x40, 0x9B, 0xBC, 0x68, 0x34, 0x57, 0x10, 0x42, 0x37, 0xC7, 0xF8,
-    0xEC, 0x8D,
+/// The root zone trust anchors (IANA root-anchors.xml — fetched and
+/// verified 2026-12-22): KSK-2017 (tag 20326, validFrom 2017-02-02)
+/// and KSK-2024 (tag 38696, validFrom 2024-07-18). KSK-2010 (19036)
+/// expired 2019 and is deliberately EXCLUDED. A match against ANY
+/// anchor trusts the root — the list form is the rollover contract:
+/// a new KSK = add two lines (re-verify against IANA's published
+/// file). A WRONG anchor degrades gracefully: chains never validate →
+/// the soft legs keep serving and the log fills with diagnostics —
+/// visible, not silent, and never worse than DNSSEC-off.
+pub const ROOT_ANCHORS: &[(u16, u8, [u8; 32])] = &[
+    (
+        20326,
+        ALG_RSASHA256,
+        [
+            0xE0, 0x6D, 0x44, 0xB8, 0x0B, 0x8F, 0x1D, 0x39, 0xA9, 0x5C, 0x0B, 0x0D, 0x7C, 0x65,
+            0xD0, 0x84, 0x58, 0xE8, 0x80, 0x40, 0x9B, 0xBC, 0x68, 0x34, 0x57, 0x10, 0x42, 0x37,
+            0xC7, 0xF8, 0xEC, 0x8D,
+        ],
+    ),
+    (
+        38696,
+        ALG_RSASHA256,
+        [
+            0x68, 0x3D, 0x2D, 0x0A, 0xCB, 0x8C, 0x9B, 0x71, 0x2A, 0x19, 0x48, 0xB2, 0x7F, 0x41,
+            0x21, 0x92, 0x98, 0xD0, 0xA4, 0x50, 0xD6, 0x12, 0xC4, 0x83, 0xAF, 0x44, 0x4A, 0x4C,
+            0x0F, 0xB2, 0xB1, 0x6B,
+        ],
+    ),
 ];
 
 // ── parsed DNSSEC record shapes ─────────────────────────────────────
@@ -549,8 +572,14 @@ pub enum ZoneTrust {
     /// No DS observed (v1: unauthenticated NODATA — see the module
     /// header's residual note).
     Insecure,
-    /// Positive evidence of tampering (a required signature is absent
-    /// or invalid).
+    /// The chain could not be RETRIEVED (a fetch failed, the transport
+    /// gave nothing) — a TRANSPORT fact, never tampering evidence.
+    /// Callers treat this soft (learn + log); the cache bounds the
+    /// re-probe cost.
+    Unresolved(String),
+    /// Positive DATA-LEVEL tampering evidence (a required signature is
+    /// absent or invalid, no DNSKEY matches the DS, the root anchor
+    /// mismatches a COMPLETE root key set). Fail-closed: refuse.
     Bogus(String),
 }
 
@@ -558,10 +587,14 @@ pub enum ZoneTrust {
 enum CachedZone {
     Secure { keys: Vec<DnskeyRecord>, until: Instant },
     Insecure { until: Instant },
-    /// A chain that failed to resolve — cached SHORT (an outage or a
-    /// hostile upstream must not turn every query into a re-probe:
+    /// A chain that could not be RETRIEVED — cached SHORT (an outage
+    /// or a hostile upstream must not turn every query into a re-probe:
     /// that would be an amplification DoS on our own resolver path).
     Unresolved { until: Instant },
+    /// Positive tampering evidence — cached SHORT too: refusing
+    /// continues without re-walking (no amplification), and a fix on
+    /// the wire is picked up within the window.
+    Bogus { until: Instant },
 }
 
 /// A validation verdict for one answer.
@@ -631,6 +664,7 @@ impl DnssecValidator {
             Some(c @ CachedZone::Secure { until, .. })
             | Some(c @ CachedZone::Insecure { until })
             | Some(c @ CachedZone::Unresolved { until })
+            | Some(c @ CachedZone::Bogus { until })
                 if *until > Instant::now() =>
             {
                 Some(c.clone())
@@ -717,6 +751,12 @@ impl DnssecValidator {
                     ZoneTrust::Bogus(reason) => {
                         return Verdict::Bogus(format!("signer zone {}: {}", rrsig.signer, reason));
                     }
+                    ZoneTrust::Unresolved(reason) => {
+                        return Verdict::Unknown(format!(
+                            "signer zone {}: {} — pair allowed (soft leg)",
+                            rrsig.signer, reason
+                        ));
+                    }
                     ZoneTrust::Insecure => {
                         // the RRSIG's own zone resolved insecure — its
                         // signature means nothing; fall through to the
@@ -749,7 +789,14 @@ impl DnssecValidator {
                 }
                 ZoneTrust::Insecure => return Verdict::Insecure,
                 ZoneTrust::Bogus(reason) => {
-                    return Verdict::Unknown(format!("chain for {zone}: {reason}"));
+                    return Verdict::Bogus(format!(
+                        "zone {zone}: {reason} — pair REFUSED (fail-closed)"
+                    ));
+                }
+                ZoneTrust::Unresolved(reason) => {
+                    return Verdict::Unknown(format!(
+                        "chain for {zone}: {reason} — pair allowed (soft leg)"
+                    ));
                 }
             }
         }
@@ -785,7 +832,10 @@ impl DnssecValidator {
                 CachedZone::Secure { keys, .. } => ZoneTrust::Secure(keys),
                 CachedZone::Insecure { .. } => ZoneTrust::Insecure,
                 CachedZone::Unresolved { .. } => {
-                    ZoneTrust::Bogus("chain unresolved (cached)".to_string())
+                    ZoneTrust::Unresolved("chain unresolved (cached)".to_string())
+                }
+                CachedZone::Bogus { .. } => {
+                    ZoneTrust::Bogus("chain bogus (cached)".to_string())
                 }
             };
         }
@@ -808,13 +858,22 @@ impl DnssecValidator {
                     },
                 );
             }
-            // Bogus chains: NOT trusted as tampering evidence on their
-            // own (a hostile upstream fabricates fetch failures), so
-            // they cache as Unresolved and the caller treats them soft.
-            ZoneTrust::Bogus(_) => {
+            // Transport failures cache as Unresolved (soft leg: the
+            // caller learns, the log carries the reason).
+            ZoneTrust::Unresolved(_) => {
                 self.store(
                     zone,
                     CachedZone::Unresolved {
+                        until: Instant::now() + ttl_secs(60),
+                    },
+                );
+            }
+            // Data-level tampering evidence caches as Bogus: refusing
+            // continues without re-walk amplification.
+            ZoneTrust::Bogus(_) => {
+                self.store(
+                    zone,
+                    CachedZone::Bogus {
                         until: Instant::now() + ttl_secs(60),
                     },
                 );
@@ -834,7 +893,7 @@ impl DnssecValidator {
             // the root DNSKEY RRset's self-signature.
             let resp = match fetch(&build_query(".", TYPE_DNSKEY)) {
                 Some(r) => r,
-                None => return ZoneTrust::Bogus("root DNSKEY fetch failed".to_string()),
+                None => return ZoneTrust::Unresolved("root DNSKEY fetch failed".to_string()),
             };
             let msg = parse_message(&resp);
             let keys: Vec<DnskeyRecord> = msg
@@ -843,31 +902,46 @@ impl DnssecValidator {
                 .filter(|r| r.rr_type == TYPE_DNSKEY)
                 .filter_map(|r| parse_dnskey(&r.rdata))
                 .collect();
+            // THE ANCHOR MATCH accepts ANY of the published anchors (the
+            // rollover contract — see ROOT_ANCHORS); tests inject a
+            // single synthetic anchor via new_with_anchor. On mismatch
+            // the error names what the upstream actually SERVED (key
+            // tags + algorithms): a truncated/incomplete set (a
+            // transport bug), a rolled-over key (stale anchor), or a
+            // hostile replacement are instantly distinguishable in the
+            // log.
+            let served: Vec<(u16, u8)> =
+                keys.iter().map(|k| (key_tag(&k.rdata()), k.algorithm)).collect();
+            let effective: Vec<(u16, u8, [u8; 32])> = match &self.anchor {
+                Some(ds) => vec![{
+                    let mut d = [0u8; 32];
+                    d.copy_from_slice(&ds.digest);
+                    (ds.key_tag, ds.algorithm, d)
+                }],
+                None => ROOT_ANCHORS.to_vec(),
+            };
             let anchor = keys.iter().find(|k| {
-                let (want_tag, want_alg, want_digest) = match &self.anchor {
-                    Some(ds) => (ds.key_tag, ds.algorithm, ds.digest.clone()),
-                    None => (
-                        ROOT_ANCHOR_KEY_TAG,
-                        ROOT_ANCHOR_ALGORITHM,
-                        ROOT_ANCHOR_DIGEST.to_vec(),
-                    ),
-                };
-                k.algorithm == want_alg
-                    && key_tag(&k.rdata()) == want_tag
-                    && ds_digest_matches(
-                        ".",
-                        k,
-                        &DsRecord {
-                            key_tag: want_tag,
-                            algorithm: want_alg,
-                            digest_type: 2,
-                            digest: want_digest,
-                        },
-                    )
+                let tag = key_tag(&k.rdata());
+                effective.iter().any(|(want_tag, want_alg, want_digest)| {
+                    let ds = DsRecord {
+                        key_tag: *want_tag,
+                        algorithm: *want_alg,
+                        digest_type: 2,
+                        digest: want_digest.to_vec(),
+                    };
+                    k.algorithm == *want_alg
+                        && tag == *want_tag
+                        && ds_digest_matches(".", k, &ds)
+                })
             });
             let anchor = match anchor {
                 Some(k) => k.clone(),
-                None => return ZoneTrust::Bogus("root anchor mismatch".to_string()),
+                None => {
+                    return ZoneTrust::Bogus(format!(
+                        "root anchor mismatch (served root keys: tags/algs {:?})",
+                        served
+                    ))
+                }
             };
             let rrsigs: Vec<Rrsig> = msg
                 .answer
@@ -896,7 +970,7 @@ impl DnssecValidator {
         // keys via recursion, then this zone's DNSKEY RRset.
         let ds_resp = match fetch(&build_query(zone, TYPE_DS)) {
             Some(r) => r,
-            None => return ZoneTrust::Bogus("DS fetch failed".to_string()),
+            None => return ZoneTrust::Unresolved("DS fetch failed".to_string()),
         };
         let ds_msg = parse_message(&ds_resp);
         if ds_msg.rcode != 0 || ds_msg.answer.is_empty() {
@@ -910,7 +984,12 @@ impl DnssecValidator {
         let parent_keys = match self.zone_trust(&parent, now, fetch) {
             ZoneTrust::Secure(k) => k,
             ZoneTrust::Insecure => return ZoneTrust::Insecure,
-            ZoneTrust::Bogus(reason) => return ZoneTrust::Bogus(format!("parent {parent}: {reason}")),
+            ZoneTrust::Bogus(reason) => {
+                return ZoneTrust::Bogus(format!("parent {parent}: {reason}"))
+            }
+            ZoneTrust::Unresolved(reason) => {
+                return ZoneTrust::Unresolved(format!("parent {parent}: {reason}"))
+            }
         };
         let ds_rrset: Vec<(String, u16, Vec<u8>)> = ds_msg
             .answer
@@ -945,7 +1024,7 @@ impl DnssecValidator {
         // this zone's DNSKEY RRset + self-signature by a DS-matching KSK
         let key_resp = match fetch(&build_query(zone, TYPE_DNSKEY)) {
             Some(r) => r,
-            None => return ZoneTrust::Bogus("DNSKEY fetch failed".to_string()),
+            None => return ZoneTrust::Unresolved("DNSKEY fetch failed".to_string()),
         };
         let key_msg = parse_message(&key_resp);
         let keys: Vec<DnskeyRecord> = key_msg

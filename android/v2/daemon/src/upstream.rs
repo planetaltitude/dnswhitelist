@@ -11,6 +11,7 @@ use std::time::Duration;
 pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
 pub const UPSTREAM_RETRIES: u32 = 2;
 pub const RECV_BUF: usize = 4096;
+pub const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Send `query` to `upstream:53` and return the first verified response,
 /// or None after retries are exhausted. Timeout/retry semantics match the
@@ -40,6 +41,56 @@ pub fn query_upstream(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// One DNS-over-TCP exchange (RFC 7766): 2-byte length-prefixed frame
+/// out, one length-prefixed response back, same ID+question echo
+/// verification as the UDP path (a spoofed TCP reply is not possible
+/// in practice — the stream is established — but the echo check is
+/// cheap and keeps one discipline everywhere).
+pub fn query_upstream_tcp(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    if query.len() < 12 || query.len() > u16::MAX as usize {
+        return None;
+    }
+    let mut stream = std::net::TcpStream::connect_timeout(&upstream, TCP_TIMEOUT).ok()?;
+    stream.set_read_timeout(Some(TCP_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(TCP_TIMEOUT)).ok()?;
+    let mut framed = Vec::with_capacity(query.len() + 2);
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(query);
+    stream.write_all(&framed).ok()?;
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).ok()?;
+    let len = u16::from_be_bytes(len_buf) as usize;
+    if len == 0 {
+        return None;
+    }
+    let mut resp = vec![0u8; len];
+    stream.read_exact(&mut resp).ok()?;
+    let query_id = u16::from_be_bytes([query[0], query[1]]);
+    if response_matches_query(&resp, query_id, query) {
+        Some(resp)
+    } else {
+        None
+    }
+}
+
+/// THE CHAIN-FETCH TRANSPORT: UDP first; a TC-truncated reply is
+/// retried over TCP (RFC 7766 — a DNSSEC validator MUST handle TC).
+/// This is what makes the root walk work: the root DNSKEY RRset
+/// (KSK-2017 + KSK-2024 + the ZSK + the DNSKEY RRSIG) exceeds the
+/// 1232-byte EDNS payload the chain queries declare — without the TCP
+/// fallback every root walk received a truncated key list and the
+/// anchor check failed ("root anchor mismatch" against a set that was
+/// simply incomplete).
+pub fn query_chain(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
+    let resp = query_upstream(upstream, query)?;
+    if resp.len() >= 2 && resp[2] & 0x02 != 0 {
+        // TC: the UDP path cannot serve this RRset — take TCP
+        return query_upstream_tcp(upstream, query);
+    }
+    Some(resp)
 }
 
 /// THE DNSSEC DO-BIT RELAY — request, never require. When the CLIENT's

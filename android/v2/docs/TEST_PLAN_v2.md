@@ -174,9 +174,13 @@ ON; explicit JSON false = off; hot-swaps, no restart). Policy:
 
 - Answers carrying RRSIGs are cryptographically verified (ECDSA-P256
   alg 13, RSA/SHA-256 alg 8, RSA/SHA-512 alg 10) against a
-  DS→DNSKEY chain terminating at the embedded root anchor
-  (KSK-2017, tag 20326 — re-verify against IANA's root-anchors.xml on
-  rollover; a wrong anchor degrades visibly, never silently). Bogus ⇒
+  DS→DNSKEY chain terminating at the embedded root anchor list
+  (KSK-2017 tag 20326 + KSK-2024 tag 38696 — verified against IANA's
+  root-anchors.xml on 2026-12-22; a rollover = add two lines). A
+  transport subtlety: the root DNSKEY RRset exceeds a 1232B EDNS
+  payload, so chain queries retry TC-truncated UDP replies over TCP
+  (`upstream::query_chain`) — without it every root walk saw an
+  incomplete key set. A wrong anchor degrades visibly, never silently. Bogus ⇒
   the pair is REFUSED (the client still gets the DNS answer — the
   FIREWALL is what DNSSEC modulates).
 - A signed zone answering WITHOUT its signatures (the strip attack)
@@ -186,7 +190,11 @@ ON; explicit JSON false = off; hot-swaps, no restart). Policy:
   tether) — logged loudly.
 - **Documented v1 residual**: a fully-hostile upstream that has
   NEVER let a chain through can downgrade unknown zones (a "no DS"
-  answer is unauthenticated without NSEC denial proofs — stage 2).
+  answer is unauthenticated without NSEC denial proofs — stage 2;
+  full RFC-grade validation can stay ring-free: the algorithm crates
+  are all pure RustCrypto — p384, ed25519-dalek, sha1 — and the
+  `domain` crate's ring-free base is the identified wire-type layer
+  for that stage).
 
 Performance: steady-state is a cache hit (zero upstream queries,
 zero crypto); a first-seen zone costs 2-4 extra queries + one

@@ -230,3 +230,75 @@ fn force_opt_with_trailing_garbage_is_unchanged() {
     q.extend_from_slice(&[0xDE, 0xAD]); // trailing junk after the question
     assert!(matches!(ensure_edns_do(&q, true), std::borrow::Cow::Borrowed(_)));
 }
+
+// ---------------- THE CHAIN TRANSPORT: TC → TCP (RFC 7766) ----------------
+// The root DNSKEY RRset (KSK-2017 + KSK-2024 + ZSK + RRSIG) exceeds the
+// 1232-byte EDNS payload the chain queries declare — a TC'd UDP reply
+// MUST be retried over TCP. This is the on-device mullvad.net outage fix.
+
+#[test]
+fn tc_truncated_udp_recovers_over_tcp() {
+    use std::net::{TcpListener, UdpSocket};
+    use std::io::{Read, Write};
+
+    let full = response("test.example", 0x1234, [9, 8, 7, 6]);
+    // the UDP "resolver": replies with a TC-set TRUNCATED body
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_addr = udp.local_addr().unwrap();
+    let mut truncated = full.clone();
+    truncated[2] |= 0x02; // TC
+    truncated.truncate(12 + 18); // header + the COMPLETE question, zero answers
+    truncated[6] = 0; // ancount = 0 (nothing fits)
+    truncated[7] = 0;
+    let udp_handle = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        let (_, src) = udp.recv_from(&mut buf).unwrap();
+        let _ = udp.send_to(&truncated, src);
+    });
+    // the TCP "resolver" on the SAME port serves the full answer
+    let full_for_tcp = full.clone();
+    let tcp = TcpListener::bind(udp_addr).unwrap();
+    let tcp_handle = thread::spawn(move || {
+        let (mut s, _) = tcp.accept().unwrap();
+        let mut len_buf = [0u8; 2];
+        s.read_exact(&mut len_buf).unwrap();
+        let len = ((len_buf[0] as usize) << 8) | len_buf[1] as usize;
+        let mut q = vec![0u8; len];
+        s.read_exact(&mut q).unwrap();
+        let mut framed = Vec::with_capacity(full_for_tcp.len() + 2);
+        framed.extend_from_slice(&(full_for_tcp.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&full_for_tcp);
+        s.write_all(&framed).unwrap();
+    });
+
+    let q = query("test.example", 0x1234);
+    let got = query_chain(udp_addr, &q).expect("query_chain must recover over TCP");
+    assert_eq!(got, full, "the TCP fallback must return the COMPLETE reply");
+    udp_handle.join().unwrap();
+    tcp_handle.join().unwrap();
+}
+
+#[test]
+fn non_tc_udp_reply_is_not_escalated() {
+    // a clean UDP reply must pass through untouched (no TCP round trip):
+    // serve the full response over UDP only — no TCP listener exists, so
+    // an unnecessary escalation would return None and fail the test.
+    let (addr, handle) = serve_once(vec![Some(response("test.example", 0x1234, [1, 2, 3, 4]))]);
+    let q = query("test.example", 0x1234);
+    assert!(query_chain(addr, &q).is_some());
+    handle.join().unwrap();
+}
+
+#[test]
+fn tcp_fallback_failure_is_none() {
+    // TC'd UDP reply + NOTHING listening on TCP → None (the caller's
+    // soft leg handles it; the validator logs and learns)
+    let (addr, handle) = serve_once(vec![Some({
+        let mut t = response("test.example", 0x1234, [1, 2, 3, 4]);
+        t[2] |= 0x02;
+        t
+    })]);
+    let q = query("test.example", 0x1234);
+    assert_eq!(query_chain(addr, &q), None);
+    handle.join().unwrap();
+}

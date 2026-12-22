@@ -488,3 +488,141 @@ fn ds_digest_mismatch_rejects_the_key() {
     };
     assert!(!ds_digest_matches("example.test", &key, &ds1));
 }
+
+// ---------------- THE ROLLOVER ANCHOR LIST + THE POLICY SPLIT ----------------
+// The on-device mullvad.net outage (2026-12-22): the root DNSKEY RRset
+// (KSK-2017 + KSK-2024 + ZSK + RRSIG) exceeds the 1232B EDNS payload —
+// a TC'd truncated root answer parsed as an incomplete key set, and the
+// chain-unreachable outcome was WRONGLY escalated to a hard refusal.
+// These tests pin both fixes.
+
+#[test]
+fn root_anchor_list_covers_the_rolled_over_ksk() {
+    assert_eq!(ROOT_ANCHORS.len(), 2, "KSK-2017 + KSK-2024");
+    assert_eq!(ROOT_ANCHORS[0].0, 20326, "KSK-2017");
+    assert_eq!(ROOT_ANCHORS[1].0, 38696, "KSK-2024 (validFrom 2024-07-18)");
+    assert_eq!(ROOT_ANCHORS[0].1, 8, "both IANA anchors are RSASHA256");
+    assert_eq!(ROOT_ANCHORS[1].1, 8, "both IANA anchors are RSASHA256");
+    assert_ne!(ROOT_ANCHORS[0].2, ROOT_ANCHORS[1].2, "distinct digests");
+}
+
+#[test]
+fn wrong_anchor_refuses_and_names_the_served_keys() {
+    let fx = build_fixture();
+    // an anchor matching NOTHING: the fixture root's DS digest is
+    // deterministic, so poison it
+    let bogus_anchor = DsRecord {
+        key_tag: 9999,
+        algorithm: ALG_ECDSAP256SHA256,
+        digest_type: 2,
+        digest: vec![0u8; 32],
+    };
+    let v = DnssecValidator::new_with_anchor(bogus_anchor);
+    let ip = [93, 184, 216, 34];
+    let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match v.validate(&resp, "www.example.test", NOW, &mut fetch) {
+        Verdict::Bogus(why) => {
+            assert!(
+                why.contains("root anchor mismatch") && why.contains("tags/algs"),
+                "the diagnostic must name the served root keys: {why}"
+            );
+        }
+        other => panic!("a wrong anchor is data-level evidence: {:?}", other),
+    }
+}
+
+#[test]
+fn missing_ds_chain_learns_soft_not_refused() {
+    // THE OUTAGE REGRESSION: a chain that cannot be RETRIEVED (the DS
+    // fetch returns nothing) is a transport fact — the pair must LEARN
+    // (the soft leg), never refuse. Before the policy split this exact
+    // shape refused mullvad.net on-device.
+    let fx = build_fixture();
+    let ip = [93, 184, 216, 34];
+    // an answer whose signer zone has NO DS in the fixture table
+    let mut rrsig = example_a_rrsig(&fx, ip);
+    // rewrite the signer name to "missing.test": the RRSIG rdata's
+    // signer is the last variable-length field — rebuild it instead
+    let signer_at = rrsig.len() - 64 - encode_name_canonical("missing.test").len();
+    let old = encode_name_canonical("example.test");
+    let new = encode_name_canonical("missing.test");
+    assert_eq!(old.len(), new.len(), "same label count → same wire length");
+    rrsig[signer_at..signer_at + new.len()].copy_from_slice(&new);
+    let resp = a_answer("www.example.test", ip, &rrsig);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.validate(&resp, "www.example.test", NOW, &mut fetch) {
+        Verdict::Unknown(why) => assert!(
+            why.contains("soft leg"),
+            "the soft leg must be explicit: {why}"
+        ),
+        other => panic!("an unreachable chain must learn (Unknown), got {:?}", other),
+    }
+}
+
+#[test]
+fn bad_ds_signature_is_data_evidence_and_refuses() {
+    // DS present but its RRSIG is signed by the WRONG key (the
+    // example.test ZSK instead of the root, which is the only key the
+    // parent "." trusts): positive tampering evidence at the chain
+    // level → the pair is REFUSED (and the refusal caches as Bogus, so
+    // it persists without re-walking).
+    let mut fx = build_fixture();
+    let sk = p256_key([0xCC; 32]); // a key the parent NEVER trusts
+    let signer_rdata = dnskey_rdata(257, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let ds_rdata = {
+        let mut r = Vec::new();
+        r.extend_from_slice(&12345u16.to_be_bytes());
+        r.push(ALG_ECDSAP256SHA256);
+        r.push(2);
+        r.extend_from_slice(&[0xAB; 32]);
+        r
+    };
+    let ds_rrset = vec![("bad.test".to_string(), TYPE_DS, ds_rdata.clone())];
+    let bad_sig = sign_rrset(
+        &sk,
+        (TYPE_DS, ALG_ECDSAP256SHA256, 2, TTL, NOW + 100_000, NOW - 1000, key_tag(&signer_rdata)),
+        "bad.test",
+        &ds_rrset,
+    );
+    let mut ds_rrsig_rdata = Vec::new();
+    ds_rrsig_rdata.extend_from_slice(&TYPE_DS.to_be_bytes());
+    ds_rrsig_rdata.push(ALG_ECDSAP256SHA256);
+    ds_rrsig_rdata.push(2);
+    ds_rrsig_rdata.extend_from_slice(&TTL.to_be_bytes());
+    ds_rrsig_rdata.extend_from_slice(&(NOW + 100_000).to_be_bytes());
+    ds_rrsig_rdata.extend_from_slice(&(NOW - 1000).to_be_bytes());
+    ds_rrsig_rdata.extend_from_slice(&key_tag(&signer_rdata).to_be_bytes());
+    ds_rrsig_rdata.extend_from_slice(&encode_name_canonical("bad.test"));
+    ds_rrsig_rdata.extend_from_slice(&bad_sig);
+    let mut ds_resp = header(2);
+    ds_resp.extend_from_slice(&question("bad.test", TYPE_DS));
+    ds_resp.extend_from_slice(&wire_rr("bad.test", TYPE_DS, TTL, &ds_rdata));
+    ds_resp.extend_from_slice(&wire_rr("bad.test", TYPE_RRSIG, TTL, &ds_rrsig_rdata));
+    fx.answers.insert("bad.test|43".to_string(), ds_resp);
+
+    // an answer signed by bad.test — its junk signature is never
+    // reached: the chain's forged DS RRset fails verification first
+    let mut a_rrsig = Vec::new();
+    a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    a_rrsig.push(ALG_ECDSAP256SHA256);
+    a_rrsig.push(3); // labels: x.bad.test — ALL labels of the owner
+    a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    a_rrsig.extend_from_slice(&(NOW + 100_000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(NOW - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&12345u16.to_be_bytes());
+    a_rrsig.extend_from_slice(&encode_name_canonical("bad.test"));
+    a_rrsig.extend_from_slice(&[0u8; 64]);
+    let resp = a_answer("x.bad.test", [7, 7, 7, 7], &a_rrsig);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.validate(&resp, "x.bad.test", NOW, &mut fetch) {
+        Verdict::Bogus(why) => assert!(
+            why.contains("bad.test"),
+            "the refusal should trace to the bogus zone: {why}"
+        ),
+        other => panic!("a forged DS RRset is data evidence: {:?}", other),
+    }
+}

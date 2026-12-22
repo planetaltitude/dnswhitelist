@@ -2531,7 +2531,7 @@ pub fn run_query_split(
                             .map(|d| d.as_secs() as u32)
                             .unwrap_or(0);
                         let mut fetch =
-                            |q: &[u8]| crate::upstream::query_upstream(upstream, q);
+                            |q: &[u8]| crate::upstream::query_chain(upstream, q);
                         match shared.dnssec.validate(&up, &qname, now, &mut fetch) {
                             crate::dnssec::Verdict::Secure => true,
                             crate::dnssec::Verdict::Insecure => true,
