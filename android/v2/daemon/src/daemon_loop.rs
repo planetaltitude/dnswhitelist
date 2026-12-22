@@ -146,8 +146,7 @@ pub struct Shared {
     /// DNS-reply critical path — allow_pair's state mutation stays
     /// synchronous (dedup/LRU decisions under the pipeline lock, so
     /// two racing queries can never double-insert), but the sink's
-    /// kernel writes enqueue here and ONE worker drains in order.
-    /// Bounded at PAIR_QUEUE_CAP: overflow drops the OLDEST pending
+    /// kernel writes enqueue here and ONE worker drains in order.    /// Bounded at PAIR_QUEUE_CAP: overflow drops the OLDEST pending
     /// insert (fail-closed direction — a dropped insert leaves the
     /// pair blocked at the tail until the next DNS re-ask, never
     /// un-allowed). Deletes are NEVER dropped (an un-applied delete
@@ -201,6 +200,11 @@ pub struct Shared {
     /// Suppressed drop count since the last TCP-cap drop warning
     /// (one log line per 60s max).
     pub tcp_client_drops: Arc<std::sync::atomic::AtomicUsize>,
+    /// The DNSSEC validator (dnssec.rs): per-zone chain cache + the
+    /// verdict gate the pair-learn path reads. Zoneless shared state —
+    /// the cache survives across queries (that is its point); a config
+    /// toggle only flips the per-query gate, the cache stays warm.
+    pub dnssec: crate::dnssec::DnssecValidator,
 }
 
 /// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
@@ -1728,6 +1732,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
         pair_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
+        dnssec: crate::dnssec::DnssecValidator::new(),
         v6_plane: Mutex::new(crate::config::V6Plane { ifaces: vec![] }),
         v6_plane_active: std::sync::atomic::AtomicBool::new(false),
         v6_udp: Mutex::new(None),
@@ -2488,10 +2493,12 @@ pub fn run_query_split(
         }
         crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {
             // DNSSEC DO-bit relay (advisory — see upstream::ensure_edns_do):
-            // when the client's query already carries EDNS0, request the
-            // upstream's DNSSEC material; responses without it are served
-            // exactly as before (no validation, no requirement).
-            let query = crate::upstream::ensure_edns_do(query);
+            // when dnssec_validation is on, EVERY forwarded A query
+            // carries the DO flag (an OPT is appended for non-EDNS
+            // clients) so the upstream returns the signature material
+            // the pair-path validator needs; responses without it are
+            // served exactly as before (no requirement).
+            let query = crate::upstream::ensure_edns_do(query, shared.cfg.dnssec_validation);
             match crate::upstream::query_upstream(upstream, &query) {
                 Some(up) => {
                     // THE V6 AAAA POLICY: AAAA answers are served only to
@@ -2509,7 +2516,43 @@ pub fn run_query_split(
                     // answer learned (multi-IP answers collect several;
                     // duplicates/self-pairs/invalid contribute nothing)
                     let mut arms: Vec<std::sync::mpsc::Receiver<()>> = Vec::new();
-                    if qtype == crate::dns_wire::TYPE_A
+                    // THE DNSSEC GATE: the upstream's answer is validated
+                    // BEFORE any pair learns from it — the served answer
+                    // is unchanged (the client still gets it); the
+                    // FIREWALL is what DNSSEC modulates. Bogus = positive
+                    // tampering evidence = no pairs from this answer.
+                    let pair_gate = if shared.cfg.dnssec_validation
+                        && qtype == crate::dns_wire::TYPE_A
+                        && client_ip != "127.0.0.1"
+                        && client_ip != "::1"
+                    {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as u32)
+                            .unwrap_or(0);
+                        let mut fetch =
+                            |q: &[u8]| crate::upstream::query_upstream(upstream, q);
+                        match shared.dnssec.validate(&up, &qname, now, &mut fetch) {
+                            crate::dnssec::Verdict::Secure => true,
+                            crate::dnssec::Verdict::Insecure => true,
+                            crate::dnssec::Verdict::Unknown(why) => {
+                                (shared.log)(format!(
+                                    "[!] DNSSEC chain unresolved for {qname}: {why} — pair allowed (soft leg)"
+                                ));
+                                true
+                            }
+                            crate::dnssec::Verdict::Bogus(why) => {
+                                (shared.log)(format!(
+                                    "[!] DNSSEC: {qname}: {why} — pair REFUSED (fail-closed)"
+                                ));
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if pair_gate
+                        && qtype == crate::dns_wire::TYPE_A
                         && client_ip != "127.0.0.1"
                         && client_ip != "::1"
                     {

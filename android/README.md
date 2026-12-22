@@ -223,8 +223,9 @@ The whitelist is a TETHER-plane control — know what it does NOT cover:
   slot: a shady "free VPN" install becomes the upstream for the phone
   AND the tether — and the daemon's trusted DNS upstream moves with
   it. This is why app-install hygiene is part of the security model.
-  (The DNSSEC validation layer — when enabled — closes the poisoning
-  chain for signed zones; see `v2/docs/`.)
+  DNSSEC validation (default ON; `DNSSEC_VALIDATION` config knob)
+  closes the poisoning chain for signed zones — see
+  `v2/docs/TEST_PLAN_v2.md`.
 - **Root-plane hygiene is procedural.** Any su grant or Magisk module
   is arbitrary root code: it can flush the `DNSWL_*`/`WHITELIST*`
   chains or kill the daemon. The watchdog re-asserts rules and the

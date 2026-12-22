@@ -131,7 +131,7 @@ fn opt_flags_byte_offset() -> usize {
 #[test]
 fn do_bit_set_on_existing_opt() {
     let q = query_with_opt(false);
-    let patched = ensure_edns_do(&q);
+    let patched = ensure_edns_do(&q, false);
     let at = opt_flags_byte_offset();
     assert_eq!(q[at], 0x00, "precondition: DO clear");
     assert_eq!(patched[at], 0x80, "DO must be set");
@@ -144,7 +144,7 @@ fn do_bit_set_on_existing_opt() {
 #[test]
 fn do_bit_already_set_is_untouched() {
     let q = query_with_opt(true);
-    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(ensure_edns_do(&q, false), std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]
@@ -153,24 +153,24 @@ fn query_without_opt_is_untouched() {
     // the 512-byte classic limit for a client that never declared a
     // larger buffer — the relay must NOT do that.
     let q = query("test.example", 0x1234);
-    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(ensure_edns_do(&q, false), std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]
 fn malformed_queries_are_untouched() {
     // truncated header
     assert!(matches!(
-        ensure_edns_do(&[0u8; 6]),
+        ensure_edns_do(&[0u8; 6], false),
         std::borrow::Cow::Borrowed(_)
     ));
     // QDCOUNT points past the buffer
     let mut q = query("test.example", 0x1234);
     q[5] = 9;
-    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(ensure_edns_do(&q, false), std::borrow::Cow::Borrowed(_)));
     // ARCOUNT names an RR whose rdlength runs past the buffer
     let mut q = query_with_opt(false);
     *q.last_mut().unwrap() = 0xff;
-    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(ensure_edns_do(&q, false), std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]
@@ -179,15 +179,54 @@ fn dangling_section_counts_fail_closed() {
     // cannot complete the declared walk → unchanged (never guesses).
     let mut q = query_with_opt(false);
     q[11] += 1; // ARCOUNT now lies (2 declared, 1 present)
-    assert!(matches!(ensure_edns_do(&q), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(ensure_edns_do(&q, false), std::borrow::Cow::Borrowed(_)));
 }
 
 #[test]
 fn patched_query_still_echoes_for_reply_matching() {
-    let q = ensure_edns_do(&query_with_opt(false)).into_owned();
+    let q = ensure_edns_do(&query_with_opt(false), false).into_owned();
     let resp = response("test.example", 0x1234, [1, 2, 3, 4]);
     assert!(
         response_matches_query(&resp, 0x1234, &q),
         "the DO patch must not break the ID+question echo check"
     );
+}
+
+// ---------------- the force-OPT posture (dnssec_validation) ----------------
+
+#[test]
+fn force_opt_appends_an_edns0_opt_with_do() {
+    let q = query("test.example", 0x1234); // no OPT
+    let patched = ensure_edns_do(&q, true);
+    let owned = match patched {
+        std::borrow::Cow::Owned(v) => v,
+        std::borrow::Cow::Borrowed(_) => panic!("force_opt must produce a new message"),
+    };
+    assert_eq!(owned.len(), q.len() + 11, "exactly one 11-byte OPT RR appended");
+    assert_eq!(owned[11], q[11] + 1, "ARCOUNT incremented");
+    let opt_at = q.len(); // the appended RR starts at the old end
+    assert_eq!(owned[opt_at], 0x00, "OPT owner = root");
+    assert_eq!((owned[opt_at + 1], owned[opt_at + 2]), (0, 41), "OPT type");
+    assert_eq!(owned[opt_at + 7] & 0x80, 0x80, "DO flag set");
+    // the question is untouched: the echo check still matches
+    let resp = response("test.example", 0x1234, [1, 2, 3, 4]);
+    assert!(response_matches_query(&resp, 0x1234, &owned));
+}
+
+#[test]
+fn force_opt_on_existing_opt_only_sets_do() {
+    let q = query_with_opt(false);
+    let patched = ensure_edns_do(&q, true);
+    let at = opt_flags_byte_offset();
+    assert_eq!(patched[at], 0x80, "DO set on the existing OPT");
+    assert_eq!(patched.len(), q.len(), "no RR appended");
+}
+
+#[test]
+fn force_opt_with_trailing_garbage_is_unchanged() {
+    // a walk that does not end at the message end (trailing bytes) must
+    // not blindly append the OPT at its computed offset
+    let mut q = query("test.example", 0x1234);
+    q.extend_from_slice(&[0xDE, 0xAD]); // trailing junk after the question
+    assert!(matches!(ensure_edns_do(&q, true), std::borrow::Cow::Borrowed(_)));
 }

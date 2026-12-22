@@ -166,3 +166,30 @@ Phone-side harness (the surface the client cannot see):
 (usage in the header): daemon kill -9 persistence/restart semantics,
 guard-chain flush → watchdog repair timing, direct `:5353`
 off-REDIRECT delivery, and the bogon-gate log confirmation.
+
+### The DNSSEC validator (pair-learn gate, default ON)
+
+`daemon/src/dnssec.rs` — the `DNSSEC_VALIDATION` config knob (default
+ON; explicit JSON false = off; hot-swaps, no restart). Policy:
+
+- Answers carrying RRSIGs are cryptographically verified (ECDSA-P256
+  alg 13, RSA/SHA-256 alg 8, RSA/SHA-512 alg 10) against a
+  DS→DNSKEY chain terminating at the embedded root anchor
+  (KSK-2017, tag 20326 — re-verify against IANA's root-anchors.xml on
+  rollover; a wrong anchor degrades visibly, never silently). Bogus ⇒
+  the pair is REFUSED (the client still gets the DNS answer — the
+  FIREWALL is what DNSSEC modulates).
+- A signed zone answering WITHOUT its signatures (the strip attack)
+  ⇒ pair refused, once the zone's chain has been validated once.
+- Unknown unsigned zones learn as before (negative-cached);
+  chain-unreachable is a SOFT leg (outages must not silence the
+  tether) — logged loudly.
+- **Documented v1 residual**: a fully-hostile upstream that has
+  NEVER let a chain through can downgrade unknown zones (a "no DS"
+  answer is unauthenticated without NSEC denial proofs — stage 2).
+
+Performance: steady-state is a cache hit (zero upstream queries,
+zero crypto); a first-seen zone costs 2-4 extra queries + one
+signature verify, once per zone TTL. `tests/dnssec.rs` exercises a
+synthetic two-level signed chain end-to-end (valid, tampered,
+stripped, expired, wildcard-shaped, unsigned, cache behavior).

@@ -46,19 +46,20 @@ pub fn query_upstream(upstream: SocketAddr, query: &[u8]) -> Option<Vec<u8>> {
 /// query already carries an EDNS0 OPT RR, its DO flag is set before the
 /// query is forwarded, so a DNSSEC-signing upstream returns the
 /// signature material alongside the answers. The daemon never VALIDATES
-/// (no RRSIG checking): DNSSEC here is advisory hardening groundwork —
-/// the whitelist gate remains the IP-plane, and a response without
-/// DNSSEC data is served exactly as before (no requirement, no
-/// behavioral change on the answer path; RRSIG/OPT records are skipped
-/// by the A/AAAA extractors).
+/// here (the pair-path validator is dnssec.rs): DNSSEC here is advisory
+/// hardening groundwork — the whitelist gate remains the IP-plane, and
+/// a response without DNSSEC data is served exactly as before (no
+/// requirement, no behavioral change on the answer path; RRSIG/OPT
+/// records are skipped by the A/AAAA extractors).
 ///
-/// Queries WITHOUT an OPT pass through untouched: appending one would
-/// raise the upstream's response ceiling past the classic 512-byte
-/// limit on a path whose client never declared a larger buffer (a
-/// truncation/fragmentation hazard we deliberately avoid). Malformed
-/// input is returned unchanged — never panics, never blocks the
-/// resolve path.
-pub fn ensure_edns_do(query: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+/// `force_opt` (the dnssec_validation posture): queries WITHOUT an OPT
+/// get a minimal EDNS0 OPT appended (payload 1232, DO set) — the
+/// validator needs the signature material on EVERY answer, not just
+/// EDNS-aware clients'. Upstream replies may then exceed the classic
+/// 512-byte ceiling: the TC-bit path (client retries over TCP, which
+/// the REDIRECT covers) is the designed handling. Malformed input is
+/// returned unchanged — never panics, never blocks the resolve path.
+pub fn ensure_edns_do(query: &[u8], force_opt: bool) -> std::borrow::Cow<'_, [u8]> {
     if query.len() < 12 {
         return std::borrow::Cow::Borrowed(query);
     }
@@ -107,7 +108,22 @@ pub fn ensure_edns_do(query: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             patched[at] |= 0x80; // DO (DNSSEC OK) flag
             std::borrow::Cow::Owned(patched)
         }
-        // absent OPT, DO already set, or unparseable → unchanged
+        Some(_) => std::borrow::Cow::Borrowed(query), // DO already set
+        // No OPT: appending one raises the response ceiling past the
+        // classic 512-byte limit for a client that never declared a
+        // larger buffer — done ONLY under the dnssec_validation
+        // posture (force_opt), where the validator needs signatures
+        // on every answer and the TC→TCP retry is the designed path.
+        None if force_opt && offset == query.len() => {
+            let mut patched = query.to_vec();
+            patched[11] = patched[11].wrapping_add(1); // ARCOUNT += 1
+            patched.extend_from_slice(&[0x00]); // root owner
+            patched.extend_from_slice(&41u16.to_be_bytes()); // OPT
+            patched.extend_from_slice(&1232u16.to_be_bytes()); // payload
+            patched.extend_from_slice(&0x0000_8000u32.to_be_bytes()); // DO
+            patched.extend_from_slice(&0u16.to_be_bytes()); // rdlen
+            std::borrow::Cow::Owned(patched)
+        }
         _ => std::borrow::Cow::Borrowed(query),
     }
 }

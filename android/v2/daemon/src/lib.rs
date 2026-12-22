@@ -32,6 +32,7 @@ pub mod config;
 pub mod conntrack_poll;
 pub mod daemon_loop;
 pub mod dns_wire;
+pub mod dnssec;
 pub mod executor;
 pub mod grammar;
 pub mod iptables;

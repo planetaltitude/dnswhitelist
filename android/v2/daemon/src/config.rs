@@ -95,6 +95,15 @@ pub struct Config {
     /// default-on shape); pre-feature signed configs keep parsing
     /// unchanged.
     pub start_at_boot: bool,
+    /// DNSSEC validation on the pair-learn path (dnssec.rs): answers
+    /// carrying RRSIGs are cryptographically verified against the root
+    /// anchor; a known-signed zone answering without signatures has
+    /// its pair REFUSED. Default ON (the user-approved posture: run
+    /// DNSSEC on the tether by default — steady-state cost is a cache
+    /// hit; first-seen zones pay 2-4 extra upstream queries). Only an
+    /// explicit JSON false turns it off. Pure query-policy: normalized
+    /// in same_except_policy (a toggle hot-swaps, no daemon restart).
+    pub dnssec_validation: bool,
 }
 
 /// The marker string on every shared-chain rule we own.
@@ -230,6 +239,14 @@ pub fn from_slice(body: &[u8]) -> Result<Config, String> {
             get("START_AT_BOOT"),
             Some(crate::minijson::Json::Bool(false))
         ),
+        // DNSSEC_VALIDATION: pair-learn-path signature verification.
+        // Default ON — only an explicit JSON false turns it off, mirroring
+        // ap_isolate. Not in REQUIRED_KEYS: absent = this default, so
+        // pre-feature signed configs keep parsing unchanged.
+        dnssec_validation: !matches!(
+            get("DNSSEC_VALIDATION"),
+            Some(crate::minijson::Json::Bool(false))
+        ),
     })
 }
 
@@ -265,6 +282,7 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         ap_isolate: true,
         start_at_boot: true,
         block_off_tunnel_dns: true,
+        dnssec_validation: true,
     }
 }
 
@@ -292,6 +310,9 @@ pub fn same_except_policy(a: &Config, b: &Config) -> bool {
     // START_AT_BOOT is app-lifecycle, not firewall shape — a toggle must
     // hot-swap (the daemon takes no action on it), never clean-restart.
     x.start_at_boot = y.start_at_boot;
+    // DNSSEC_VALIDATION is pure query-policy (the pair-learn gate reads
+    // it per query) — a toggle hot-swaps; no firewall shape changes.
+    x.dnssec_validation = y.dnssec_validation;
     x == y
 }
 
@@ -980,6 +1001,7 @@ pub fn test_cfg() -> Config {
         ap_isolate: true,
         start_at_boot: true,
         block_off_tunnel_dns: true,
+        dnssec_validation: true,
     }
 }
 
