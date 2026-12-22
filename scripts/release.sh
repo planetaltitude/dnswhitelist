@@ -405,12 +405,19 @@ cmd_build() {
   # a memory container: a runaway gradle must die ALONE in its scope,
   # not take the Crostini VM (and every other agent on it) down — this
   # box has no swap. No systemd-run → run bare (best-effort container).
-  run_gradle() { ( cd "$PROJ" && ./gradlew assembleRelease assembleDebug --console=plain ); }
+  # STABLE RELEASES BUILD FROM SOURCE, NO GRADLE STATE: a stable release
+  # must not reuse incremental caches or a warm daemon — a stale build
+  # cache can silently ship stale classes, and a daemon holding locks
+  # from a previous build can poison the outputs. Every stable build:
+  # stop the daemons first, then assemble with --no-daemon
+  # --no-build-cache. (RC-era builds may keep the warm daemon for
+  # iteration speed; the STABLE pipeline is the one that must be clean.)
+  run_gradle() { ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain ); }
   if command -v systemd-run >/dev/null 2>&1 \
      && systemd-run --user --quiet --scope true 2>/dev/null; then
     run_gradle() {
       systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
-        bash -c 'cd "$1" && ./gradlew assembleRelease assembleDebug --console=plain' _ "$PROJ"
+        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain' _ "$PROJ"
     }
   fi
   run_gradle

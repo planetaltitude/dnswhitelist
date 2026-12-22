@@ -110,19 +110,21 @@ object DnswlFirewall {
      *  Mirror of the daemon's `guard_output_rules`; locked to the
      *  Rust side by `guard_mirror.spec` (both suites assert against
      *  it). */
-    fun outputRules(): List<String> = listOf(
-        "-o lo -j RETURN",
-        "-o tun+ -m owner --uid-owner 0 -p udp --dport 53 -j ACCEPT",
-        "-o tun+ -m owner --uid-owner 0 -p tcp --dport 53 -j ACCEPT",
-        "-o tun+ -m owner --uid-owner 0 -p tcp --dport 853 -j ACCEPT",
-        "-m owner --uid-owner 0 -p udp --sport 5353 -j ACCEPT",
-        "-m conntrack --ctstate ESTABLISHED,RELATED -p tcp --sport 5353 -j ACCEPT",
-        "-o tun+ -j RETURN",
-        "-p udp --dport 53 -j REJECT",
-        "-p tcp --dport 53 -j REJECT",
-        "-p tcp --dport 853 -j REJECT",
-        "-p udp --dport 853 -j REJECT",
-    )
+    fun outputRules(blockOffTunnelDns: Boolean = true): List<String> = buildList {
+        add("-o lo -j RETURN")
+        add("-o tun+ -m owner --uid-owner 0 -p udp --dport 53 -j ACCEPT")
+        add("-o tun+ -m owner --uid-owner 0 -p tcp --dport 53 -j ACCEPT")
+        add("-o tun+ -m owner --uid-owner 0 -p tcp --dport 853 -j ACCEPT")
+        add("-m owner --uid-owner 0 -p udp --sport 5353 -j ACCEPT")
+        add("-m conntrack --ctstate ESTABLISHED,RELATED -p tcp --sport 5353 -j ACCEPT")
+        add("-o tun+ -j RETURN")
+        if (blockOffTunnelDns) {
+            add("-p udp --dport 53 -j REJECT")
+            add("-p tcp --dport 53 -j REJECT")
+            add("-p tcp --dport 853 -j REJECT")
+            add("-p udp --dport 853 -j REJECT")
+        }
+    }
 
     const val FWD_CONFINE_CHAIN = "DNSWL_FWD_CONFINE"
     /** The daemon's whitelist jump (the Rust builders' default chain
@@ -193,13 +195,14 @@ object DnswlFirewall {
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
+        blockOffTunnelDns: Boolean = true,
     ): String = buildString {
         append("*filter\n")
         for (chain in listOf(INPUT_CHAIN, OUTPUT_CHAIN, FWD_CONFINE_CHAIN)) {
             append(":$chain - [0:0]\n")
         }
         for (r in inputRules()) append("-A $INPUT_CHAIN $r\n")
-        for (r in outputRules()) append("-A $OUTPUT_CHAIN $r\n")
+        for (r in outputRules(blockOffTunnelDns)) append("-A $OUTPUT_CHAIN $r\n")
         for (r in confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)) {
             append("-A $FWD_CONFINE_CHAIN $r\n")
         }
@@ -253,11 +256,12 @@ object DnswlFirewall {
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
+        blockOffTunnelDns: Boolean = true,
     ): ApplySummary {
         var restores = 0
         var restoreFailures = 0
         for (f in Family.entries) {
-            val r = ipt.restore(f, guardStream(configuredIfaces, flagOn, daemonRunning, apIsolate))
+            val r = ipt.restore(f, guardStream(configuredIfaces, flagOn, daemonRunning, apIsolate, blockOffTunnelDns))
             restores++
             if (!r.ok) restoreFailures++
         }
@@ -452,32 +456,37 @@ object DnswlFirewall {
      *  unconditional, family v6). Shapes mirror the daemon's builder —
      *  a daemon-builder drift must update BOTH (the v6 shapes are NOT
      *  fixture-locked — flag for a future mirror). */
-    fun restoreV6RejectPlane(ipt: Ipt) {
+    fun restoreV6RejectPlane(ipt: Ipt, blockOffTunnelDns: Boolean) {
+        // The toggle gates the v6 OUTPUT DNS/DoT REJECTs too (they're the
+        // v6 half of the off-tunnel lockdown). The FORWARD REJECTs stay:
+        // they guard tether v6, not the phone's own egress.
         val candidates =
             dev.dnswhitelist.app.store.DeviceStore.CANDIDATE_TETHER_INTERFACES
         for (iface in candidates) {
             // the v6 egress hygiene REJECTs (the phone's own v6 DNS via
             // the tether iface) — -C-gated: insert only when absent
             // (idempotent; the daemon's own rules stay singular)
-            for ((proto, port) in
-                listOf("udp" to "53", "tcp" to "53", "tcp" to "853", "udp" to "853")) {
-                val present =
-                    ipt.run(
-                        Family.V6,
-                        listOf(
-                            "-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port,
-                            "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
-                        ),
-                    ).ok
-                if (!present) {
-                    ipt.run(
-                        Family.V6,
+            if (blockOffTunnelDns) {
+                for ((proto, port) in
+                    listOf("udp" to "53", "tcp" to "53", "tcp" to "853", "udp" to "853")) {
+                    val present =
+                        ipt.run(
+                            Family.V6,
+                            listOf(
+                                "-C", "OUTPUT", "-o", iface, "-p", proto, "--dport", port,
+                                "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
+                            ),
+                        ).ok
+                    if (!present) {
+                        ipt.run(
+                            Family.V6,
                         listOf(
                             "-I", "OUTPUT", "1", "-o", iface, "-p", proto, "--dport", port,
                             "-j", "REJECT", "-m", "comment", "--comment", "dnswhitelist",
                         ),
                     )
                 }
+            }
             }
             // the v6 forwarding REJECTs (all five protos, FORWARD 1)
             for (proto in listOf("udp", "tcp", "icmp", "ipv6-icmp", "sctp")) {
@@ -511,6 +520,7 @@ object DnswlFirewall {
         flagOn: Boolean,
         daemonRunning: Boolean,
         apIsolate: Boolean,
+        blockOffTunnelDns: Boolean = true,
     ): Boolean {
         for (f in Family.entries) {
             // ONE save-dump per family: the whole check from a single
@@ -526,7 +536,7 @@ object DnswlFirewall {
                 .map { it.removePrefix("-A $chain ") }
 
             if (ownedRules(INPUT_CHAIN) != inputRules()) return false
-            if (ownedRules(OUTPUT_CHAIN) != outputRules()) return false
+            if (ownedRules(OUTPUT_CHAIN) != outputRules(blockOffTunnelDns)) return false
             if (ownedRules(FWD_CONFINE_CHAIN) !=
                 confinementRules(flagOn, daemonRunning, apIsolate, configuredIfaces)
             ) return false

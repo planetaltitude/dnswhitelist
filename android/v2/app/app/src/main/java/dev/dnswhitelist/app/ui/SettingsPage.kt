@@ -164,6 +164,72 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
             mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
                 .START_AT_BOOT_PREF, true))
         }
+        // The off-tunnel DNS lockdown row (directly under Start at boot):
+        // ON = the server posture. OFF = the client-without-VPN role.
+        var blockOffTunnelDns by remember {
+            mutableStateOf(prefs.getBoolean(dev.dnswhitelist.app.store.DeviceStore
+                .BLOCK_OFF_TUNNEL_DNS_PREF, true))
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Block connections without a VPN", style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    "This also blocks connectivity checks which can leak " +
+                        "outside the VPN tunnel even in VPN lockdown modes " +
+                        "in other apps. Turn off if you need to connect to " +
+                        "an upstream that does not support VPNs (e.g. " +
+                        "running as a client of another DNS Whitelist " +
+                        "phone).",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Switch(
+                checked = blockOffTunnelDns,
+                onCheckedChange = { want ->
+                    val act = activity ?: return@Switch
+                    dev.dnswhitelist.app.security.Gatekeeper.authenticate(
+                        act,
+                        title = "Config change",
+                        subtitle = if (want) "Off-tunnel lockdown: ON" else "Off-tunnel lockdown: OFF",
+                        onSuccess = {
+                            blockOffTunnelDns = want
+                            prefs.edit().putBoolean(
+                                dev.dnswhitelist.app.store.DeviceStore.BLOCK_OFF_TUNNEL_DNS_PREF,
+                                want,
+                            ).apply()
+                            val store = dev.dnswhitelist.app.store.HandoffStore(
+                                context,
+                                dev.dnswhitelist.app.store.DeviceStore.activeServer(context),
+                            )
+                            // keep_alive ONLY (WhitelistState.writeSignedConfig's
+                            // invariant): never publish a stale teardown_policy
+                            // through a config re-sign
+                            val body = dev.dnswhitelist.app.store.DeviceStore
+                                .daemonConfigBody(context, "keep_alive")
+                                ?: return@authenticate
+                            val entry = store.writeSigned(
+                                "config",
+                                body,
+                            ) { v, c -> dev.dnswhitelist.app.store.WhitelistSigner.sign(v, c) }
+                            dev.dnswhitelist.app.store.WhitelistRepo(
+                                dev.dnswhitelist.app.store.DeviceStore.repoRoot(context),
+                                listOf(
+                                    dev.dnswhitelist.app.store.DeviceStore
+                                        .serverRepoPath(
+                                            dev.dnswhitelist.app.store.DeviceStore
+                                                .activeServer(context)
+                                        ) + "/config",
+                                ),
+                            ).commit("config v${entry.version} block_off_tunnel_dns=$want")
+                            // firewall SHAPE (DNSWL_OUTPUT contents change):
+                            // the daemon clean-restarts for fresh rules
+                            message = "config v${entry.version} signed (block_off_tunnel_dns=$want; daemon restarts)"
+                        },
+                        onError = { message = "config change failed: $it" },
+                    )
+                },
+            )
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Start at boot", style = MaterialTheme.typography.bodyMedium)
@@ -364,6 +430,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 },
             )
         }
+        Spacer(Modifier.height(16.dp))
+
         Spacer(Modifier.height(16.dp))
 
         Spacer(Modifier.height(16.dp))
@@ -1041,7 +1109,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                 "toggle, default off; prefer ethernet. Its service must " +
                 "stay running: it provides the tether→VPN routing and " +
                 "masquerade — without it no tether client reaches the " +
-                "internet through the tunnel.",
+                "internet through the tunnel. Make sure the VPN uplink " +
+                "is set to a tun entry (tun0 or tun1) in its settings — " +
+                "not the uplink interface itself.",
             style = MaterialTheme.typography.bodySmall,
         )
         Spacer(Modifier.height(6.dp))
