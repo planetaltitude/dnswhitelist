@@ -129,10 +129,13 @@ resolve_app() {
 # to the F-Droid repo (stable-only, by design).
 is_prerelease() { case "$1" in *-*) return 0 ;; *) return 1 ;; esac; }
 
-# The living release-notes doc is keyed by the BASE version: an RC's
-# notes = the upcoming release's section (1.2.9-rc1 → the "## v1.2.9"
-# section — the RC ships the upcoming release's notes).
-notes_base_version() { echo "${1%%-*}"; }
+# The living release-notes doc is keyed by the BASE version (NO "v"
+# prefix): an RC's notes = the upcoming release's section (1.2.9-rc1 →
+# the "## v1.2.9" section — the RC ships the upcoming release's notes).
+# The input may carry the tag-style leading "v" (build v1.2.11-rc0) or
+# not (build 1.2.11-rc0) — normalize, or the extraction pattern becomes
+# "## vv1.2.11" and the guard dies on a section that exists.
+notes_base_version() { local base="${1%%-*}"; echo "${base#v}"; }
 
 
 die() { echo "release: $*" >&2; exit 1; }
