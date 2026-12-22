@@ -309,19 +309,32 @@ resolve_release_gpg_key() {
   return 0
 }
 
-# The packaged .so must match the committed jniLibs binary — the daemon
-# cannot be cross-compiled on this machine, so the committed binary IS
-# the source of truth for the release (same freshness check as
-# android/v2/build_apk.sh, against the committed file instead of cargo).
+# The packaged .so must match THIS build's fresh daemon (staleness) AND
+# the daemon must be COMMITTED: the working-tree jniLibs file is
+# rewritten by every gradle build ("a fresh build always wins"), so
+# comparing the APK against it is a tautology — the check that matters
+# for the release is the committed (git HEAD) binary, which the CI
+# repro gate verifies against rebuilt-from-source. Caught live: the
+# "[+] matches the committed jniLibs build" line fired while git status
+# showed the .so modified — the release carried an UNCOMMITTED daemon.
 # main app only — the redteam app has no native daemon.
 verify_packaged_daemon() {
   local apk="$1"
   [ -f "$JNILIBS_SO" ] || die "committed jniLibs binary missing: $JNILIBS_SO"
-  local packaged fresh
+  local packaged fresh committed
   packaged=$(unzip -p "$apk" lib/arm64-v8a/libdnsdaemon.so | md5sum | cut -d' ' -f1)
   fresh=$(md5sum "$JNILIBS_SO" | cut -d' ' -f1)
-  [ "$packaged" = "$fresh" ] || die "packaged libdnsdaemon.so ($packaged) != committed jniLibs ($fresh) — rebuild the daemon (android/v2/daemon, cargo --target aarch64-linux-android), refresh jniLibs, commit, re-run"
-  echo "[+] packaged daemon binary matches the committed jniLibs build"
+  local so_rel="${JNILIBS_SO#"$REPO_ROOT"/}"
+  committed=$(git -C "$REPO_ROOT" show "HEAD:$so_rel" 2>/dev/null | md5sum | cut -d' ' -f1)
+  [ "$packaged" = "$fresh" ] \
+    || die "packaged .so ($packaged) != this build's fresh daemon ($fresh) — the signed APK predates the build; re-run: cd android/v2 && ./sign.sh, then re-run this build"
+  if [ "$fresh" != "$committed" ] && [ "${RELEASE_ALLOW_UNCOMMITTED_SO:-0}" != "1" ]; then
+    echo "[!] the jniLibs daemon differs from HEAD — the release carries an UNCOMMITTED daemon:"
+    echo "      this build: $fresh"
+    echo "      HEAD:       $committed"
+    die "commit the refreshed jniLibs binary first (git add android/v2/app/app/src/main/jniLibs && git commit) — the CI repro gate verifies HEAD's binary against rebuilt-from-source. (RELEASE_ALLOW_UNCOMMITTED_SO=1 overrides; CI still flags it)"
+  fi
+  echo "[+] packaged daemon == this build's fresh daemon == the COMMITTED jniLibs binary"
 }
 
 # -- versioning ----------------------------------------------------------------
@@ -671,8 +684,63 @@ cmd_sign() {
 
 # -- verify ------------------------------------------------------------------
 
-cmd_verify() {
+# verify-apk: THE REPRODUCIBILITY GATE at the APK level. Rebuild the
+# release APK from source (clean gradle, no build cache, the daemon
+# recompiled) and compare the fresh build's zip content entry-by-entry
+# against the SHIPPED (hardware-signed) APK. The signature layers don't
+# change entry bytes: apksigner's v2/v3 blocks live outside the entry
+# stream, so "every entry matches" = the shipped APK contains exactly
+# what the committed source produces. Catches: stale classes shipped,
+# a stale/foreign daemon, anything signed for different bytes. (The
+# daemon .so additionally gets the committed-binary check — this step
+# runs verify_packaged_daemon on the shipped APK at the end.)
+cmd_verify_apk() {
   local ver="${1:-}" app="${2:-main}"
+  case "$app" in
+    main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
+    redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
+    *) die "unknown app '$app' (main|redteam)" ;;
+  esac
+  [ -n "$ver" ] || die "usage: scripts/release.sh verify-apk <version> [main|redteam]"
+  resolve_app "$app" "$ver"
+  [ -f "$SIGNED" ] || die "hardware-signed APK missing: $SIGNED — this step verifies the SIGNED release against a from-source rebuild"
+  local staged="$SIGNED"
+  echo "[*] verify-apk: rebuilding from source (clean gradle, no build cache)..."
+  run_gradle_fromsource() {
+    ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1 \
+      && ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain )
+  }
+  if command -v systemd-run >/dev/null 2>&1 \
+     && systemd-run --user --quiet --scope true 2>/dev/null; then
+    run_gradle_fromsource() {
+      systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
+        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain' _ "$PROJ"
+    }
+  fi
+  run_gradle_fromsource || die "the from-source rebuild FAILED — the shipped APK cannot be reproduced from this tree"
+  [ -f "$UNSIGNED" ] || die "the rebuild produced no unsigned APK: $UNSIGNED"
+  # Entry comparison in DOCUMENT ORDER (a reordered APK is a different
+  # APK): length + compressed size + CRC-32 + name, every entry.
+  apk_entries() {
+    unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ {print $1, $3, $7, substr($0, index($0, $8))}'
+  }
+  if diff <(apk_entries "$staged") <(apk_entries "$UNSIGNED") > /tmp/opencode/verify-apk-diff.txt; then
+    local n
+    n=$(apk_entries "$staged" | wc -l)
+    echo "[+] verify-apk: the shipped $(basename "$staged") is content-identical to the from-source rebuild ($n entries)"
+  else
+    echo "[!] verify-apk: the shipped APK differs from the rebuild — the diff (shipped vs rebuilt):"
+    head -20 /tmp/opencode/verify-apk-diff.txt
+    die "the shipped APK is NOT the build of this tree (stale bytes? signed for an older build?)"
+  fi
+  # the daemon rides the entry comparison; the committed-binary check
+  # closes it (main app only)
+  if [ "$APP" = main ]; then
+    verify_packaged_daemon "$staged"
+  fi
+}
+
+cmd_verify() {  local ver="${1:-}" app="${2:-main}"
   case "$app" in
     main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
     redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
@@ -954,12 +1022,14 @@ case "${1:-}" in
   build)   shift; cmd_build "$@" ;;
   sign)    shift; cmd_sign "$@" ;;
   verify)  shift; cmd_verify "$@" ;;
+  verify-apk) shift; cmd_verify_apk "$@" ;;
   repo)    shift; cmd_repo "$@" ;;
   repo-push) shift; cmd_repo_push "$@" ;;
   publish) shift; cmd_publish "$@" ;;
   *) die "usage: scripts/release.sh build <version> [main|redteam]
         scripts/release.sh sign <version> [main|redteam]
         scripts/release.sh verify <version> [main|redteam]
+        scripts/release.sh verify-apk <version> [main|redteam]
         scripts/release.sh repo <main-version> [redteam-version]
         scripts/release.sh repo-push [main-version] [redteam-version]
         scripts/release.sh publish <main-version> <redteam-version>" ;;
