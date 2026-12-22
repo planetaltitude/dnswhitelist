@@ -75,6 +75,34 @@ Ethernet cable, and up to two USB-C Ethernet adapters.
 17. You can create any number of servers with custom lists (for example:
     coding, release, mobile, …).
 
+## Verify your download (before installing)
+
+Every release ships three files for the artifacts: the APK itself, a
+detached GPG signature (`*.asc`), and `SHA256SUMS.txt`. Verify all
+three layers BEFORE installing — each catches a different failure, and
+a torn or tampered download fails loudly here instead of on the
+install screen (Android independently refuses APKs whose embedded
+signature doesn't match their content — a corrupt download can never
+become a running app).
+
+All three checks run on the phone with F-Droid apps:
+
+1. **Checksum** — Termux, in the Downloads folder:
+   `sha256sum -c SHA256SUMS.txt` — every line must print OK.
+2. **GPG signature** — OpenKeychain: open the downloaded `.asc` file →
+   it asks which file the signature covers → pick the APK → expect
+   **Good signature** from the release key, fingerprint
+   `8B13 0785 37DF F101 65DC C3D2 5B90 1EC2 4131 10C6`.
+3. **APK signature** — Termux: `pkg install apksigner`, then
+   `apksigner verify --print-certs <the apk>` — the printed
+   `Signer #1 certificate SHA-256 digest` must be
+   `d2733ce2223bd17179b6e4c5e64a4f897489b30da781cc9e9ad6c97c59840be0`.
+
+Any BAD/mismatch = **do not install — re-download** (a fresh browser
+session, never a resumed one: resuming a download of a replaced file
+produces a torn APK whose GPG and APK signatures both verify BAD,
+which is exactly what the checks are for).
+
 ## Export logs
 
 18. Settings → Export → **logs** saves a copy of the recent logs to your

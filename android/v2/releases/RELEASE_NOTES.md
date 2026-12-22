@@ -110,6 +110,18 @@ tag (monotonic; v1.2.10 shipped 629).
   `gpg --verify <file>.asc <file>`
 - `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
 
+**Verify before installing** (all three layers — see
+[`docs/GETTING_STARTED.md`](../docs/GETTING_STARTED.md) § "Verify your
+download" for the on-phone flow): the checksum (`SHA256SUMS.txt`), the
+GPG signature (`*.asc`, release key fingerprint
+`8B13 0785 37DF F101 65DC C3D2 5B90 1EC2 4131 10C6`), and the APK's
+own signature — `apksigner verify --print-certs` must show
+`Signer #1 certificate SHA-256 digest` =
+`d2733ce2223bd17179b6e4c5e64a4f897489b30da781cc9e9ad6c97c59840be0`
+(the hardware signer's certificate; the pipeline pins the same value
+in `scripts/release.sh verify`). A torn download of a replaced asset
+verifies BAD — re-download fresh instead of resuming.
+
 ## v1.2.10
 
 The v1.2.9 → v1.2.10 delta. versionCode = the rev-list count at the
