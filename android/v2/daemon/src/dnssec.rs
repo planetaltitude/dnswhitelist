@@ -439,15 +439,13 @@ pub fn verify_rrsig(
             if rrsig.signature.len() != 64 {
                 return Err(format!("p256 signature {} bytes != 64", rrsig.signature.len()));
             }
+            // SEC1 uncompressed: 0x04 || X || Y — from_sec1_bytes takes
+            // the tagged bytes directly (p256 0.14 / ecdsa 0.17).
             let mut sec1 = Vec::with_capacity(65);
             sec1.push(0x04);
             sec1.extend_from_slice(&key.pubkey);
-            let point = p256::EncodedPoint::from_bytes(&sec1)
-                .map_err(|_| "p256 point parse failed".to_string())?;
-            let vk = match p256::ecdsa::VerifyingKey::from_encoded_point(&point) {
-                Ok(v) => v,
-                Err(_) => return Err("p256 key rejected".to_string()),
-            };
+            let vk = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|_| "p256 key rejected".to_string())?;
             let sig = p256::ecdsa::Signature::from_slice(&rrsig.signature)
                 .map_err(|_| "p256 signature parse failed".to_string())?;
             use p256::ecdsa::signature::Verifier;
@@ -470,9 +468,10 @@ pub fn verify_rrsig(
 
 #[cfg(feature = "rsa4096")]
 fn rsa_verify(rrsig: &Rrsig, data: &[u8], key: &DnskeyRecord, sha512: bool) -> Result<(), String> {
-    use rsa::signature::Verifier;
+    use rsa::sha2::{Digest, Sha256, Sha512};
+    use rsa::signature::hazmat::PrehashVerifier;
     // DNSKEY RSA pubkey wire (RFC 3110): [exp_len(1|3)] exp mod
-    let off; // set below: 3 for a 2-byte exp length, else 1
+    let off; // 3 for a 2-byte exp length, else 1
     let exp_len = if key.pubkey.is_empty() {
         return Err("empty rsa pubkey".to_string());
     } else if key.pubkey[0] == 0 {
@@ -488,22 +487,37 @@ fn rsa_verify(rrsig: &Rrsig, data: &[u8], key: &DnskeyRecord, sha512: bool) -> R
     if key.pubkey.len() < off + exp_len {
         return Err("rsa pubkey truncated (exp)".to_string());
     }
-    let e = rsa::BigUint::from_bytes_be(&key.pubkey[off..off + exp_len]);
-    let n = rsa::BigUint::from_bytes_be(&key.pubkey[off + exp_len..]);
-    if n.bits() < 512 {
-        return Err(format!("rsa modulus {} bits < 512", n.bits()));
+    // rsa 0.10 built on crypto-bigint: BoxedUint instead of num-bigint's
+    // BigUint; from_be_slice_truncated strips RFC-3110-permitted leading
+    // zeros while fitting the byte length's precision.
+    let e = rsa::BoxedUint::from_be_slice_truncated(
+        &key.pubkey[off..off + exp_len],
+        (exp_len * 8) as u32,
+    );
+    let n_bytes = &key.pubkey[off + exp_len..];
+    let n = rsa::BoxedUint::from_be_slice_truncated(n_bytes, (n_bytes.len() * 8) as u32);
+    // modulus size floor (manual bit count — no bigint trait needed)
+    let nbits = match n_bytes.iter().position(|b| *b != 0) {
+        Some(p) => (n_bytes.len() - p - 1) * 8 + (8 - n_bytes[p].leading_zeros() as usize),
+        None => 0,
+    };
+    if nbits < 512 {
+        return Err(format!("rsa modulus {nbits} bits < 512"));
     }
-    let pub_key = rsa::RsaPublicKey::new(n, e).map_err(|e| format!("rsa key rejected: {e}"))?;
+    let pub_key = rsa::RsaPublicKey::new(n, e).map_err(|err| format!("rsa key rejected: {err}"))?;
     let sig = rsa::pkcs1v15::Signature::try_from(rrsig.signature.as_slice())
         .map_err(|_| "rsa signature parse failed".to_string())?;
+    // rsa 0.10 dropped the auto-hashing Verifier — hash here, verify prehashed
     let verdict = if sha512 {
-        use rsa::sha2::Sha512;
-        rsa::pkcs1v15::VerifyingKey::<Sha512>::new(pub_key)
-            .verify(data, &sig)
+        rsa::pkcs1v15::VerifyingKey::<Sha512>::new(pub_key).verify_prehash(
+            &Sha512::digest(data)[..],
+            &sig,
+        )
     } else {
-        use rsa::sha2::Sha256;
-        rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pub_key)
-            .verify(data, &sig)
+        rsa::pkcs1v15::VerifyingKey::<Sha256>::new(pub_key).verify_prehash(
+            &Sha256::digest(data)[..],
+            &sig,
+        )
     };
     verdict.map_err(|_| "rsa signature invalid".to_string())
 }

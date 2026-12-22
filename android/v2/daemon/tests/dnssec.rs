@@ -4,6 +4,7 @@
 //! injected fetch closure (no network, no sockets). Positive, negative
 //! (tampered/stripped/expired), and policy legs are all pinned.
 
+use p256::elliptic_curve::sec1::ToSec1Point;
 use dns_whitelist_daemon::dns_wire::{parse_query, TYPE_A};
 use dns_whitelist_daemon::dnssec::*;
 use sha2::{Digest, Sha256};
@@ -121,7 +122,7 @@ struct Fixture {
 
 /// Uncompressed P-256 public key as DNSKEY alg-13 wire (X||Y, 64 bytes).
 fn pub64(sk: &p256::ecdsa::SigningKey) -> Vec<u8> {
-    let pt = p256::ecdsa::VerifyingKey::from(sk).to_encoded_point(false);
+    let pt = p256::ecdsa::VerifyingKey::from(sk).to_sec1_point(false);
     let full: &[u8] = pt.as_ref(); // 65 bytes: 0x04 || X || Y
     full[1..].to_vec()
 }
@@ -462,7 +463,7 @@ fn chain_query_carries_do_and_cd() {
 #[test]
 fn ds_digest_mismatch_rejects_the_key() {
     let sk = p256_key([0xEE; 32]);
-    let pt = p256::ecdsa::VerifyingKey::from(&sk).to_encoded_point(false);
+    let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
     let full: &[u8] = pt.as_ref();
     let mut pubkey: Vec<u8> = Vec::with_capacity(64);
     pubkey.extend_from_slice(&full[1..]);

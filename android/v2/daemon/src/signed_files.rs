@@ -141,12 +141,17 @@ impl PinnedKey {
             PinnedKey::Rsa2048Pss(vk) | PinnedKey::Rsa4096Pss(vk) => {
                 // Key-size-agnostic: the verifier (PSS/SHA-384 over the
                 // SPKI-parsed key) works for 2048 and 4096 alike.
+                // rsa 0.10 dropped the auto-hashing Verifier — the
+                // digest is computed here and verified via PrehashVerifier
+                // (the PSS salt rides the signature, so prehash-verify
+                // is exactly equivalent).
                 use rsa::pss::VerifyingKey;
-                use rsa::signature::Verifier;
+                use rsa::sha2::{Digest, Sha384};
+                use rsa::signature::hazmat::PrehashVerifier;
                 let sig = rsa::pss::Signature::try_from(sig_bytes)
                     .map_err(|e| format!("PSS sig: {}", e))?;
-                let vk = VerifyingKey::<rsa::sha2::Sha384>::new(vk.clone());
-                vk.verify(message, &sig)
+                let vk = VerifyingKey::<Sha384>::new(vk.clone());
+                vk.verify_prehash(&Sha384::digest(message), &sig)
                     .map_err(|e| format!("RSA-PSS: {}", e))
             }
             #[cfg(feature = "mldsa")]

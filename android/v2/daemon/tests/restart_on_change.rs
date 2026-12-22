@@ -4,6 +4,7 @@
 //! daemon stops itself for a clean supervisor respawn. First load and
 //! same-version reloads never restart.
 
+use p256::elliptic_curve::sec1::ToSec1Point;
 use dns_whitelist_daemon::daemon_loop::{load_signed_state_once, should_restart};
 use dns_whitelist_daemon::pipeline::Pipeline;
 use dns_whitelist_daemon::signed_files::Poller;
@@ -15,7 +16,6 @@ use std::sync::{Arc, Mutex};
 mod key {
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
-    use p256::elliptic_curve::rand_core::OsRng;
 
     pub struct TestSigner {
         key: SigningKey,
@@ -24,7 +24,7 @@ mod key {
     impl TestSigner {
         pub fn new() -> Self {
             TestSigner {
-                key: SigningKey::random(&mut OsRng),
+                key: SigningKey::from_slice(&[0x42; 32]).unwrap(),
             }
         }
         /// Sign version_le64 || content → base64 DER text (handoff wire).
@@ -37,7 +37,7 @@ mod key {
         }
         /// SEC1-uncompressed pubkey bytes (the daemon pins this).
         pub fn pubkey_sec1(&self) -> String {
-            let point = self.key.verifying_key().to_encoded_point(false);
+            let point = self.key.verifying_key().to_sec1_point(false);
             dns_whitelist_daemon::signed_files::b64_encode(point.as_bytes())
         }
     }

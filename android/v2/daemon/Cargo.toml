@@ -17,7 +17,7 @@ lto = true
 codegen-units = 1
 
 [dependencies]
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 sha2 = { version = "0.10", default-features = false }
 # The typed Unix syscall layer: every socket/lock/signal FFI the daemon
 # used to hand-declare. nix is chosen over rustix on a verified
@@ -36,7 +36,7 @@ libc = "0.2"
 # RSA-4096-PSS handoff signatures (format v2 tier 2): the verify path
 # (num-bigint-dig) is independent of the crypto-bigint chain flagged by
 # RUSTSEC-2026-0387 — unlike P-384
-rsa = { version = "0.9", optional = true, default-features = false, features = ["std", "sha2"] }
+rsa = { version = "0.10", optional = true, default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 # ML-DSA-65 verify (tier 1, KeyMint 4 devices): optional so constrained
 # build environments can compile without it; the phone build keeps it on
 ml-dsa = { version = "0.1", optional = true, default-features = false, features = ["alloc"] }
