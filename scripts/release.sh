@@ -788,6 +788,16 @@ cmd_publish() {
   local RT_STAGE="$STAGE" RT_VERSION="$VERSION" RT_PREFIX="$PREFIX"
   [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $MAIN_VERSION"
   [ -d "$RT_STAGE" ] || die "$RT_STAGE missing — run: scripts/release.sh build $RT_VERSION redteam"
+  # The staged notes must be NON-EMPTY: a 0-byte RELEASE_NOTES.md here is
+  # the leftover of a build that died at the notes-extraction guard (the
+  # awk redirect creates the file before the die). GitHub rejects empty
+  # asset uploads with the cryptic "HTTP 400: Bad Content-Length" — die
+  # here with the actual cause instead.
+  if [ -f "$MAIN_STAGE/RELEASE_NOTES.md" ] && [ ! -s "$MAIN_STAGE/RELEASE_NOTES.md" ]; then
+    die "$MAIN_STAGE/RELEASE_NOTES.md is EMPTY (a stale stage from a failed build) — \
+re-run: scripts/release.sh build $MAIN_VERSION (the notes for v$(notes_base_version "$main_ver") \
+must exist in android/v2/releases/RELEASE_NOTES.md)"
+  fi
   local n_main n_rt
   n_main=$(ls -1 "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk 2>/dev/null | wc -l)
   n_rt=$(ls -1 "$RT_STAGE"/"$RT_PREFIX"-*.apk 2>/dev/null | wc -l)

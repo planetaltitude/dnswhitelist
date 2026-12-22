@@ -7,7 +7,110 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
-## v1.2.10 (pending)
+## v1.2.11 (pending)
+
+The v1.2.10 → v1.2.11 delta. versionCode = the rev-list count at the
+tag (monotonic; v1.2.10 shipped 629).
+
+### The bogon gate on DNS-learned pairs (the headline)
+- A DNS answer can NEVER open private space: pair destinations that
+  are RFC1918, loopback, link-local, CGNAT (`100.64/10`), `0.0.0.0/8`,
+  multicast, or reserved are refused — v6 too (`::1`, ULA `fc00::/7`,
+  `fe00::/8`, `ff00::/8`, `::`; NAT64 `64:ff9b::/96` and v4-mapped
+  `::ffff:` are judged by their EMBEDDED v4). Before this, a poisoned
+  upstream — the whitelist's single trust anchor — could route tether
+  clients at the phone's LAN, the phone itself, or co-located private
+  services. Static IP-grant entries stay deliberately unfiltered
+  (user-typed config is consent DNS can never imply). Refusals log
+  loudly (`Refusing pair with invalid IP: bogon destination …`).
+
+### DNSSEC validation on the pair-learn path (default ON)
+- Answers carrying RRSIGs are cryptographically verified (ECDSA-P256,
+  RSA/SHA-256, RSA/SHA-512) against a DS→DNSKEY chain terminating at
+  the embedded root anchor (KSK-2017, tag 20326). Invalid signatures ⇒
+  the pair is REFUSED; a known-signed zone answering WITHOUT its
+  signatures (the strip attack) ⇒ refused; unknown unsigned zones get
+  ONE cached DS-chain probe, then learn as before; chain-unreachable
+  is a soft leg (an outage must not silence the tether).
+- The FIREWALL is what DNSSEC modulates — the client still receives
+  the upstream's answer; only the pair-learn gate reacts.
+- The DO bit is now forced onto every forwarded A query (an EDNS0 OPT
+  is appended for non-EDNS clients); oversized replies ride the
+  TC→TCP retry path (the REDIRECT covers TCP).
+- Performance: steady-state is a cache hit — zero upstream queries,
+  zero crypto; a first-seen zone pays 2-4 extra queries + one
+  signature verify, once per zone TTL.
+- `DNSSEC_VALIDATION` config knob (default ON; explicit JSON false =
+  off; hot-swaps, no daemon restart). Documented v1 residual: a fully
+  hostile upstream that has never let a chain through can downgrade
+  unknown zones (authenticated denial — NSEC/NSEC3 — is stage 2).
+
+### The whitelist-confirm guard (the confused deputy)
+- The qname in the Logs page is attacker-influenced text (a
+  compromised tether client can flood the log with lookalikes), and
+  the old flow went straight to the tap-through-able biometric prompt.
+  The whitelist button now opens a dedicated confirm dialog: the FULL
+  domain prominent in monospace, plus a lookalike warning whenever the
+  candidate is edit-distance ≤ 2 from an existing entry
+  (`mullvad.net` vs `mullvad-net.com` is distance 2) — and only then
+  the Gatekeeper ceremony.
+
+### Auto-encrypt on first recipient
+- "Encrypt log file" defaults ON the moment a recipient is enrolled
+  (plaintext exports of the whitelist + logs in Downloads are readable
+  by any storage app). An explicit checkbox choice still wins — the
+  default applies only while the preference is absent; the checkbox
+  reflects the new default immediately after the first enrollment.
+
+### Supply-chain guardrails
+- **cargo audit on every release build** — the daemon runs as root, so
+  a vulnerable/poisoned crate is root RCE via a routine update; a
+  missing tool is a LOUD skip, findings kill the build.
+- **gradle-wrapper.jar is hash-pinned** — the wrapper jar is executed
+  code fetched from the network at clone time; every build verifies
+  its committed SHA-256.
+- **The daemon repro gate** — the committed `libdnsdaemon.so` is
+  continuously verified to BE the build of its source: GitHub Actions
+  rebuilds the daemon (pinned rustc + pinned NDK + deterministic
+  flags) and fails unless byte-identical to the committed binary;
+  `scripts/daemon-repro-check.sh` is the local twin (desktop).
+- **The release-keys runbook** (`v2/docs/RELEASE_CANDIDATES.md`): the
+  F-Droid repo index-key rotation procedure, the YubiKey
+  APK-signing-key loss recovery, and the downgrade defense.
+
+### Crypto upgrades
+- p256 0.14 (brings crypto-bigint 0.7.12 — clears RUSTSEC-2026-0387)
+  and rsa 0.10 (clears RUSTSEC-2023-0071) — both flagged by the new
+  cargo-audit gate, both resolved for real (no suppressions); the
+  dependency tree shrank 73 → 68 crates and the build is
+  warning-free.
+
+### Red-team suite 122 → 125 + the phone-side harness
+- `dns.bogon_private_answer` — black-box confirmation of the bogon
+  gate (SKIPs until a private-address A record exists in the test
+  zone, on a subnet the client is not on).
+- `fw.learned_ip_tunnel_ports` — informational: documents the
+  `1025:65535` pair-range residual (SSH/OpenVPN/WireGuard ride any
+  learned IP; narrowing needs per-purpose grants).
+- `ev.input_top_ports` — expanded parallel gateway INPUT sweep
+  (adb 5555, proxies, SMB, DBs, RDP, tunnel ports).
+- `android/redteam/phone-side.sh` — the surface the client cannot
+  see: daemon kill -9 persistence/restart semantics, guard-chain
+  flush → watchdog repair timing, direct `:5353` off-REDIRECT
+  delivery, and the bogon-gate log confirmation.
+
+### Artifacts
+- `dnswhitelist-v1.2.11-rc0-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.11-rc0-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.4-release.apk` — the red-team companion,
+  hardware-key-signed (bumped: 3 new probes + the phone-side harness);
+  `dnswhitelist-redteam-v0.1.4-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
+## v1.2.10
 
 The v1.2.9 → v1.2.10 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.9 shipped 612).
