@@ -717,6 +717,12 @@ impl DnssecValidator {
         self.zones.lock().unwrap().insert(zone.to_string(), entry);
     }
 
+    /// The chain-walk fetch budget: a full walk needs ~2 fetches per
+    /// level × 4 levels; anything beyond this is a pathological (or
+    /// hostile) chain — the walk goes Unresolved (the soft leg) instead
+    /// of stalling the reply path past the DNS retry window.
+    pub const MAX_CHAIN_FETCHES: u32 = 12;
+
     /// Validate one upstream response's A-answer for `qname`. The
     /// fetch closure performs the chain's extra upstream round trips.
     pub fn validate(
@@ -726,6 +732,20 @@ impl DnssecValidator {
         now: u32,
         fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
     ) -> Verdict {
+        // THE BUDGET: wrap the caller's fetch with the chain-walk cap —
+        // every fetch (the recursion included, the closure is shared)
+        // decrements it; exhausted = None = Unresolved (the soft leg).
+        // The whole validation is bounded regardless of chain depth or
+        // hostile loops.
+        let mut budget = Self::MAX_CHAIN_FETCHES;
+        let outer_fetch = fetch;
+        let fetch = &mut move |q: &[u8]| {
+            if budget == 0 {
+                return None;
+            }
+            budget -= 1;
+            outer_fetch(q)
+        };
         let msg = parse_message(response);
         if msg.rcode != 0 {
             return Verdict::Insecure; // NXDOMAIN/SERVFAIL carry no pairs anyway
@@ -800,7 +820,7 @@ impl DnssecValidator {
                 let mut verified = false;
                 let mut why = String::from("no signature");
                 for sig in &link_sigs {
-                    if now < sig.inception || now > sig.expiration {
+                    if !sig_in_window(sig, now) {
                         why = "signature outside its validity window".to_string();
                         continue;
                     }
@@ -852,7 +872,7 @@ impl DnssecValidator {
             for rrsig in &rrsigs {
                 // time bounds: an expired or not-yet-valid signature is
                 // tampering evidence (replay or clock games) — Bogus
-                if now < rrsig.inception || now > rrsig.expiration {
+                if !sig_in_window(rrsig, now) {
                     return Verdict::Bogus(
                         "signature outside its validity window".to_string(),
                     );
@@ -1277,7 +1297,7 @@ impl DnssecValidator {
             .collect();
         // time bounds: an expired or not-yet-valid signature is tampering
         for sig in &key_sigs {
-            if now < sig.inception || now > sig.expiration {
+            if !sig_in_window(sig, now) {
                 return ZoneTrust::Bogus("DNSKEY signature outside its validity window".to_string());
             }
             for ksk in &ksks {
@@ -1337,6 +1357,19 @@ pub fn build_query(zone: &str, qtype: u16) -> Vec<u8> {
 pub const TYPE_NSEC3: u16 = 50;
 pub const NSEC3_FLAG_OPT_OUT: u8 = 0x01;
 pub const NSEC3_ALG_SHA1: u8 = 1;
+
+/// THE CLOCK-SKEW TOLERANCE (RFC 6781 §5.2 convention): validators
+/// accept signatures whose inception/expiration windows are off by a
+/// small margin — client and server clocks disagree in both
+/// directions, and a strict-equality window rejects authentic
+/// signatures for an hour on each side. ±1 hour.
+pub const SIG_SKEW_SECS: u32 = 3600;
+
+/// The validity-window check WITH skew: `now` within
+/// [inception - skew, expiration + skew].
+fn sig_in_window(sig: &Rrsig, now: u32) -> bool {
+    now + SIG_SKEW_SECS >= sig.inception && now <= sig.expiration + SIG_SKEW_SECS
+}
 
 /// Inline SHA-1 (RFC 3174) — NSEC3's mandated hash. Verified against
 /// the RFC 3174 constants and the RFC 5155 test vector below.
@@ -1794,7 +1827,7 @@ impl DnssecValidator {
                     .filter_map(|r| parse_rrsig(&r.rdata))
                     .collect();
                 for sig in &sigs {
-                    if now < sig.inception || now > sig.expiration {
+                    if !sig_in_window(sig, now) {
                         continue;
                     }
                     if sig.signer != closest_encloser {
@@ -1866,7 +1899,7 @@ impl DnssecValidator {
                         .filter_map(|r| parse_rrsig(&r.rdata))
                         .collect();
                     for sig in &sigs {
-                        if now < sig.inception || now > sig.expiration {
+                        if !sig_in_window(sig, now) {
                             continue;
                         }
                         if sig.signer != closest_encloser {

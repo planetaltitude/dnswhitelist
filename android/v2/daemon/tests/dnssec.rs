@@ -116,10 +116,19 @@ fn a_answer_bare(name: &str, ip: [u8; 4]) -> Vec<u8> {
 /// run_query_split path reads the actual clock, and a future-dated
 /// inception is Bogus by design).
 fn now_secs() -> u32 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as u32)
-        .unwrap_or(1_800_000_000)
+    // FROZEN at first use (process-wide): the fixture's validity windows
+    // and the validate() calls must share ONE instant — a recomputed
+    // clock drifts between a fixture's build and its verify (and a
+    // flaky VM clock makes that nondeterministic; observed as random
+    // "signature invalid" in parallel and serial runs). Deterministic
+    // tests > wall-clock realism.
+    static NOW: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *NOW.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as u32)
+            .unwrap_or(1_800_000_000)
+    })
 }
 const TTL: u32 = 3600;
 
@@ -380,7 +389,9 @@ fn expired_signature_is_bogus() {
     let mut rrsig = example_a_rrsig(&fx, ip);
     // expiration field sits at rdata bytes 8..12 — wind it back below now_secs()
     let exp_pos = 8;
-    let expired: u32 = now_secs() - 10;
+    // 2h expired: BEYOND the ±1h clock-skew tolerance (a 10s-old expiry
+    // is accepted now, by design)
+    let expired: u32 = now_secs() - 7200;
     rrsig[exp_pos..exp_pos + 4].copy_from_slice(&expired.to_be_bytes());
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
@@ -1009,7 +1020,9 @@ fn inception_in_the_future_is_bogus() {
     let ip = [93, 184, 216, 34];
     let mut rrsig = example_a_rrsig(&fx, ip);
     // inception sits at rdata bytes 12..16 — push it AFTER now
-    let inc: u32 = now_secs() + 500;
+    // 2h ahead: BEYOND the ±1h clock-skew tolerance (a 500s-ahead
+    // inception is accepted now, by design)
+    let inc: u32 = now_secs() + 7200;
     rrsig[12..16].copy_from_slice(&inc.to_be_bytes());
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
