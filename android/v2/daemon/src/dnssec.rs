@@ -1919,6 +1919,13 @@ pub fn evaluate_ds_denial(
     DenialProof::NoProof
 }
 
+/// The ring-order wrap coverage: `name` is covered when it lies in the
+/// last record's span (below the highest owner or above the highest
+/// next) — the NSEC3 ring wraps at 0xFF….
+fn zh_wrap_covers(owner: &[u8], next: &[u8], name: &[u8]) -> bool {
+    name < owner || name > next
+}
+
 impl DnssecValidator {
     /// THE WILDCARD NON-EXISTENCE PROOF (RFC 4035 §5.3.2 + RFC 5155):
     /// a wildcard-expanded answer must carry, in the AUTHORITY section,
@@ -2001,9 +2008,12 @@ impl DnssecValidator {
                 );
             }
         }
-        // the NSEC3 shape: a chain covering hash(next_closer) (and the
-        // closest-encloser match, per RFC 5155 §5.3.2's two-record form
-        // collapsed here into the covering record)
+        // the NSEC3 shape (RFC 5155 §5.3.2): the closest-encloser proof
+        // is a TWO-RECORD pairing — one NSEC3 MATCHING the closest
+        // encloser's hash + one NSEC3 COVERING the next closer's hash —
+        // each signed by the zone. A single record cannot be both (the
+        // encloser exists; the next closer does not). The on-device
+        // fixture debug made the pairing explicit.
         let nsec3s: Vec<(String, Nsec3Record)> = msg
             .authority
             .iter()
@@ -2011,73 +2021,106 @@ impl DnssecValidator {
             .filter_map(|r| parse_nsec3(&r.rdata).map(|n| (r.owner.clone(), n)))
             .collect();
         if !nsec3s.is_empty() {
+            let ce = closest_encloser.to_string();
+            let nc = next_closer.to_string();
+            let mut encloser_ok = false;
+            let mut cover_ok = false;
+            let mut offered_unverified = false;
+            let mut covered_ds_shape_err: Option<String> = None;
             for (owner, rec) in &nsec3s {
                 if rec.hash_alg != NSEC3_ALG_SHA1 {
                     continue;
                 }
-                let nc_hash = nsec3_hash(next_closer, &rec.salt, rec.iterations);
-                let ce_hash = nsec3_hash(closest_encloser, &rec.salt, rec.iterations);
                 let hash_label = owner.split('.').next().unwrap_or("");
                 let owner_hash = b32hex_decode(hash_label)
                     .ok_or_else(|| "NSEC3 owner is not base32hex".to_string())?;
-                // the next closer is COVERED (owner < nc < next, ring)
-                let covered = owner_hash < nc_hash
+                let ce_hash = nsec3_hash(&ce, &rec.salt, rec.iterations);
+                let nc_hash = nsec3_hash(&nc, &rec.salt, rec.iterations);
+                // the record's ROLE: matches the encloser, or covers the
+                // next closer (ring order with the wrap)
+                let encloser_match = owner_hash == ce_hash;
+                let covered_direct = owner_hash < nc_hash
                     && nc_hash < rec.next_hashed
                     && owner_hash < rec.next_hashed;
-                // the closest encloser MATCHES (its hash == the owner)
-                let encloser_match = owner_hash == ce_hash;
-                if covered && encloser_match {
-                    let sigs: Vec<Rrsig> = msg
-                        .authority
-                        .iter()
-                        .filter(|r| {
-                            r.rr_type == TYPE_RRSIG
-                                && r.rdata.len() >= 2
-                                && r.rdata[0..2] == TYPE_NSEC3.to_be_bytes()
-                                && r.owner == *owner
-                        })
-                        .filter_map(|r| parse_rrsig(&r.rdata))
-                        .collect();
-                    for sig in &sigs {
-                        if !sig_in_window(sig, now) {
-                            continue;
-                        }
-                        if sig.signer != closest_encloser {
-                            continue;
-                        }
-                        match self.zone_trust(&sig.signer, now, fetch) {
-                            ZoneTrust::Secure(keys) => {
-                                let rdata = msg
-                                    .authority
-                                    .iter()
-                                    .find(|r| {
-                                        r.rr_type == TYPE_NSEC3 && r.owner == *owner
-                                    })
-                                    .map(|r| r.rdata.clone())
-                                    .unwrap_or_default();
-                                let rrset = vec![(owner.clone(), TYPE_NSEC3, rdata)];
-                                if keys.iter().any(|k| {
-                                    verify_rrsig(sig, &rrset, k).is_ok()
-                                }) {
-                                    return Ok(());
-                                }
-                            }
-                            _ => {}
-                        }
+                let covered_wrap = zh_wrap_covers(&owner_hash, &rec.next_hashed, &nc_hash);
+                let covered = covered_direct || covered_wrap;
+                if !encloser_match && !covered {
+                    continue;
+                }
+                // verify THIS record's signature against the signer zone
+                let sigs: Vec<Rrsig> = msg
+                    .authority
+                    .iter()
+                    .filter(|r| {
+                        r.rr_type == TYPE_RRSIG
+                            && r.rdata.len() >= 2
+                            && r.rdata[0..2] == TYPE_NSEC3.to_be_bytes()
+                            && r.owner == *owner
+                    })
+                    .filter_map(|r| parse_rrsig(&r.rdata))
+                    .collect();
+                let rdata = msg
+                    .authority
+                    .iter()
+                    .find(|r| r.rr_type == TYPE_NSEC3 && r.owner == *owner)
+                    .map(|r| r.rdata.clone())
+                    .unwrap_or_default();
+                let rrset = vec![(owner.clone(), TYPE_NSEC3, rdata)];
+                let mut this_ok = false;
+                for sig in &sigs {
+                    if !sig_in_window(sig, now) {
+                        continue;
                     }
-                    return Err(
-                        "the wildcard's NSEC3 proof is unsigned, invalid, or expired"
-                            .to_string(),
-                    );
+                    if sig.signer != ce {
+                        continue;
+                    }
+                    match self.zone_trust(&sig.signer, now, fetch) {
+                        ZoneTrust::Secure(keys) => {
+                            if keys.iter().any(|k| verify_rrsig(sig, &rrset, k).is_ok()) {
+                                this_ok = true;
+                                break;
+                            }
+                        }
+                        ZoneTrust::Bogus(reason) => {
+                            return Err(format!("NSEC3 {}: signer zone {}", owner, reason));
+                        }
+                        _ => {}
+                    }
+                }
+                if !this_ok {
+                    offered_unverified = true;
+                    continue;
+                }
+                if encloser_match {
+                    encloser_ok = true;
+                }
+                if covered {
+                    cover_ok = true;
+                    // the covering record's bitmap asserts the SHAPE: the
+                    // next closer does not exist, so DS must be ABSENT —
+                    // a covering record asserting DS while the answer is
+                    // NODATA is a shape mismatch (forged or broken)
+                    if nsec_type_exists(&rec.type_bits, TYPE_DS) {
+                        covered_ds_shape_err = Some(
+                            "the covering NSEC3 asserts DS exists but the answer carries none".to_string(),
+                        );
+                    }
                 }
             }
+            if let Some(reason) = covered_ds_shape_err {
+                return Err(reason);
+            }
+            if encloser_ok && cover_ok {
+                return Ok(());
+            }
+            if offered_unverified {
+                return Err(
+                    "the wildcard's NSEC3 proof is unsigned, invalid, or expired".to_string(),
+                );
+            }
             return Err(
-                "no NSEC3 record proves the wildcard expansion's non-existence"
-                    .to_string(),
+                "no NSEC3 record pair proves the wildcard expansion's non-existence".to_string(),
             );
-        }
-        if nsecs.is_empty() && !nsec3s.is_empty() {
-            return Err("no wildcard proof (handled above)".to_string());
         }
         Err(
             "the wildcard answer carries NO non-existence proof in its authority section"

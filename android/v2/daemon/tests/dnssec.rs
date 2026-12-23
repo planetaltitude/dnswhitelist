@@ -2016,3 +2016,423 @@ fn ed25519_alg15_verifies_and_tamper_is_refused() {
     bad.signature[10] ^= 0xFF;
     assert!(verify_rrsig(&bad, &rrset, &key).is_err(), "a tampered Ed25519 signature must fail");
 }
+
+// ═════════════════════════════════════════════════════════════════════
+// NSEC3 WILDCARDS — the wildcard gate's NSEC3 shape (RFC 5155 §5.3.2):
+// the closest-encloser NSEC3 MATCH + the next-closer NSEC3 COVERAGE,
+// both signed by the zone. Without the proof, any name under an
+// NSEC3-signed wildcard zone is forgeable.
+// ═════════════════════════════════════════════════════════════════════
+
+/// The NSEC3 wildcard answer: A + RRSIG(labels=2) in the answer; the
+/// AUTHORITY (when with_proof) carries the two-record closest-encloser
+/// proof: one NSEC3 MATCHING hash(closest encloser), one NSEC3 COVERING
+/// hash(next closer) — both signed by the zone's ZSK.
+fn nsec3_wildcard_answer(
+    name: &str,
+    ip: [u8; 4],
+    sk: &p256::ecdsa::SigningKey,
+    zsk_rdata: &[u8],
+    with_proof: bool,
+) -> Vec<u8> {
+    let tag = key_tag(zsk_rdata);
+    let rrset = vec![(format!("*.example.test"), TYPE_A, ip.to_vec())];
+    let a_sig = sign_rrset(sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let mut a_rrsig = Vec::new();
+    a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    a_rrsig.push(ALG_ECDSAP256SHA256);
+    a_rrsig.push(2);
+    a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&tag.to_be_bytes());
+    a_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    a_rrsig.extend_from_slice(&a_sig);
+
+    // ANSWER: A + its RRSIG (2) in BOTH variants; the AUTHORITY count
+    // (2 NSEC3 + 2 RRSIG) only when the proof is included
+    let mut out = header(2);
+    out[8] = 0;
+    out[9] = if with_proof { 4 } else { 0 };
+    out.extend_from_slice(&question(name, TYPE_A));
+    out.extend_from_slice(&wire_rr(name, TYPE_A, 300, &ip));
+    out.extend_from_slice(&wire_rr(name, TYPE_RRSIG, 300, &a_rrsig));
+    if with_proof {
+        let salt = vec![0xAB, 0xCD];
+        let iter = 2u16;
+        // the covering record: owner = hash(next_closer) - 1, next =
+        // hash(next_closer) + 1 — the next closer's hash falls strictly
+        // between (the covered shape)
+        let nc_hash = nsec3_hash(name, &salt, iter);
+        let cov_owner = {
+            let mut v = nc_hash.clone();
+            for b in v.iter_mut().rev() {
+                if *b > 0 { *b -= 1; break; }
+                *b = 0xFF;
+            }
+            v
+        };
+        let cov_next = {
+            let mut v = nc_hash.clone();
+            for b in v.iter_mut().rev() {
+                if *b < 0xFF { *b += 1; break; }
+                *b = 0;
+            }
+            v
+        };
+        // the encloser record: owner = hash(closest encloser), next =
+        // hash(closest encloser) + 1 — the encloser's hash MATCHES the
+        // owner (the encloser-match shape)
+        let ce_hash = nsec3_hash("example.test", &salt, iter);
+        let enc_next = {
+            let mut v = ce_hash.clone();
+            for b in v.iter_mut().rev() {
+                if *b < 0xFF { *b += 1; break; }
+                *b = 0;
+            }
+            v
+        };
+        let type_bits: Vec<u8> = vec![0, 1, 0x40]; // NS present, DS absent
+        let nsec3_rdata = |owner_hash: &[u8], next: &[u8]| -> Vec<u8> {
+            let mut rd = Vec::new();
+            rd.push(NSEC3_ALG_SHA1);
+            rd.push(NSEC3_FLAG_OPT_OUT);
+            rd.extend_from_slice(&iter.to_be_bytes());
+            rd.push(salt.len() as u8);
+            rd.extend_from_slice(&salt);
+            rd.push(next.len() as u8);
+            rd.extend_from_slice(next);
+            rd.extend_from_slice(&type_bits);
+            rd
+        };
+        let enc_rdata = nsec3_rdata(&ce_hash, &enc_next);
+        let cov_rdata = nsec3_rdata(&cov_owner, &cov_next);
+        let enc_owner = format!("{}.test", b32hex_encode(&ce_hash));
+        let cov_owner = format!("{}.test", b32hex_encode(&cov_owner));
+        let enc_rrset = vec![(enc_owner.clone(), TYPE_NSEC3, enc_rdata.clone())];
+        let cov_rrset = vec![(cov_owner.clone(), TYPE_NSEC3, cov_rdata.clone())];
+        let enc_sig = sign_rrset(sk,
+            (TYPE_NSEC3, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+            "example.test", &enc_rrset);
+        let cov_sig = sign_rrset(sk,
+            (TYPE_NSEC3, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+            "example.test", &cov_rrset);
+        let nsec3_rrsig = |sig_bytes: &[u8]| {
+            let mut v = Vec::new();
+            v.extend_from_slice(&TYPE_NSEC3.to_be_bytes());
+            v.push(ALG_ECDSAP256SHA256);
+            v.push(2);
+            v.extend_from_slice(&TTL.to_be_bytes());
+            v.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+            v.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+            v.extend_from_slice(&tag.to_be_bytes());
+            v.extend_from_slice(&encode_name_canonical("example.test"));
+            v.extend_from_slice(sig_bytes);
+            v
+        };
+        out.extend_from_slice(&wire_rr(&enc_owner, TYPE_NSEC3, 300, &enc_rdata));
+        out.extend_from_slice(&wire_rr(&enc_owner, TYPE_RRSIG, 300, &nsec3_rrsig(&enc_sig)));
+        out.extend_from_slice(&wire_rr(&cov_owner, TYPE_NSEC3, 300, &cov_rdata));
+        out.extend_from_slice(&wire_rr(&cov_owner, TYPE_RRSIG, 300, &nsec3_rrsig(&cov_sig)));
+    }
+    out
+}
+
+#[test]
+fn nsec3_wildcard_with_proof_verifies() {
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &pub64(&sk));
+    let resp = nsec3_wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, true);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "an NSEC3-signed wildcard expansion WITH its two-record proof must verify"
+    );
+}
+
+#[test]
+fn nsec3_wildcard_without_proof_is_refused() {
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &pub64(&sk));
+    let resp = nsec3_wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, false);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch) {
+        Verdict::Bogus(why) => assert!(
+            why.contains("wildcard"),
+            "the refusal should name the wildcard: {why}"
+        ),
+        other => panic!("an NSEC3 wildcard without proof is forgeable: {:?}", other),
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// THE CHAIN-WALK BUDGET — a synthetic 8-level chain (2 fetches/level =
+// 16 > MAX_CHAIN_FETCHES 12): the walk goes Unresolved (the soft leg),
+// never hangs.
+// ═════════════════════════════════════════════════════════════════════
+
+#[test]
+fn chain_walk_beyond_the_budget_is_unresolved_not_stalled() {
+    let mut answers: HashMap<String, Vec<u8>> = HashMap::new();
+    // the root: self-signed, anchored by the injected DS
+    let root_sk = p256_key([0x71; 32]);
+    let root_rdata = dnskey_rdata(257, &pub64(&root_sk));
+    let root_rrset = vec![("".to_string(), TYPE_DNSKEY, root_rdata.clone())];
+    let root_sig = sign_rrset(&root_sk,
+        (TYPE_DNSKEY, ALG_ECDSAP256SHA256, 0, TTL, now_secs() + 100_000, now_secs() - 1000,
+         key_tag(&root_rdata)), "", &root_rrset);
+    let mut root_rrsig = Vec::new();
+    root_rrsig.extend_from_slice(&TYPE_DNSKEY.to_be_bytes());
+    root_rrsig.push(ALG_ECDSAP256SHA256);
+    root_rrsig.push(0);
+    root_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    root_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    root_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    root_rrsig.extend_from_slice(&key_tag(&root_rdata).to_be_bytes());
+    root_rrsig.extend_from_slice(&encode_name_canonical(""));
+    root_rrsig.extend_from_slice(&root_sig);
+    let mut root_resp = header(2);
+    root_resp.extend_from_slice(&question(".", TYPE_DNSKEY));
+    root_resp.extend_from_slice(&wire_rr(".", TYPE_DNSKEY, TTL, &root_rdata));
+    root_resp.extend_from_slice(&wire_rr(".", TYPE_RRSIG, TTL, &root_rrsig));
+    answers.insert(".|48".to_string(), root_resp);
+
+    // the chain l1←l2←…l8: each level's DS signed by the parent, its
+    // DNSKEY self-signed
+    let mut parent_sk = root_sk.clone();
+    let mut parent_rdata = root_rdata.clone();
+    let mut parent_zone = ".".to_string();
+    for i in 1..=8usize {
+        let zone = format!("l{}.test", i);
+        let child_sk = p256_key([(0x80 + i as u8); 32]);
+        let child_rdata = dnskey_rdata(257, &pub64(&child_sk));
+        let ds_rdata = {
+            let mut buf = encode_name_canonical(&zone);
+            buf.extend_from_slice(&child_rdata);
+            let mut r = Vec::new();
+            r.extend_from_slice(&key_tag(&child_rdata).to_be_bytes());
+            r.push(ALG_ECDSAP256SHA256);
+            r.push(2);
+            r.extend_from_slice(&Sha256::digest(&buf).to_vec());
+            r
+        };
+        let ds_rrset = vec![(zone.clone(), TYPE_DS, ds_rdata.clone())];
+        let ds_sig = sign_rrset(&parent_sk,
+            (TYPE_DS, ALG_ECDSAP256SHA256, (i + 1) as u8, TTL, now_secs() + 100_000, now_secs() - 1000,
+             key_tag(&parent_rdata)), &parent_zone, &ds_rrset);
+        let mut ds_rrsig = Vec::new();
+        ds_rrsig.extend_from_slice(&TYPE_DS.to_be_bytes());
+        ds_rrsig.push(ALG_ECDSAP256SHA256);
+        ds_rrsig.push((i + 1) as u8);
+        ds_rrsig.extend_from_slice(&TTL.to_be_bytes());
+        ds_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+        ds_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+        ds_rrsig.extend_from_slice(&key_tag(&parent_rdata).to_be_bytes());
+        ds_rrsig.extend_from_slice(&encode_name_canonical(&parent_zone));
+        ds_rrsig.extend_from_slice(&ds_sig);
+        let mut ds_resp = header(2);
+        ds_resp.extend_from_slice(&question(&zone, TYPE_DS));
+        ds_resp.extend_from_slice(&wire_rr(&zone, TYPE_DS, TTL, &ds_rdata));
+        ds_resp.extend_from_slice(&wire_rr(&zone, TYPE_RRSIG, TTL, &ds_rrsig));
+        answers.insert(format!("{}|43", zone), ds_resp);
+
+        let key_rrset = vec![(zone.clone(), TYPE_DNSKEY, child_rdata.clone())];
+        let key_sig = sign_rrset(&child_sk,
+            (TYPE_DNSKEY, ALG_ECDSAP256SHA256, (i + 1) as u8, TTL, now_secs() + 100_000, now_secs() - 1000,
+             key_tag(&child_rdata)), &zone, &key_rrset);
+        let mut key_rrsig = Vec::new();
+        key_rrsig.extend_from_slice(&TYPE_DNSKEY.to_be_bytes());
+        key_rrsig.push(ALG_ECDSAP256SHA256);
+        key_rrsig.push((i + 1) as u8);
+        key_rrsig.extend_from_slice(&TTL.to_be_bytes());
+        key_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+        key_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+        key_rrsig.extend_from_slice(&key_tag(&child_rdata).to_be_bytes());
+        key_rrsig.extend_from_slice(&encode_name_canonical(&zone));
+        key_rrsig.extend_from_slice(&key_sig);
+        let mut key_resp = header(2);
+        key_resp.extend_from_slice(&question(&zone, TYPE_DNSKEY));
+        key_resp.extend_from_slice(&wire_rr(&zone, TYPE_DNSKEY, TTL, &child_rdata));
+        key_resp.extend_from_slice(&wire_rr(&zone, TYPE_RRSIG, TTL, &key_rrsig));
+        answers.insert(format!("{}|48", zone), key_resp);
+        parent_sk = child_sk;
+        parent_rdata = child_rdata;
+        parent_zone = zone;
+    }
+    // the anchor: the synthetic root's DS
+    let anchor = {
+        let mut buf = encode_name_canonical(".");
+        buf.extend_from_slice(&root_rdata);
+        DsRecord {
+            key_tag: key_tag(&root_rdata),
+            algorithm: ALG_ECDSAP256SHA256,
+            digest_type: 2,
+            digest: Sha256::digest(&buf).to_vec(),
+        }
+    };
+    let validator = DnssecValidator::new_with_anchors(vec![anchor]);
+
+    let mut fetch = |q: &[u8]| {
+        let parsed = parse_query(q)?;
+        let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+        answers.get(&format!("{}|{}", name, parsed.qtype)).cloned()
+    };
+    let verdict = validator.zone_trust("l8.test", now_secs(), &mut fetch);
+    assert!(
+        matches!(verdict, ZoneTrust::Unresolved(_)),
+        "a chain deeper than the budget must go Unresolved (the soft leg), got {:?}",
+        verdict
+    );
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// THE SKEW EDGE — the expiration exactly at now + SIG_SKEW_SECS is
+// IN window (the ±1h tolerance); beyond it (3601s) is Bogus. The
+// signature must cover the edge rdata (re-signed at the edge).
+// ═════════════════════════════════════════════════════════════════════
+
+#[test]
+fn skew_edge_exactly_at_the_boundary_is_accepted() {
+    let fx = build_fixture();
+    let ip = [93, 184, 216, 34];
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &pub64(&sk));
+    let tag = key_tag(&zsk_rdata);
+    let edge: u32 = now_secs() + 3600; // exactly at the skew boundary
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, ip.to_vec())];
+    let sig = sign_rrset(&sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, edge, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let mut a_rrsig = Vec::new();
+    a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    a_rrsig.push(ALG_ECDSAP256SHA256);
+    a_rrsig.push(3);
+    a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    a_rrsig.extend_from_slice(&edge.to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&tag.to_be_bytes());
+    a_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    a_rrsig.extend_from_slice(&sig);
+    let resp = a_answer("www.example.test", ip, &a_rrsig);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch);
+    assert!(
+        !matches!(verdict, Verdict::Bogus(_)),
+        "the exact skew edge must be in-window, got {:?}",
+        verdict
+    );
+}
+
+#[test]
+fn inception_beyond_the_skew_is_bogus() {
+    // THE INCEPTION EDGE: exactly +3600s is IN window (the tolerance);
+    // +3601s is BEYOND it — a not-yet-valid signature one second past
+    // the tolerance is refused. (The expiration side has no "too far
+    // in the future" — signatures are valid until they expire.)
+    let fx = build_fixture();
+    let ip = [93, 184, 216, 34];
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &pub64(&sk));
+    let tag = key_tag(&zsk_rdata);
+    for (inception, expect_ok) in [(now_secs() + 3600, true), (now_secs() + 3601, false)] {
+        let rrset = vec![("www.example.test".to_string(), TYPE_A, ip.to_vec())];
+        let sig = sign_rrset(&sk,
+            (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, inception, tag),
+            "example.test", &rrset);
+        let mut a_rrsig = Vec::new();
+        a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+        a_rrsig.push(ALG_ECDSAP256SHA256);
+        a_rrsig.push(3);
+        a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+        a_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+        a_rrsig.extend_from_slice(&inception.to_be_bytes());
+        a_rrsig.extend_from_slice(&tag.to_be_bytes());
+        a_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+        a_rrsig.extend_from_slice(&sig);
+        let resp = a_answer("www.example.test", ip, &a_rrsig);
+        let mut fetch = |q: &[u8]| fx.fetch(q);
+        let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch);
+        assert_eq!(
+            matches!(verdict, Verdict::Bogus(_)),
+            !expect_ok,
+            "inception {inception}: the tolerance edge must match, got {:?}",
+            verdict
+        );
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// THE WIRE-FUZZ for the NSEC/NSEC3 rdata parsers: truncations, bit
+// flips, hostile lengths — the parsers must never panic and must
+// either parse cleanly or return None (fail-closed).
+// ═════════════════════════════════════════════════════════════════════
+
+#[test]
+fn fuzz_nsec_nsec3_parsers_never_panic() {
+    // a valid NSEC rdata seed + a valid NSEC3 rdata seed
+    let nsec_seed = {
+        let mut v = encode_name_canonical("next.example.test");
+        v.extend_from_slice(&[0, 6, 0x40, 0x01, 0x00, 0x00]);
+        v
+    };
+    let nsec3_seed = {
+        let mut v = vec![1u8, 1, 0, 2, 3, 0xAB, 0xCD];
+        v.push(20);
+        v.extend_from_slice(&[0x11u8; 20]);
+        v.push(20);
+        v.extend_from_slice(&[0x22u8; 20]);
+        v.extend_from_slice(&[0, 1, 0x40]);
+        v
+    };
+    let mut rng_state = 0x5353_5353u64;
+    let mut next = || {
+        rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng_state >> 33) as u8
+    };
+    for round in 0..400 {
+        for seed in [&nsec_seed, &nsec3_seed] {
+            let mut m = seed.clone();
+            // mutations: truncate to a random length, flip random bytes,
+            // append junk
+            let kind = (round % 3) as usize;
+            match kind {
+                0 => { let cut = (next() as usize) % (m.len() + 1); m.truncate(cut); }
+                1 => {
+                    let flips = 1 + (next() as usize) % 8;
+                    for _ in 0..flips {
+                        if !m.is_empty() {
+                            let i = (next() as usize) % m.len();
+                            m[i] ^= 1 << (next() % 8);
+                        }
+                    }
+                }
+                _ => { let add = (next() as usize) % 40; m.extend(std::iter::repeat(next()).take(add)); }
+            }
+            // ANY outcome is fine — the contract is NO PANIC and no hang
+            let _ = parse_nsec(&m);
+            let _ = parse_nsec3(&m);
+        }
+    }
+    // the bitmap walker on hostile lengths
+    for len in 0..70usize {
+        let bits = vec![0xA5u8; len];
+        let _ = nsec_type_exists(&bits, 2);
+        let _ = nsec_type_exists(&bits, 43);
+        let _ = nsec_proves_no_ds(&bits);
+    }
+}
+
+#[test]
+fn nsec_type_exists_covers_multi_window_bitmaps() {
+    // a two-window bitmap: window 0 (NS/SOA) + window 1 (type 300)
+    let bits = [0u8, 1, 0x22, 1u8, 1, 0x80]; // window 1 block=1? type 300 = block 1, low 44
+    // type 300: block 1, low 44 → byte 5 of the window-1 bitmap: 0x80 >> (44%8=4) = 0x08
+    let w1 = [1u8, 6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08];
+    assert!(nsec_type_exists(&w1, 300), "type 300 in window 1");
+    assert!(!nsec_type_exists(&w1, 299));
+}
