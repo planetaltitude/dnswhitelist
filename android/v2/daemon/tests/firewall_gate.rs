@@ -461,13 +461,14 @@ mod tests {
         let shared = make_shared(true);
         let out = run_query_split(&shared, &query, "192.168.43.50", upstream, &mut sink);
         assert!(out.is_some(), "ready flag true ⇒ query processed");
-        // blocked reply: NOERROR (policy block, not an error) with exactly
-        // one answer — the A 0.0.0.0 convention
+        // blocked reply: NOERROR (policy block, not an error) NODATA —
+        // empty answer section (was: the A 0.0.0.0 sinkhole, which made
+        // iputils ping normalize to loopback and "succeed")
         let out = out.unwrap();
         assert!(out.len() > 12);
         assert_eq!(out[2] & 0x80, 0x80, "QR bit set");
         assert_eq!(out[3] & 0x0f, 0, "NOERROR, not SERVFAIL");
-        assert_eq!(out[7], 1, "exactly one answer (A 0.0.0.0)");
+        assert_eq!(out[7], 0, "NODATA: empty answer section");
     }
 
     fn wire_query(qname: &str) -> Vec<u8> {

@@ -290,10 +290,11 @@ fn test_large_compression_loop_rejected() {
 #[test]
 fn test_blocked_response_round_trip() {
     let response = build_blocked_response(0x1234, "blocked.example", TYPE_A).unwrap();
-    // The answer must be exactly A 0.0.0.0; extract intentionally excludes it.
+    // NODATA for EVERY qtype now (the 0.0.0.0 sinkhole made iputils ping
+    // normalize to loopback and "succeed"): ancount == 0, question echoed
     assert!(extract_valid_ips_from_wire(&response).is_empty());
-    // parse manually via extract-adjacent path: ancount == 1
-    assert_eq!(be16_at(&response, 6), 1);
+    assert_eq!(be16_at(&response, 6), 0, "ancount 0 (NODATA)");
+    assert_eq!(be16_at(&response, 10), 0, "arcount 0");
 }
 
 #[test]
