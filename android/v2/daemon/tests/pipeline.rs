@@ -609,9 +609,10 @@ fn cs_txt_beacon_learns_no_transport_pair() {
 #[test]
 fn cs_beacon_qtype_matrix_blocked() {
     // every qtype a CS DNS beacon cycle uses, against a NON-whitelisted
-    // domain: A → the classic sinkhole (one A 0.0.0.0); everything else
-    // → NODATA (NOERROR, empty answer) — the beacon's data channel
-    // reads empty and dies. No panic, no record, no exception.
+    // domain: NXDOMAIN for EVERY qtype (the shape history: A → the
+    // 0.0.0.0 sinkhole made ping lie; NODATA caused downstream retry
+    // amplification) — the beacon gets a definitive terminal negative
+    // and dies. No panic, no record, no exception.
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
     for qtype in [TYPE_A, 16u16, 10u16, TYPE_AAAA, TYPE_CNAME] {
@@ -625,12 +626,10 @@ fn cs_beacon_qtype_matrix_blocked() {
             QueryOutcome::Blocked(r) => {
                 let expected = build_blocked_response(0x1234, "c2.evil.example", qtype).unwrap();
                 assert_eq!(r, expected, "qtype {qtype}");
-                // non-A: NOERROR with an EMPTY answer section (NODATA —
-                // the beacon reads "no records", not an error)
-                if qtype != TYPE_A {
-                    assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 0, "qtype {qtype}");
-                    assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0, "qtype {qtype}");
-                }
+                // every qtype: rcode 3 with an empty answer section —
+                // the definitive negative the beacon cannot use
+                assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 3, "qtype {qtype}");
+                assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0, "qtype {qtype}");
             }
             _ => panic!("qtype {qtype} must be blocked for a non-whitelisted domain"),
         }

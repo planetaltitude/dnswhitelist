@@ -252,27 +252,25 @@ pub fn extract_valid_ipv6s_from_wire(data: &[u8]) -> Vec<String> {
     }
 }
 
-/// Build a reply for a BLOCKED domain: NODATA for EVERY qtype —
-/// NOERROR with an EMPTY answer section and the question echoed.
+/// Build a reply for a BLOCKED domain: NXDOMAIN (rcode 3, authoritative
+/// negative) for EVERY qtype — the definitive terminal answer.
 ///
-/// HISTORY: qtype == A used to get the classic sinkhole (one A 0.0.0.0
-/// answer — the python-daemon convention), but 0.0.0.0 makes iputils
-/// `ping` normalize the address to loopback: `ping google.com` then
-/// PINGS THE CLIENT'S OWN LOOPBACK and SUCCEEDS — the block looks like
-/// connectivity (observed live 2026-12-22). NODATA instead resolves to
-/// nothing: `Name or service not known` — the fail-visibly posture the
-/// whole design runs on. Deliberate divergence from python parity; the
-/// redteam suite's dns.blocked family accepts both shapes.
-/// Answering a TXT/AAAA/MX question with an A record was already
-/// wire-inconsistent (answer type != question type) and broke strict
-/// clients. Same bare shape strip_aaaa_answers emits.
+/// HISTORY (two live iterations, 2026-12-22):
+///   - v1: the classic 0.0.0.0 sinkhole for A — but iputils ping
+///     NORMALIZES 0.0.0.0 to loopback, so `ping google.com` on a
+///     tether client PINGS THE CLIENT'S OWN LOOPBACK and succeeds:
+///     the block looks like connectivity.
+///   - v2: NODATA (NOERROR, empty answer) — resolves to nothing, but
+///     an empty NOERROR is not terminal for clients: search-domain
+///     walks continue, resolvers retry other servers, and the log
+///     fills with retry spam (observed live).
+///   - v3: NXDOMAIN — a definitive negative that stops stubs and
+///     resolvers in one round. Semantically honest for a whitelist:
+///     the name does not resolve FOR YOU. The redteam dns.blocked
+///     family accepts every no-real-answer shape (NXDOMAIN
+///     included), and the python-parity divergence is deliberate.
 pub fn build_blocked_response(query_id: u16, qname: &str, qtype: u16) -> Option<Vec<u8>> {
-    let encoded = encode_name(qname)?;
-    let mut out = header(query_id, FLAG_RESPONSE | FLAG_RD | FLAG_RA, 1, 0, 0, 0);
-    out.extend_from_slice(&encoded);
-    out.extend_from_slice(&qtype.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
-    Some(out)
+    build_nxdomain(query_id, qname, qtype)
 }
 
 /// Build a SERVFAIL reply (upstream failure; never a policy block).
