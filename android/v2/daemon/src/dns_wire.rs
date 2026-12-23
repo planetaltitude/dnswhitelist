@@ -252,25 +252,55 @@ pub fn extract_valid_ipv6s_from_wire(data: &[u8]) -> Vec<String> {
     }
 }
 
-/// Build a reply for a BLOCKED domain: NXDOMAIN (rcode 3, authoritative
-/// negative) for EVERY qtype — the definitive terminal answer.
+/// Build a reply for a BLOCKED domain: the 0.0.0.0 sinkhole for A,
+/// NOERROR-empty (NODATA) for every other qtype — AAAA/HTTPS fall
+/// back to A and land in the sinkhole either way.
 ///
-/// HISTORY (two live iterations, 2026-12-22):
+/// HISTORY (four live iterations, 2026-12-22/23):
 ///   - v1: the classic 0.0.0.0 sinkhole for A — but iputils ping
 ///     NORMALIZES 0.0.0.0 to loopback, so `ping google.com` on a
 ///     tether client PINGS THE CLIENT'S OWN LOOPBACK and succeeds:
 ///     the block looks like connectivity.
-///   - v2: NODATA (NOERROR, empty answer) — resolves to nothing, but
-///     an empty NOERROR is not terminal for clients: search-domain
-///     walks continue, resolvers retry other servers, and the log
-///     fills with retry spam (observed live).
-///   - v3: NXDOMAIN — a definitive negative that stops stubs and
-///     resolvers in one round. Semantically honest for a whitelist:
-///     the name does not resolve FOR YOU. The redteam dns.blocked
-///     family accepts every no-real-answer shape (NXDOMAIN
-///     included), and the python-parity divergence is deliberate.
+///   - v2: NODATA (NOERROR, empty answer) for everything — an empty
+///     NOERROR is not terminal for resolvers: search-domain walks
+///     continue, other-server retries fire, and the log fills with
+///     retry spam (observed live).
+///   - v3: NXDOMAIN for everything — definitive, but FAST is the
+///     problem: apps treat NXDOMAIN as "gone" and hammer retries
+///     immediately (the log filled with spam again — the shape asked
+///     for it).
+///   - v4 (current): the 0.0.0.0 sinkhole for A, NODATA for the rest.
+///     A NOERROR answer is terminal for the stub (no search-domain
+///     walk, no other-server retry), the connection to 0.0.0.0 fails
+///     locally and silently, and the client backs off on its own —
+///     slower, quieter client behavior, far less log spam. The ping
+///     lie is accepted DELIBERATELY (v1's objection stands, and was
+///     weighed: quiet resolver > honest ping).
 pub fn build_blocked_response(query_id: u16, qname: &str, qtype: u16) -> Option<Vec<u8>> {
-    build_nxdomain(query_id, qname, qtype)
+    let encoded = encode_name(qname)?;
+    let sinkhole = qtype == TYPE_A;
+    let mut out = header(
+        query_id,
+        FLAG_RESPONSE | FLAG_RD | FLAG_RA,
+        1,
+        u16::from(sinkhole),
+        0,
+        0,
+    );
+    out.extend_from_slice(&encoded);
+    out.extend_from_slice(&qtype.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    if sinkhole {
+        // one A record: 0.0.0.0, short TTL so a later whitelisting
+        // recovers on the client without a cache purge
+        out.extend_from_slice(&encoded); // owner: the queried name
+        out.extend_from_slice(&TYPE_A.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // IN
+        out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        out.extend_from_slice(&4u16.to_be_bytes()); // rdlength
+        out.extend_from_slice(&[0, 0, 0, 0]); // 0.0.0.0
+    }
+    Some(out)
 }
 
 /// Build a SERVFAIL reply (upstream failure; never a policy block).

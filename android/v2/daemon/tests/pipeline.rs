@@ -626,10 +626,13 @@ fn cs_beacon_qtype_matrix_blocked() {
             QueryOutcome::Blocked(r) => {
                 let expected = build_blocked_response(0x1234, "c2.evil.example", qtype).unwrap();
                 assert_eq!(r, expected, "qtype {qtype}");
-                // every qtype: rcode 3 with an empty answer section —
-                // the definitive negative the beacon cannot use
-                assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 3, "qtype {qtype}");
-                assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0, "qtype {qtype}");
+                // the v4 shape: NOERROR for every qtype; A carries the
+                // 0.0.0.0 sinkhole record (an=1), the rest are NODATA
+                // (an=0) — the beacon gets a terminal answer it cannot
+                // use and stops retrying
+                assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 0, "qtype {qtype}");
+                let expected_an: u16 = if qtype == TYPE_A { 1 } else { 0 };
+                assert_eq!(u16::from_be_bytes([r[6], r[7]]), expected_an, "qtype {qtype}");
             }
             _ => panic!("qtype {qtype} must be blocked for a non-whitelisted domain"),
         }

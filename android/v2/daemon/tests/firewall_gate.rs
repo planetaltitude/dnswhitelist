@@ -464,14 +464,17 @@ mod tests {
         let shared = make_shared(true);
         let out = run_query_split(&shared, &query, "192.168.43.50", upstream, &mut sink);
         assert!(out.is_some(), "ready flag true ⇒ query processed");
-        // blocked reply: NOERROR (policy block, not an error) NODATA —
-        // empty answer section (was: the A 0.0.0.0 sinkhole, which made
-        // iputils ping normalize to loopback and "succeed")
+        // blocked reply: the v4 shape — NOERROR + one A record whose
+        // rdata is 0.0.0.0 (the sinkhole: terminal for the stub, no
+        // retry spam; the ping-loopback lie accepted deliberately).
+        // History: NXDOMAIN made apps hammer retries; NODATA made
+        // resolvers walk search domains.
         let out = out.unwrap();
         assert!(out.len() > 12);
         assert_eq!(out[2] & 0x80, 0x80, "QR bit set");
-        assert_eq!(out[3] & 0x0f, 3, "rcode NXDOMAIN (the definitive negative)");
-        assert_eq!(out[7], 0, "NODATA: empty answer section");
+        assert_eq!(out[3] & 0x0f, 0, "rcode NOERROR");
+        assert_eq!(out[7], 1, "ancount 1 (the sinkhole A)");
+        assert_eq!(&out[out.len() - 4..], &[0, 0, 0, 0], "the sinkhole IP 0.0.0.0");
     }
 
     fn wire_query(qname: &str) -> Vec<u8> {

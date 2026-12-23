@@ -290,12 +290,16 @@ fn test_large_compression_loop_rejected() {
 #[test]
 fn test_blocked_response_round_trip() {
     let response = build_blocked_response(0x1234, "blocked.example", TYPE_A).unwrap();
-    // NXDOMAIN for EVERY qtype now (the history: 0.0.0.0 made ping lie;
-    // NODATA made clients retry): rcode 3, ancount 0, question echoed
-    assert!(extract_valid_ips_from_wire(&response).is_empty());
-    assert_eq!(be16_at(&response, 2) & 0xF, 3, "rcode NXDOMAIN");
-    assert_eq!(be16_at(&response, 6), 0, "ancount 0");
+    // v4: the 0.0.0.0 sinkhole for A — NOERROR, one A record whose
+    // rdata is 0.0.0.0 (which extract_valid_ips skips, so the
+    // sinkhole can never be learned as a pair)
+    assert_eq!(be16_at(&response, 2) & 0xF, 0, "rcode NOERROR");
+    assert_eq!(be16_at(&response, 6), 1, "ancount 1 (the sinkhole A)");
     assert_eq!(be16_at(&response, 10), 0, "arcount 0");
+    // the A rdata is the last 4 bytes: 0.0.0.0
+    assert_eq!(&response[response.len() - 4..], &[0, 0, 0, 0], "the sinkhole IP");
+    // the pair learner never sees it
+    assert!(extract_valid_ips_from_wire(&response).is_empty());
 }
 
 #[test]
@@ -309,13 +313,15 @@ fn test_blocked_response_invalid_name() {
     assert!(build_blocked_response(1, &format!("{}.example", "a".repeat(64)), TYPE_A).is_none());
 }
 
-/// Blocked query → NXDOMAIN (rcode 3, an=0, question echoed) for EVERY
-/// qtype — the definitive terminal negative (the v2 NODATA caused
-/// downstream retry amplification; observed live).
+/// Blocked query for a NON-A qtype → NOERROR, an=0 (NODATA) with the
+/// question echoed — the client falls back to A and lands in the
+/// sinkhole. NODATA alone was v2 (retry spam) for A queries; for
+/// non-A it's the correct terminal: the fallback-to-A is what makes
+/// it quiet.
 #[test]
-fn test_blocked_response_nxdomain_for_non_a() {
+fn test_blocked_response_nodata_for_non_a() {
     let response = build_blocked_response(0x1234, "blocked.example", 16).unwrap(); // TXT
-    assert_eq!(be16_at(&response, 2) & 0xF, 3, "rcode must be NXDOMAIN");
+    assert_eq!(be16_at(&response, 2) & 0xF, 0, "rcode NOERROR");
     assert_eq!(be16_at(&response, 6), 0, "ancount must be 0 (NODATA)");
     // question section still echoes the queried qtype
     assert_eq!(be16_at(&response, response.len() - 4), 16);
@@ -325,19 +331,11 @@ fn test_blocked_response_nxdomain_for_non_a() {
 #[test]
 fn test_blocked_response_nodata_for_aaaa() {
     let response = build_blocked_response(0x1234, "blocked.example", TYPE_AAAA).unwrap();
-    assert_eq!(be16_at(&response, 2) & 0xF, 3);
-    assert_eq!(be16_at(&response, 6), 0);
+    // v4: NOERROR, an=0 — AAAA blocked is NODATA; the client falls
+    // back to A and lands in the sinkhole
+    assert_eq!(be16_at(&response, 2) & 0xF, 0, "rcode NOERROR");
+    assert_eq!(be16_at(&response, 6), 0, "ancount 0 (NODATA)");
     assert_eq!(be16_at(&response, response.len() - 4), TYPE_AAAA);
-}
-
-#[test]
-fn test_blocked_response_aaaa_question_is_nodata() {
-    let response = build_blocked_response(0x1234, "blocked.example", TYPE_AAAA).unwrap();
-    // NXDOMAIN contract: no injected record of any type — the client
-    // gets rcode 3 with an empty answer section
-    assert_eq!(be16_at(&response, 6), 0); // ancount 0
-    assert_eq!(be16_at(&response, 2) & 0xF, 3); // NXDOMAIN
-    assert!(extract_valid_ips_from_wire(&response).is_empty());
 }
 
 #[test]
@@ -346,7 +344,7 @@ fn test_blocked_response_non_address_question_is_nodata() {
         // TXT, MX, ANY
         let response = build_blocked_response(0x1234, "blocked.example", qtype).unwrap();
         assert_eq!(be16_at(&response, 6), 0); // ancount 0
-        assert_eq!(be16_at(&response, 2) & 0xF, 3); // NXDOMAIN
+        assert_eq!(be16_at(&response, 2) & 0xF, 0); // NOERROR (NODATA)
                                                     // the question echoes the original qtype
         let qtype_off = 12 + (1 + 7 + 1 + 7 + 1);
         assert_eq!(be16_at(&response, qtype_off), qtype);
