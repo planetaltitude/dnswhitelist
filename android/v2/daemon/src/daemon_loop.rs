@@ -209,6 +209,12 @@ pub struct Shared {
     /// that reaches run_query_split, and every DNSSEC validation.
     pub stat_queries: std::sync::atomic::AtomicU64,
     pub stat_validations: std::sync::atomic::AtomicU64,
+    /// THE AFWALL STATE (set by the setup path when the afwall-*
+    /// chain probes fail — AFWall+ not running): the phone's own-app
+    /// and INPUT plane is unprotected while this is set. The daemon's
+    /// own tether plane remains fail-closed regardless; the flag only
+    /// drives the warning.
+    pub afwall_chains_missing: std::sync::atomic::AtomicBool,
 }
 
 /// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
@@ -1739,6 +1745,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         dnssec: crate::dnssec::DnssecValidator::new(),
         stat_queries: std::sync::atomic::AtomicU64::new(0),
         stat_validations: std::sync::atomic::AtomicU64::new(0),
+        afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
         v6_plane: Mutex::new(crate::config::V6Plane { ifaces: vec![] }),
         v6_plane_active: std::sync::atomic::AtomicBool::new(false),
         v6_udp: Mutex::new(None),
@@ -1971,6 +1978,10 @@ pub fn spawn_all(
                         }
                     }
                     let ready = supervisor.watchdog_cycle();
+                    // THE AFWALL STATE: the cycle's -S probes tell whether
+                    // AFWall's chains exist — the state-change warning
+                    // fires (the user's fail-open report made it loud)
+                    note_afwall_state(&shared, supervisor.afwall_chains_missing);
                     if supervisor.flush_detected {
                         // A full flush empties the DEDICATED chains too
                         // (WHITELIST_IN etc.): the per-call re-assert only
@@ -2080,6 +2091,27 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
         }
     };
     serve_udp_loop(cfg, shared, server, "");
+}
+
+/// THE AFWALL-MISSING WARNING: logged once per STATE CHANGE (set when
+/// the afwall-* chain probes fail, cleared when they exist again). The
+/// phone's own-app and INPUT plane is AFWall's job — the daemon does
+/// not cover it, and its absence must be LOUD in the log (the user's
+/// fail-open report: with AFWall not enabled, the phone's own plane is
+/// wide open while the daemon's tether plane stays fail-closed).
+pub fn note_afwall_state(shared: &Arc<Shared>, missing: bool) {
+    let prev = shared.afwall_chains_missing.swap(missing, Ordering::Relaxed);
+    if prev != missing {
+        if missing {
+            (shared.log)(
+                "[!] AFWALL CHAINS MISSING — the phone's own-app/INPUT plane is UNPROTECTED (AFWall+ is not running; its chains do not exist). The tether plane remains fail-closed (this daemon's rules). Enable AFWall+ to restore the phone's own-app filtering.".to_string(),
+            );
+        } else {
+            (shared.log)(
+                "[*] AFWall chains present again — the phone's own-app/INPUT plane protection restored (AFWall+ running)".to_string(),
+            );
+        }
+    }
 }
 
 /// The query loop, family-parameterized: the SAME structure serves the

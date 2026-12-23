@@ -1244,6 +1244,7 @@ mod integration {
             dnssec: DnssecValidator::new_with_anchor(anchor),
             stat_queries: std::sync::atomic::AtomicU64::new(0),
             stat_validations: std::sync::atomic::AtomicU64::new(0),
+            afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
             iface_map: Vec::new(),
         })
     }

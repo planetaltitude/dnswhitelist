@@ -1134,18 +1134,30 @@ impl DnssecValidator {
     }
 
     /// The longest cached ancestor of `name` that is known Secure.
+    /// The MOST SPECIFIC known-signed zone covering `name`: the name
+    /// ITSELF first (an apex-domain answer's own zone — github.com's
+    /// signatures come from github.com, not com), then the ancestors.
+    /// Walking up past a cached-secure zone returns the FIRST (most
+    /// specific) hit.
     fn known_signed_ancestor(&self, name: &str) -> Option<String> {
         let map = self.zones.lock().unwrap();
+        let is_cached_secure = |zone: &str| -> bool {
+            matches!(
+                map.get(zone),
+                Some(CachedZone::Secure { until, .. }) if *until > Instant::now()
+            )
+        };
+        if is_cached_secure(name) {
+            return Some(name.to_string());
+        }
         let mut zone = name;
         loop {
             zone = match zone.split_once('.') {
                 Some((_, rest)) if !rest.is_empty() => rest,
                 _ => return None,
             };
-            if let Some(CachedZone::Secure { until, .. }) = map.get(zone) {
-                if *until > Instant::now() {
-                    return Some(zone.to_string());
-                }
+            if is_cached_secure(zone) {
+                return Some(zone.to_string());
             }
         }
     }

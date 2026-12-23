@@ -135,6 +135,7 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         dnssec: dns_whitelist_daemon::dnssec::DnssecValidator::new(),
                 stat_queries: std::sync::atomic::AtomicU64::new(0),
                 stat_validations: std::sync::atomic::AtomicU64::new(0),
+            afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
         udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         iface_map: Vec::new(),
     });

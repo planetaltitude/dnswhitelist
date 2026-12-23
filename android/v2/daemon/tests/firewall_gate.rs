@@ -447,6 +447,7 @@ mod tests {
                 dnssec: dns_whitelist_daemon::dnssec::DnssecValidator::new(),
                 stat_queries: std::sync::atomic::AtomicU64::new(0),
                 stat_validations: std::sync::atomic::AtomicU64::new(0),
+                afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
                 udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 iface_map: Vec::new(),
             })
@@ -864,6 +865,49 @@ mod midrun_recovery {
         assert!(joined.contains("Setting up iptables chains"));
         let _ = &sup;
     }
+
+    // THE AFWALL STATE - the user's fail-open report (2026-12-22): with
+    // AFWall+ not running, the afwall-* chains don't exist, the daemon's
+    // bypass inserts fail, and the phone's own-app/INPUT plane is
+    // unprotected (AFWall's job - the daemon does not cover it, but its
+    // absence must be LOUD). The Supervisor tracks the -S probe
+    // failures; the daemon's watchdog logs the state on change.
+    #[test]
+    fn afwall_state_tracks_missing_and_present_chains() {
+        let env = FakeEnv::new();
+        let mut cfg = make_cfg();
+        cfg.afwall_return_chains = vec!["afwall-wifi-lan".into()];
+        cfg.comment_mark = true;
+        bring_up_marked(&env, &cfg);
+
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        let mut sup = Supervisor::new(&ipt, &cfg, empty_ipsets());
+        sup.watchdog_cycle(); // warm-up cycle (the bring-up re-run signature)
+
+        // the fake iptables -S on a NONEXISTENT chain fails -> the state
+        // is MISSING (the bring-up ran with AFWall's chains absent)
+        assert!(
+            sup.afwall_chains_missing,
+            "with the afwall chains absent, the state must be missing"
+        );
+
+        // AFWall comes up: the chain gains rules in the fake's state
+        // file -> the next cycle's -S probe succeeds -> the state CLEARS
+        {
+            use std::io::Write;
+            let mut state = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&env.state)
+                .unwrap();
+            writeln!(state, "filter -A afwall-wifi-lan -m owner --uid-owner 0 -j RETURN").unwrap();
+        }
+        sup.watchdog_cycle();
+        assert!(
+            !sup.afwall_chains_missing,
+            "with the afwall chain present, the state must clear"
+        );
+    }
 }
 
 // ── the re-assert war detector (the anti-thrash regression tests) ──
@@ -1103,3 +1147,12 @@ mod war {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════
+// THE AFWALL STATE — the user's fail-open report (2026-12-22): with
+// AFWall+ not running, the afwall-* chains don't exist, the daemon's
+// bypass inserts fail, and the phone's own-app/INPUT plane is
+// unprotected (AFWall's job — the daemon does not cover it, but its
+// absence must be LOUD). The Supervisor now tracks the -S probe
+// failures as the state; the daemon's watchdog logs it on change.
+// ═════════════════════════════════════════════════════════════════════

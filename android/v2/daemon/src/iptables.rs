@@ -1535,9 +1535,15 @@ pub fn build_setup_stream_gen(
     }
     // INPUT jump (top of INPUT, above AFWall/foreign rules)
     filter_ops.push(jump_line(cfg, "INPUT", in_chain));
-    for afwall_chain in &cfg.afwall_return_chains {
-        filter_ops.push(afwall_return_line(cfg, afwall_chain));
-    }
+    // THE AFWALL-BYPASS INSERTS ARE *NOT* IN THE ATOMIC STREAM: they
+    // insert INTO AFWall's own chains — when AFWall+ is not running the
+    // chains do not exist, the inserts fail, and (caught live
+    // 2026-12-22 10:30) the WHOLE ATOMIC STREAM ABORTED at that line —
+    // the daemon's own fail-closed rules (the tail REJECT etc.) never
+    // placed and the FORWARD plane fell open for the fallback window.
+    // The fail-closed base must not share a transaction with
+    // AFWall-dependent inserts: they ride afwall_bypass_commands()
+    // (per-call, each failure isolated, the rest unaffected).
     // CONNTRACK FAST-PATH FIRST (before any pair/subnet/tail rule): the
     // WHITELIST chain is pair-accumulation-ordered (every learned pair
     // inserts above), so a tail-position ESTABLISHED,RELATED ACCEPT sank
