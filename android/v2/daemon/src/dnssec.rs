@@ -625,10 +625,10 @@ pub type FetchFn<'a> = dyn Fn(&[u8]) -> Option<Vec<u8>> + 'a;
 
 pub struct DnssecValidator {
     zones: Mutex<HashMap<String, CachedZone>>,
-    /// The root trust anchor. `None` = the embedded IANA KSK-2017 DS
-    /// (production). Tests inject a synthetic anchor so a full
+    /// The root trust anchors. Empty = the embedded IANA list
+    /// (production). Tests inject synthetic anchors so a full
     /// DS→DNSKEY chain can be exercised without the real root.
-    anchor: Option<DsRecord>,
+    anchors_multi: Vec<DsRecord>,
 }
 
 const TTL_FLOOR: u32 = 300;
@@ -644,7 +644,7 @@ impl DnssecValidator {
     pub fn new() -> Self {
         DnssecValidator {
             zones: Mutex::new(HashMap::new()),
-            anchor: None,
+            anchors_multi: Vec::new(),
         }
     }
 
@@ -652,9 +652,15 @@ impl DnssecValidator {
     /// verified against THIS DS instead of the embedded IANA anchor.
     /// Not used in production (the daemon constructs `new()`).
     pub fn new_with_anchor(anchor: DsRecord) -> Self {
+        Self::new_with_anchors(vec![anchor])
+    }
+
+    /// The multi-anchor form (the rollover shape: several trusted keys,
+    /// the self-signature may be by ANY of them).
+    pub fn new_with_anchors(anchors: Vec<DsRecord>) -> Self {
         DnssecValidator {
             zones: Mutex::new(HashMap::new()),
-            anchor: Some(anchor),
+            anchors_multi: anchors,
         }
     }
 
@@ -936,37 +942,48 @@ impl DnssecValidator {
             // log.
             let served: Vec<(u16, u8)> =
                 keys.iter().map(|k| (key_tag(&k.rdata()), k.algorithm)).collect();
-            let effective: Vec<(u16, u8, [u8; 32])> = match &self.anchor {
-                Some(ds) => vec![{
-                    let mut d = [0u8; 32];
-                    d.copy_from_slice(&ds.digest);
-                    (ds.key_tag, ds.algorithm, d)
-                }],
-                None => ROOT_ANCHORS.to_vec(),
+            let effective: Vec<(u16, u8, [u8; 32])> = if self.anchors_multi.is_empty() {
+                ROOT_ANCHORS.to_vec()
+            } else {
+                self.anchors_multi
+                    .iter()
+                    .map(|ds| {
+                        let mut d = [0u8; 32];
+                        d.copy_from_slice(&ds.digest);
+                        (ds.key_tag, ds.algorithm, d)
+                    })
+                    .collect()
             };
-            let anchor = keys.iter().find(|k| {
-                let tag = key_tag(&k.rdata());
-                effective.iter().any(|(want_tag, want_alg, want_digest)| {
-                    let ds = DsRecord {
-                        key_tag: *want_tag,
-                        algorithm: *want_alg,
-                        digest_type: 2,
-                        digest: want_digest.to_vec(),
-                    };
-                    k.algorithm == *want_alg
-                        && tag == *want_tag
-                        && ds_digest_matches(".", k, &ds)
+            // THE TRUSTED KEY SET — with the rollover the root carries
+            // MULTIPLE anchor keys (KSK-2017 + KSK-2024) and the DNSKEY
+            // RRset's self-signature may be by ANY of them. The on-device
+            // mullvad refusal (2026-12-22 16:02) verified the self-sig
+            // against only the FIRST anchor-matching key (KSK-2017,
+            // listed first) while the root's RRSIG was made by KSK-2024:
+            // "root DNSKEY self-signature invalid" on AUTHENTIC data.
+            let trusted: Vec<&DnskeyRecord> = keys
+                .iter()
+                .filter(|k| {
+                    let tag = key_tag(&k.rdata());
+                    effective.iter().any(|(want_tag, want_alg, want_digest)| {
+                        let ds = DsRecord {
+                            key_tag: *want_tag,
+                            algorithm: *want_alg,
+                            digest_type: 2,
+                            digest: want_digest.to_vec(),
+                        };
+                        k.algorithm == *want_alg
+                            && tag == *want_tag
+                            && ds_digest_matches(".", k, &ds)
+                    })
                 })
-            });
-            let anchor = match anchor {
-                Some(k) => k.clone(),
-                None => {
-                    return ZoneTrust::Bogus(format!(
-                        "root anchor mismatch (served root keys: tags/algs {:?})",
-                        served
-                    ))
-                }
-            };
+                .collect();
+            if trusted.is_empty() {
+                return ZoneTrust::Bogus(format!(
+                    "root anchor mismatch (served root keys: tags/algs {:?})",
+                    served
+                ));
+            }
             let rrsigs: Vec<Rrsig> = msg
                 .answer
                 .iter()
@@ -983,12 +1000,27 @@ impl DnssecValidator {
                 .filter(|r| r.rr_type == TYPE_DNSKEY)
                 .map(|r| (r.owner.clone(), r.rr_type, r.rdata.clone()))
                 .collect();
+            let mut last_err =
+                String::from("no self-signature matched the root key set");
             for sig in &rrsigs {
-                if sig.signer.is_empty() && verify_rrsig(sig, &rrset, &anchor).is_ok() {
-                    return ZoneTrust::Secure(keys);
+                if !sig.signer.is_empty() {
+                    continue;
+                }
+                // the signing key: the TRUSTED key whose tag matches the
+                // RRSIG's (never an unanchored key — a ZSK-signed DNSKEY
+                // RRset must not pass)
+                for key in trusted.iter().filter(|k| key_tag(&k.rdata()) == sig.key_tag) {
+                    match verify_rrsig(sig, &rrset, key) {
+                        Ok(()) => return ZoneTrust::Secure(keys),
+                        Err(why) => {
+                            last_err = format!("key tag {}: {why}", sig.key_tag)
+                        }
+                    }
                 }
             }
-            return ZoneTrust::Bogus("root DNSKEY self-signature invalid".to_string());
+            return ZoneTrust::Bogus(format!(
+                "root DNSKEY self-signature invalid ({last_err})"
+            ));
         }
         // Non-root: DS for this zone (signed by the PARENT), the parent's
         // keys via recursion, then this zone's DNSKEY RRset.

@@ -1414,3 +1414,118 @@ fn the_root_anchors_published_keys_verify_tag_and_digest() {
         );
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════
+// THE ROOT ROLLOVER SHAPE — the on-device mullvad refusal (2026-12-22
+// 16:02) verified the root DNSKEY self-signature against only the
+// FIRST anchor-matching key (KSK-2017, listed first) while the root's
+// RRSIG was made by KSK-2024: "root DNSKEY self-signature invalid" on
+// AUTHENTIC data. The fix: the self-sig is verified against the
+// TRUSTED key whose tag matches the RRSIG's — any of the anchored
+// keys, never an unanchored one.
+// ═════════════════════════════════════════════════════════════════════
+
+/// A canned root DNSKEY response: `keys` + ONE self-signature by
+/// `signer_sk` (whose DNSKEY must be in `keys`).
+fn root_response(keys: &[(&str, Vec<u8>)], signer_sk: &p256::ecdsa::SigningKey,
+                 signer_key_rdata: &[u8]) -> Vec<u8> {
+    let rrset: Vec<(String, u16, Vec<u8>)> = keys
+        .iter()
+        .map(|(_, rdata)| ("".to_string(), TYPE_DNSKEY, rdata.clone()))
+        .collect();
+    let sig = sign_rrset(signer_sk,
+        (TYPE_DNSKEY, ALG_ECDSAP256SHA256, 0, TTL, now_secs() + 100_000,
+         now_secs() - 1000, key_tag(signer_key_rdata)),
+        "", &rrset);
+    let mut rrsig_rdata = Vec::new();
+    rrsig_rdata.extend_from_slice(&TYPE_DNSKEY.to_be_bytes());
+    rrsig_rdata.push(ALG_ECDSAP256SHA256);
+    rrsig_rdata.push(0); // root: zero labels
+    rrsig_rdata.extend_from_slice(&TTL.to_be_bytes());
+    rrsig_rdata.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&key_tag(signer_key_rdata).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&encode_name_canonical(""));
+    rrsig_rdata.extend_from_slice(&sig);
+    let mut out = header((keys.len() + 1) as u16);
+    out.extend_from_slice(&question(".", TYPE_DNSKEY));
+    for (_, rdata) in keys {
+        out.extend_from_slice(&wire_rr(".", TYPE_DNSKEY, TTL, rdata));
+    }
+    out.extend_from_slice(&wire_rr(".", TYPE_RRSIG, TTL, &rrsig_rdata));
+    out
+}
+
+fn p256_dnskey_rdata(seed: [u8; 32], flags: u16) -> Vec<u8> {
+    dnskey_rdata(flags, &{
+        let sk = p256_key(seed);
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    })
+}
+
+fn ds_of(zone: &str, key_rdata: &[u8]) -> DsRecord {
+    let mut buf = encode_name_canonical(zone);
+    buf.extend_from_slice(key_rdata);
+    DsRecord {
+        key_tag: key_tag(key_rdata),
+        algorithm: ALG_ECDSAP256SHA256,
+        digest_type: 2,
+        digest: Sha256::digest(&buf).to_vec(),
+    }
+}
+
+#[test]
+fn root_rollover_selfsig_by_the_second_anchor_key() {
+    // two anchored KSKs (the rollover state); the DNSKEY RRset's
+    // self-signature is by the SECOND one (the newer, active KSK)
+    let k1_rdata = p256_dnskey_rdata([0xA1; 32], 257);
+    let k2_rdata = p256_dnskey_rdata([0xA2; 32], 257);
+    let keys = vec![("k1", k1_rdata.clone()), ("k2", k2_rdata.clone())];
+    let resp = root_response(&keys, &p256_key([0xA2; 32]), &k2_rdata);
+    let validator = DnssecValidator::new_with_anchors(vec![
+        ds_of(".", &k1_rdata),
+        ds_of(".", &k2_rdata),
+    ]);
+    let mut fetch = |q: &[u8]| {
+        let parsed = parse_query(q)?;
+        let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+        (name == "." && parsed.qtype == TYPE_DNSKEY)
+            .then(|| resp.clone())
+    };
+    assert_eq!(
+        validator.zone_trust(".", now_secs(), &mut fetch),
+        ZoneTrust::Secure(keys.into_iter().map(|(_, r)| parse_dnskey(&r).unwrap()).collect()),
+        "the self-sig by the SECOND anchor key must validate (the rollover shape)"
+    );
+}
+
+#[test]
+fn root_selfsig_by_an_unanchored_key_is_refused() {
+    // three keys served, only TWO anchored: a self-signature by the
+    // UNANCHORED third key must NOT pass (a ZSK-signed DNSKEY RRset is
+    // not a trust anchor even though the signature is cryptographically
+    // valid)
+    let k1_rdata = p256_dnskey_rdata([0xA1; 32], 257);
+    let k2_rdata = p256_dnskey_rdata([0xA2; 32], 257);
+    let k3_rdata = p256_dnskey_rdata([0xA3; 32], 256); // a ZSK, no DS
+    let keys = vec![("k1", k1_rdata.clone()), ("k2", k2_rdata.clone()), ("k3", k3_rdata.clone())];
+    let resp = root_response(&keys, &p256_key([0xA3; 32]), &k3_rdata);
+    let validator = DnssecValidator::new_with_anchors(vec![
+        ds_of(".", &k1_rdata),
+        ds_of(".", &k2_rdata),
+    ]);
+    let mut fetch = |q: &[u8]| {
+        let parsed = parse_query(q)?;
+        let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+        (name == "." && parsed.qtype == TYPE_DNSKEY)
+            .then(|| resp.clone())
+    };
+    match validator.zone_trust(".", now_secs(), &mut fetch) {
+        ZoneTrust::Bogus(why) => assert!(
+            why.contains("self-signature invalid"),
+            "wrong refusal: {why}"
+        ),
+        other => panic!("an unanchored key's self-sig must be refused, got {:?}", other),
+    }
+}
