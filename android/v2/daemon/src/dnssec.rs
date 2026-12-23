@@ -55,6 +55,8 @@ pub const TYPE_NSEC: u16 = 47;
 pub const ALG_RSASHA256: u8 = 8;
 pub const ALG_RSASHA512: u8 = 10;
 pub const ALG_ECDSAP256SHA256: u8 = 13;
+pub const ALG_ECDSAP384SHA384: u8 = 14;
+pub const ALG_ED25519: u8 = 15;
 
 const DNSKEY_FLAG_ZONE: u16 = 0x0100;
 const DNSKEY_PROTOCOL: u8 = 3;
@@ -500,6 +502,47 @@ pub fn verify_rrsig(
             {
                 Err("RSA verification disabled in this build".to_string())
             }
+        }
+        ALG_ECDSAP384SHA384 => {
+            // ECDSA-P384/SHA-384 (RFC 6605): pubkey = 96 raw bytes (X||Y),
+            // signature = 96 bytes (r||s) — the p384 mirror of the P-256
+            // branch (the same elliptic-curve stack, SHA-384 prehash
+            // internal to VerifyingKey::verify)
+            if key.pubkey.len() != 96 {
+                return Err(format!("p384 pubkey {} bytes != 96", key.pubkey.len()));
+            }
+            if rrsig.signature.len() != 96 {
+                return Err(format!("p384 signature {} bytes != 96", rrsig.signature.len()));
+            }
+            let mut sec1 = Vec::with_capacity(97);
+            sec1.push(0x04);
+            sec1.extend_from_slice(&key.pubkey);
+            let vk = p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|_| "p384 key rejected".to_string())?;
+            let sig = p384::ecdsa::Signature::from_slice(&rrsig.signature)
+                .map_err(|_| "p384 signature parse failed".to_string())?;
+            use p384::ecdsa::signature::Verifier;
+            vk.verify(&data, &sig)
+                .map_err(|_| "p384 signature invalid".to_string())
+        }
+        ALG_ED25519 => {
+            // Ed25519 (RFC 8080): PureEdDSA — the signed data is hashed
+            // by the algorithm itself (NO prehash); pubkey = 32 raw
+            // bytes, signature = 64 bytes
+            if key.pubkey.len() != 32 {
+                return Err(format!("ed25519 pubkey {} bytes != 32", key.pubkey.len()));
+            }
+            if rrsig.signature.len() != 64 {
+                return Err(format!("ed25519 signature {} bytes != 64", rrsig.signature.len()));
+            }
+            let key32: [u8; 32] = key.pubkey.clone().try_into().unwrap();
+            let vk = ed25519_dalek::VerifyingKey::from_bytes(&key32)
+                .map_err(|_| "ed25519 key rejected".to_string())?;
+            let sig = ed25519_dalek::Signature::from_slice(&rrsig.signature)
+                .map_err(|_| "ed25519 signature parse failed".to_string())?;
+            use ed25519_dalek::Verifier;
+            vk.verify(&data, &sig)
+                .map_err(|_| "ed25519 signature invalid".to_string())
         }
         other => Err(format!("unsupported DNSSEC algorithm {other}")),
     }

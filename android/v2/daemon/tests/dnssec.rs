@@ -1946,3 +1946,72 @@ fn wildcard_with_an_unsigned_proof_is_refused() {
         other => panic!("an unsigned wildcard proof is forgeable: {:?}", other),
     }
 }
+
+// ═════════════════════════════════════════════════════════════════════
+// THE RFC-COMPLETE ALGORITHMS: ECDSA-P384 (alg 14) and Ed25519 (alg 15)
+// — sign in-test, verify through verify_rrsig, tamper-negatives. The
+// algorithm coverage now: 8, 10, 13, 14, 15 (the modern DNSSEC set).
+// ═════════════════════════════════════════════════════════════════════
+
+#[test]
+fn ecdsa_p384_alg14_verifies_and_tamper_is_refused() {
+    use p384::ecdsa::signature::Signer;
+    let sk = p384::ecdsa::SigningKey::from_slice(&[0x42u8; 48]).unwrap();
+    let pt = p384::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+    let full: &[u8] = pt.as_ref(); // 0x04 || X || Y (97 bytes)
+    let pubkey: Vec<u8> = full[1..].to_vec(); // 96 raw bytes (X||Y)
+    let key = DnskeyRecord {
+        flags: 256,
+        protocol: 3,
+        algorithm: ALG_ECDSAP384SHA384,
+        pubkey: pubkey.clone(),
+    };
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let data = signed_data(&Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_ECDSAP384SHA384, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(),
+        signature: vec![],
+    }, &rrset);
+    let sig: p384::ecdsa::Signature = sk.sign(&data);
+    let sig = p384::ecdsa::signature::SignatureEncoding::to_vec(&sig);
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_ECDSAP384SHA384, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_ok(), "alg 14 (ECDSA-P384) must verify");
+    let mut bad = rrsig.clone();
+    bad.signature[10] ^= 0xFF;
+    assert!(verify_rrsig(&bad, &rrset, &key).is_err(), "a tampered P-384 signature must fail");
+}
+
+#[test]
+fn ed25519_alg15_verifies_and_tamper_is_refused() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let sk = SigningKey::from_bytes(&[0x77u8; 32]);
+    let key = DnskeyRecord {
+        flags: 256,
+        protocol: 3,
+        algorithm: ALG_ED25519,
+        pubkey: sk.verifying_key().to_bytes().to_vec(), // 32 raw bytes
+    };
+    let rrset = vec![("www.example.test".to_string(), TYPE_A, [203, 0, 113, 7].to_vec())];
+    let data = signed_data(&Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_ED25519, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(),
+        signature: vec![],
+    }, &rrset);
+    use ed25519_dalek::ed25519::signature::SignatureEncoding;
+    let sig = sk.sign(&data).to_vec();
+    let rrsig = Rrsig {
+        type_covered: TYPE_A, algorithm: ALG_ED25519, labels: 3, orig_ttl: TTL,
+        expiration: now_secs() + 100_000, inception: now_secs() - 1000,
+        key_tag: key_tag(&key.rdata()), signer: "example.test".to_string(), signature: sig,
+    };
+    assert!(verify_rrsig(&rrsig, &rrset, &key).is_ok(), "alg 15 (Ed25519) must verify");
+    let mut bad = rrsig.clone();
+    bad.signature[10] ^= 0xFF;
+    assert!(verify_rrsig(&bad, &rrset, &key).is_err(), "a tampered Ed25519 signature must fail");
+}

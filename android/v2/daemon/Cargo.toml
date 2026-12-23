@@ -23,7 +23,7 @@ sha2 = { version = "0.10", default-features = false }
 # (alg 15) — the modern DNSSEC algorithms, pure RustCrypto (the
 # ring-free path)
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["fast", "std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 # The typed Unix syscall layer: every socket/lock/signal FFI the daemon
 # used to hand-declare. nix is chosen over rustix on a verified
 # coverage basis — rustix's recvmsg DROPS unrecognized cmsg types

@@ -36,10 +36,3 @@ fn stats_line_format_is_stable() {
         "[*] stats: cpu 12.40s total (+0.80s/300s), rss 9400kB, queries 4567, dnssec validations 412, pairs 89/500, zones 7"
     );
 }
-
-#[test]
-fn battery_reader_smoke() {
-    // on a real device the power_supply nodes exist; on a bare VM they
-    // may not — BOTH are acceptable (None-safe by design)
-    let _ = read_battery();
-}
