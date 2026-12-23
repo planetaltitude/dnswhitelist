@@ -7,8 +7,10 @@ fixtures — the REAL RRSIGs/DNSKEYs/DS records the validator must
 verify — can only be captured from the phone, whose in-tunnel resolver
 (10.64.0.1) serves DNSSEC data.
 
-Usage (Termux):
-  python3 capture-dnssec-chain.py > dnssec-captures.json
+Usage (Termux, AS ROOT — the phone's fail-closed OUTPUT guard only
+accepts :53 via the tunnel for uid 0, the daemon; a non-root capture
+hits the REJECT tail and times out):
+  su -c python3 capture-dnssec-chain.py > dnssec-captures.json
 Then copy the JSON to the dev machine (the test generates the fixtures
 from it: tests/dnssec.rs's real-world vector test).
 
