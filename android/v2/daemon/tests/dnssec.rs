@@ -1186,6 +1186,56 @@ fn force_expiry_re_resolves_instead_of_serving_stale_keys() {
 // (the daemon's real topology: one upstream, all transports).
 // ═════════════════════════════════════════════════════════════════════
 
+mod real_world {
+    use dns_whitelist_daemon::dns_wire::{parse_query, TYPE_A};
+    use dns_whitelist_daemon::dnssec::*;
+    // THE REAL-WORLD END-TO-END: the DNSSEC chain fixtures captured from
+    // the phone's in-tunnel resolver (2026-12-23, epoch 1798015950) —
+    // the REAL mullvad.net signatures, the REAL TLD chain, verified
+    // against the PRODUCTION IANA anchors. No synthetic keys anywhere.
+    use super::*;
+    include!("dnssec-captures.rs");
+
+    #[test]
+    fn real_world_mullvad_chain_validates_end_to_end() {
+        let validator = DnssecValidator::new(); // the PRODUCTION anchors
+        let chain: HashMap<(String, u16), Vec<u8>> = captured_chain()
+            .into_iter()
+            .map(|(n, t, b)| ((n.to_string(), t), b))
+            .collect();
+        let mut fetch = |q: &[u8]| {
+            let parsed = parse_query(q)?;
+            let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+            chain.get(&(name.to_string(), parsed.qtype)).cloned()
+        };
+        let (answer_name, answer_qtype, _) = captured_chain().iter().find(|c| c.1 == 1 && c.0 == "mullvad.net").unwrap().clone();
+        let answer = chain.get(&(answer_name.to_string(), answer_qtype)).unwrap().clone();
+        {
+            let root_bytes = chain.get(&(".".to_string(), 48)).unwrap();
+            let msg = parse_message(root_bytes);
+            eprintln!("DBG root parse: rcode={} an={} ns={} records={}", msg.rcode, msg.answer.len(), msg.authority.len(), msg.answer.iter().filter(|r| r.rr_type == 48).count());
+            for r in msg.answer.iter().take(6) {
+                eprintln!("  owner={:?} type={} rdlen={}", r.owner, r.rr_type, r.rdata.len());
+            }
+        }
+        for zone in [".", "net", "mullvad.net"] {
+            let mut f2 = |q: &[u8]| {
+                let parsed = parse_query(q)?;
+                let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+                chain.get(&(name.to_string(), parsed.qtype)).cloned()
+            };
+            let vt = validator.zone_trust(zone, CAPTURE_EPOCH, &mut f2);
+            eprintln!("DBG zone_trust({zone}) = {:?}", vt);
+        }
+        let verdict = validator.validate(&answer, "mullvad.net", CAPTURE_EPOCH, &mut fetch);
+        assert_eq!(
+            verdict,
+            Verdict::Secure,
+            "the REAL mullvad.net chain (real signatures, the REAL root anchor) must validate end-to-end"
+        );
+    }
+}
+
 mod integration {
     use super::*;
     use dns_whitelist_daemon::config;

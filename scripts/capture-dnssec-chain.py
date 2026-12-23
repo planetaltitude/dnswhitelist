@@ -54,10 +54,22 @@ def tcp_query(q):
         s.close()
 
 def query_tc_aware(name, qtype, qid):
-    data = udp_query(build_query(name, qtype, qid))
-    if data[2] & 0x02:  # TC
-        data = tcp_query(build_query(name, qtype, qid))
-    return data
+    # THE ID+ECHO VERIFICATION: without it a late response from an
+    # earlier query gets captured (the root DNSKEY capture did — rcode 9
+    # NOTAUTH, zero records: a mismatched reply). Retry on mismatch.
+    for attempt in range(4):
+        q = build_query(name, qtype, qid)
+        data = udp_query(q)
+        if data[2] & 0x02:  # TC
+            data = tcp_query(q)
+        # the echo check: the ID matches AND the question name+type echo
+        if data[:2] == q[:2] and data[2] & 0x80 == 0:
+            # compare the question sections byte-for-byte
+            qend = q.index(b"\x00", 12) + 5  # the question end (name+qtype+qclass)
+            if data[12:qend] == q[12:qend]:
+                return data
+        time.sleep(0.4)
+    raise RuntimeError(f"no matching response for {name} {qtype} after retries")
 
 epoch = int(time.time())
 caps = []
@@ -65,17 +77,23 @@ qid = 0x5353
 sets = [
     ("mullvad.net", [("A", 1), ("DS", 43), ("DNSKEY", 48)]),
     ("net", [("DS", 43), ("DNSKEY", 48)]),
-    (".", [("DNSKEY", 48)]),
+    (".", [("DNSKEY", 48, "tcp")]),
     ("github.com", [("A", 1), ("DS", 43), ("DNSKEY", 48)]),
     ("com", [("DS", 43), ("DNSKEY", 48)]),
     ("crates.io", [("A", 1), ("DS", 43), ("DNSKEY", 48)]),
     ("io", [("DS", 43), ("DNSKEY", 48)]),
 ]
 for name, qts in sets:
-    for qtn, qt in qts:
+    for entry in qts:
+        qtn, qt = entry[0], entry[1]
+        force_tcp = len(entry) > 2 and entry[2] == "tcp"
         qid += 1
         try:
-            data = query_tc_aware(name, qt, qid)
+            if force_tcp:
+                q = build_query(name, qt, qid)
+                data = tcp_query(q)
+            else:
+                data = query_tc_aware(name, qt, qid)
             caps.append({"name": name, "qtype": qt, "qtype_name": qtn,
                          "hex": data.hex(), "len": len(data)})
             print(f"OK {name} {qtn}: {len(data)}B rcode={data[3] & 0xF} "
