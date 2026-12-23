@@ -52,6 +52,8 @@ pub const TYPE_DS: u16 = 43;
 pub const TYPE_DNSKEY: u16 = 48;
 pub const TYPE_CNAME: u16 = crate::dns_wire::TYPE_CNAME;
 pub const TYPE_NSEC: u16 = 47;
+pub const TYPE_NS: u16 = 2;
+pub const TYPE_SOA: u16 = 6;
 
 pub const ALG_RSASHA256: u8 = 8;
 pub const ALG_RSASHA512: u8 = 10;
@@ -1124,94 +1126,120 @@ impl DnssecValidator {
             }
             return Verdict::Bogus(last_err);
         }
-        // NO RRSIG on the answer: is any ancestor a KNOWN signed zone?
-        // THE FLIP TRACKING: each refusal counts; at FLAKY_FLIP_LIMIT
-        // the zone degrades (the flaky-upstream posture — the unsigned
-        // answers learn, loudly logged). The strict knob never degrades.
-        if let Some(zone) = self.known_signed_ancestor(qname) {
-            if self.strict_known_signed {
-                return Verdict::Bogus(format!(
-                    "signed zone {zone} answered without signatures (stripped RRSIGs?)"
-                ));
+        // NO RRSIG on the answer: the signatures would have come from
+        // the ANSWER'S OWNER ZONE — the zone that actually serves the
+        // name. An ANCESTOR being signed is IRRELEVANT: com's
+        // signatures cover com's own data and its children's DS
+        // records, NOT github.com's A records (github.com is genuinely
+        // unsigned — its DS is absent; its unsigned answers are
+        // expected, and com's signedness condemned them for days).
+        // THE OWNER-ZONE RULE:
+        //   owner cached-Secure or zone_trust Secure → the RRSIGs were
+        //     STRIPPED → refuse + flip-count the owner zone (the
+        //     flaky-upstream degrade applies)
+        //   Insecure → the zone is genuinely unsigned → learn
+        //   Unresolved → the owner's chain didn't resolve → soft leg
+        //   Bogus → a forged proof around the owner zone → fail-closed
+        let owner = match self.find_owner_zone(qname, fetch) {
+            Some(z) => z,
+            None => {
+                return Verdict::Unknown(
+                    "owner zone undeterminable (NS probe failed) — pair allowed (soft leg)"
+                        .to_string(),
+                )
             }
-            let flips = {
-                let mut map = self.flips.lock().unwrap();
-                let count = map.entry(zone.clone()).or_insert(0);
-                *count += 1;
-                *count
-            };
-            if flips >= FLAKY_FLIP_LIMIT && !self.flaky_zones.lock().unwrap().contains(zone.as_str()) {
-                self.flaky_zones.lock().unwrap().insert(zone.clone());
-                (self.log_flip)(format!(
-                    "[!] DNSSEC: zone {zone} flipped signed/unsigned {flips} times — \
-the upstream is inconsistently serving RRSIGs; the zone degrades to \
-the soft posture (the unsigned answers learn, LOUDLY logged)"
-                ));
+        };
+        if self.zone_is_cached_secure(&owner) {
+            return self.refuse_stripped(owner);
+        }
+        match self.zone_trust(&owner, now, fetch) {
+            ZoneTrust::Secure(_) => self.refuse_stripped(owner),
+            ZoneTrust::Insecure => Verdict::Insecure,
+            ZoneTrust::Unresolved(reason) => Verdict::Unknown(format!(
+                "owner zone {owner}: {reason} — pair allowed (soft leg)"
+            )),
+            ZoneTrust::Bogus(reason) => {
+                Verdict::Bogus(format!("owner zone {owner}: {reason}"))
             }
-            if self.flaky_zones.lock().unwrap().contains(zone.as_str()) {
-                return Verdict::Insecure;
-            }
+        }
+    }
+
+    /// THE OWNER ZONE: the zone that would have signed the answer's
+    /// RRSIGs — found with ONE NS probe. NS records for qname (answer
+    /// or authority) mean qname is its own zone cut (github.com has
+    /// its own nameservers); otherwise the authority section names the
+    /// enclosing zone: an SOA's owner (the standard negative shape) or
+    /// a referral's NS owner. None = undeterminable (the soft leg).
+    fn find_owner_zone(
+        &self,
+        qname: &str,
+        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Option<String> {
+        let resp = fetch(&build_query(qname, TYPE_NS))?;
+        let msg = parse_message(&resp);
+        let name = qname.to_lowercase();
+        if msg
+            .answer
+            .iter()
+            .chain(msg.authority.iter())
+            .any(|r| r.rr_type == TYPE_NS && r.owner == name)
+        {
+            return Some(name);
+        }
+        if let Some(soa) = msg.authority.iter().find(|r| r.rr_type == TYPE_SOA) {
+            return Some(soa.owner.clone());
+        }
+        if let Some(ns) = msg
+            .authority
+            .iter()
+            .find(|r| r.rr_type == TYPE_NS && !r.owner.is_empty())
+        {
+            return Some(ns.owner.clone());
+        }
+        None
+    }
+
+    /// Is `zone` in the cached-Secure set (a previously VERIFIED signed
+    /// zone) and not expired?
+    fn zone_is_cached_secure(&self, zone: &str) -> bool {
+        let map = self.zones.lock().unwrap();
+        matches!(
+            map.get(zone),
+            Some(CachedZone::Secure { until, .. }) if *until > Instant::now()
+        )
+    }
+
+    /// The owner zone is signed but the answer carried no signatures:
+    /// the strip response — the strict knob refuses outright; the soft
+    /// posture counts the flip and degrades at FLAKY_FLIP_LIMIT (a
+    /// flaky upstream must not make whitelisted domains permanently
+    /// dead). LOUD either way.
+    fn refuse_stripped(&self, zone: String) -> Verdict {
+        if self.strict_known_signed {
             return Verdict::Bogus(format!(
                 "signed zone {zone} answered without signatures (stripped RRSIGs?)"
             ));
         }
-        // First sighting: one cached DS-chain probe for the qname's
-        // enclosing zones, shallowest-first until one resolves.
-        let mut zone = qname.to_string();
-        for _ in 0..4 {
-            zone = match zone.split_once('.') {
-                Some((_, rest)) if !rest.is_empty() => rest.to_string(),
-                _ => break,
-            };
-            match self.zone_trust(&zone, now, fetch) {
-                ZoneTrust::Secure(_) => {
-                    return Verdict::Bogus(format!(
-                        "zone {zone} is signed but the answer carries no signatures"
-                    ));
-                }
-                ZoneTrust::Insecure => return Verdict::Insecure,
-                ZoneTrust::Bogus(reason) => {
-                    return Verdict::Bogus(format!(
-                        "zone {zone}: {reason} — pair REFUSED (fail-closed)"
-                    ));
-                }
-                ZoneTrust::Unresolved(reason) => {
-                    return Verdict::Unknown(format!(
-                        "chain for {zone}: {reason} — pair allowed (soft leg)"
-                    ));
-                }
-            }
-        }
-        Verdict::Insecure
-    }
-
-    /// The longest cached ancestor of `name` that is known Secure.
-    /// The MOST SPECIFIC known-signed zone covering `name`: the name
-    /// ITSELF first (an apex-domain answer's own zone — github.com's
-    /// signatures come from github.com, not com), then the ancestors.
-    /// Walking up past a cached-secure zone returns the FIRST (most
-    /// specific) hit.
-    fn known_signed_ancestor(&self, name: &str) -> Option<String> {
-        let map = self.zones.lock().unwrap();
-        let is_cached_secure = |zone: &str| -> bool {
-            matches!(
-                map.get(zone),
-                Some(CachedZone::Secure { until, .. }) if *until > Instant::now()
-            )
+        let flips = {
+            let mut map = self.flips.lock().unwrap();
+            let count = map.entry(zone.clone()).or_insert(0);
+            *count += 1;
+            *count
         };
-        if is_cached_secure(name) {
-            return Some(name.to_string());
+        if flips >= FLAKY_FLIP_LIMIT && !self.flaky_zones.lock().unwrap().contains(zone.as_str()) {
+            self.flaky_zones.lock().unwrap().insert(zone.clone());
+            (self.log_flip)(format!(
+                "[!] DNSSEC: zone {zone} flipped signed/unsigned {flips} times — \
+the upstream is inconsistently serving RRSIGs; the zone degrades to \
+the soft posture (the unsigned answers learn, LOUDLY logged)"
+            ));
         }
-        let mut zone = name;
-        loop {
-            zone = match zone.split_once('.') {
-                Some((_, rest)) if !rest.is_empty() => rest,
-                _ => return None,
-            };
-            if is_cached_secure(zone) {
-                return Some(zone.to_string());
-            }
+        if self.flaky_zones.lock().unwrap().contains(zone.as_str()) {
+            return Verdict::Insecure;
         }
+        Verdict::Bogus(format!(
+            "signed zone {zone} answered without signatures (stripped RRSIGs?)"
+        ))
     }
 
     /// Resolve + verify the trust chain for `zone` (cached).

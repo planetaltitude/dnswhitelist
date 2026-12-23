@@ -108,6 +108,45 @@ fn a_answer_bare(name: &str, ip: [u8; 4]) -> Vec<u8> {
     out
 }
 
+/// An NS response where the queried name IS a zone cut: the NS RRset
+/// comes in the answer section. The owner-zone rule reads this as "the
+/// queried name is its own zone" — github.com's shape (it has its own
+/// nameservers; its unsigned answers are its own zone's business).
+fn ns_cut_response(zone: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x8480u16.to_be_bytes()); // QR+RD+RA, rcode 0
+    out.extend_from_slice(&1u16.to_be_bytes()); // qd
+    out.extend_from_slice(&1u16.to_be_bytes()); // an: the NS RRset
+    out.extend_from_slice(&0u16.to_be_bytes()); // ns
+    out.extend_from_slice(&0u16.to_be_bytes()); // ar
+    out.extend_from_slice(&question(zone, TYPE_NS));
+    let ns_host = format!("ns1.{}", zone.trim_end_matches('.'));
+    out.extend_from_slice(&wire_rr(zone, TYPE_NS, 300, &name_wire(&ns_host)));
+    out
+}
+
+/// The negative NS response: the queried name is NOT a cut; the
+/// authority SOA's owner names the ENCLOSING zone — the standard
+/// negative shape. The owner-zone rule reads the SOA owner as the
+/// answer's zone (other.example.test → SOA(example.test)).
+fn ns_negative_response(zone: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x8480u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // qd
+    out.extend_from_slice(&0u16.to_be_bytes()); // an
+    out.extend_from_slice(&1u16.to_be_bytes()); // ns: the SOA
+    out.extend_from_slice(&0u16.to_be_bytes()); // ar
+    out.extend_from_slice(&question(zone, TYPE_NS));
+    let z = zone.trim_end_matches('.');
+    let mut soa = name_wire(&format!("ns1.{}", z));
+    soa.extend_from_slice(name_wire(&format!("hostmaster.{}", z)).as_slice());
+    soa.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5]);
+    out.extend_from_slice(&wire_rr(zone, TYPE_SOA, 300, &soa));
+    out
+}
+
 // ── the chain fixture ───────────────────────────────────────────────
 
 /// The fixture's "now": derived from the REAL system clock at first
@@ -280,7 +319,25 @@ impl Fixture {
         let parsed = parse_query(query)?;
         // parse_query renders the ROOT name as "" — the table keys it "."
         let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
-        Some(self.answers.get(&format!("{}|{}", name, parsed.qtype))?.clone())
+        if let Some(v) = self.answers.get(&format!("{}|{}", name, parsed.qtype)) {
+            return Some(v.clone());
+        }
+        // THE OWNER-ZONE PROBE (TYPE_NS): a fixture zone apex is its
+        // own cut (the NS RRset answer); a name under one gets the
+        // negative shape (the SOA of the enclosing zone). Longest
+        // apex first. unsigned.test models a DELEGATED UNSIGNED zone:
+        // it has no DS entry, so its zone_trust is Unresolved.
+        if parsed.qtype == TYPE_NS {
+            for zone in ["example.test", "unsigned.test", "test", "."] {
+                if name == zone {
+                    return Some(ns_cut_response(zone));
+                }
+                if name.ends_with(&format!(".{}", zone)) {
+                    return Some(ns_negative_response(zone));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -378,6 +435,53 @@ fn unsigned_zone_learns_insecure() {
         Verdict::Insecure => {}
         Verdict::Unknown(_) => {}
         other => panic!("an unknown/insecure zone must not be Bogus, got {:?}", other),
+    }
+}
+
+#[test]
+fn owner_zone_undeterminable_is_soft_leg_not_refusal() {
+    // The NS probe fails entirely (no response at all): the honest
+    // verdict is the soft leg — NOT a refusal (a flaky upstream must
+    // not make whitelisted domains permanently dead) and NOT a learn
+    // (we don't claim the zone is unsigned; we don't know).
+    let validator = DnssecValidator::new();
+    let mut fetch = |q: &[u8]| {
+        let _ = parse_query(q);
+        None::<Vec<u8>>
+    };
+    let bare = a_answer_bare("host.unsigned.test", [5, 6, 7, 8]);
+    match validator.validate(&bare, "host.unsigned.test", now_secs(), &mut fetch) {
+        Verdict::Unknown(_) => {}
+        other => panic!("an undeterminable owner zone must be the soft leg, got {:?}", other),
+    }
+}
+
+#[test]
+fn flaky_upstream_degrades_after_flip_limit_and_learns() {
+    // strict OFF (the config knob's posture): the owner zone is signed
+    // and keeps answering unsigned — a flaky upstream, not an attack.
+    // Each refusal counts; at FLAKY_FLIP_LIMIT the zone degrades and
+    // the unsigned answers LEARN instead of killing the domain.
+    let mut fx = build_fixture();
+    fx.validator.strict_known_signed = false;
+    // prime the cache: example.test is genuinely signed
+    let ip = [93, 184, 216, 34];
+    let good = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&good, "www.example.test", now_secs(), &mut fetch),
+        Verdict::Secure
+    );
+    let bare = a_answer_bare("other.example.test", [1, 2, 3, 4]);
+    for i in 1..FLAKY_FLIP_LIMIT {
+        match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut fetch) {
+            Verdict::Bogus(_) => {}
+            other => panic!("flip {i}: pre-degrade must be Bogus, got {:?}", other),
+        }
+    }
+    match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut fetch) {
+        Verdict::Insecure => {} // the degrade: the flaky zone learns
+        other => panic!("at the flip limit the zone must degrade to learn, got {:?}", other),
     }
 }
 
@@ -1244,6 +1348,111 @@ mod real_world {
         );
     }
 
+    /// github.com is GENUINELY unsigned: the capture proves no DS in
+    /// com and no DNSKEY at the zone (GitHub never deployed DNSSEC).
+    /// The OLD ancestor walk refused it because com is signed — com's
+    /// signatures cover com's data, not github.com's A records. The
+    /// owner-zone rule must LEARN, via the REAL com chain in this
+    /// fixture (the real com DS verified by the real root keys).
+    #[test]
+    fn real_world_github_com_unsigned_zone_learns_via_owner_zone_rule() {
+        let validator = DnssecValidator::new();
+        let mut chain: HashMap<(String, u16), Vec<u8>> = captured_chain()
+            .into_iter()
+            .map(|(n, t, b)| ((n.to_string(), t), unhex(&String::from_utf8_lossy(&b))))
+            .collect();
+        // the NS probe: github.com IS its own zone cut (its own
+        // nameservers) — the upstream returns the NS RRset.
+        chain.insert(("github.com".to_string(), TYPE_NS), ns_cut_response("github.com"));
+        let mut fetch = |q: &[u8]| {
+            let parsed = parse_query(q)?;
+            let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+            chain.get(&(name.to_string(), parsed.qtype)).cloned()
+        };
+        let answer = chain.get(&("github.com".to_string(), TYPE_A)).unwrap().clone();
+        let verdict = validator.validate(&answer, "github.com", CAPTURE_EPOCH, &mut fetch);
+        assert_eq!(
+            verdict,
+            Verdict::Insecure,
+            "github.com (genuinely unsigned, DS absent) must LEARN its pairs, not be refused"
+        );
+    }
+
+    /// crates.io: the same shape, the io chain (the real io DS/DNSKEY).
+    #[test]
+    fn real_world_crates_io_unsigned_zone_learns_via_owner_zone_rule() {
+        let validator = DnssecValidator::new();
+        let mut chain: HashMap<(String, u16), Vec<u8>> = captured_chain()
+            .into_iter()
+            .map(|(n, t, b)| ((n.to_string(), t), unhex(&String::from_utf8_lossy(&b))))
+            .collect();
+        chain.insert(("crates.io".to_string(), TYPE_NS), ns_cut_response("crates.io"));
+        let mut fetch = |q: &[u8]| {
+            let parsed = parse_query(q)?;
+            let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+            chain.get(&(name.to_string(), parsed.qtype)).cloned()
+        };
+        let answer = chain.get(&("crates.io".to_string(), TYPE_A)).unwrap().clone();
+        let verdict = validator.validate(&answer, "crates.io", CAPTURE_EPOCH, &mut fetch);
+        assert_eq!(
+            verdict,
+            Verdict::Insecure,
+            "crates.io (genuinely unsigned) must LEARN its pairs"
+        );
+    }
+
+    /// mullvad.net IS signed (the captured chain validates end-to-end).
+    /// An unsigned APEX answer means the RRSIGs were stripped: refuse.
+    #[test]
+    fn real_world_mullvad_apex_stripped_answer_is_refused() {
+        let validator = DnssecValidator::new();
+        let mut chain: HashMap<(String, u16), Vec<u8>> = captured_chain()
+            .into_iter()
+            .map(|(n, t, b)| ((n.to_string(), t), unhex(&String::from_utf8_lossy(&b))))
+            .collect();
+        chain.insert(("mullvad.net".to_string(), TYPE_NS), ns_cut_response("mullvad.net"));
+        let mut fetch = |q: &[u8]| {
+            let parsed = parse_query(q)?;
+            let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+            chain.get(&(name.to_string(), parsed.qtype)).cloned()
+        };
+        let bare = a_answer_bare("mullvad.net", [45, 83, 223, 209]);
+        let verdict = validator.validate(&bare, "mullvad.net", CAPTURE_EPOCH, &mut fetch);
+        assert!(
+            matches!(verdict, Verdict::Bogus(_)),
+            "a stripped mullvad.net apex answer must be Bogus, got {:?}",
+            verdict
+        );
+    }
+
+    /// A subdomain of a signed zone, stripped, COLD cache (no cached
+    /// Secure for mullvad.net): NS(api.mullvad.net) is not a cut — the
+    /// authority SOA names the enclosing zone mullvad.net, whose chain
+    /// verifies Secure → the unsigned answer is a strip → refuse.
+    #[test]
+    fn real_world_subdomain_of_signed_zone_stripped_is_refused_cold() {
+        let validator = DnssecValidator::new();
+        let mut chain: HashMap<(String, u16), Vec<u8>> = captured_chain()
+            .into_iter()
+            .map(|(n, t, b)| ((n.to_string(), t), unhex(&String::from_utf8_lossy(&b))))
+            .collect();
+        chain.insert(
+            ("api.mullvad.net".to_string(), TYPE_NS),
+            ns_negative_response("mullvad.net"),
+        );
+        let mut fetch = |q: &[u8]| {
+            let parsed = parse_query(q)?;
+            let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
+            chain.get(&(name.to_string(), parsed.qtype)).cloned()
+        };
+        let bare = a_answer_bare("api.mullvad.net", [45, 83, 223, 210]);
+        let verdict = validator.validate(&bare, "api.mullvad.net", CAPTURE_EPOCH, &mut fetch);
+        assert!(
+            matches!(verdict, Verdict::Bogus(_)),
+            "a stripped subdomain of a signed zone must be Bogus even cold, got {:?}",
+            verdict
+        );
+    }
 }
 
 mod integration {
