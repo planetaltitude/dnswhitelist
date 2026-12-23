@@ -474,6 +474,13 @@ cmd_build() {
   fi
 
   mkdir -p "$STAGE"
+  # THE BUILD'S GIT IDENTITY: recorded in the stage so verify-apk can
+  # rebuild at THE SAME COMMIT — the gradle versionCode is the live
+  # rev-list count at configure time, so a rebuild at a different
+  # commit produces a different manifest (the verify-apk manifest diff
+  # that started this). The recorded SHA pins the comparison.
+  git -C "$REPO_ROOT" rev-parse HEAD > "$STAGE/BUILD_COMMIT.txt"
+  echo "[+] build commit: $(cat "$STAGE/BUILD_COMMIT.txt")"
   # Existing signatures survive a rebuild only if the bytes are identical;
   # any stale sidecar for CHANGED artifacts is stale by definition.
   rm -f "$STAGE"/*.asc
