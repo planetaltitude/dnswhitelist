@@ -451,12 +451,12 @@ cmd_build() {
   # stop the daemons first, then assemble with --no-daemon
   # --no-build-cache. (RC-era builds may keep the warm daemon for
   # iteration speed; the STABLE pipeline is the one that must be clean.)
-  run_gradle() { ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain ); }
+  run_gradle() { gradle_lock; ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain ); }
   if command -v systemd-run >/dev/null 2>&1 \
      && systemd-run --user --quiet --scope true 2>/dev/null; then
     run_gradle() {
       systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
-        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain' _ "$PROJ"
+        bash -c 'exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain' _ "$PROJ"
     }
   fi
   run_gradle
@@ -493,26 +493,49 @@ cmd_build() {
       SIGNED=""
     fi
   fi
+  if [ -f "$SIGNED" ] && [ -n "$JNILIBS_SO" ] && [ -f "$UNSIGNED" ]; then
+    # THE APP-CODE STALENESS GUARD (all apps): the daemon md5 above
+    # misses APP-CODE staleness — a signed APK whose manifest/classes
+    # predate this build restages silently when the daemon is unchanged
+    # (caught live: versionCode 679 staged over a 682 build). Compare
+    # every non-META-INF entry; the META-INF namespace is the
+    # signature's own.
+    apk_content() {
+      unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ && substr($0, index($0, $8)) !~ /^META-INF\// {print $1, $3, $7, substr($0, index($0, $8))}' | sort
+    }
+    if ! diff <(apk_content "$SIGNED") <(apk_content "$UNSIGNED") >/dev/null 2>&1; then
+      echo "[!] $SIGNED's content differs from this build's unsigned APK (stale app code/manifest) — not staging it."
+      echo "    Run: cd android/v2 && ./sign.sh   (sign the FRESH unsigned apk), then re-run this build."
+      SIGNED=""
+    fi
+  fi
   # Apps WITHOUT a bundled daemon (the redteam) have no content hash to
   # compare — use TIME: a signed APK older than THIS build's unsigned
   # output was signed for DIFFERENT bytes. (Caught live: the v0.1.4
   # build restaged the Dec-15 signed rc1 APK — a valid YubiKey
   # signature over the OLD suite — as the new version's release
   # artifact.)
-  if [ -f "$SIGNED" ] && [ -z "$JNILIBS_SO" ] && [ -f "$UNSIGNED" ] \
-     && [ "$SIGNED" -ot "$UNSIGNED" ]; then
-    echo "[!] $SIGNED predates this build's unsigned APK (signed for DIFFERENT bytes) — stale; not staging it."
-    echo "    Run: cd android/v2 && ./sign.sh $APP   (sign the FRESH unsigned apk), then re-run this build."
-    SIGNED=""
+  # the redteam's app-code staleness guard: the same content compare
+  # (no daemon to md5 — the content check IS the guard; strictly
+  # stronger than the mtime check it replaces)
+  if [ -f "$SIGNED" ] && [ -z "$JNILIBS_SO" ]; then
+    apk_content_rt() {
+      unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ && substr($0, index($0, $8)) !~ /^META-INF\// {print $1, $3, $7, substr($0, index($0, $8))}' | sort
+    }
+    if [ -f "$UNSIGNED" ] && ! diff <(apk_content_rt "$SIGNED") <(apk_content_rt "$UNSIGNED") >/dev/null 2>&1; then
+      echo "[!] $SIGNED's content differs from this build's unsigned APK (stale app code) — not staging it."
+      echo "    Run: cd android/v2 && ./sign.sh $APP   (sign the FRESH unsigned apk), then re-run this build."
+      SIGNED=""
+    fi
   fi
   # A DECLINED release APK must not linger: a previous build's staged
   # release.apk (and its sidecar) would otherwise survive in the stage
   # AND be hashed into SHA256SUMS.txt — the stage advertising checksums
   # for bytes the pipeline just refused to stage. (Caught live on the
-  # redteam v0.1.4 stage.) NOTE: $SIGNED is always a PATH (set by
-  # resolve_app whether or not the file exists) — the purge condition
-  # is file-existence, not string emptiness.
-  if [ ! -f "$SIGNED" ]; then
+  # redteam v0.1.4 stage AND on the v1.2.11 versionCode-679 restage.)
+  # The condition is the DECLINE decision (the variable), not the file:
+  # $SIGNED is always a PATH whether or not the file exists.
+  if [ -z "$SIGNED" ]; then
     rm -f "$STAGE/$PREFIX-release.apk" "$STAGE/$PREFIX-release.apk.asc"
   fi
   if [ -f "$SIGNED" ]; then
@@ -685,6 +708,17 @@ cmd_sign() {
 
 # -- verify ------------------------------------------------------------------
 
+# THE GRADLE LOCK: gradle daemons are shared per user home — a
+# concurrent `--stop` (any second build) kills another terminal's
+# in-flight build ("Gradle build daemon has been stopped: stop command
+# received"). Every gradle invocation in this script runs under one
+# flock; concurrent release operations serialize instead of shooting
+# each other's daemons.
+gradle_lock() {
+  exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"
+  flock 9
+}
+
 # verify-apk: THE REPRODUCIBILITY GATE at the APK level. Rebuild the
 # release APK from source (clean gradle, no build cache, the daemon
 # recompiled) and compare the fresh build's zip content entry-by-entry
@@ -727,6 +761,7 @@ cmd_verify_apk() {
   fi
   echo "[*] verify-apk: rebuilding from source (clean gradle, no build cache)..."
   run_gradle_fromsource() {
+    gradle_lock
     ( cd "$build_dir" && ./gradlew --stop >/dev/null 2>&1 \
       && ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain )
   }
@@ -734,7 +769,7 @@ cmd_verify_apk() {
      && systemd-run --user --quiet --scope true 2>/dev/null; then
     run_gradle_fromsource() {
       systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
-        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain' _ "$build_dir"
+        bash -c 'exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain' _ "$build_dir"
     }
   fi
   run_gradle_fromsource || { git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null; die "the from-source rebuild FAILED — the shipped APK cannot be reproduced from this tree"; }
@@ -763,6 +798,7 @@ cmd_verify_apk() {
       else if (name !~ /^META-INF\//) print $1, $3, $7, name;
     }'
   }
+  cp "$fresh" /tmp/opencode/verify-apk-rebuilt.apk 2>/dev/null || true
   if diff <(apk_entries "$staged") <(apk_entries "$fresh") > /tmp/opencode/verify-apk-diff.txt; then
     # NOTE: assets/dexopt/* (the ART baseline profile) embeds the DEX
     # checksums, so it inherits the dex layout jitter — identity-only in
