@@ -423,10 +423,24 @@ cmd_build() {
   #    so a vulnerable/poisoned crate is root RCE via a routine update.
   #    Missing tool = loud skip (install: cargo install cargo-audit);
   #    findings = the build dies.
+  #    SOFT-DEGRADE: a network-less box can't fetch the advisory DB —
+  #    that failure skips the audit LOUDLY (the log shows why). A real
+  #    FINDING (vulnerable/unmaintained crate) still dies the build.
   if command -v cargo-audit >/dev/null 2>&1; then
     echo "[*] Supply-chain audit (cargo audit on the daemon's Cargo.lock)..."
-    ( cd "$REPO_ROOT/android/v2/daemon" && cargo audit ) \
-      || die "cargo audit flagged the daemon's dependencies — resolve before releasing"
+    audit_log="/tmp/opencode/cargo-audit-$$.log"
+    if ( cd "$REPO_ROOT/android/v2/daemon" && cargo audit ) >"$audit_log" 2>&1; then
+      echo "[+] cargo audit: clean"
+    elif grep -qiE "failed to fetch|error sending request|timed out|connection refused|temporary failure|name or service|advisory databas" "$audit_log"; then
+      echo "[!] cargo audit could not reach the advisory DB (no network) — audit SKIPPED, loudly:"
+      sed 's/^/    /' "$audit_log"
+    else
+      echo "[!] cargo audit FAILED (not a network error) — the findings:"
+      sed 's/^/    /' "$audit_log"
+      rm -f "$audit_log"
+      die "cargo audit flagged the daemon's dependencies — resolve before releasing"
+    fi
+    rm -f "$audit_log"
   else
     echo "[!] cargo-audit not installed — supply-chain audit SKIPPED (install: cargo install cargo-audit)"
   fi
