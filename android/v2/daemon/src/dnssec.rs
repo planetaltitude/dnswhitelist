@@ -857,23 +857,43 @@ impl DnssecValidator {
                         "signature outside its validity window".to_string(),
                     );
                 }
-                // shape gate: the RRSIG's label count must match the
-                // owner's (no wildcard support in v1)
+                // THE SHAPE GATE: rrsig.labels == owner labels (direct),
+                // or FEWER (a wildcard expansion — the signed owner was
+                // "*.zone"); MORE labels is a bogus shape (no RFC shape
+                // produces it).
                 let owner = &a_rrset[0].0;
                 let owner_labels = owner.split('.').filter(|l| !l.is_empty()).count();
-                if rrsig.labels as usize != owner_labels {
+                if rrsig.labels as usize > owner_labels {
                     last_err = format!(
-                        "rrsig labels {} != owner labels {} (wildcards unsupported)",
+                        "rrsig labels {} > owner labels {} (bogus shape)",
                         rrsig.labels, owner_labels
                     );
                     continue;
                 }
+                let wildcard = (rrsig.labels as usize) < owner_labels;
+                // the verification rrset: for a wildcard expansion the
+                // signer signed the WILDCARD name — the owner in the
+                // signed-data is "*." + the RRSIG's label count of labels
+                let verify_rrset: Vec<(String, u16, Vec<u8>)> = if wildcard {
+                    let suffix: Vec<&str> = owner
+                        .split('.')
+                        .skip(owner_labels - rrsig.labels as usize)
+                        .collect();
+                    a_rrset
+                        .iter()
+                        .map(|(_, t, rd)| {
+                            (format!("*.{}", suffix.join(".")), *t, rd.clone())
+                        })
+                        .collect()
+                } else {
+                    a_rrset.clone()
+                };
                 match self.zone_trust(&rrsig.signer, now, fetch) {
                     ZoneTrust::Secure(keys) => {
                         let mut verified = false;
                         let mut why = String::from("no key matched");
                         for key in &keys {
-                            match verify_rrsig(rrsig, &a_rrset, key) {
+                            match verify_rrsig(rrsig, &verify_rrset, key) {
                                 Ok(()) => {
                                     verified = true;
                                     break;
@@ -882,6 +902,30 @@ impl DnssecValidator {
                             }
                         }
                         if verified {
+                            if wildcard {
+                                // THE NON-EXISTENCE PROOF: a wildcard
+                                // answer MUST carry the signed evidence
+                                // that the exact name doesn't exist
+                                // (RFC 4035 §5.3.2 + RFC 5155) — without
+                                // it, ANY name under the zone is forgeable
+                                let ce = owner
+                                    .split('.')
+                                    .skip(owner_labels - rrsig.labels as usize)
+                                    .collect::<Vec<_>>()
+                                    .join(".");
+                                let next_closer = owner.clone();
+                                match self.wildcard_nonexistence_proof(
+                                    &msg, &ce, &next_closer, now, fetch,
+                                ) {
+                                    Ok(()) => return Verdict::Secure,
+                                    Err(reason) => {
+                                        return Verdict::Bogus(format!(
+                                            "wildcard {}: {}",
+                                            owner, reason
+                                        ))
+                                    }
+                                }
+                            }
                             return Verdict::Secure;
                         }
                         last_err = format!("signature invalid: {why}");
@@ -1700,4 +1744,171 @@ pub fn evaluate_ds_denial(
         }
     }
     DenialProof::NoProof
+}
+
+impl DnssecValidator {
+    /// THE WILDCARD NON-EXISTENCE PROOF (RFC 4035 §5.3.2 + RFC 5155):
+    /// a wildcard-expanded answer must carry, in the AUTHORITY section,
+    /// signed evidence that the exact (next-closer) name does not
+    /// exist — an NSEC owned by the closest encloser whose next_name
+    /// sorts past the next closer, or an NSEC3 chain covering the next
+    /// closer's hash — each verified against the signer zone's keys.
+    /// Without this proof, ANY name under a wildcard zone is forgeable.
+    fn wildcard_nonexistence_proof(
+        &self,
+        msg: &ParsedMessage,
+        closest_encloser: &str,
+        next_closer: &str,
+        now: u32,
+        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        // the NSEC shape: authority carries an NSEC owned by the closest
+        // encloser (or covering the next closer), signed by the zone
+        let nsecs: Vec<(String, NsecRecord)> = msg
+            .authority
+            .iter()
+            .filter(|r| r.rr_type == TYPE_NSEC)
+            .filter_map(|r| parse_nsec(&r.rdata).map(|n| (r.owner.clone(), n)))
+            .collect();
+        for (owner, rec) in &nsecs {
+            let owner_canon = encode_name_canonical(owner);
+            let ce_canon = encode_name_canonical(closest_encloser);
+            let nc_canon = encode_name_canonical(next_closer);
+            let next_canon = encode_name_canonical(&rec.next_name);
+            // the encloser-matching NSEC: owner == closest encloser AND
+            // next_name > next closer (the next closer doesn't exist);
+            // or a covering NSEC (owner < next_closer < next_name)
+            let encloser_match = owner_canon == ce_canon && nc_canon < next_canon;
+            let covers = owner_canon < nc_canon && nc_canon < next_canon;
+            if encloser_match || covers {
+                // verify the NSEC RRset against the signer zone
+                let sigs: Vec<Rrsig> = msg
+                    .authority
+                    .iter()
+                    .filter(|r| {
+                        r.rr_type == TYPE_RRSIG
+                            && r.rdata.len() >= 2
+                            && r.rdata[0..2] == TYPE_NSEC.to_be_bytes()
+                            && r.owner == *owner
+                    })
+                    .filter_map(|r| parse_rrsig(&r.rdata))
+                    .collect();
+                for sig in &sigs {
+                    if now < sig.inception || now > sig.expiration {
+                        continue;
+                    }
+                    if sig.signer != closest_encloser {
+                        continue;
+                    }
+                    match self.zone_trust(&sig.signer, now, fetch) {
+                        ZoneTrust::Secure(keys) => {
+                            let rdata = msg
+                                .authority
+                                .iter()
+                                .find(|r| {
+                                    r.rr_type == TYPE_NSEC && r.owner == *owner
+                                })
+                                .map(|r| r.rdata.clone())
+                                .unwrap_or_default();
+                            let rrset =
+                                vec![(owner.clone(), TYPE_NSEC, rdata)];
+                            if keys
+                                .iter()
+                                .any(|k| verify_rrsig(sig, &rrset, k).is_ok())
+                            {
+                                return Ok(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(
+                    "the wildcard's NSEC proof is unsigned, invalid, or expired"
+                        .to_string(),
+                );
+            }
+        }
+        // the NSEC3 shape: a chain covering hash(next_closer) (and the
+        // closest-encloser match, per RFC 5155 §5.3.2's two-record form
+        // collapsed here into the covering record)
+        let nsec3s: Vec<(String, Nsec3Record)> = msg
+            .authority
+            .iter()
+            .filter(|r| r.rr_type == TYPE_NSEC3)
+            .filter_map(|r| parse_nsec3(&r.rdata).map(|n| (r.owner.clone(), n)))
+            .collect();
+        if !nsec3s.is_empty() {
+            for (owner, rec) in &nsec3s {
+                if rec.hash_alg != NSEC3_ALG_SHA1 {
+                    continue;
+                }
+                let nc_hash = nsec3_hash(next_closer, &rec.salt, rec.iterations);
+                let ce_hash = nsec3_hash(closest_encloser, &rec.salt, rec.iterations);
+                let hash_label = owner.split('.').next().unwrap_or("");
+                let owner_hash = b32hex_decode(hash_label)
+                    .ok_or_else(|| "NSEC3 owner is not base32hex".to_string())?;
+                // the next closer is COVERED (owner < nc < next, ring)
+                let covered = owner_hash < nc_hash
+                    && nc_hash < rec.next_hashed
+                    && owner_hash < rec.next_hashed;
+                // the closest encloser MATCHES (its hash == the owner)
+                let encloser_match = owner_hash == ce_hash;
+                if covered && encloser_match {
+                    let sigs: Vec<Rrsig> = msg
+                        .authority
+                        .iter()
+                        .filter(|r| {
+                            r.rr_type == TYPE_RRSIG
+                                && r.rdata.len() >= 2
+                                && r.rdata[0..2] == TYPE_NSEC3.to_be_bytes()
+                                && r.owner == *owner
+                        })
+                        .filter_map(|r| parse_rrsig(&r.rdata))
+                        .collect();
+                    for sig in &sigs {
+                        if now < sig.inception || now > sig.expiration {
+                            continue;
+                        }
+                        if sig.signer != closest_encloser {
+                            continue;
+                        }
+                        match self.zone_trust(&sig.signer, now, fetch) {
+                            ZoneTrust::Secure(keys) => {
+                                let rdata = msg
+                                    .authority
+                                    .iter()
+                                    .find(|r| {
+                                        r.rr_type == TYPE_NSEC3 && r.owner == *owner
+                                    })
+                                    .map(|r| r.rdata.clone())
+                                    .unwrap_or_default();
+                                let rrset = vec![(owner.clone(), TYPE_NSEC3, rdata)];
+                                if keys.iter().any(|k| {
+                                    verify_rrsig(sig, &rrset, k).is_ok()
+                                }) {
+                                    return Ok(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Err(
+                        "the wildcard's NSEC3 proof is unsigned, invalid, or expired"
+                            .to_string(),
+                    );
+                }
+            }
+            return Err(
+                "no NSEC3 record proves the wildcard expansion's non-existence"
+                    .to_string(),
+            );
+        }
+        if nsecs.is_empty() && !nsec3s.is_empty() {
+            return Err("no wildcard proof (handled above)".to_string());
+        }
+        Err(
+            "the wildcard answer carries NO non-existence proof in its authority section"
+                .to_string(),
+        )
+    }
 }

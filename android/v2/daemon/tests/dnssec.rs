@@ -1807,3 +1807,127 @@ fn nsec3_optout_denial_learns_insecure() {
         "an authenticated OPT-OUT no-DS proof → insecure (RFC 5155 §6)"
     );
 }
+
+// ═════════════════════════════════════════════════════════════════════
+// WILDCARDS — the expansion must carry the non-existence proof
+// (RFC 4035 §5.3.2): without it, ANY name under a wildcard zone is
+// forgeable by an upstream.
+// ═════════════════════════════════════════════════════════════════════
+
+/// A wildcard-expanded answer: owner foo.example.test, RRSIG with
+/// labels=2 (the wildcard *.example.test), + the AUTHORITY NSEC owned
+/// by the closest encloser (example.test) proving foo doesn't exist.
+fn wildcard_answer(
+    name: &str,
+    ip: [u8; 4],
+    sk: &p256::ecdsa::SigningKey,
+    zsk_rdata: &[u8],
+    with_proof: bool,
+    proof_signed: bool,
+) -> Vec<u8> {
+    let tag = key_tag(zsk_rdata);
+    let wildcard_owner = format!("*.example.test");
+    let rrset = vec![(wildcard_owner, TYPE_A, ip.to_vec())];
+    let sig = sign_rrset(sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &rrset);
+    let mut a_rrsig = Vec::new();
+    a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    a_rrsig.push(ALG_ECDSAP256SHA256);
+    a_rrsig.push(2); // labels=2: the wildcard's own label count
+    a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&tag.to_be_bytes());
+    a_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    a_rrsig.extend_from_slice(&sig);
+    // ANSWER: A + its RRSIG (2); AUTHORITY: the proof's NSEC + RRSIG (2)
+    let mut out = header(2);
+    out[8] = 0;
+    out[9] = if with_proof { 2 } else { 0 };
+    out.extend_from_slice(&question(name, TYPE_A));
+    out.extend_from_slice(&wire_rr(name, TYPE_A, 300, &ip));
+    out.extend_from_slice(&wire_rr(name, TYPE_RRSIG, 300, &a_rrsig));
+    if with_proof {
+        // the closest encloser's NSEC: owner example.test, next_name
+        // sorts PAST foo.example.test, NS/SOA present
+        let mut nsec_rdata = encode_name_canonical("zzz.example.test");
+        nsec_rdata.extend_from_slice(&[0, 1, 0x22]);
+        let nsec_rrset = vec![("example.test".to_string(), TYPE_NSEC, nsec_rdata.clone())];
+        let sig2 = if proof_signed {
+            sign_rrset(sk,
+                (TYPE_NSEC, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+                "example.test", &nsec_rrset)
+        } else {
+            vec![0u8; 64]
+        };
+        let mut nsec_rrsig = Vec::new();
+        nsec_rrsig.extend_from_slice(&TYPE_NSEC.to_be_bytes());
+        nsec_rrsig.push(ALG_ECDSAP256SHA256);
+        nsec_rrsig.push(2);
+        nsec_rrsig.extend_from_slice(&TTL.to_be_bytes());
+        nsec_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+        nsec_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+        nsec_rrsig.extend_from_slice(&tag.to_be_bytes());
+        nsec_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+        nsec_rrsig.extend_from_slice(&sig2);
+        out.extend_from_slice(&wire_rr("example.test", TYPE_NSEC, 300, &nsec_rdata));
+        out.extend_from_slice(&wire_rr("example.test", TYPE_RRSIG, 300, &nsec_rrsig));
+    }
+    out
+}
+
+#[test]
+fn wildcard_expansion_with_proof_verifies() {
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let resp = wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, true, true);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch),
+        Verdict::Secure,
+        "a wildcard expansion WITH its non-existence proof must verify"
+    );
+}
+
+#[test]
+fn wildcard_without_the_proof_is_refused() {
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let resp = wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, false, false);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch) {
+        Verdict::Bogus(why) => assert!(
+            why.contains("wildcard"),
+            "the refusal should name the wildcard: {why}"
+        ),
+        other => panic!("a wildcard without proof is forgeable: {:?}", other),
+    }
+}
+
+#[test]
+fn wildcard_with_an_unsigned_proof_is_refused() {
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let resp = wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, true, false);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch) {
+        Verdict::Bogus(why) => assert!(
+            why.contains("unsigned, invalid, or expired"),
+            "the refusal should name the unsigned proof: {why}"
+        ),
+        other => panic!("an unsigned wildcard proof is forgeable: {:?}", other),
+    }
+}
