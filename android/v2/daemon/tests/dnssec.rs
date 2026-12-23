@@ -1242,6 +1242,8 @@ mod integration {
             tcp_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tcp_client_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             dnssec: DnssecValidator::new_with_anchor(anchor),
+            stat_queries: std::sync::atomic::AtomicU64::new(0),
+            stat_validations: std::sync::atomic::AtomicU64::new(0),
             iface_map: Vec::new(),
         })
     }

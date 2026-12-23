@@ -133,6 +133,8 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         dnssec: dns_whitelist_daemon::dnssec::DnssecValidator::new(),
+                stat_queries: std::sync::atomic::AtomicU64::new(0),
+                stat_validations: std::sync::atomic::AtomicU64::new(0),
         udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         iface_map: Vec::new(),
     });

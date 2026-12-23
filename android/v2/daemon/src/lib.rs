@@ -43,5 +43,6 @@ pub mod nflog_consumer;
 pub mod pipeline;
 pub mod rate_limiter;
 pub mod signed_files;
+pub mod stats;
 pub mod tapmirror;
 pub mod upstream;

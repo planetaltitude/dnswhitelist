@@ -205,6 +205,10 @@ pub struct Shared {
     /// the cache survives across queries (that is its point); a config
     /// toggle only flips the per-query gate, the cache stays warm.
     pub dnssec: crate::dnssec::DnssecValidator,
+    /// THE STATS COUNTERS (stats.rs's sampler reads them): every query
+    /// that reaches run_query_split, and every DNSSEC validation.
+    pub stat_queries: std::sync::atomic::AtomicU64,
+    pub stat_validations: std::sync::atomic::AtomicU64,
 }
 
 /// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
@@ -1733,6 +1737,8 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         pair_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
         dnssec: crate::dnssec::DnssecValidator::new(),
+        stat_queries: std::sync::atomic::AtomicU64::new(0),
+        stat_validations: std::sync::atomic::AtomicU64::new(0),
         v6_plane: Mutex::new(crate::config::V6Plane { ifaces: vec![] }),
         v6_plane_active: std::sync::atomic::AtomicBool::new(false),
         v6_udp: Mutex::new(None),
@@ -2046,6 +2052,13 @@ pub fn spawn_all(
         let shared = shared.clone();
         handles.push(std::thread::spawn(move || {
             run_parent_watchdog(shared.stop.clone(), shared.log.clone());
+        }));
+    }
+    // the stats sampler (exits immediately on stop — safe to join)
+    {
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            crate::stats::spawn_stats_sampler(&shared);
         }));
     }
     handles
@@ -2476,6 +2489,9 @@ pub fn run_query_split(
     upstream: std::net::SocketAddr,
     sink: &mut dyn crate::pipeline::PairSink,
 ) -> Option<Vec<u8>> {
+    shared
+        .stat_queries
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let decision = {
         let mut pipeline = shared.pipeline.lock().unwrap();
         // per-query fail-closed gate: the watchdog stores firewall readiness
@@ -2551,9 +2567,21 @@ pub fn run_query_split(
                             .unwrap_or(0);
                         let mut fetch =
                             |q: &[u8]| crate::upstream::query_chain(upstream, q);
+                        shared
+                            .stat_validations
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let vstart = std::time::Instant::now();
                         match shared.dnssec.validate(&up, &qname, now, &mut fetch) {
-                            crate::dnssec::Verdict::Secure => true,
-                            crate::dnssec::Verdict::Insecure => true,
+                            _verdict @ (crate::dnssec::Verdict::Secure
+                            | crate::dnssec::Verdict::Insecure) => {
+                                let ms = vstart.elapsed().as_millis();
+                                if ms > 50 {
+                                    (shared.log)(format!(
+                                        "[*] stats: dnssec validate {ms}ms for {qname} (first-seen zone walk)"
+                                    ));
+                                }
+                                true
+                            }
                             crate::dnssec::Verdict::Unknown(why) => {
                                 (shared.log)(format!(
                                     "[!] DNSSEC chain unresolved for {qname}: {why} — pair allowed (soft leg)"

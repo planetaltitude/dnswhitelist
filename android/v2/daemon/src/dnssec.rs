@@ -679,6 +679,13 @@ impl DnssecValidator {
         self.zones.lock().unwrap().clear();
     }
 
+    /// The zone-cache occupancy (the stats sampler's table-pressure
+    /// read: every VALIDATED zone is an entry — hostile clients cannot
+    /// fabricate chains, so growth tracks real zones).
+    pub fn zone_cache_len(&self) -> usize {
+        self.zones.lock().unwrap().len()
+    }
+
     /// Shift every cached entry's expiry into the past WITHOUT dropping
     /// the entries: the next zone_trust re-resolves each zone from the
     /// wire (fresh keys, fresh verdicts). Public because the integration
