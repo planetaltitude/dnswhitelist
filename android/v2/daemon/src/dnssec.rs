@@ -805,7 +805,19 @@ impl DnssecValidator {
                     cur, a_owner
                 ));
             }
+            // THE ZONE-BOUNDARY RULE (RFC 4035 §5.3): the chain is
+            // validated while its zones are SECURE; the moment a link's
+            // zone is PROVEN insecure (an authenticated no-DS denial for
+            // the link's owner), everything from there on is
+            // unsigned-by-design — CDN chains (github/crates ->
+            // fastly.net) cross exactly such boundaries, and demanding
+            // signatures inside the unsigned zone refuses AUTHENTIC
+            // answers (observed live: github.com + crates.io).
+            let mut insecure_crossing = false;
             for link in &chain {
+                if insecure_crossing {
+                    break; // beyond the boundary: unsigned by design
+                }
                 let link_sigs: Vec<Rrsig> = msg
                     .answer
                     .iter()
@@ -817,6 +829,64 @@ impl DnssecValidator {
                     })
                     .filter_map(|r| parse_rrsig(&r.rdata))
                     .collect();
+                if link_sigs.is_empty() {
+                    // an UNSIGNED link: walk the owner's ancestor zones —
+                    // the first SIGNED zone (its DS chain resolves
+                    // Secure) makes the link a signed-zone member and
+                    // the unsigned link a strip attack (refused); the
+                    // first PROVEN-insecure zone is the boundary
+                    // (everything beyond is unsigned by design); an
+                    // unresolvable walk stays soft. (The naive DS probe
+                    // of the link's owner cannot distinguish an in-zone
+                    // name from an insecure delegation.)
+                    let mut z = link.0.clone();
+                    let mut walked = false;
+                    loop {
+                        let parent = match z.split_once('.') {
+                            Some((_, rest)) if !rest.is_empty() => rest.to_string(),
+                            _ => {
+                                // signed space all the way up: the
+                                // unsigned link is a strip attack
+                                return Verdict::Bogus(format!(
+                                    "CNAME link {}: unsigned in fully-signed space (strip attack?)",
+                                    link.0
+                                ));
+                            }
+                        };
+                        match self.zone_trust(&parent, now, fetch) {
+                            ZoneTrust::Secure(_) => {
+                                return Verdict::Bogus(format!(
+                                    "CNAME link {}: unsigned inside the signed zone {} (strip attack?)",
+                                    link.0, parent
+                                ));
+                            }
+                            ZoneTrust::Insecure => {
+                                insecure_crossing = true;
+                                break;
+                            }
+                            ZoneTrust::Bogus(reason) => {
+                                return Verdict::Bogus(format!(
+                                    "CNAME link {}: the zone {}: {}",
+                                    link.0, parent, reason
+                                ));
+                            }
+                            ZoneTrust::Unresolved(reason) => {
+                                if walked {
+                                    return Verdict::Unknown(format!(
+                                        "CNAME link {}: {} — pair allowed (soft leg)",
+                                        link.0, reason
+                                    ));
+                                }
+                                // the FIRST ancestor unresolved: keep
+                                // walking (the zone may be provable one
+                                // level up)
+                                z = parent;
+                                walked = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let mut verified = false;
                 let mut why = String::from("no signature");
                 for sig in &link_sigs {
@@ -855,16 +925,24 @@ impl DnssecValidator {
                             ));
                         }
                         ZoneTrust::Insecure => {
-                            why = "signer zone insecure (unsigned alias)".to_string();
+                            // the signer zone is PROVEN insecure → the
+                            // boundary: the rest is unsigned by design
+                            insecure_crossing = true;
+                            break;
                         }
                     }
                 }
-                if !verified {
+                if !verified && !insecure_crossing {
                     return Verdict::Bogus(format!(
                         "CNAME link {} -> {}: {}",
                         link.0, link.1, why
                     ));
                 }
+            }
+            // the chain entered a PROVEN-insecure zone: the final A
+            // records live there and are unsigned by design
+            if insecure_crossing {
+                return Verdict::Secure;
             }
         }
         if !rrsigs.is_empty() {
