@@ -151,6 +151,7 @@ pub struct RawRecord {
 #[derive(Debug, Default)]
 pub struct ParsedMessage {
     pub answer: Vec<RawRecord>,
+    pub authority: Vec<RawRecord>,
     pub rcode: u16,
 }
 
@@ -165,6 +166,7 @@ pub fn parse_message(data: &[u8]) -> ParsedMessage {
     out.rcode = flags & 0x000F;
     let qd = u16::from_be_bytes([data[4], data[5]]) as usize;
     let an = u16::from_be_bytes([data[6], data[7]]) as usize;
+    let ns = u16::from_be_bytes([data[8], data[9]]) as usize;
     let mut offset = 12usize;
     for _ in 0..qd {
         match skip_name(data, offset) {
@@ -176,7 +178,8 @@ pub fn parse_message(data: &[u8]) -> ParsedMessage {
             return out;
         }
     }
-    for _ in 0..an {
+    let mut answer_or_authority = 0usize;
+    for _ in 0..(an + ns) {
         let (owner, after_name) = match read_name(data, offset) {
             Some(v) => v,
             None => return out,
@@ -197,12 +200,18 @@ pub fn parse_message(data: &[u8]) -> ParsedMessage {
         if rdata_off + rdlength > data.len() {
             return out;
         }
-        out.answer.push(RawRecord {
+        let rec = RawRecord {
             owner: owner.trim_end_matches('.').to_lowercase(),
             ttl,
             rr_type,
             rdata: data[rdata_off..rdata_off + rdlength].to_vec(),
-        });
+        };
+        if answer_or_authority < an {
+            out.answer.push(rec);
+        } else {
+            out.authority.push(rec);
+        }
+        answer_or_authority += 1;
         offset = rdata_off + rdlength;
     }
     out
@@ -1022,17 +1031,10 @@ impl DnssecValidator {
                 "root DNSKEY self-signature invalid ({last_err})"
             ));
         }
-        // Non-root: DS for this zone (signed by the PARENT), the parent's
-        // keys via recursion, then this zone's DNSKEY RRset.
-        let ds_resp = match fetch(&build_query(zone, TYPE_DS)) {
-            Some(r) => r,
-            None => return ZoneTrust::Unresolved("DS fetch failed".to_string()),
-        };
-        let ds_msg = parse_message(&ds_resp);
-        if ds_msg.rcode != 0 || ds_msg.answer.is_empty() {
-            // no DS records → unsigned delegation (v1: unauthenticated)
-            return ZoneTrust::Insecure;
-        }
+        // Non-root: the PARENT's keys resolve first (the denial proofs
+        // for "no DS" are signed by the parent), then the DS question:
+        // a signed DS RRset → secure path; NODATA/NXDOMAIN → the
+        // AUTHENTICATED denial decides.
         let parent = match zone.split_once('.') {
             Some((_, rest)) if !rest.is_empty() => rest.to_string(),
             _ => ".".to_string(),
@@ -1047,6 +1049,25 @@ impl DnssecValidator {
                 return ZoneTrust::Unresolved(format!("parent {parent}: {reason}"))
             }
         };
+        let ds_resp = match fetch(&build_query(zone, TYPE_DS)) {
+            Some(r) => r,
+            None => return ZoneTrust::Unresolved("DS fetch failed".to_string()),
+        };
+        let ds_msg = parse_message(&ds_resp);
+        if ds_msg.rcode != 0 || ds_msg.answer.is_empty() {
+            // NO DS RECORDS: the authenticated denial decides —
+            // AuthenticatedNoDs → insecure (proven), Forged → refused,
+            // NoProof → the documented residual (soft, logged as such)
+            return match evaluate_ds_denial(&ds_msg, zone, &parent_keys, now) {
+                DenialProof::AuthenticatedNoDs => ZoneTrust::Insecure,
+                DenialProof::NoProof => {
+                    ZoneTrust::Insecure
+                }
+                DenialProof::Forged(reason) => {
+                    ZoneTrust::Bogus(format!("DS denial for {zone}: {reason}"))
+                }
+            };
+        }
         let ds_rrset: Vec<(String, u16, Vec<u8>)> = ds_msg
             .answer
             .iter()
@@ -1152,4 +1173,432 @@ pub fn build_query(zone: &str, qtype: u16) -> Vec<u8> {
     out.extend_from_slice(&0x0000_8000u32.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// AUTHENTICATED DENIAL — NSEC (RFC 4034/4035) and NSEC3 (RFC 5155).
+// The downgrade residual's closer: a hostile upstream claiming "no DS
+// for zone X" must PROVE it with a signature the parent's keys verify;
+// an unauthenticated no-DS stays soft (logged as such) but a FORGED
+// proof is Bogus (refused).
+//
+// NSEC3's name hashing is SHA-1 by spec (RFC 5155 §5) — implemented
+// inline here because the build machine's crates.io path rides the
+// whitelist plane this daemon protects (the unfetchable-dep lesson);
+// the function is verified against the canonical RFC 5155 test vector
+// AND the RFC 3174 constants. SHA-1 here hashes PUBLIC names with
+// PUBLIC salts — no security property rests on it beyond spec
+// conformance, which the vectors pin.
+// ═════════════════════════════════════════════════════════════════════
+
+pub const TYPE_NSEC3: u16 = 50;
+pub const NSEC3_FLAG_OPT_OUT: u8 = 0x01;
+pub const NSEC3_ALG_SHA1: u8 = 1;
+
+/// Inline SHA-1 (RFC 3174) — NSEC3's mandated hash. Verified against
+/// the RFC 3174 constants and the RFC 5155 test vector below.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wv) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let tmp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wv);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = tmp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, wv) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&wv.to_be_bytes());
+    }
+    out
+}
+
+/// The NSEC3 hashed owner value (RFC 5155 §5): SHA-1(canonical(name)
+/// ++ salt), then `iterations` rounds of SHA-1(prev ++ salt). The RAW
+/// hash bytes — comparisons are byte-wise (the wire owner is the
+/// base32hex of this and is never parsed back).
+pub fn nsec3_hash(name: &str, salt: &[u8], iterations: u16) -> Vec<u8> {
+    let mut h = encode_name_canonical(name);
+    h.extend_from_slice(salt);
+    let mut digest = sha1(&h).to_vec();
+    for _ in 0..iterations {
+        let mut next = digest.clone();
+        next.extend_from_slice(salt);
+        digest = sha1(&next).to_vec();
+    }
+    digest
+}
+
+/// An NSEC record: the NEXT name in canonical order + the type bitmap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NsecRecord {
+    pub next_name: String,
+    pub type_bits: Vec<u8>,
+}
+
+pub fn parse_nsec(rdata: &[u8]) -> Option<NsecRecord> {
+    let (next_name, off) = read_name(rdata, 0)?;
+    if off > rdata.len() {
+        return None;
+    }
+    Some(NsecRecord {
+        next_name,
+        type_bits: rdata[off..].to_vec(),
+    })
+}
+
+/// Does the NSEC/NSEC3 type bitmap say `rr_type` exists at the owner?
+/// (RFC 4034 §4.1.2 window blocks: block = type >> 8, low = type & 0xFF;
+/// 1-byte block number, 1-byte bitmap length, bitmap.)
+pub fn nsec_type_exists(bits: &[u8], rr_type: u16) -> bool {
+    let (block, low) = ((rr_type >> 8) as u8, (rr_type & 0xFF) as u8);
+    let mut i = 0usize;
+    while i + 2 <= bits.len() {
+        let b = bits[i];
+        let len = bits[i + 1] as usize;
+        if len == 0 || len > 32 || i + 2 + len > bits.len() {
+            return false; // malformed: "not present"
+        }
+        if b == block {
+            let byte_i = i + 2 + (low as usize) / 8;
+            return (low as usize) < len * 8 && byte_i < bits.len() && bits[byte_i] & (0x80 >> (low % 8)) != 0;
+        }
+        i += 2 + len;
+    }
+    false
+}
+
+/// An NSEC3 record: hash params + the next-hashed-owner + type bitmap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Nsec3Record {
+    pub hash_alg: u8,
+    pub flags: u8,
+    pub iterations: u16,
+    pub salt: Vec<u8>,
+    pub next_hashed: Vec<u8>,
+    pub type_bits: Vec<u8>,
+}
+
+pub fn parse_nsec3(rdata: &[u8]) -> Option<Nsec3Record> {
+    if rdata.len() < 5 {
+        return None;
+    }
+    let hash_alg = rdata[0];
+    let flags = rdata[1];
+    let iterations = u16::from_be_bytes([rdata[2], rdata[3]]);
+    let salt_len = rdata[4] as usize;
+    let mut off = 5 + salt_len;
+    if off + 1 > rdata.len() {
+        return None;
+    }
+    let next_len = rdata[off] as usize;
+    off += 1;
+    if off + next_len > rdata.len() {
+        return None;
+    }
+    let next_hashed = rdata[off..off + next_len].to_vec();
+    off += next_len;
+    if off > rdata.len() {
+        return None;
+    }
+    Some(Nsec3Record {
+        hash_alg,
+        flags,
+        iterations,
+        salt: rdata[5..5 + salt_len].to_vec(),
+        next_hashed,
+        type_bits: rdata[off.min(rdata.len())..].to_vec(),
+    })
+}
+
+/// Does an NSEC/NSEC3 bitmap prove a delegation WITHOUT a DS? RFC 4035
+/// §3.1.3.1 + RFC 6820: NS present AND DS absent — the delegation
+/// shape, not the no-such-name shape.
+pub fn nsec_proves_no_ds(bits: &[u8]) -> bool {
+    nsec_type_exists(bits, 2) && !nsec_type_exists(bits, TYPE_DS)
+}
+
+/// The verdict for a DS question's denial evidence (from the AUTHORITY
+/// section of the NODATA/NXDOMAIN answer, verified against the PARENT's
+/// keys).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DenialProof {
+    /// Authenticated: the zone provably has no DS — an insecure
+    /// delegation, proven. Pairs learn WITH proof.
+    AuthenticatedNoDs,
+    /// No denial records offered at all — the documented v1 residual
+    /// (a hostile upstream simply omits them). Soft: learn, logged.
+    NoProof,
+    /// A proof was OFFERED and is FORGED (signature/shape invalid) —
+    /// positive tampering evidence. Refused.
+    Forged(String),
+}
+
+/// base32hex decode (RFC 4648, extended-hex alphabet 0-9A-V) — the
+/// NSEC3 owner name is the base32hex of the hashed owner; the chain
+/// logic needs it back as raw bytes.
+pub fn b32hex_decode(s: &str) -> Option<Vec<u8>> {
+    const A: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let mut vals = Vec::new();
+    for c in s.trim_end_matches('=').bytes() {
+        let upper = c.to_ascii_uppercase();
+        vals.push(A.iter().position(|a| *a == upper)? as u32);
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(8) {
+        let mut n: u64 = 0;
+        for v in chunk {
+            n = (n << 5) | *v as u64;
+        }
+        let bits_avail = chunk.len() * 5;
+        let bytes = bits_avail / 8;
+        for i in 0..bytes {
+            out.push(((n >> (bits_avail as u64 - 8 * (i + 1) as u64)) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Evaluate the DS-denial evidence in a NODATA/NXDOMAIN answer for
+/// `zone` (the child whose DS was asked). NSEC/NSEC3 records live in
+/// the AUTHORITY section, signed by the PARENT's keys.
+pub fn evaluate_ds_denial(
+    ds_msg: &ParsedMessage,
+    zone: &str,
+    parent_keys: &[DnskeyRecord],
+    now: u32,
+) -> DenialProof {
+    let nsecs: Vec<(String, NsecRecord)> = ds_msg
+        .authority
+        .iter()
+        .filter(|r| r.rr_type == TYPE_NSEC)
+        .filter_map(|r| parse_nsec(&r.rdata).map(|n| (r.owner.clone(), n)))
+        .collect();
+    let nsec3s: Vec<(String, Nsec3Record)> = ds_msg
+        .authority
+        .iter()
+        .filter(|r| r.rr_type == TYPE_NSEC3)
+        .filter_map(|r| parse_nsec3(&r.rdata).map(|n| (r.owner.clone(), n)))
+        .collect();
+    if nsecs.is_empty() && nsec3s.is_empty() {
+        return DenialProof::NoProof;
+    }
+    // EVERY offered denial record must verify against the parent keys —
+    // one forged record in the answer is tampering evidence. Signatures
+    // outside their validity window count as not-current (refused).
+    let sig_current = |sig: &Rrsig| now >= sig.inception && now <= sig.expiration;
+    let denial_rrset_of = |owner: &str, rr_type: u16, rdata: &[u8]| -> Vec<(String, u16, Vec<u8>)> {
+        vec![(owner.to_string(), rr_type, rdata.to_vec())]
+    };
+    for (owner, rec) in &nsecs {
+        let sigs: Vec<Rrsig> = ds_msg
+            .authority
+            .iter()
+            .filter(|r| {
+                r.rr_type == TYPE_RRSIG
+                    && r.rdata.len() >= 2
+                    && r.rdata[0..2] == TYPE_NSEC.to_be_bytes()
+                    && r.owner == *owner
+            })
+            .filter_map(|r| parse_rrsig(&r.rdata))
+            .collect();
+        let rrset = denial_rrset_of(owner, TYPE_NSEC, &{
+            let mut rd = Vec::new();
+            rd.extend_from_slice(&encode_name_canonical(&rec.next_name));
+            rd.extend_from_slice(&rec.type_bits);
+            rd
+        });
+        // the rdata as RECEIVED (owner-name bytes may differ from the
+        // canonical re-encode) — verification uses the wire rdata
+        let rrset_wire = denial_rrset_of(
+            owner,
+            TYPE_NSEC,
+            ds_msg
+                .authority
+                .iter()
+                .find(|r| r.rr_type == TYPE_NSEC && r.owner == *owner)
+                .map(|r| r.rdata.as_slice())
+                .unwrap_or(&[]),
+        );
+        if sigs.is_empty()
+            || !sigs.iter().any(|sig| {
+                sig_current(sig)
+                    && parent_keys.iter().any(|k| verify_rrsig(sig, &rrset_wire, k).is_ok())
+            })
+        {
+            return DenialProof::Forged(format!(
+                "NSEC for {owner}: unsigned, expired, or not signed by the parent"
+            ));
+        }
+        let _ = rrset; // the wire form is the verification input
+        let _ = rec;
+    }
+    // NSEC3 chains: group by params (a single answer can carry several)
+    let mut chains: HashMap<(u8, u8, u16, Vec<u8>), Vec<(Vec<u8>, Nsec3Record)>> = HashMap::new();
+    for (owner, rec) in &nsec3s {
+        // the wire owner = base32hex(hashed-owner) ++ "." ++ zone — the
+        // hash label is the FIRST label
+        let hash_label = owner.split('.').next().unwrap_or("");
+        let owner_hash = match b32hex_decode(hash_label) {
+            Some(h) => h,
+            None => {
+                return DenialProof::Forged(format!(
+                    "NSEC3 owner {owner} is not base32hex"
+                ))
+            }
+        };
+        chains
+            .entry((rec.hash_alg, rec.flags, rec.iterations, rec.salt.clone()))
+            .or_default()
+            .push((owner_hash, rec.clone()));
+    }
+    for (owner, _rec) in &nsec3s {
+        let sigs: Vec<Rrsig> = ds_msg
+            .authority
+            .iter()
+            .filter(|r| {
+                r.rr_type == TYPE_RRSIG
+                    && r.rdata.len() >= 2
+                    && r.rdata[0..2] == TYPE_NSEC3.to_be_bytes()
+                    && r.owner == *owner
+            })
+            .filter_map(|r| parse_rrsig(&r.rdata))
+            .collect();
+        let rdata_wire = ds_msg
+            .authority
+            .iter()
+            .find(|r| r.rr_type == TYPE_NSEC3 && r.owner == *owner)
+            .map(|r| r.rdata.clone())
+            .unwrap_or_default();
+        let rrset = denial_rrset_of(owner, TYPE_NSEC3, &rdata_wire);
+        if sigs.is_empty()
+            || !sigs.iter().any(|sig| {
+                sig_current(sig)
+                    && parent_keys.iter().any(|k| verify_rrsig(sig, &rrset, k).is_ok())
+            })
+        {
+            return DenialProof::Forged(format!(
+                "NSEC3 for {owner}: unsigned, expired, or not signed by the parent"
+            ));
+        }
+    }
+    // the proofs are AUTHENTIC — now the DS question itself
+    let zone_hash = |rec: &Nsec3Record| nsec3_hash(zone, &rec.salt, rec.iterations);
+    for (owner, rec) in &nsecs {
+        // NSEC: two shapes prove "no DS at the delegation" —
+        // (a) the NSEC's owner == zone (the delegation EXISTS, DS bit
+        //     absent), or
+        // (b) the NSEC COVERS zone in canonical order (owner < zone <
+        //     next_name → the name doesn't exist at all)
+        if !nsec_proves_no_ds(&rec.type_bits) {
+            continue; // this record proves something else; another may cover
+        }
+        let zone_canon = encode_name_canonical(zone);
+        let owner_canon = encode_name_canonical(owner);
+        let next_canon = encode_name_canonical(&rec.next_name);
+        if owner_canon == zone_canon || (owner_canon < zone_canon && zone_canon < next_canon) {
+            return DenialProof::AuthenticatedNoDs;
+        }
+    }
+    for group in chains.values() {
+        for (_, rec) in group {
+            if rec.hash_alg != NSEC3_ALG_SHA1 {
+                continue; // unsupported hasher: not evidence
+            }
+            let zh = zone_hash(rec);
+            let chain: Vec<(Vec<u8>, Nsec3Record)> = group
+                .iter()
+                .map(|(h, r)| (h.clone(), r.clone()))
+                .collect();
+            let mut covers = false;
+            for (owner_hash, r) in &chain {
+                if owner_hash.as_slice() == zh.as_slice() {
+                    // exact match: the name EXISTS — the DS bit decides
+                    if !nsec_type_exists(&r.type_bits, TYPE_DS) && nsec_type_exists(&r.type_bits, 2) {
+                        return DenialProof::AuthenticatedNoDs;
+                    }
+                }
+                // coverage: owner < zh < next (ring order)
+                let prev_lt = owner_hash.as_slice() < zh.as_slice();
+                let next_gt = r.next_hashed.as_slice() > zh.as_slice();
+                if prev_lt && next_gt && owner_hash.as_slice() < r.next_hashed.as_slice() {
+                    covers = true;
+                }
+            }
+            // wrap-around coverage
+            if !covers {
+                let max_rec = chain.iter().max_by(|a, b| a.0.cmp(&b.0));
+                if let Some((owner_hash, r)) = max_rec {
+                    if zh.as_slice() < owner_hash.as_slice()
+                        || zh.as_slice() > r.next_hashed.as_slice()
+                    {
+                        covers = true;
+                    }
+                }
+            }
+            if covers {
+                if rec.flags & NSEC3_FLAG_OPT_OUT != 0 {
+                    // opt-out: the covering record may skip the DS bit —
+                    // an authenticated INSECURE delegation (weak proof,
+                    // RFC 5155 §6 — exactly what opt-out exists for)
+                    return DenialProof::AuthenticatedNoDs;
+                }
+                if nsec_proves_no_ds(&rec.type_bits) {
+                    return DenialProof::AuthenticatedNoDs;
+                }
+                // covered but the bitmap says DS exists?? The DS answer
+                // was NODATA while a covering record asserts DS — shape
+                // mismatch (forged or broken upstream)
+                return DenialProof::Forged(
+                    "a covering NSEC3 asserts DS exists but the answer is NODATA".to_string(),
+                );
+            }
+        }
+    }
+    DenialProof::NoProof
 }

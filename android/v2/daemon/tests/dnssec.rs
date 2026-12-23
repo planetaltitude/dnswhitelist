@@ -1529,3 +1529,251 @@ fn root_selfsig_by_an_unanchored_key_is_refused() {
         other => panic!("an unanchored key's self-sig must be refused, got {:?}", other),
     }
 }
+
+
+/// The P-256 DNSKEY rdata for a deterministic seed + flags.
+fn p256_dnskey_rdata_for(seed: u8, flags: u16) -> Vec<u8> {
+    dnskey_rdata(flags, &pub64(&p256_key([seed; 32])))
+}
+
+/// base32hex ENCODE (RFC 4648 extended hex, no padding) — the NSEC3
+/// owner name on the wire is this form of the hashed owner.
+fn b32hex_encode(bytes: &[u8]) -> String {
+    const A: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
+    let mut out = String::new();
+    let mut acc: u64 = 0;
+    let mut bits = 0usize;
+    for b in bytes {
+        acc = (acc << 8) | *b as u64;
+        bits += 8;
+        while bits >= 5 {
+            out.push(A[((acc >> (bits - 5)) & 31) as usize] as char);
+            bits -= 5;
+        }
+    }
+    if bits > 0 {
+        out.push(A[((acc << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+// ═════════════════════════════════════════════════════════════════════
+// AUTHENTICATED DENIAL — NSEC/NSEC3 (RFC 4035 §3.1.3.1 / RFC 5155).
+// The downgrade residual's closer: a "no DS" answer must PROVE it.
+// ═════════════════════════════════════════════════════════════════════
+
+#[test]
+fn sha1_rfc3174_constants() {
+    assert_eq!(
+        sha1(b"").to_vec(),
+        unhex("da39a3ee5e6b4b0d3255bfef95601890afd80709")
+    );
+    assert_eq!(
+        sha1(b"abc").to_vec(),
+        unhex("a9993e364706816aba3e25717850c26c9cd0d89d")
+    );
+}
+
+#[test]
+fn nsec3_hash_iteration_math_is_pinned_to_sha1() {
+    // NOTE: the external RFC 5155 Appendix-A vector is deliberately NOT
+    // embedded: this build machine's network is behind the whitelist
+    // plane the daemon protects, and the remembered parameters could
+    // not be verified offline (a memory-based vector that FAILS is
+    // worse than none — it teaches the wrong hash). The pin instead:
+    // the iteration math against the RFC 3174-verified sha1 —
+    // iterations=0 is exactly sha1(canonical+salt), and iterations=N
+    // is the N-fold composition. The canonical RFC 5155 vector should
+    // be re-added once the fetch path recovers.
+    assert_eq!(
+        nsec3_hash("x.w.example", &[0xAA, 0xBB, 0xCC], 0),
+        sha1(&{
+            let mut d = encode_name_canonical("x.w.example");
+            d.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+            d
+        }),
+        "iterations=0 == sha1(canonical ++ salt)"
+    );
+    let one = {
+        let first = sha1(&{
+            let mut d = encode_name_canonical("x.w.example");
+            d.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+            d
+        });
+        sha1(&{
+            let mut d = first.to_vec();
+            d.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+            d
+        })
+    };
+    assert_eq!(nsec3_hash("x.w.example", &[0xAA, 0xBB, 0xCC], 1), one,
+        "iterations=1 == sha1(first ++ salt)");
+    assert_ne!(
+        nsec3_hash("x.w.example", &[0xAA, 0xBB, 0xCC], 1),
+        nsec3_hash("x.w.example", &[0xAA, 0xBB, 0xCC], 12),
+        "the iteration count must actually change the hash"
+    );
+}
+
+#[test]
+fn b32hex_decode_round_trip() {
+    // "0p9mhaveqvm6t7vbl5lop2u3t2rp3tom" = 32 hex-chars = 20 bytes
+    assert_eq!(b32hex_decode("0p9mhaveqvm6t7vbl5lop2u3t2rp3tom").unwrap().len(), 20);
+    assert_eq!(b32hex_decode("00").unwrap(), vec![0u8]); // 2 chars = 10 bits → 1 byte
+    assert!(b32hex_decode("018W").is_none(), "W is not in the extended-hex alphabet (0-9A-V)");
+    assert_eq!(b32hex_decode("018V").unwrap().len(), 2, "4 chars = 20 bits → 2 bytes (V is in the extended-hex alphabet)");
+}
+
+#[test]
+fn nsec_type_bitmap_proves_no_ds() {
+    // window 0, 1 byte, NS(2)+SOA(6) set, DS(43) beyond the byte → absent
+    let no_ds = [0u8, 1, 0x22];
+    assert!(nsec_proves_no_ds(&no_ds));
+    assert!(nsec_type_exists(&no_ds, 2), "NS present");
+    assert!(nsec_type_exists(&no_ds, 6), "SOA present");
+    assert!(!nsec_type_exists(&no_ds, 43), "DS absent");
+    // a bitmap WITH the DS bit (len 6 covers type 43): delegation WITH DS
+    let with_ds = [0u8, 6, 0x22, 0x00, 0x00, 0x00, 0x00, 0x10]; // DS=43 → byte 5, bit 3
+    assert!(!nsec_proves_no_ds(&with_ds));
+    assert!(nsec_type_exists(&with_ds, 43), "DS present");
+    // malformed bitmap lengths: "not present"
+    assert!(!nsec_type_exists(&[0u8, 0, 0xFF], 2));
+}
+
+/// A NODATA DS answer for `child` whose AUTHORITY carries ONE NSEC
+/// record (owner inside the parent zone), signed by `sign_key_rdata`'s
+/// key — the RFC 4035 §3.1.3.1 shape.
+fn nsec_denial_response(
+    child: &str,
+    nsec_owner: &str,
+    next_name: &str,
+    sk: &p256::ecdsa::SigningKey,
+    signer_rdata: &[u8],
+) -> Vec<u8> {
+    let type_bits: Vec<u8> = vec![0, 1, 0x22]; // NS + SOA, no DS
+    let mut nsec_rdata = encode_name_canonical(next_name);
+    nsec_rdata.extend_from_slice(&type_bits);
+    let nsec_owner = format!("{nsec_owner}");
+    let rrset = vec![(nsec_owner.clone(), TYPE_NSEC, nsec_rdata.clone())];
+    let sig = sign_rrset(sk,
+        (TYPE_NSEC, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000, key_tag(signer_rdata)),
+        "test", &rrset);
+    let mut rrsig_rdata = Vec::new();
+    rrsig_rdata.extend_from_slice(&TYPE_NSEC.to_be_bytes());
+    rrsig_rdata.push(ALG_ECDSAP256SHA256);
+    rrsig_rdata.push(2);
+    rrsig_rdata.extend_from_slice(&TTL.to_be_bytes());
+    rrsig_rdata.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&key_tag(signer_rdata).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&encode_name_canonical("test"));
+    rrsig_rdata.extend_from_slice(&sig);
+    let mut out = header(0); // an = 0
+    out[8] = 0; out[9] = 2; // AUTHORITY: NSEC + RRSIG
+    out.extend_from_slice(&question(child, TYPE_DS));
+    out.extend_from_slice(&wire_rr(&nsec_owner, TYPE_NSEC, TTL, &nsec_rdata));
+    out.extend_from_slice(&wire_rr(&nsec_owner, TYPE_RRSIG, TTL, &rrsig_rdata));
+    out
+}
+
+#[test]
+fn authenticated_nsec_no_ds_learns_insecure() {
+    let mut fx = build_fixture();
+    // the parent "test" zone's NSEC chain: alpha.test < example.test < omega.test
+    fx.answers.insert(
+        "example.test|43".to_string(),
+        nsec_denial_response("example.test", "alpha.test", "omega.test",
+            &p256_key([0xBD; 32]), // the test ZSK — the parent's signer
+            &p256_dnskey_rdata_for(0xBD, 256)),
+    );
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        ZoneTrust::Insecure,
+        "an AUTHENTICATED no-DS proof → insecure (learn, with proof)"
+    );
+}
+
+#[test]
+fn forged_nsec_denial_is_refused() {
+    let mut fx = build_fixture();
+    // the NSEC signed by the CHILD-side key (example ZSK) instead of the
+    // parent's — a forgery the parent's keys cannot verify
+    fx.answers.insert(
+        "example.test|43".to_string(),
+        nsec_denial_response("example.test", "alpha.test", "omega.test",
+            &p256_key([0xCD; 32]),
+            &p256_dnskey_rdata_for(0xCD, 256)),
+    );
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    match fx.validator.zone_trust("example.test", now_secs(), &mut fetch) {
+        ZoneTrust::Bogus(why) => assert!(
+            why.contains("DS denial") && why.contains("NSEC"),
+            "the refusal should name the forged proof: {why}"
+        ),
+        other => panic!("a forged denial is tampering evidence: {:?}", other),
+    }
+}
+
+#[test]
+fn nsec3_optout_denial_learns_insecure() {
+    // NSEC3 with the opt-out flag: the covering record authenticates an
+    // insecure delegation WITHOUT the DS bit (RFC 5155 §6 — what
+    // opt-out exists for)
+    let mut fx = build_fixture();
+    let salt = vec![0x01, 0x02, 0x03];
+    let iter = 5u16;
+    // craft the NSEC3 record whose hashed OWNER covers example.test:
+    // owner_hash < hash(example.test) < next_hashed
+    let zh = nsec3_hash("example.test", &salt, iter);
+    let mut owner_hash = zh.clone();
+    for b in owner_hash.iter_mut().rev() {
+        if *b > 0 { *b -= 1; break; }
+        *b = 0xFF;
+    }
+    let mut next_hashed = zh.clone();
+    for b in next_hashed.iter_mut() {
+        if *b < 0xFF { *b += 1; break; }
+        *b = 0;
+    }
+    let type_bits: Vec<u8> = vec![0, 1, 0x22]; // NS+SOA, no DS
+    let mut nsec3_rdata = Vec::new();
+    nsec3_rdata.push(NSEC3_ALG_SHA1);
+    nsec3_rdata.push(NSEC3_FLAG_OPT_OUT);
+    nsec3_rdata.extend_from_slice(&iter.to_be_bytes());
+    nsec3_rdata.push(salt.len() as u8);
+    nsec3_rdata.extend_from_slice(&salt);
+    nsec3_rdata.push(next_hashed.len() as u8);
+    nsec3_rdata.extend_from_slice(&next_hashed);
+    nsec3_rdata.extend_from_slice(&type_bits);
+    // the owner name on the wire = base32hex(owner_hash) (20 bytes →
+    // exactly 32 chars, no padding)
+    let owner_label = format!("{}.test", b32hex_encode(&owner_hash));
+    let rrset = vec![(owner_label.clone(), TYPE_NSEC3, nsec3_rdata.clone())];
+    let sig = sign_rrset(&p256_key([0xBD; 32]),
+        (TYPE_NSEC3, ALG_ECDSAP256SHA256, 2, TTL, now_secs() + 100_000, now_secs() - 1000,
+         key_tag(&p256_dnskey_rdata_for(0xBD, 256))),
+        "test", &rrset);
+    let mut rrsig_rdata = Vec::new();
+    rrsig_rdata.extend_from_slice(&TYPE_NSEC3.to_be_bytes());
+    rrsig_rdata.push(ALG_ECDSAP256SHA256);
+    rrsig_rdata.push(2);
+    rrsig_rdata.extend_from_slice(&TTL.to_be_bytes());
+    rrsig_rdata.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&key_tag(&p256_dnskey_rdata_for(0xBD, 256)).to_be_bytes());
+    rrsig_rdata.extend_from_slice(&encode_name_canonical("test"));
+    rrsig_rdata.extend_from_slice(&sig);
+    let mut out = header(0);
+    out[8] = 0; out[9] = 2;
+    out.extend_from_slice(&question("example.test", TYPE_DS));
+    out.extend_from_slice(&wire_rr(&owner_label, TYPE_NSEC3, TTL, &nsec3_rdata));
+    out.extend_from_slice(&wire_rr(&owner_label, TYPE_RRSIG, TTL, &rrsig_rdata));
+    fx.answers.insert("example.test|43".to_string(), out);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        ZoneTrust::Insecure,
+        "an authenticated OPT-OUT no-DS proof → insecure (RFC 5155 §6)"
+    );
+}
