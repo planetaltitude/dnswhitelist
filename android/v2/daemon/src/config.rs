@@ -274,8 +274,13 @@ pub fn embedded(handoff: &str, state: &str) -> Config {
         handoff_dir: handoff.into(),
         state_dir: state.into(),
         max_entries: 500,
-        rate_limit_qps: 25,
-        rate_limit_burst: 10,
+        // raised from 25/10: a real browser-class client fires parallel
+        // A/AAAA bursts that blew the old burst instantly (the observed
+        // 'rate limited 13 queries in the last 60s' + the slow-tether
+        // report); the spoof-flood defense remains the udp_workers cap
+        // + the pair-table caps — the limiter is for runaway clients
+        rate_limit_qps: 100,
+        rate_limit_burst: 100,
         max_tcp_clients: 32,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true, // probed at startup anyway
@@ -993,8 +998,13 @@ pub fn test_cfg() -> Config {
         handoff_dir: String::new(),
         state_dir: String::new(),
         max_entries: 500,
-        rate_limit_qps: 25,
-        rate_limit_burst: 10,
+        // raised from 25/10: a real browser-class client fires parallel
+        // A/AAAA bursts that blew the old burst instantly (the observed
+        // 'rate limited 13 queries in the last 60s' + the slow-tether
+        // report); the spoof-flood defense remains the udp_workers cap
+        // + the pair-table caps — the limiter is for runaway clients
+        rate_limit_qps: 100,
+        rate_limit_burst: 100,
         max_tcp_clients: 32,
         teardown_policy: "fail_closed".to_string(),
         comment_mark: true,

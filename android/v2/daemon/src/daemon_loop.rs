@@ -2078,6 +2078,10 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 /// SO_BINDTODEVICE works on both).
 fn serve_udp_loop(cfg: &Config, shared: &Arc<Shared>, server: UdpServer, label: &str) {
     shared.log(format!(
+        "[*] dnssec validation: {} (the DO bit forced on forwarded A queries)",
+        if cfg.dnssec_validation { "ON" } else { "OFF" }
+    ));
+    shared.log(format!(
         "[*] UDP resolver listening on :{}{}",
         cfg.proxy_listen_port,
         if label.is_empty() {
@@ -2499,6 +2503,21 @@ pub fn run_query_split(
             // the pair-path validator needs; responses without it are
             // served exactly as before (no requirement).
             let query = crate::upstream::ensure_edns_do(query, shared.cfg.dnssec_validation);
+            // THE FORCE AUDIT: when validation is on, a forwarded A query
+            // MUST carry an EDNS OPT (client-provided with the DO bit set,
+            // or the appended one). Absent = the relay failed for this
+            // shape — log it (the upstream then answers UNSIGNED and the
+            // known-signed refusals fire; the 2026-12-22 19:10 github.com
+            // case). The client's query len is what the listener logged.
+            if shared.cfg.dnssec_validation && qtype == crate::dns_wire::TYPE_A && query.len() >= 12 {
+                let arcount = u16::from_be_bytes([query[10], query[11]]);
+                if arcount == 0 {
+                    (shared.log)(format!(
+                        "[!] dnssec force: the forwarded A query carries NO EDNS OPT (forwarded len {}) — the upstream will answer unsigned",
+                        query.len()
+                    ));
+                }
+            }
             match crate::upstream::query_upstream(upstream, &query) {
                 Some(up) => {
                     // THE V6 AAAA POLICY: AAAA answers are served only to
