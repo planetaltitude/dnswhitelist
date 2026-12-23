@@ -1201,22 +1201,25 @@ mod real_world {
         let validator = DnssecValidator::new(); // the PRODUCTION anchors
         let chain: HashMap<(String, u16), Vec<u8>> = captured_chain()
             .into_iter()
-            .map(|(n, t, b)| ((n.to_string(), t), b))
+            .map(|(n, t, b)| ((n.to_string(), t), unhex(&String::from_utf8_lossy(&b))))
             .collect();
         let mut fetch = |q: &[u8]| {
             let parsed = parse_query(q)?;
             let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
             chain.get(&(name.to_string(), parsed.qtype)).cloned()
         };
-        let (answer_name, answer_qtype, _) = captured_chain().iter().find(|c| c.1 == 1 && c.0 == "mullvad.net").unwrap().clone();
-        let answer = chain.get(&(answer_name.to_string(), answer_qtype)).unwrap().clone();
+        // the per-zone trust walk, DEBUGGED: each level's verdict printed
         {
             let root_bytes = chain.get(&(".".to_string(), 48)).unwrap();
             let msg = parse_message(root_bytes);
-            eprintln!("DBG root parse: rcode={} an={} ns={} records={}", msg.rcode, msg.answer.len(), msg.authority.len(), msg.answer.iter().filter(|r| r.rr_type == 48).count());
-            for r in msg.answer.iter().take(6) {
-                eprintln!("  owner={:?} type={} rdlen={}", r.owner, r.rr_type, r.rdata.len());
-            }
+            eprintln!(
+                "DBG root fixture: {}B hex-head={} rcode={} an={} parsed_dnskeys={}",
+                root_bytes.len(),
+                root_bytes.iter().map(|b| format!("{:02x}", b)).collect::<String>()[..40].to_string(),
+                msg.rcode,
+                msg.answer.len(),
+                msg.answer.iter().filter(|r| r.rr_type == 48).count()
+            );
         }
         for zone in [".", "net", "mullvad.net"] {
             let mut f2 = |q: &[u8]| {
@@ -1225,8 +1228,14 @@ mod real_world {
                 chain.get(&(name.to_string(), parsed.qtype)).cloned()
             };
             let vt = validator.zone_trust(zone, CAPTURE_EPOCH, &mut f2);
-            eprintln!("DBG zone_trust({zone}) = {:?}", vt);
+            eprintln!("DBG zone_trust({}) = {:?}", zone, vt);
         }
+        let (answer_name, answer_qtype, _) = captured_chain()
+            .iter()
+            .find(|c| c.1 == 1 && c.0 == "mullvad.net")
+            .unwrap()
+            .clone();
+        let answer = chain.get(&(answer_name.to_string(), answer_qtype)).unwrap().clone();
         let verdict = validator.validate(&answer, "mullvad.net", CAPTURE_EPOCH, &mut fetch);
         assert_eq!(
             verdict,
@@ -1234,6 +1243,7 @@ mod real_world {
             "the REAL mullvad.net chain (real signatures, the REAL root anchor) must validate end-to-end"
         );
     }
+
 }
 
 mod integration {

@@ -41,6 +41,7 @@
 //! dominates any first-seen validation.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -219,6 +220,7 @@ pub fn parse_message(data: &[u8]) -> ParsedMessage {
     }
     out
 }
+
 
 /// Skip a wire name (labels or compression pointers, jump-guarded);
 /// returns the offset PAST the name.
@@ -682,6 +684,23 @@ pub struct DnssecValidator {
     /// (production). Tests inject synthetic anchors so a full
     /// DS→DNSKEY chain can be exercised without the real root.
     anchors_multi: Vec<DsRecord>,
+    /// THE FLAKY-UPSTREAM TRACKING: per zone, how many times a
+    /// KNOWN-SIGNED zone answered WITHOUT signatures (the flip). At
+    /// FLAKY_FLIP_LIMIT the zone degrades to the soft posture (the
+    /// unsigned answers learn, logged) — a flaky upstream (the pool
+    /// inconsistently serving RRSIGs) must not make whitelisted domains
+    /// permanently dead. The degrade is LOUD (the caller logs it).
+    flips: Mutex<HashMap<String, u32>>,
+    flaky_zones: Mutex<std::collections::HashSet<String>>,
+    /// THE KNOWN-SIGNED POLICY: strict (default) = a KNOWN-SIGNED zone
+    /// answering WITHOUT signatures is refused (fail-closed); soft = the
+    /// unsigned answers learn (the availability posture — the strip
+    /// attack on a known-signed zone would then learn the poisoned
+    /// pairs). Set from the config's DNSSEC_KNOWN_SIGNED_POLICY.
+    pub strict_known_signed: bool,
+    /// The degrade/flip log sink (the caller's log fn; a pure default
+    /// for tests).
+    pub log_flip: Arc<dyn Fn(String) + Send + Sync>,
 }
 
 const TTL_FLOOR: u32 = 300;
@@ -697,6 +716,10 @@ impl DnssecValidator {
     pub fn new() -> Self {
         DnssecValidator {
             zones: Mutex::new(HashMap::new()),
+            flips: Mutex::new(HashMap::new()),
+            flaky_zones: Mutex::new(std::collections::HashSet::new()),
+            strict_known_signed: true,
+            log_flip: Arc::new(|_| {}),
             anchors_multi: Vec::new(),
         }
     }
@@ -713,6 +736,10 @@ impl DnssecValidator {
     pub fn new_with_anchors(anchors: Vec<DsRecord>) -> Self {
         DnssecValidator {
             zones: Mutex::new(HashMap::new()),
+            flips: Mutex::new(HashMap::new()),
+            flaky_zones: Mutex::new(std::collections::HashSet::new()),
+            strict_known_signed: true,
+            log_flip: Arc::new(|_| {}),
             anchors_multi: anchors,
         }
     }
@@ -1098,7 +1125,32 @@ impl DnssecValidator {
             return Verdict::Bogus(last_err);
         }
         // NO RRSIG on the answer: is any ancestor a KNOWN signed zone?
+        // THE FLIP TRACKING: each refusal counts; at FLAKY_FLIP_LIMIT
+        // the zone degrades (the flaky-upstream posture — the unsigned
+        // answers learn, loudly logged). The strict knob never degrades.
         if let Some(zone) = self.known_signed_ancestor(qname) {
+            if self.strict_known_signed {
+                return Verdict::Bogus(format!(
+                    "signed zone {zone} answered without signatures (stripped RRSIGs?)"
+                ));
+            }
+            let flips = {
+                let mut map = self.flips.lock().unwrap();
+                let count = map.entry(zone.clone()).or_insert(0);
+                *count += 1;
+                *count
+            };
+            if flips >= FLAKY_FLIP_LIMIT && !self.flaky_zones.lock().unwrap().contains(zone.as_str()) {
+                self.flaky_zones.lock().unwrap().insert(zone.clone());
+                (self.log_flip)(format!(
+                    "[!] DNSSEC: zone {zone} flipped signed/unsigned {flips} times — \
+the upstream is inconsistently serving RRSIGs; the zone degrades to \
+the soft posture (the unsigned answers learn, LOUDLY logged)"
+                ));
+            }
+            if self.flaky_zones.lock().unwrap().contains(zone.as_str()) {
+                return Verdict::Insecure;
+            }
             return Verdict::Bogus(format!(
                 "signed zone {zone} answered without signatures (stripped RRSIGs?)"
             ));
@@ -1497,6 +1549,11 @@ pub fn build_query(zone: &str, qtype: u16) -> Vec<u8> {
 pub const TYPE_NSEC3: u16 = 50;
 pub const NSEC3_FLAG_OPT_OUT: u8 = 0x01;
 pub const NSEC3_ALG_SHA1: u8 = 1;
+
+/// THE FLAKY-FLIP LIMIT: a known-signed zone flipping this many times
+/// degrades to the soft posture (the unsigned answers learn). 3 flips
+/// = a pattern, not a one-off.
+pub const FLAKY_FLIP_LIMIT: u32 = 3;
 
 /// THE CLOCK-SKEW TOLERANCE (RFC 6781 §5.2 convention): validators
 /// accept signatures whose inception/expiration windows are off by a
