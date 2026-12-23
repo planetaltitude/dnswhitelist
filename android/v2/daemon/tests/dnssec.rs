@@ -1023,14 +1023,13 @@ fn inception_in_the_future_is_bogus() {
 }
 
 #[test]
-fn cname_chain_answer_adjudicates_on_the_a_rrset() {
+fn cname_chain_signed_links_adjudicate_and_unsigned_links_are_refused() {
     // The pair-learn path honors CNAME targets: the answer is
-    // qname CNAME target; target A + RRSIG(target,A). The validator
-    // adjudicates on the A records' OWN signer zone — the owner
-    // mismatch with the qname must not matter, and the target's
-    // signature validates exactly like a direct answer (the unsigned
-    // CNAME link is a v1 accepted gap: the A RRset's signature is what
-    // binds the IPs).
+    // qname CNAME target; target A + RRSIG(target,A). EVERY link in the
+    // chain must be signed by its own zone (RFC 4035 §5.3.2) — the
+    // unsigned alias is the forgeable part of the chain and is now
+    // REFUSED; the target's signature binds the IPs exactly like a
+    // direct answer.
     let fx = build_fixture();
     let sk = p256_key([0xCD; 32]);
     let zsk_rdata = dnskey_rdata(256, &{
@@ -1040,32 +1039,63 @@ fn cname_chain_answer_adjudicates_on_the_a_rrset() {
     let tag = key_tag(&zsk_rdata);
     let ip = [93, 184, 216, 34];
     let target = "real.example.test";
-    let rrset = vec![(target.to_string(), TYPE_A, ip.to_vec())];
-    let sig = sign_rrset(&sk,
+    let a_rrset = vec![(target.to_string(), TYPE_A, ip.to_vec())];
+    let a_sig = sign_rrset(&sk,
         (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
-        "example.test", &rrset);
-    let mut rrsig = Vec::new();
-    rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
-    rrsig.push(ALG_ECDSAP256SHA256);
-    rrsig.push(3);
-    rrsig.extend_from_slice(&TTL.to_be_bytes());
-    rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
-    rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
-    rrsig.extend_from_slice(&tag.to_be_bytes());
-    rrsig.extend_from_slice(&encode_name_canonical("example.test"));
-    rrsig.extend_from_slice(&sig);
-    let mut out = header(3);
+        "example.test", &a_rrset);
+    let mut a_rrsig = Vec::new();
+    a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    a_rrsig.push(ALG_ECDSAP256SHA256);
+    a_rrsig.push(3);
+    a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&tag.to_be_bytes());
+    a_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    a_rrsig.extend_from_slice(&a_sig);
+    // the SIGNED CNAME link
+    let cname_rdata = encode_name_canonical(target);
+    let cname_rrset = vec![("www.example.test".to_string(), TYPE_CNAME, cname_rdata.clone())];
+    let cname_sig = sign_rrset(&sk,
+        (TYPE_CNAME, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &cname_rrset);
+    let mut cname_rrsig = Vec::new();
+    cname_rrsig.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+    cname_rrsig.push(ALG_ECDSAP256SHA256);
+    cname_rrsig.push(3);
+    cname_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    cname_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    cname_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    cname_rrsig.extend_from_slice(&tag.to_be_bytes());
+    cname_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    cname_rrsig.extend_from_slice(&cname_sig);
+    // the POSITIVE: the signed chain → Secure
+    let mut out = header(4);
     out.extend_from_slice(&question("www.example.test", TYPE_A));
-    out.extend_from_slice(&wire_rr("www.example.test", 5 /*CNAME*/, 300,
-        &encode_name_canonical(target)));
+    out.extend_from_slice(&wire_rr("www.example.test", 5 /*CNAME*/, 300, &cname_rdata));
+    out.extend_from_slice(&wire_rr("www.example.test", TYPE_RRSIG, 300, &cname_rrsig));
     out.extend_from_slice(&wire_rr(target, TYPE_A, 300, &ip));
-    out.extend_from_slice(&wire_rr(target, TYPE_RRSIG, 300, &rrsig));
+    out.extend_from_slice(&wire_rr(target, TYPE_RRSIG, 300, &a_rrsig));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
         fx.validator.validate(&out, "www.example.test", now_secs(), &mut fetch),
         Verdict::Secure,
-        "a CNAME-shaped answer must adjudicate on the target's A RRset"
+        "a signed CNAME chain adjudicates on the target's A RRset"
     );
+    // the NEGATIVE: the same answer with the CNAME link UNSIGNED is the
+    // forgeable shape — refused
+    let mut unsigned_out = header(3);
+    unsigned_out.extend_from_slice(&question("www.example.test", TYPE_A));
+    unsigned_out.extend_from_slice(&wire_rr("www.example.test", 5 /*CNAME*/, 300, &cname_rdata));
+    unsigned_out.extend_from_slice(&wire_rr(target, TYPE_A, 300, &ip));
+    unsigned_out.extend_from_slice(&wire_rr(target, TYPE_RRSIG, 300, &a_rrsig));
+    match fx.validator.validate(&unsigned_out, "www.example.test", now_secs(), &mut fetch) {
+        Verdict::Bogus(why) => assert!(
+            why.contains("CNAME link"),
+            "the refusal should name the unsigned link: {why}"
+        ),
+        other => panic!("an unsigned CNAME link must be refused, got {:?}", other),
+    }
 }
 
 #[test]

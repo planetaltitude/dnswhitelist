@@ -49,6 +49,7 @@ use sha2::{Digest, Sha256};
 pub const TYPE_RRSIG: u16 = 46;
 pub const TYPE_DS: u16 = 43;
 pub const TYPE_DNSKEY: u16 = 48;
+pub const TYPE_CNAME: u16 = crate::dns_wire::TYPE_CNAME;
 pub const TYPE_NSEC: u16 = 47;
 
 pub const ALG_RSASHA256: u8 = 8;
@@ -748,6 +749,104 @@ impl DnssecValidator {
             })
             .filter_map(|r| parse_rrsig(&r.rdata))
             .collect();
+        // THE CNAME CHAIN: a positive A answer that arrived via an alias
+        // carries CNAME records — each link must be SIGNED by its own
+        // zone and the chain must terminate at the answer's A records.
+        // Unchecked, an upstream could inject "whitelisted.test CNAME
+        // attacker.test" plus a properly-signed attacker.test A record
+        // and the pair would learn the attacker's IP — the link is the
+        // forged part. (RFC 4035 §5.3.2: every RRset in an alias chain
+        // requires its own validation.)
+        let cnames: Vec<(String, String)> = msg
+            .answer
+            .iter()
+            .filter(|r| r.rr_type == TYPE_CNAME)
+            .filter_map(|r| {
+                read_name(&r.rdata, 0)
+                    .map(|(target, _)| (r.owner.clone(), target))
+            })
+            .collect();
+        if !cnames.is_empty() {
+            let a_owner = &a_rrset[0].0;
+            let mut cur = qname.to_string();
+            let mut chain: Vec<(String, String)> = Vec::new();
+            for _ in 0..cnames.len() {
+                match cnames.iter().find(|(owner, _)| *owner == cur) {
+                    Some(link) => {
+                        cur = link.1.clone();
+                        chain.push(link.clone());
+                    }
+                    None => break,
+                }
+            }
+            if cur != *a_owner {
+                return Verdict::Bogus(format!(
+                    "CNAME chain breaks: {} is not the answer's owner {}",
+                    cur, a_owner
+                ));
+            }
+            for link in &chain {
+                let link_sigs: Vec<Rrsig> = msg
+                    .answer
+                    .iter()
+                    .filter(|r| {
+                        r.rr_type == TYPE_RRSIG
+                            && r.rdata.len() >= 2
+                            && r.rdata[0..2] == TYPE_CNAME.to_be_bytes()
+                            && r.owner == link.0
+                    })
+                    .filter_map(|r| parse_rrsig(&r.rdata))
+                    .collect();
+                let mut verified = false;
+                let mut why = String::from("no signature");
+                for sig in &link_sigs {
+                    if now < sig.inception || now > sig.expiration {
+                        why = "signature outside its validity window".to_string();
+                        continue;
+                    }
+                    match self.zone_trust(&sig.signer, now, fetch) {
+                        ZoneTrust::Secure(keys) => {
+                            let rdata = msg
+                                .answer
+                                .iter()
+                                .find(|r| {
+                                    r.rr_type == TYPE_CNAME && r.owner == link.0
+                                })
+                                .map(|r| r.rdata.clone())
+                                .unwrap_or_default();
+                            let rrset =
+                                vec![(link.0.clone(), TYPE_CNAME, rdata)];
+                            if keys.iter().any(|k| verify_rrsig(sig, &rrset, k).is_ok()) {
+                                verified = true;
+                                break;
+                            }
+                            why = "no key of the signer zone verified it".to_string();
+                        }
+                        ZoneTrust::Bogus(reason) => {
+                            return Verdict::Bogus(format!(
+                                "CNAME link {}: signer zone {}",
+                                link.0, reason
+                            ));
+                        }
+                        ZoneTrust::Unresolved(reason) => {
+                            return Verdict::Unknown(format!(
+                                "CNAME link {}: {} — pair allowed (soft leg)",
+                                link.0, reason
+                            ));
+                        }
+                        ZoneTrust::Insecure => {
+                            why = "signer zone insecure (unsigned alias)".to_string();
+                        }
+                    }
+                }
+                if !verified {
+                    return Verdict::Bogus(format!(
+                        "CNAME link {} -> {}: {}",
+                        link.0, link.1, why
+                    ));
+                }
+            }
+        }
         if !rrsigs.is_empty() {
             let mut last_err = String::from("no usable signature");
             for rrsig in &rrsigs {
