@@ -140,17 +140,6 @@ fn header(query_id: u16, flags: u16, qd: u16, an: u16, ns: u16, ar: u16) -> Vec<
     out
 }
 
-fn rr(name: &str, rr_type: u16, ttl: u32, rdata: &[u8]) -> Option<Vec<u8>> {
-    let encoded = encode_name(name)?;
-    let mut out = encoded;
-    out.extend_from_slice(&rr_type.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes()); // class IN
-    out.extend_from_slice(&ttl.to_be_bytes());
-    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    out.extend_from_slice(rdata);
-    Some(out)
-}
-
 /// The shared answer-record walk behind the A and AAAA extractors:
 /// header/question validation, then the ANSWER section walked
 /// record-by-record (CNAME chains collected, the qname owner
