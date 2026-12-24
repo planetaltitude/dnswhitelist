@@ -45,9 +45,27 @@ jobs:
       - name: Install the Android NDK
         run: |
           ver="${{ github.event.inputs.ndk-version || '27.2.12479018' }}"
-          wget -q "https://dl.google.com/android/repository/android-ndk-${ver}-linux.zip"
+          # THE PINNED NDK — byte-identical to the local build's (r27c =
+          # 27.2.12479018). Prefer the runner image's preinstalled NDK
+          # (same version, no 600MB download); fall back to the
+          # canonical dl.google.com zip. The zip's top-level directory
+          # name has varied across releases (r-names vs version
+          # numbers) — DISCOVER it instead of guessing, and verify the
+          # version from source.properties.
+          if [ -d "$ANDROID_HOME/ndk/$ver" ]; then
+            echo "NDK_DIR=$ANDROID_HOME/ndk/$ver" >> "$GITHUB_ENV"
+            echo "using the preinstalled NDK: $ANDROID_HOME/ndk/$ver"
+            exit 0
+          fi
+          echo "preinstalled NDKs: $(ls "$ANDROID_HOME/ndk/" 2>/dev/null || echo none)"
+          wget --timeout=120 "https://dl.google.com/android/repository/android-ndk-${ver}-linux.zip" \
+            || { echo "the NDK download failed — dl.google.com unreachable or the URL is stale"; exit 1; }
           unzip -q "android-ndk-${ver}-linux.zip"
-          echo "NDK_DIR=$PWD/android-ndk-${ver}" >> "$GITHUB_ENV"
+          dir=$(find . -maxdepth 1 -type d -name "android-ndk-*" | head -1)
+          [ -n "$dir" ] || { echo "the NDK zip extracted no android-ndk-* directory"; exit 1; }
+          grep -q "Pkg.Revision = $ver" "$dir/source.properties" \
+            || { echo "the extracted NDK is not $ver:"; grep Pkg.Revision "$dir/source.properties"; exit 1; }
+          echo "NDK_DIR=$PWD/$dir" >> "$GITHUB_ENV"
 
       - name: Rebuild the daemon from source (deterministic flags)
         run: |
