@@ -650,10 +650,6 @@ pub enum ZoneTrust {
 enum CachedZone {
     Secure { keys: Vec<DnskeyRecord>, until: Instant },
     Insecure { until: Instant },
-    /// A chain that could not be RETRIEVED — cached SHORT (an outage
-    /// or a hostile upstream must not turn every query into a re-probe:
-    /// that would be an amplification DoS on our own resolver path).
-    Unresolved { until: Instant },
     /// Positive tampering evidence — cached SHORT too: refusing
     /// continues without re-walking (no amplification), and a fix on
     /// the wire is picked up within the window.
@@ -872,7 +868,6 @@ impl DnssecValidator {
             match cached {
                 CachedZone::Secure { until, .. }
                 | CachedZone::Insecure { until }
-                | CachedZone::Unresolved { until }
                 | CachedZone::Bogus { until } => *until = past,
             }
         }
@@ -884,7 +879,6 @@ impl DnssecValidator {
             // expired entries read as absent — resolve_zone re-runs
             Some(c @ CachedZone::Secure { until, .. })
             | Some(c @ CachedZone::Insecure { until })
-            | Some(c @ CachedZone::Unresolved { until })
             | Some(c @ CachedZone::Bogus { until })
                 if *until > Instant::now() =>
             {
@@ -1351,7 +1345,6 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         let until = match map.get(zone) {
             Some(CachedZone::Secure { until, .. })
             | Some(CachedZone::Insecure { until })
-            | Some(CachedZone::Unresolved { until })
             | Some(CachedZone::Bogus { until }) => *until,
             None => return None,
         };
@@ -1369,9 +1362,6 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
             return match cached {
                 CachedZone::Secure { keys, .. } => ZoneTrust::Secure(keys),
                 CachedZone::Insecure { .. } => ZoneTrust::Insecure,
-                CachedZone::Unresolved { .. } => {
-                    ZoneTrust::Unresolved("chain unresolved (cached)".to_string())
-                }
                 CachedZone::Bogus { .. } => {
                     ZoneTrust::Bogus("chain bogus (cached)".to_string())
                 }
