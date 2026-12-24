@@ -40,7 +40,7 @@ echo "[*] Building APK (./gradlew assembleDebug)..."
 # (IncrementalSplitterRunnable FAILED — observed 2026-12-23 when a
 # stopped build was resumed alongside a fresh one). Serialize on the
 # same lockfile release.sh uses.
-( exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$APP_DIR" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleDebug )
+( exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$APP_DIR" && ./gradlew --stop >/dev/null 2>&1; ./gradlew --no-daemon assembleDebug )
 
 APK="$APP_DIR/app/build/outputs/apk/debug/app-debug.apk"
 [ -f "$APK" ] || { echo "[!] APK missing: $APK"; exit 1; }
