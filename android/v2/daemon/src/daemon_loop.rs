@@ -438,6 +438,26 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
         "v4",
         vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()],
     ));
+    // THE MANGLE CONFINEMENT'S CHAINS: deleted with the rest (the OFF
+    // state opens the tether — the confinement has no owner left).
+    ipt.run_gated(&(
+        "v4",
+        vec![
+            "-t".into(),
+            "mangle".into(),
+            "-X".into(),
+            crate::iptables::MANGLE_CONFINE_CHAIN.into(),
+        ],
+    ));
+    ipt.run_gated(&(
+        "v4",
+        vec![
+            "-t".into(),
+            "mangle".into(),
+            "-X".into(),
+            crate::iptables::MANGLE_VET_CHAIN.into(),
+        ],
+    ));
 
     // 3b. fail_open only: sweep rules we own that live INLINE in shared
     //     chains (pre-4-chain generations survive the flush/delete).
@@ -591,19 +611,6 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     if lane == RestartLane::FinalStop {
         ipt.run_gated(&("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
         ipt.run_gated(&("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
-        // THE DNS ALIVENESS GATE'S REMOVAL: the OFF state opens the
-        // tether's DNS (the user disable = the unfiltered posture) —
-        // the mangle gate rules die with it. The shapes mirror
-        // build_iptables_commands's inserts.
-        for iface in &cfg.tether_interfaces {
-            for proto in ["udp", "tcp"] {
-                ipt.run_gated(&("v4", vec![
-                    "-t".into(), "mangle".into(), "-D".into(), "PREROUTING".into(),
-                    "-i".into(), iface.clone(), "-p".into(), proto.to_string(),
-                    "--dport".into(), "53".to_string(),
-                ]));
-            }
-        }
         (ipt.log)("[*] FORWARD base policy restored to ACCEPT (final stop)".to_string());
     }
 
@@ -704,6 +711,15 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
     for c in crate::iptables::GUARD_CHAINS {
         ipt.run_gated(&("v4", vec!["-N".into(), c.into()]));
         ipt.run_gated(&("v6", vec!["-N".into(), c.into()]));
+    }
+    // THE MANGLE CONFINEMENT'S CHAINS (the v4 only — the v6 plane's
+    // REJECT posture governs v6): the -N preconditions for the restore
+    // stream's :declarations (the -F rides in-stream).
+    for c in [
+        crate::iptables::MANGLE_CONFINE_CHAIN,
+        crate::iptables::MANGLE_VET_CHAIN,
+    ] {
+        ipt.run_gated(&("v4", vec!["-N".into(), c.into()]));
     }
     for (table, c) in [("filter", in_chain), ("nat", nat_chain), ("raw", raw_chain)] {
         let args: Vec<String> = if table == "filter" {

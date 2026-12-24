@@ -873,8 +873,28 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
         cmd.extend(["-j".to_string(), CONNMARK_OK_CHAIN.to_string()]);
         cmds.push(cmd);
     }
+    // THE MANGLE MIRROR: the pair grant exists at the unshadowable
+    // layer too — the same -s/-d pair legs. A shadow window (vpnhotspot's
+    // ACCEPTs above the filter rules) cannot let one client ride
+    // another's grant: the cross-client packet misses BOTH mirrors and
+    // dies at the confinement's tail DROP. ONE rule per pair (outside
+    // the spec loop — the mirror is per-pair, not per-spec).
+    let mut mirror = vec![
+        "-t".to_string(),
+        "mangle".to_string(),
+        "-A".to_string(),
+        MANGLE_VET_CHAIN.to_string(),
+        "-s".to_string(),
+        client_ip.to_string(),
+        "-d".to_string(),
+        resolved_ip.to_string(),
+    ];
+    mirror.extend(comment_args(cfg));
+    mirror.extend(["-j".to_string(), "RETURN".to_string()]);
+    cmds.push(mirror);
     cmds
 }
+
 
 /// Per-proto pair DELETES for an LRU-evicted pair: the exact -D of
 /// each build_pair_commands insert. Deletion is -C-gated at the
@@ -1477,6 +1497,74 @@ pub fn build_setup_stream_gen(
             raw_ops.push(a.join(" "));
         }
     }
+    // THE MANGLE CONFINEMENT: the chain pair (CONFINE + the VET
+    // sub-chain), declared (flush) and built in the SAME atomic stream
+    // as everything else. THE BODY's order: the DHCP RETURN, the
+    // established RETURN, the local-subnet RETURNs, → the VET chain
+    // (the pair-grant mirrors live there, appended by the pair
+    // lifecycle), → the tail DROP. A tether packet that matches none of
+    // the RETURNs dies HERE — before the filter table, before
+    // vpnhotspot's ACCEPTs, unshadowable.
+    let mut mangle_ops: Vec<String> = Vec::new();
+    mangle_ops.push(format!(":{} - [0:0]", MANGLE_CONFINE_CHAIN));
+    mangle_ops.push(format!(":{} - [0:0]", MANGLE_VET_CHAIN));
+    // the clients' DHCP requests survive the confinement
+    mangle_ops.push(format!(
+        "-A {} -p udp --dport 67 {} -j RETURN",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" ")
+    ));
+    // the pre-vetted flows continue (the pair-granted connections'
+    // established packets ride the connmark the filter's grants wrote)
+    mangle_ops.push(format!(
+        "-A {} -m conntrack --ctstate ESTABLISHED,RELATED {} -j RETURN",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" ")
+    ));
+    // the local traffic (the gateway/the DNS delivery/the
+    // client-to-client) stays in the AP-isolate's domain
+    for sub in &cfg.tether_subnets {
+        mangle_ops.push(format!(
+            "-A {} -d {} {} -j RETURN",
+            MANGLE_CONFINE_CHAIN,
+            sub,
+            comment_args(cfg).join(" ")
+        ));
+    }
+    // the pair-grant mirrors: appended by the pair lifecycle (-A into
+    // the VET chain — no position dance; the fall-through returns here
+    // and dies at the tail)
+    mangle_ops.push(format!(
+        "-A {} {} -j {}",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" "),
+        MANGLE_VET_CHAIN
+    ));
+    // THE TAIL: everything un-RETURNed dies before the filter table
+    mangle_ops.push(format!(
+        "-A {} {} -j DROP",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" ")
+    ));
+    // the jumps: per tether iface, at position 1 (the earliest in the
+    // mangle PREROUTING — the confinement judges before anything else
+    // in the mangle plane)
+    for iface in &cfg.tether_interfaces {
+        let mut jump = vec![
+            "-I".to_string(),
+            "PREROUTING".to_string(),
+            "1".to_string(),
+            "-i".to_string(),
+            iface.clone(),
+        ];
+        jump.extend(comment_args(cfg));
+        jump.extend([
+            "-j".to_string(),
+            MANGLE_CONFINE_CHAIN.to_string(),
+        ]);
+        mangle_ops.push(jump.join(" "));
+    }
+
     if !raw_ops.is_empty() {
         // THE IN-STREAM -F IS THE ATOMIC SWAP: the -F inside the SAME
         // restore commit that installs the fresh rules — the restart
@@ -1637,6 +1725,7 @@ pub fn build_setup_stream_gen(
 
     let mut out = String::new();
     out.push_str(&restore_block("raw", &raw_ops));
+    out.push_str(&restore_block("mangle", &mangle_ops));
     out.push_str(&restore_block("nat", &nat_ops));
     out.push_str(&restore_block("filter", &filter_ops));
     out
@@ -2205,6 +2294,19 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
 /// The connmark mask (bits 26-29) and the gen-bearing chain name.
 pub const CONNMARK_GEN_MASK: &str = "0x3C000000";
 pub const CONNMARK_OK_CHAIN: &str = "WHITELIST_OK";
+/// THE MANGLE CONFINEMENT (the unshadowable layer): the mangle
+/// table's PREROUTING hook runs at priority -150 — BEFORE the filter
+/// table's hooks — so a DROP here kills the packet before ANY
+/// filter-table rule, and vpnhotspot's filter-plane ACCEPTs (re-inserted
+/// above our rules at every iface cycle) cannot shadow it. vpnhotspot
+/// writes filter/nat only: this layer's only writer is the daemon.
+/// THE CONFINE chain: the static posture (the DHCP/the established/
+/// the local RETURNs, then the tail DROP). THE VET chain: the PAIR
+/// GRANTS mirrored at this layer (-s client -d ip) — the pair's BOTH
+/// legs, so a shadow window cannot let one client ride another's
+/// grant: the cross-client packet falls to the tail DROP HERE.
+pub const MANGLE_CONFINE_CHAIN: &str = "WHITELIST_MANGLE";
+pub const MANGLE_VET_CHAIN: &str = "WHITELIST_MVET";
 
 /// Process-global CURRENT generation (set once per bring-up by
 /// init_firewall before the stream builders run; read by tail_rules and
@@ -2533,59 +2635,6 @@ pub fn build_iptables_commands_with_ipsets(
     cmds.push(("v4", jump_check));
     cmds.push(("v4", jump_insert));
 
-    // THE DNS ALIVENESS GATE (the mangle socket-match): the REDIRECT
-    // delivers :53 to :5353 — when the daemon's LISTENER is down (a
-    // crash, the bring-up's bind window), the redirected packets hit a
-    // dead socket: ICMP-refused noise, and the REDIRECT keeps promising
-    // a daemon that isn't there. The gate: the socket match (the packet
-    // corresponds to a LIVE listening socket) → RETURN (proceed to the
-    // REDIRECT/the filter); the absence → DROP — the crash state's DNS
-    // becomes clean silence, and the gate is IN-KERNEL aliveness: no
-    // process, no probe, no timing. The DROP is inserted FIRST (-I 1),
-    // the socket rule SECOND (it lands above). xt_socket-tolerant: the
-    // kernels without the module fail these inserts (run_gated logs
-    // them) and the behavior degrades to today's ICMP-refused posture.
-    // The mangle table is the daemon's exclusive (vpnhotspot writes
-    // filter/nat only) — same persistence argument as the raw blackout.
-    for iface in &cfg.tether_interfaces {
-        for proto in ["udp", "tcp"] {
-            let mut gate_drop = vec![
-                "-t".to_string(),
-                "mangle".to_string(),
-                "-I".to_string(),
-                "PREROUTING".to_string(),
-                "1".to_string(),
-                "-i".to_string(),
-                iface.clone(),
-                "-p".to_string(),
-                proto.to_string(),
-                "--dport".to_string(),
-                "53".to_string(),
-            ];
-            gate_drop.extend(comment_args(cfg));
-            gate_drop.extend(["-j".to_string(), "DROP".to_string()]);
-            cmds.push(("v4", gate_drop));
-            let mut gate_return = vec![
-                "-t".to_string(),
-                "mangle".to_string(),
-                "-I".to_string(),
-                "PREROUTING".to_string(),
-                "1".to_string(),
-                "-i".to_string(),
-                iface.clone(),
-                "-p".to_string(),
-                proto.to_string(),
-                "--dport".to_string(),
-                "53".to_string(),
-                "-m".to_string(),
-                "socket".to_string(),
-            ];
-            gate_return.extend(comment_args(cfg));
-            gate_return.extend(["-j".to_string(), "RETURN".to_string()]);
-            cmds.push(("v4", gate_return));
-        }
-    }
-
     // Raw-table non-gateway DNS drops: emitted FIRST (pre-conntrack)
     cmds.extend(build_resolver_destination_rules(cfg));
     // Tether-INPUT baseline, then the :5353 delivery ACCEPTs
@@ -2682,46 +2731,40 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     // (parity with teardown_firewall_lane's FinalStop).
     cmds.push(("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
     cmds.push(("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
-    // THE DNS ALIVENESS GATE'S REMOVAL (the OFF state opens the DNS):
-    // the user disable restores the tether's unfiltered DNS — the gate
-    // rules die with it. The two shapes (the socket-match RETURN, the
-    // plain DROP) per iface/proto; an absent rule's -D logs a benign
-    // error (the same tolerance the other deletions use).
+    // THE MANGLE CONFINEMENT'S TEARDOWN: the jumps deleted, the chains
+    // flushed+deleted (the OFF state opens the tether).
     for iface in &cfg.tether_interfaces {
-        for proto in ["udp", "tcp"] {
-            let mut drop_rm = vec![
+        let mut jump_rm = vec![
+            "-t".to_string(),
+            "mangle".to_string(),
+            "-D".to_string(),
+            "PREROUTING".to_string(),
+            "-i".to_string(),
+            iface.clone(),
+        ];
+        jump_rm.extend(comment_args(cfg));
+        jump_rm.extend(["-j".to_string(), MANGLE_CONFINE_CHAIN.to_string()]);
+        cmds.push(("v4", jump_rm));
+    }
+    for chain in [MANGLE_CONFINE_CHAIN, MANGLE_VET_CHAIN] {
+        cmds.push((
+            "v4",
+            vec![
                 "-t".to_string(),
                 "mangle".to_string(),
-                "-D".to_string(),
-                "PREROUTING".to_string(),
-                "-i".to_string(),
-                iface.clone(),
-                "-p".to_string(),
-                proto.to_string(),
-                "--dport".to_string(),
-                "53".to_string(),
-            ];
-            drop_rm.extend(comment_args(cfg));
-            drop_rm.extend(["-j".to_string(), "DROP".to_string()]);
-            cmds.push(("v4", drop_rm));
-            let mut ret_rm = vec![
+                "-F".to_string(),
+                chain.to_string(),
+            ],
+        ));
+        cmds.push((
+            "v4",
+            vec![
                 "-t".to_string(),
                 "mangle".to_string(),
-                "-D".to_string(),
-                "PREROUTING".to_string(),
-                "-i".to_string(),
-                iface.clone(),
-                "-p".to_string(),
-                proto.to_string(),
-                "--dport".to_string(),
-                "53".to_string(),
-                "-m".to_string(),
-                "socket".to_string(),
-            ];
-            ret_rm.extend(comment_args(cfg));
-            ret_rm.extend(["-j".to_string(), "RETURN".to_string()]);
-            cmds.push(("v4", ret_rm));
-        }
+                "-X".to_string(),
+                chain.to_string(),
+            ],
+        ));
     }
     for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
         for proto in ["udp", "tcp"] {
