@@ -35,7 +35,12 @@ SO="$DAEMON_DIR/target/aarch64-linux-android/release/dns_whitelist_daemon"
 [ -f "$SO" ] || { echo "[!] daemon binary missing: $SO"; exit 1; }
 
 echo "[*] Building APK (./gradlew assembleDebug)..."
-( cd "$APP_DIR" && ./gradlew assembleDebug )
+# THE GRADLE LOCK (parity with release.sh): two builds racing the same
+# app project collide in the packaging's incremental state
+# (IncrementalSplitterRunnable FAILED — observed 2026-12-23 when a
+# stopped build was resumed alongside a fresh one). Serialize on the
+# same lockfile release.sh uses.
+( exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$APP_DIR" && ./gradlew assembleDebug )
 
 APK="$APP_DIR/app/build/outputs/apk/debug/app-debug.apk"
 [ -f "$APK" ] || { echo "[!] APK missing: $APK"; exit 1; }
