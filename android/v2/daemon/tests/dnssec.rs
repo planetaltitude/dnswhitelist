@@ -1290,6 +1290,118 @@ fn force_expiry_re_resolves_instead_of_serving_stale_keys() {
 // (the daemon's real topology: one upstream, all transports).
 // ═════════════════════════════════════════════════════════════════════
 
+/// Rebuild a canned response with every ANSWER-record TTL replaced.
+/// The RRSIG's ORIGINAL-TTL field is what verification uses, so the
+/// record TTLs are signature-independent — exactly the knob the
+/// TTL-derivation tests need. Rebuilt via parse_message (the library
+/// parser walks; the test doesn't).
+fn rebuild_with_ttl(resp: &[u8], qname: &str, qtype: u16, ttl: u32) -> Vec<u8> {
+    let msg = parse_message(resp);
+    let mut out = header(msg.answer.len() as u16);
+    out.extend_from_slice(&question(qname, qtype));
+    for r in &msg.answer {
+        out.extend_from_slice(&wire_rr(&r.owner, r.rr_type, ttl, &r.rdata));
+    }
+    out
+}
+
+/// A DS query answered NODATA (rcode 0, an=0) with an authority SOA
+/// whose MINIMUM field is `minimum` — the shape a signed parent sends
+/// for a genuinely-unsigned child; the denial's negative TTL lives in
+/// that field.
+fn ds_nodata_with_soa_minimum(zone: &str, minimum: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x8480u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // qd
+    out.extend_from_slice(&0u16.to_be_bytes()); // an
+    out.extend_from_slice(&1u16.to_be_bytes()); // ns: the SOA
+    out.extend_from_slice(&0u16.to_be_bytes()); // ar
+    out.extend_from_slice(&question(zone, TYPE_DS));
+    let z = zone.trim_end_matches('.');
+    let mut soa = name_wire(&format!("ns1.{}", z));
+    soa.extend_from_slice(name_wire(&format!("hostmaster.{}", z)).as_slice());
+    // serial refresh retry expire MINIMUM
+    soa.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4]);
+    soa.extend_from_slice(&minimum.to_be_bytes());
+    out.extend_from_slice(&wire_rr(zone, TYPE_SOA, 300, &soa));
+    out
+}
+
+#[test]
+fn secure_zone_cache_ttl_tracks_the_dnskey_answer_ttl() {
+    let mut fx = build_fixture();
+    // the fixture's example.test DNSKEY answer, re-TTL'd to 7200: the
+    // zone cache must live for the ANSWER'S OWN TTL, not a constant
+    let rebuilt = rebuild_with_ttl(&fx.answers["example.test|48"], "example.test", TYPE_DNSKEY, 7200);
+    fx.answers.insert("example.test|48".to_string(), rebuilt);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert!(matches!(
+        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        ZoneTrust::Secure(_)
+    ));
+    let got = fx.validator.cached_zone_ttl_secs("example.test").unwrap();
+    assert!(
+        (7196..=7200).contains(&got),
+        "the Secure cache TTL must track the DNSKEY answer's TTL (7200), got {got}"
+    );
+}
+
+#[test]
+fn secure_zone_cache_ttl_caps_at_one_day() {
+    let mut fx = build_fixture();
+    let rebuilt = rebuild_with_ttl(&fx.answers["example.test|48"], "example.test", TYPE_DNSKEY, 200_000);
+    fx.answers.insert("example.test|48".to_string(), rebuilt);
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert!(matches!(
+        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        ZoneTrust::Secure(_)
+    ));
+    let got = fx.validator.cached_zone_ttl_secs("example.test").unwrap();
+    assert!(
+        (86396..=86400).contains(&got),
+        "the Secure cache TTL must cap at TTL_CAP (86400), got {got}"
+    );
+}
+
+#[test]
+fn insecure_zone_cache_ttl_tracks_the_denial_soa_minimum() {
+    let mut fx = build_fixture();
+    // unsigned.test: a DS NODATA whose authority SOA advertises a
+    // 600s negative TTL — the Insecure cache must honor it
+    fx.answers
+        .insert("unsigned.test|43".to_string(), ds_nodata_with_soa_minimum("unsigned.test", 600));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.zone_trust("unsigned.test", now_secs(), &mut fetch),
+        ZoneTrust::Insecure
+    );
+    let got = fx.validator.cached_zone_ttl_secs("unsigned.test").unwrap();
+    assert!(
+        (596..=600).contains(&got),
+        "the Insecure cache TTL must track the denial SOA's minimum (600), got {got}"
+    );
+}
+
+#[test]
+fn insecure_zone_cache_ttl_floors_at_five_minutes() {
+    let mut fx = build_fixture();
+    // a pathological 5s SOA minimum: the TTL_FLOOR (300) governs —
+    // a cache that expires faster than clients retry amplifies walks
+    fx.answers
+        .insert("unsigned.test|43".to_string(), ds_nodata_with_soa_minimum("unsigned.test", 5));
+    let mut fetch = |q: &[u8]| fx.fetch(q);
+    assert_eq!(
+        fx.validator.zone_trust("unsigned.test", now_secs(), &mut fetch),
+        ZoneTrust::Insecure
+    );
+    let got = fx.validator.cached_zone_ttl_secs("unsigned.test").unwrap();
+    assert!(
+        (296..=300).contains(&got),
+        "the Insecure cache TTL must floor at TTL_FLOOR (300), got {got}"
+    );
+}
+
 mod real_world {
     use dns_whitelist_daemon::dns_wire::{parse_query, TYPE_A};
     use dns_whitelist_daemon::dnssec::*;

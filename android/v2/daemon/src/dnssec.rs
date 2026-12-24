@@ -1242,6 +1242,20 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         ))
     }
 
+    /// Test/stats observability: how much longer the zone's cached
+    /// verdict lives (None = uncached or expired).
+    pub fn cached_zone_ttl_secs(&self, zone: &str) -> Option<u64> {
+        let map = self.zones.lock().unwrap();
+        let until = match map.get(zone) {
+            Some(CachedZone::Secure { until, .. })
+            | Some(CachedZone::Insecure { until })
+            | Some(CachedZone::Unresolved { until })
+            | Some(CachedZone::Bogus { until }) => *until,
+            None => return None,
+        };
+        until.checked_duration_since(Instant::now()).map(|d| d.as_secs())
+    }
+
     /// Resolve + verify the trust chain for `zone` (cached).
     pub fn zone_trust(
         &self,
@@ -1261,22 +1275,30 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                 }
             };
         }
-        let verdict = self.resolve_zone(zone, now, fetch);
+        let (verdict, ttl_hint) = self.resolve_zone(zone, now, fetch);
         match &verdict {
             ZoneTrust::Secure(keys) => {
+                // THE CACHE TTL FOLLOWS THE ANSWER: the DNSKEY RRset's
+                // own TTL (the zone advertises how long its keys may be
+                // kept) — never cached beyond what the answer itself
+                // allows. 3600 remains the fallback for a TTL-less
+                // answer; ttl_secs clamps to [TTL_FLOOR, TTL_CAP].
                 self.store(
                     zone,
                     CachedZone::Secure {
                         keys: keys.clone(),
-                        until: Instant::now() + ttl_secs(3600),
+                        until: Instant::now() + ttl_secs(ttl_hint.unwrap_or(3600)),
                     },
                 );
             }
             ZoneTrust::Insecure => {
+                // the DS denial's SOA MINIMUM (RFC 2308's negative TTL)
+                // — the parent's own advertisement of how long the
+                // "no DS here" fact may be kept.
                 self.store(
                     zone,
                     CachedZone::Insecure {
-                        until: Instant::now() + ttl_secs(TTL_FLOOR),
+                        until: Instant::now() + ttl_secs(ttl_hint.unwrap_or(TTL_FLOOR)),
                     },
                 );
             }
@@ -1309,13 +1331,18 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         zone: &str,
         now: u32,
         fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
-    ) -> ZoneTrust {
+    ) -> (ZoneTrust, Option<u32>) {
         if zone.is_empty() || zone == "." {
             // THE ROOT: anchor DS → DNSKEY(".") verified by digest, then
             // the root DNSKEY RRset's self-signature.
             let resp = match fetch(&build_query(".", TYPE_DNSKEY)) {
                 Some(r) => r,
-                None => return ZoneTrust::Unresolved("root DNSKEY fetch failed".to_string()),
+                None => {
+                    return (
+                        ZoneTrust::Unresolved("root DNSKEY fetch failed".to_string()),
+                        None,
+                    )
+                }
             };
             let msg = parse_message(&resp);
             let keys: Vec<DnskeyRecord> = msg
@@ -1324,6 +1351,7 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                 .filter(|r| r.rr_type == TYPE_DNSKEY)
                 .filter_map(|r| parse_dnskey(&r.rdata))
                 .collect();
+            let key_ttl = dnskey_rrset_ttl(&msg);
             // THE ANCHOR MATCH accepts ANY of the published anchors (the
             // rollover contract — see ROOT_ANCHORS); tests inject a
             // single synthetic anchor via new_with_anchor. On mismatch
@@ -1371,10 +1399,13 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                 })
                 .collect();
             if trusted.is_empty() {
-                return ZoneTrust::Bogus(format!(
-                    "root anchor mismatch (served root keys: tags/algs {:?})",
-                    served
-                ));
+                return (
+                    ZoneTrust::Bogus(format!(
+                        "root anchor mismatch (served root keys: tags/algs {:?})",
+                        served
+                    )),
+                    None,
+                );
             }
             let rrsigs: Vec<Rrsig> = msg
                 .answer
@@ -1403,16 +1434,16 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                 // RRset must not pass)
                 for key in trusted.iter().filter(|k| key_tag(&k.rdata()) == sig.key_tag) {
                     match verify_rrsig(sig, &rrset, key) {
-                        Ok(()) => return ZoneTrust::Secure(keys),
+                        Ok(()) => return (ZoneTrust::Secure(keys), key_ttl),
                         Err(why) => {
                             last_err = format!("key tag {}: {why}", sig.key_tag)
                         }
                     }
                 }
             }
-            return ZoneTrust::Bogus(format!(
+            return (ZoneTrust::Bogus(format!(
                 "root DNSKEY self-signature invalid ({last_err})"
-            ));
+            )), None);
         }
         // Non-root: the PARENT's keys resolve first (the denial proofs
         // for "no DS" are signed by the parent), then the DS question:
@@ -1424,31 +1455,31 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         };
         let parent_keys = match self.zone_trust(&parent, now, fetch) {
             ZoneTrust::Secure(k) => k,
-            ZoneTrust::Insecure => return ZoneTrust::Insecure,
+            ZoneTrust::Insecure => return (ZoneTrust::Insecure, None),
             ZoneTrust::Bogus(reason) => {
-                return ZoneTrust::Bogus(format!("parent {parent}: {reason}"))
+                return (ZoneTrust::Bogus(format!("parent {parent}: {reason}")), None)
             }
             ZoneTrust::Unresolved(reason) => {
-                return ZoneTrust::Unresolved(format!("parent {parent}: {reason}"))
+                return (ZoneTrust::Unresolved(format!("parent {parent}: {reason}")), None)
             }
         };
         let ds_resp = match fetch(&build_query(zone, TYPE_DS)) {
             Some(r) => r,
-            None => return ZoneTrust::Unresolved("DS fetch failed".to_string()),
+            None => return (ZoneTrust::Unresolved("DS fetch failed".to_string()), None),
         };
         let ds_msg = parse_message(&ds_resp);
         if ds_msg.rcode != 0 || ds_msg.answer.is_empty() {
             // NO DS RECORDS: the authenticated denial decides —
             // AuthenticatedNoDs → insecure (proven), Forged → refused,
             // NoProof → the documented residual (soft, logged as such)
+            let denial_ttl = denial_soa_ttl(&ds_msg);
             return match evaluate_ds_denial(&ds_msg, zone, &parent_keys, now) {
-                DenialProof::AuthenticatedNoDs => ZoneTrust::Insecure,
-                DenialProof::NoProof => {
-                    ZoneTrust::Insecure
-                }
-                DenialProof::Forged(reason) => {
-                    ZoneTrust::Bogus(format!("DS denial for {zone}: {reason}"))
-                }
+                DenialProof::AuthenticatedNoDs => (ZoneTrust::Insecure, denial_ttl),
+                DenialProof::NoProof => (ZoneTrust::Insecure, denial_ttl),
+                DenialProof::Forged(reason) => (
+                    ZoneTrust::Bogus(format!("DS denial for {zone}: {reason}")),
+                    None,
+                ),
             };
         }
         let ds_rrset: Vec<(String, u16, Vec<u8>)> = ds_msg
@@ -1473,7 +1504,7 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                 .any(|(owner, _, _)| owner.as_str() == zone)
                 && parent_keys.iter().any(|k| verify_rrsig(sig, &ds_rrset, k).is_ok())
         });        if !ds_verified {
-            return ZoneTrust::Bogus("DS RRset signature invalid".to_string());
+            return (ZoneTrust::Bogus("DS RRset signature invalid".to_string()), None);
         }
         let ds_records: Vec<DsRecord> = ds_msg
             .answer
@@ -1484,9 +1515,10 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         // this zone's DNSKEY RRset + self-signature by a DS-matching KSK
         let key_resp = match fetch(&build_query(zone, TYPE_DNSKEY)) {
             Some(r) => r,
-            None => return ZoneTrust::Unresolved("DNSKEY fetch failed".to_string()),
+            None => return (ZoneTrust::Unresolved("DNSKEY fetch failed".to_string()), None),
         };
         let key_msg = parse_message(&key_resp);
+        let key_ttl = dnskey_rrset_ttl(&key_msg);
         let keys: Vec<DnskeyRecord> = key_msg
             .answer
             .iter()
@@ -1498,7 +1530,7 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
             .filter(|k| ds_records.iter().any(|ds| ds_digest_matches(zone, k, ds)))
             .collect();
         if ksks.is_empty() {
-            return ZoneTrust::Bogus("no DNSKEY matches the DS digest".to_string());
+            return (ZoneTrust::Bogus("no DNSKEY matches the DS digest".to_string()), None);
         }
         let key_rrset: Vec<(String, u16, Vec<u8>)> = keys
             .iter()
@@ -1518,16 +1550,44 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         // time bounds: an expired or not-yet-valid signature is tampering
         for sig in &key_sigs {
             if !sig_in_window(sig, now) {
-                return ZoneTrust::Bogus("DNSKEY signature outside its validity window".to_string());
+                return (ZoneTrust::Bogus("DNSKEY signature outside its validity window".to_string()), None);
             }
             for ksk in &ksks {
                 if verify_rrsig(sig, &key_rrset, ksk).is_ok() {
-                    return ZoneTrust::Secure(keys);
+                    return (ZoneTrust::Secure(keys), key_ttl);
                 }
             }
         }
-        ZoneTrust::Bogus("DNSKEY self-signature invalid".to_string())
+        (
+            ZoneTrust::Bogus("DNSKEY self-signature invalid".to_string()),
+            None,
+        )
     }
+}
+
+/// The minimum TTL across an answer's DNSKEY records — the Secure
+/// zone-cache entry's lifetime derives from the ANSWER'S OWN TTL (the
+/// zone advertises how long its keys may be kept).
+fn dnskey_rrset_ttl(msg: &ParsedMessage) -> Option<u32> {
+    msg.answer
+        .iter()
+        .filter(|r| r.rr_type == TYPE_DNSKEY)
+        .map(|r| r.ttl)
+        .min()
+}
+
+/// The negative TTL from a denial's authority SOA: the rdata's LAST
+/// u32 is the SOA MINIMUM field (RFC 2308's negative-cache TTL) — the
+/// parent advertises how long the "no DS here" fact may be kept.
+fn denial_soa_ttl(msg: &ParsedMessage) -> Option<u32> {
+    let soa = msg.authority.iter().find(|r| r.rr_type == TYPE_SOA)?;
+    let i = soa.rdata.len().checked_sub(4)?;
+    Some(u32::from_be_bytes([
+        soa.rdata[i],
+        soa.rdata[i + 1],
+        soa.rdata[i + 2],
+        soa.rdata[i + 3],
+    ]))
 }
 
 fn ttl_secs(secs: u32) -> std::time::Duration {
