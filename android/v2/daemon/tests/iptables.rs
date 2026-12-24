@@ -1428,7 +1428,7 @@ fn test_pair_commands_target_gen_chain() {
     let mirror = cmds.last().unwrap();
     assert_eq!(mirror.first().unwrap(), "-t");
     assert!(mirror.contains(&MANGLE_VET_CHAIN.to_string()));
-    assert_eq!(mirror.last().unwrap(), "RETURN");
+    assert_eq!(mirror.last().unwrap(), "ACCEPT");
     // deletes mirror the inserts exactly (same target)
     let dels = build_pair_delete_commands(&cfg, "10.0.0.9", "1.2.3.4");
     assert_eq!(cmds.len(), dels.len());
@@ -2137,7 +2137,8 @@ fn mangle_confinement_stream_and_pair_mirrors() {
         .expect("the pair commands must carry the mangle mirror");
     assert!(mirror.contains(&"-s".to_string()) && mirror.contains(&"192.168.43.50".to_string()));
     assert!(mirror.contains(&"-d".to_string()) && mirror.contains(&"93.184.216.34".to_string()));
-    assert!(mirror.contains(&"-j".to_string()) && mirror.contains(&"RETURN".to_string()));
+    assert!(mirror.contains(&"-j".to_string()) && mirror.contains(&"ACCEPT".to_string()),
+        "the mirror must ACCEPT (pass the confinement) — a RETURN dies at the caller's tail DROP");
     // the delete derives the exact -D
     let deletes = build_pair_delete_commands(&cfg, "192.168.43.50", "93.184.216.34");
     let dmirror = deletes

@@ -877,7 +877,9 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
     // layer too — the same -s/-d pair legs. A shadow window (vpnhotspot's
     // ACCEPTs above the filter rules) cannot let one client ride
     // another's grant: the cross-client packet misses BOTH mirrors and
-    // dies at the confinement's tail DROP. ONE rule per pair (outside
+    // dies at the confinement's tail DROP (the mirrors themselves ACCEPT
+    // — they PASS the confinement; the per-client scoping lives in the
+    // filter). ONE rule per pair (outside
     // the spec loop — the mirror is per-pair, not per-spec).
     let mut mirror = vec![
         "-t".to_string(),
@@ -890,7 +892,14 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
         resolved_ip.to_string(),
     ];
     mirror.extend(comment_args(cfg));
-    mirror.extend(["-j".to_string(), "RETURN".to_string()]);
+    // THE TARGET IS ACCEPT, NOT RETURN: RETURN hands the packet back to
+    // the caller's next rule — the confinement's tail DROP (the live
+    // failure: "all ip traffic seems blocked, dns is fine" — every
+    // pair-granted packet matched its mirror, returned, and died at the
+    // tail). The mangle ACCEPT means "pass the confinement; the filter
+    // still adjudicates" — the pairs' per-client scoping lives there,
+    // unchanged.
+    mirror.extend(["-j".to_string(), "ACCEPT".to_string()]);
     cmds.push(mirror);
     cmds
 }
