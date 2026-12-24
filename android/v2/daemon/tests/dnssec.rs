@@ -1495,6 +1495,80 @@ fn retry_until_resolved_walk_completes_after_transient_failures() {
     );
 }
 
+#[test]
+fn cname_target_compressed_to_earlier_record_still_walks() {
+    // THE COMPRESSION FIX: resolvers compress a CNAME's target to a
+    // back-pointer into the FULL message when the target already
+    // appeared earlier — the common CDN shape (the A records land
+    // BEFORE the aliasing CNAME: index.crates.io ->
+    // dualstack.k.sni.global.fastly.net). parse_message stores rdata
+    // as an isolated slice; a pointer inside it points at nothing.
+    // The fix decompresses at parse time; this test builds the exact
+    // wire shape and demands the chain WALK (not "chain breaks").
+    let fx = build_fixture();
+    let sk = p256_key([0xCD; 32]);
+    let zsk_rdata = dnskey_rdata(256, &{
+        let pt = p256::ecdsa::VerifyingKey::from(&sk).to_sec1_point(false);
+        pt.as_bytes()[1..].to_vec()
+    });
+    let tag = key_tag(&zsk_rdata);
+    let ip = [93, 184, 216, 34];
+    let target = "real.example.test";
+    let a_rrset = vec![(target.to_string(), TYPE_A, ip.to_vec())];
+    let a_sig = sign_rrset(&sk,
+        (TYPE_A, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &a_rrset);
+    let mut a_rrsig = Vec::new();
+    a_rrsig.extend_from_slice(&TYPE_A.to_be_bytes());
+    a_rrsig.push(ALG_ECDSAP256SHA256);
+    a_rrsig.push(3);
+    a_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    a_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    a_rrsig.extend_from_slice(&tag.to_be_bytes());
+    a_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    a_rrsig.extend_from_slice(&a_sig);
+    // the SIGNED CNAME link — signed over the UNCOMPRESSED target (the
+    // canonical form the verifier reconstructs after decompression)
+    let cname_rdata = encode_name_canonical(target);
+    let cname_rrset = vec![("www.example.test".to_string(), TYPE_CNAME, cname_rdata.clone())];
+    let cname_sig = sign_rrset(&sk,
+        (TYPE_CNAME, ALG_ECDSAP256SHA256, 3, TTL, now_secs() + 100_000, now_secs() - 1000, tag),
+        "example.test", &cname_rrset);
+    let mut cname_rrsig = Vec::new();
+    cname_rrsig.extend_from_slice(&TYPE_CNAME.to_be_bytes());
+    cname_rrsig.push(ALG_ECDSAP256SHA256);
+    cname_rrsig.push(3);
+    cname_rrsig.extend_from_slice(&TTL.to_be_bytes());
+    cname_rrsig.extend_from_slice(&(now_secs() + 100_000).to_be_bytes());
+    cname_rrsig.extend_from_slice(&(now_secs() - 1000).to_be_bytes());
+    cname_rrsig.extend_from_slice(&tag.to_be_bytes());
+    cname_rrsig.extend_from_slice(&encode_name_canonical("example.test"));
+    cname_rrsig.extend_from_slice(&cname_sig);
+
+    // THE WIRE: the A record FIRST (its owner name is the pointer's
+    // target), the CNAME SECOND with its target rdata = a POINTER at
+    // the A record's owner offset. FOUR answer records: A, CNAME, and
+    // each one's RRSIG.
+    let qname = "www.example.test";
+    let mut resp = header(4);
+    resp.extend_from_slice(&question(qname, TYPE_A));
+    let a_owner_off = 12 + name_wire(qname).len() + 4; // 12 + question
+    let ptr = vec![0xC0 | ((a_owner_off >> 8) as u8), (a_owner_off & 0xFF) as u8];
+    resp.extend_from_slice(&wire_rr(target, TYPE_A, TTL, &ip));
+    resp.extend_from_slice(&wire_rr(qname, TYPE_CNAME, TTL, &ptr));
+    resp.extend_from_slice(&wire_rr(target, TYPE_RRSIG, TTL, &a_rrsig));
+    resp.extend_from_slice(&wire_rr(qname, TYPE_RRSIG, TTL, &cname_rrsig));
+
+    let mut fetch = FetchFn(|q: &[u8]| fx.fetch(q));
+    let verdict = fx.validator.validate(&resp, qname, now_secs(), &mut fetch);
+    assert_eq!(
+        verdict,
+        Verdict::Secure,
+        "a compressed CNAME target must walk the chain, not 'break' it"
+    );
+}
+
 mod real_world {
     use dns_whitelist_daemon::dns_wire::{parse_query, TYPE_A};
     use dns_whitelist_daemon::dnssec::*;

@@ -206,11 +206,35 @@ pub fn parse_message(data: &[u8]) -> ParsedMessage {
         if rdata_off + rdlength > data.len() {
             return out;
         }
+        // THE COMPRESSION FIX: a CNAME's rdata is a NAME, and resolvers
+        // compress it to a back-pointer into the FULL message (the
+        // target may already appear as an earlier record's owner — the
+        // common CDN shape: the A records land before the aliasing
+        // CNAME). The rdata is stored as an isolated slice, where the
+        // pointer's message-relative offset points at nothing — the
+        // chain walk would read a severed name, drop the record, and
+        // declare a healthy CDN chain "broken". Decompress NOW, against
+        // the full message, so the stored rdata is self-contained.
+        let mut rdata = data[rdata_off..rdata_off + rdlength].to_vec();
+        if rr_type == TYPE_CNAME {
+            if let Some((target, _)) = read_name(data, rdata_off) {
+                let mut rebuilt = Vec::with_capacity(target.len() + 1);
+                for label in target.trim_end_matches('.').split('.') {
+                    if label.is_empty() {
+                        continue;
+                    }
+                    rebuilt.push(label.len() as u8);
+                    rebuilt.extend_from_slice(label.to_lowercase().as_bytes());
+                }
+                rebuilt.push(0);
+                rdata = rebuilt;
+            }
+        }
         let rec = RawRecord {
             owner: owner.trim_end_matches('.').to_lowercase(),
             ttl,
             rr_type,
-            rdata: data[rdata_off..rdata_off + rdlength].to_vec(),
+            rdata,
         };
         if answer_or_authority < an {
             out.answer.push(rec);
