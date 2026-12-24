@@ -669,7 +669,8 @@ pub enum Verdict {
     Insecure,
     /// Chain could not be resolved right now (fetch failure, unsupported
     /// algorithm in the chain) — learn the pair but do NOT pin the zone
-    /// (soft leg: outages must not silence the tether; logged loudly).
+    /// (the pair gate REFUSES on Unknown — the retry loop re-walks on
+    /// each answer-cache expiry until the chain resolves; logged loudly).
     Unknown(String),
     /// Positive tampering evidence — REFUSE the pair.
     Bogus(String),
@@ -707,6 +708,13 @@ impl<F: FnMut(&[u8]) -> Option<Vec<u8>>> ChainFetch for FetchFn<F> {
 struct Budgeted<'a> {
     inner: &'a mut dyn ChainFetch,
     budget: u32,
+    /// THE RETRY DEADLINE: a failed chain fetch is RETRIED against the
+    /// upstream until this instant — "retry until sure one way or the
+    /// other". Past it, None (the walk gives up; the caller answers
+    /// NXDOMAIN). The budget stays the SHAPE bound (the fetch-CALL
+    /// count — the hostile-chain backstop); the deadline is the TIME
+    /// bound (the retry loop's).
+    deadline: std::time::Instant,
 }
 impl ChainFetch for Budgeted<'_> {
     fn fetch(&mut self, q: &[u8]) -> Option<Vec<u8>> {
@@ -714,7 +722,20 @@ impl ChainFetch for Budgeted<'_> {
             return None;
         }
         self.budget -= 1;
-        self.inner.fetch(q)
+        loop {
+            if std::time::Instant::now() >= self.deadline {
+                return None;
+            }
+            match self.inner.fetch(q) {
+                Some(r) => return Some(r),
+                None => {
+                    if std::time::Instant::now() >= self.deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
     }
     fn fetch_batch(&mut self, qs: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
         let n = qs.len() as u32;
@@ -722,7 +743,34 @@ impl ChainFetch for Budgeted<'_> {
             return vec![None; qs.len()];
         }
         self.budget -= n;
-        self.inner.fetch_batch(qs)
+        // THE RETRY RULE: an ALL-None batch is a transport failure —
+        // retry until the deadline (the upstream may recover). A
+        // STABLE PARTIAL result (the same Some/None pattern twice) is
+        // the upstream being CONSISTENT — a genuinely absent RRset
+        // (a DS-denied zone's speculative DNSKEY), not a hiccup:
+        // retrying it would burn the whole deadline on a definitive
+        // shape. Progress or flap → keep retrying.
+        let mut prev: Option<Vec<bool>> = None;
+        loop {
+            if std::time::Instant::now() >= self.deadline {
+                return vec![None; qs.len()];
+            }
+            let results = self.inner.fetch_batch(qs);
+            if results.iter().all(|r| r.is_some()) {
+                return results;
+            }
+            let pattern: Vec<bool> = results.iter().map(|r| r.is_some()).collect();
+            if let Some(p) = &prev {
+                if *p == pattern && !pattern.iter().all(|b| !*b) {
+                    return results; // stable and not all-dead: definitive
+                }
+            }
+            prev = Some(pattern);
+            if std::time::Instant::now() >= self.deadline {
+                return results;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
     }
 }
 
@@ -746,6 +794,12 @@ pub struct DnssecValidator {
     /// attack on a known-signed zone would then learn the poisoned
     /// pairs). Set from the config's DNSSEC_KNOWN_SIGNED_POLICY.
     pub strict_known_signed: bool,
+    /// THE RESOLUTION DEADLINE (seconds): the chain walk retries the
+    /// upstream until this deadline; still unresolved → the caller
+    /// sees Unknown → the daemon answers NXDOMAIN (never an answer we
+    /// can't vouch for — the client can retry later, each retry
+    /// re-walks fresh). 30s default.
+    pub deadline_secs: u64,
     /// The degrade/flip log sink (the caller's log fn; a pure default
     /// for tests).
     pub log_flip: Arc<dyn Fn(String) + Send + Sync>,
@@ -767,6 +821,7 @@ impl DnssecValidator {
             flips: Mutex::new(HashMap::new()),
             flaky_zones: Mutex::new(std::collections::HashSet::new()),
             strict_known_signed: true,
+            deadline_secs: 30,
             log_flip: Arc::new(|_| {}),
             anchors_multi: Vec::new(),
         }
@@ -787,6 +842,7 @@ impl DnssecValidator {
             flips: Mutex::new(HashMap::new()),
             flaky_zones: Mutex::new(std::collections::HashSet::new()),
             strict_known_signed: true,
+            deadline_secs: 30,
             log_flip: Arc::new(|_| {}),
             anchors_multi: anchors,
         }
@@ -844,8 +900,9 @@ impl DnssecValidator {
 
     /// The chain-walk fetch budget: a full walk needs ~2 fetches per
     /// level × 4 levels; anything beyond this is a pathological (or
-    /// hostile) chain — the walk goes Unresolved (the soft leg) instead
-    /// of stalling the reply path past the DNS retry window.
+    /// hostile) chain — the walk gives up (the caller answers
+    /// NXDOMAIN) instead of an unbounded hostile chain. The TIME bound
+    /// is the resolution deadline; this is the SHAPE bound.
     pub const MAX_CHAIN_FETCHES: u32 = 12;
 
     /// Validate one upstream response's A-answer for `qname`. The
@@ -859,12 +916,15 @@ impl DnssecValidator {
     ) -> Verdict {
         // THE BUDGET: wrap the caller's fetch with the chain-walk cap —
         // every fetch (the recursion included, the closure is shared)
-        // decrements it; exhausted = None = Unresolved (the soft leg).
-        // The whole validation is bounded regardless of chain depth or
-        // hostile loops.
+        // decrements it. The deadline bounds the TIME: failed fetches
+        // are RETRIED until it, then None = Unresolved = the caller
+        // answers NXDOMAIN. The whole validation is bounded regardless
+        // of chain depth or hostile loops.
         let mut budgeted = Budgeted {
             inner: fetch,
             budget: Self::MAX_CHAIN_FETCHES,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(self.deadline_secs),
         };
         let fetch: &mut dyn ChainFetch = &mut budgeted;
         let msg = parse_message(response);
@@ -994,7 +1054,7 @@ impl DnssecValidator {
                             ZoneTrust::Unresolved(reason) => {
                                 if walked {
                                     return Verdict::Unknown(format!(
-                                        "CNAME link {}: {} — pair allowed (soft leg)",
+                                        "CNAME link {}: {} — pair refused until the chain resolves",
                                         link.0, reason
                                     ));
                                 }
@@ -1041,7 +1101,7 @@ impl DnssecValidator {
                         }
                         ZoneTrust::Unresolved(reason) => {
                             return Verdict::Unknown(format!(
-                                "CNAME link {}: {} — pair allowed (soft leg)",
+                                "CNAME link {}: {} — pair refused until the chain resolves",
                                 link.0, reason
                             ));
                         }
@@ -1154,7 +1214,7 @@ impl DnssecValidator {
                     }
                     ZoneTrust::Unresolved(reason) => {
                         return Verdict::Unknown(format!(
-                            "signer zone {}: {} — pair allowed (soft leg)",
+                            "signer zone {}: {} — pair refused until the chain resolves",
                             rrsig.signer, reason
                         ));
                     }
@@ -1186,7 +1246,7 @@ impl DnssecValidator {
             Some(z) => z,
             None => {
                 return Verdict::Unknown(
-                    "owner zone undeterminable (NS probe failed) — pair allowed (soft leg)"
+                    "owner zone undeterminable (NS probe failed) — pair refused until the chain resolves"
                         .to_string(),
                 )
             }
@@ -1198,7 +1258,7 @@ impl DnssecValidator {
             ZoneTrust::Secure(_) => self.refuse_stripped(owner),
             ZoneTrust::Insecure => Verdict::Insecure,
             ZoneTrust::Unresolved(reason) => Verdict::Unknown(format!(
-                "owner zone {owner}: {reason} — pair allowed (soft leg)"
+                "owner zone {owner}: {reason} — pair refused until the chain resolves"
             )),
             ZoneTrust::Bogus(reason) => {
                 Verdict::Bogus(format!("owner zone {owner}: {reason}"))
@@ -1344,16 +1404,15 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                     },
                 );
             }
-            // Transport failures cache as Unresolved (soft leg: the
-            // caller learns, the log carries the reason).
-            ZoneTrust::Unresolved(_) => {
-                self.store(
-                    zone,
-                    CachedZone::Unresolved {
-                        until: Instant::now() + ttl_secs(60),
-                    },
-                );
-            }
+            // Transport failures are NOT a verdict: nothing unresolved
+            // is stored — the zone stays uncached, so the next answer-
+            // cache expiry RE-ATTEMPTS the walk. The retry loop is the
+            // point: the upstream is asked again until the chain
+            // resolves one way or the other (Secure arms the strict
+            // defense, Insecure learns, Bogus refuses). The verdict the
+            // caller sees is Unknown → the pair gate REFUSES: an answer
+            // we don't know about doesn't open the plane.
+            ZoneTrust::Unresolved(_) => {}
             // Data-level tampering evidence caches as Bogus: refusing
             // continues without re-walk amplification.
             ZoneTrust::Bogus(_) => {

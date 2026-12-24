@@ -2647,10 +2647,39 @@ pub fn run_query_split(
                                 true
                             }
                             crate::dnssec::Verdict::Unknown(why) => {
+                                // THE POLICY: an answer we don't know about is
+                                // not FORWARDED and does not open the plane.
+                                // The walk already retried the upstream for
+                                // the full resolution deadline; still
+                                // unresolved → the client gets NXDOMAIN — a
+                                // definitive negative it can retry LATER
+                                // (each retry re-walks fresh; nothing
+                                // unresolved is ever stored). The NXDOMAIN is
+                                // cached at the answer-cache cap so a retry
+                                // stampede doesn't hold a worker for a full
+                                // deadline apiece.
                                 (shared.log)(format!(
-                                    "[!] DNSSEC chain unresolved for {qname}: {why} — pair allowed (soft leg)"
+                                    "[!] DNSSEC chain unresolved for {qname}: {why} — NXDOMAIN after the resolution deadline (the client can retry later)"
                                 ));
-                                true
+                                let reply = crate::dns_wire::build_nxdomain(
+                                    id,
+                                    qname.as_str(),
+                                    qtype,
+                                )
+                                .unwrap_or_default();
+                                if qtype == crate::dns_wire::TYPE_A {
+                                    let mut cache = shared.answer_cache.lock().unwrap();
+                                    cache.insert(
+                                        cache_key.clone(),
+                                        AnswerCacheEntry {
+                                            response: reply.clone(),
+                                            pair_gate: false,
+                                            expires: std::time::Instant::now()
+                                                + std::time::Duration::from_secs(60),
+                                        },
+                                    );
+                                }
+                                return Some(reply);
                             }
                             crate::dnssec::Verdict::Bogus(why) => {
                                 (shared.log)(format!(

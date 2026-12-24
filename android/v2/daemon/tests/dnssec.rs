@@ -308,7 +308,15 @@ fn build_fixture() -> Fixture {
     answers.insert("example.test|43".to_string(), ex_ds_resp);
 
     Fixture {
-        validator: DnssecValidator::new_with_anchor(anchor.clone()),
+        validator: {
+            let mut v = DnssecValidator::new_with_anchor(anchor.clone());
+            // THE FIXTURE's None means "absent record" (a canned table
+            // has no transport) — the all-None batch retry would burn
+            // the full deadline on every absent entry. The deadline-
+            // sensitive tests override this (retry_until_resolved: 30s).
+            v.deadline_secs = 1;
+            v
+        },
         answers,
         anchor,
     }
@@ -429,8 +437,8 @@ fn unsigned_zone_learns_insecure() {
     let mut fetch = |q: &[u8]| fx.fetch(q);
     let resp = a_answer_bare("host.unsigned.test", [5, 6, 7, 8]);
     // the fixture lacks unsigned.test entirely: DS fetch = None → the
-    // zone's chain is Unknown → the validator's soft leg → Insecure is
-    // WRONG here; the Unknown verdict is the honest one. Pin THAT.
+    // zone's chain is Unknown → the honest verdict is Unknown (the
+    // DAEMON answers NXDOMAIN for it — never an unvouched answer)
     match fx.validator.validate(&resp, "host.unsigned.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Insecure => {}
         Verdict::Unknown(_) => {}
@@ -444,7 +452,8 @@ fn owner_zone_undeterminable_is_soft_leg_not_refusal() {
     // verdict is the soft leg — NOT a refusal (a flaky upstream must
     // not make whitelisted domains permanently dead) and NOT a learn
     // (we don't claim the zone is unsigned; we don't know).
-    let validator = DnssecValidator::new();
+    let mut validator = DnssecValidator::new();
+    validator.deadline_secs = 1; // the all-None retry would burn the full 30s
     let mut fetch = |q: &[u8]| {
         let _ = parse_query(q);
         None::<Vec<u8>>
@@ -452,7 +461,7 @@ fn owner_zone_undeterminable_is_soft_leg_not_refusal() {
     let bare = a_answer_bare("host.unsigned.test", [5, 6, 7, 8]);
     match validator.validate(&bare, "host.unsigned.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Unknown(_) => {}
-        other => panic!("an undeterminable owner zone must be the soft leg, got {:?}", other),
+        other => panic!("an undeterminable owner zone must be Unknown, got {:?}", other),
     }
 }
 
@@ -682,8 +691,8 @@ fn missing_ds_chain_learns_soft_not_refused() {
     let mut fetch = |q: &[u8]| fx.fetch(q);
     match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Unknown(why) => assert!(
-            why.contains("soft leg"),
-            "the soft leg must be explicit: {why}"
+            why.contains("pair refused until the chain resolves"),
+            "the unresolved verdict must name the refusal: {why}"
         ),
         other => panic!("an unreachable chain must learn (Unknown), got {:?}", other),
     }
@@ -746,7 +755,12 @@ fn bad_ds_signature_is_data_evidence_and_refuses() {
     a_rrsig.extend_from_slice(&encode_name_canonical("bad.test"));
     a_rrsig.extend_from_slice(&[0u8; 64]);
     let resp = a_answer("x.bad.test", [7, 7, 7, 7], &a_rrsig);
-    let mut fetch = |q: &[u8]| fx.fetch(q);
+    let mut fetch = |q: &[u8]| {
+        let parsed = dns_whitelist_daemon::dns_wire::parse_query(q);
+        let r = fx.fetch(q);
+        eprintln!("DBG bad-ds fetch: {:?} -> {}", parsed.map(|p| (p.qname, p.qtype)), r.is_some());
+        r
+    };
     match fx.validator.validate(&resp, "x.bad.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("bad.test"),
@@ -1399,6 +1413,85 @@ fn insecure_zone_cache_ttl_floors_at_five_minutes() {
     assert!(
         (296..=300).contains(&got),
         "the Insecure cache TTL must floor at TTL_FLOOR (300), got {got}"
+    );
+}
+
+// ── THE RESOLUTION DEADLINE: retry until sure, then NXDOMAIN ────────
+
+#[test]
+fn unresolved_within_deadline_is_unknown() {
+    // the upstream never answers: the walk retries until the deadline
+    // (1s in the test) then gives up — the verdict is Unknown (the
+    // honest state; the DAEMON answers NXDOMAIN for it)
+    let mut validator = DnssecValidator::new();
+    validator.deadline_secs = 1;
+    let fx = build_fixture();
+    let started = std::time::Instant::now();
+    let mut fetch = FetchFn(|_q: &[u8]| None); // the upstream is dead
+    let verdict = validator.validate(
+        &a_answer_bare("www.example.test", [1, 2, 3, 4]),
+        "www.example.test",
+        now_secs(),
+        &mut fetch,
+    );
+    assert!(
+        matches!(verdict, Verdict::Unknown(_)),
+        "an unresolved walk must be Unknown, got {:?}",
+        verdict
+    );
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(900),
+        "the walk must have retried until the deadline"
+    );
+}
+
+#[test]
+fn deadline_bounds_the_retry_attempts() {
+    // the fetch counts every ATTEMPT: the retry loop stops at the
+    // deadline — the attempts are bounded, never infinite
+    let mut validator = DnssecValidator::new();
+    validator.deadline_secs = 1;
+    let attempts = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let a2 = attempts.clone();
+    let mut fetch = FetchFn(move |_q: &[u8]| {
+        a2.set(a2.get() + 1);
+        None
+    });
+    let _ = validator.validate(
+        &a_answer_bare("www.example.test", [1, 2, 3, 4]),
+        "www.example.test",
+        now_secs(),
+        &mut fetch,
+    );
+    let n = attempts.get();
+    assert!(
+        n >= 2 && n <= 12,
+        "the retry loop must make bounded attempts within the deadline, got {n}"
+    );
+}
+
+#[test]
+fn retry_until_resolved_walk_completes_after_transient_failures() {
+    // THE POINT of the retry loop: the first two upstream calls fail
+    // (a transient hiccup) — the walk RETRIES and completes anyway →
+    // Secure. No verdict is surrendered to a transient.
+    let mut fx = build_fixture();
+    fx.validator.deadline_secs = 30; // generous: the transient clears fast
+    let ip = [93, 184, 216, 34];
+    let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
+    let failures_left = std::cell::Cell::new(2u32);
+    let mut fetch = FetchFn(|q: &[u8]| {
+        if failures_left.get() > 0 {
+            failures_left.set(failures_left.get() - 1);
+            return None; // the transient upstream failure
+        }
+        fx.fetch(q)
+    });
+    let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch);
+    assert_eq!(
+        verdict,
+        Verdict::Secure,
+        "a transient upstream failure must NOT surrender the verdict — retry until resolved"
     );
 }
 

@@ -1249,6 +1249,7 @@ fn spawn_fake_upstream(
 fn make_shared_for_cache(
     whitelist: &[&str],
     dnssec_validation: bool,
+    deadline_secs: u64,
 ) -> std::sync::Arc<dns_whitelist_daemon::daemon_loop::Shared> {
     use dns_whitelist_daemon::listeners::StopFlag as StopFlagAlias;
     use dns_whitelist_daemon::pipeline::Pipeline;
@@ -1285,7 +1286,11 @@ fn make_shared_for_cache(
         udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-        dnssec: dns_whitelist_daemon::dnssec::DnssecValidator::new(),
+        dnssec: {
+            let mut v = dns_whitelist_daemon::dnssec::DnssecValidator::new();
+            v.deadline_secs = deadline_secs;
+            v
+        },
         stat_queries: std::sync::atomic::AtomicU64::new(0),
         stat_validations: std::sync::atomic::AtomicU64::new(0),
         afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
@@ -1299,7 +1304,7 @@ fn make_shared_for_cache(
 fn answer_cache_serves_repeat_queries_without_upstream_fetch() {
     use std::sync::atomic::Ordering;
     let (upstream, count) = spawn_fake_upstream(60);
-    let shared = make_shared_for_cache(&["google.com", "github.com"], false);
+    let shared = make_shared_for_cache(&["google.com", "github.com"], false, 30);
     let mut sink = CacheNoopSink;
     let query = cache_wire_query("google.com");
 
@@ -1331,7 +1336,7 @@ fn answer_cache_serves_repeat_queries_without_upstream_fetch() {
 fn answer_cache_expires_within_the_answer_ttl() {
     use std::sync::atomic::Ordering;
     let (upstream, count) = spawn_fake_upstream(1); // a 1s TTL
-    let shared = make_shared_for_cache(&["google.com", "github.com"], false);
+    let shared = make_shared_for_cache(&["google.com", "github.com"], false, 30);
     let mut sink = CacheNoopSink;
     let query = cache_wire_query("google.com");
 
@@ -1352,7 +1357,7 @@ fn answer_cache_expires_within_the_answer_ttl() {
 fn answer_cache_ttl_zero_is_never_cached() {
     use std::sync::atomic::Ordering;
     let (upstream, count) = spawn_fake_upstream(0); // TTL 0 = "don't cache"
-    let shared = make_shared_for_cache(&["google.com", "github.com"], false);
+    let shared = make_shared_for_cache(&["google.com", "github.com"], false, 30);
     let mut sink = CacheNoopSink;
     let query = cache_wire_query("google.com");
 
@@ -1372,7 +1377,7 @@ fn answer_cache_holds_under_validation_too() {
     // validation ON: the invariant must hold with the validator in the
     // path — the second identical query costs zero fetches of ANY kind
     // (the A fetch included, the chain probes included)
-    let shared = make_shared_for_cache(&["google.com"], true);
+    let shared = make_shared_for_cache(&["google.com"], true, 30);
     let mut sink = CacheNoopSink;
     let query = cache_wire_query("google.com");
 
@@ -1385,5 +1390,100 @@ fn answer_cache_holds_under_validation_too() {
         count.load(Ordering::SeqCst),
         after_first,
         "the cached hit must skip the upstream AND the chain probes"
+    );
+}
+
+/// The selective fake: answers ONLY A questions (the upstream serves
+/// the domain's address but refuses/drops the DNSSEC chain material —
+/// the exact flaky-upstream shape the deadline exists for).
+fn spawn_fake_upstream_a_only(
+    ttl: u32,
+) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let c2 = count.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, src) = match sock.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            c2.fetch_add(1, Ordering::SeqCst);
+            let q = &buf[..n];
+            if n < 17 {
+                continue;
+            }
+            // the question's qtype: walk the labels from 12
+            let mut qe = 12usize;
+            while qe < n && q[qe] != 0 && q[qe] & 0xC0 != 0xC0 {
+                qe += 1 + q[qe] as usize;
+            }
+            qe += if qe < n && q[qe] & 0xC0 == 0xC0 { 2 } else { 1 };
+            if qe + 2 > n {
+                continue;
+            }
+            let qtype = u16::from_be_bytes([q[qe], q[qe + 1]]);
+            if qtype != dns_whitelist_daemon::dns_wire::TYPE_A {
+                continue; // SILENT on the chain queries (NS/DS/DNSKEY)
+            }
+            let mut resp = Vec::with_capacity(n + 20);
+            resp.extend_from_slice(&q[0..2]);
+            resp.extend_from_slice(&0x8480u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            let mut qe2 = 12usize;
+            while q[qe2] != 0 && q[qe2] & 0xC0 != 0xC0 {
+                qe2 += 1 + q[qe2] as usize;
+            }
+            qe2 += if q[qe2] & 0xC0 == 0xC0 { 2 } else { 1 };
+            qe2 += 4;
+            resp.extend_from_slice(&q[12..qe2.min(n)]);
+            resp.extend_from_slice(&[0xC0, 0x0C]);
+            resp.extend_from_slice(&dns_whitelist_daemon::dns_wire::TYPE_A.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes());
+            resp.extend_from_slice(&ttl.to_be_bytes());
+            resp.extend_from_slice(&4u16.to_be_bytes());
+            resp.extend_from_slice(&[93, 184, 216, 34]);
+            let _ = sock.send_to(&resp, src);
+        }
+    });
+    (addr, count)
+}
+
+#[test]
+fn unresolved_validation_answers_nxdomain_client_can_retry_later() {
+    use std::sync::atomic::Ordering;
+    let (upstream, count) = spawn_fake_upstream_a_only(60);
+    let shared = make_shared_for_cache(&["google.com"], true, 1); // the test's deadline
+    let mut sink = CacheNoopSink;
+    let query = cache_wire_query("google.com");
+
+    // the A answer arrives, the chain material never does: the walk
+    // retries until the deadline, then the client gets NXDOMAIN —
+    // never the answer we couldn't vouch for
+    let r1 = dns_whitelist_daemon::daemon_loop::run_query_split(
+        &shared, &query, "192.168.43.50", upstream, &mut sink,
+    )
+    .unwrap();
+    assert_eq!(r1[3] & 0xF, 3, "the unresolved verdict answers NXDOMAIN");
+    let after_first = count.load(Ordering::SeqCst);
+
+    // the NXDOMAIN is cached: the client's retry is instant and free,
+    // and the retry cadence is the answer-cache expiry (a fresh walk
+    // each expiry — "retry until it resolves")
+    let r2 = dns_whitelist_daemon::daemon_loop::run_query_split(
+        &shared, &query, "192.168.43.50", upstream, &mut sink,
+    )
+    .unwrap();
+    assert_eq!(r2, r1, "the cached NXDOMAIN serves the retry identically");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        after_first,
+        "the cached NXDOMAIN costs zero upstream fetches"
     );
 }
