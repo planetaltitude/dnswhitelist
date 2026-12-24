@@ -2050,3 +2050,39 @@ fn setup_stream_sets_forward_base_policy_to_drop() {
         "the teardown must restore the FORWARD policy to ACCEPT"
     );
 }
+
+#[test]
+fn restart_raw_drops_shape_and_ordering() {
+    // THE RAW-LAYER GAP BLACKOUT: the tether subnets DROPped at the raw
+    // hook (an EARLIER netfilter priority than filter — vpnhotspot's
+    // filter-plane ACCEPTs cannot shadow it, and vpnhotspot never
+    // writes the raw table). The DHCP RETURNs must ride ABOVE the
+    // drops (the clients' renewals survive the gap); with -I 1 the
+    // insertion order is inverted — the DROPs first, the RETURNs last.
+    let cfg = make_cfg();
+    let cmds = build_restart_raw_drops(&cfg);
+    // one DROP per subnet + the four DHCP RETURNs (v4 pairs + the v6 pair)
+    assert_eq!(
+        cmds.len(),
+        cfg.tether_subnets.len() + 4,
+        "one DROP per subnet + the four DHCP RETURNs"
+    );
+    for c in &cmds {
+        assert_eq!(c[0], "-t", "every op targets its table");
+        assert_eq!(c[1], "raw", "the raw table only");
+        assert_eq!(c[2], "-I");
+    }
+    // the LAST inserted rules (the highest positions) are the DHCP RETURNs
+    let last = &cmds[cmds.len() - 1];
+    assert!(
+        last.contains(&"--sport".to_string()) && last.contains(&"RETURN".to_string()),
+        "the DHCP RETURNs must be inserted last (they end up above the DROPs)"
+    );
+    // every DROP is subnet-scoped
+    for c in &cmds[..cfg.tether_subnets.len()] {
+        assert!(
+            c.contains(&"-s".to_string()) && c.contains(&"DROP".to_string()),
+            "the gap drops are subnet-scoped DROPs"
+        );
+    }
+}

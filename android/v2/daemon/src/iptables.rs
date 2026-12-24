@@ -2390,6 +2390,52 @@ pub fn build_restart_window_drops(cfg: &Config) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// THE RAW-LAYER GAP BLACKOUT (the Restart-lane teardown's last op):
+/// the tether subnets DROPped at the RAW hook for the daemon-restart
+/// gap. THE PERSISTENCE ARGUMENT: the raw table's PREROUTING hook runs
+/// at an EARLIER netfilter priority than filter — a packet dropped
+/// here dies before any filter-table rule, so vpnhotspot's filter-plane
+/// ACCEPTs (its unconditional tether ACCEPTs, re-inserted at every
+/// iface cycle) CANNOT shadow it. And vpnhotspot never writes the raw
+/// table: this layer's only writer is the daemon. The window drops in
+/// the filter lose the position race to vpnhotspot's re-inserts; these
+/// don't race at all.
+///
+/// The gap becomes a TOTAL tether blackout (new + established): the
+/// fail-closed philosophy for the window — during it we forward
+/// nothing, because nothing can be adjudicated. The DHCP RETURNs ride
+/// above the drops: the clients' renewals and the phone's DHCP replies
+/// survive the gap (the raw PREROUTING sees INCOMING traffic; the
+/// phone's own replies ride OUTPUT and were never at risk — but the
+/// clients' DHCP DISCOVER/REQUEST is incoming and must not die).
+///
+/// LIFECYCLE: inserted at the teardown's last op; the bring-up's raw
+/// chain -F (init_firewall's precondition loop) removes them — the
+/// flush→stream sequence is one process's back-to-back ops, so the
+/// exposure after the flush is milliseconds. The keep_alive lane never
+/// reaches this (its teardown returns early). -I 1 ordering: the DROPs
+/// are inserted FIRST (they sink), the DHCP RETURNs LAST (they rise to
+/// the top).
+pub fn build_restart_raw_drops(cfg: &Config) -> Vec<Vec<String>> {
+    let (_, _, raw_chain) = chain_names();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for sub in &cfg.tether_subnets {
+        let mut r = vec!["-t".to_string(), "raw".to_string(), "-I".to_string(), raw_chain.to_string(), "1".to_string()];
+        r.extend(["-s".to_string(), sub.clone()]);
+        r.extend(comment_args(cfg));
+        r.extend(["-j".to_string(), "DROP".to_string()]);
+        out.push(r);
+    }
+    for (sp, dp) in [(67u16, 68u16), (68u16, 67u16), (546u16, 547u16), (547u16, 546u16)] {
+        let mut r = vec!["-t".to_string(), "raw".to_string(), "-I".to_string(), raw_chain.to_string(), "1".to_string()];
+        r.extend(["-p".to_string(), "udp".to_string(), "--sport".to_string(), sp.to_string(), "--dport".to_string(), dp.to_string()]);
+        r.extend(comment_args(cfg));
+        r.extend(["-j".to_string(), "RETURN".to_string()]);
+        out.push(r);
+    }
+    out
+}
+
 /// The restart-window DROP's removal (init_firewall's last op — the
 /// fresh rules are live before this runs, so re-SYNs after it are
 /// judged by the new whitelist). CHECK-then-remove: a `-C` pair precedes

@@ -558,6 +558,24 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
             ipt.run_gated(&("v4", cmd));
         }
         (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
+        // THE RAW-LAYER GAP BLACKOUT: the tether subnets DROPped at the
+        // RAW hook — an EARLIER netfilter priority than filter, so
+        // vpnhotspot's filter-plane ACCEPTs cannot shadow it, and
+        // vpnhotspot never writes the raw table. The window drops above
+        // lose the position race to vpnhotspot's re-inserts; these
+        // don't race at all. The gap becomes a total tether blackout:
+        // the fail-closed philosophy for the window — during it we
+        // forward nothing, because nothing can be adjudicated. The
+        // bring-up's raw-chain flush removes them (the init's
+        // flush→stream sequence is one process's back-to-back ops).
+        let raw_drops = crate::iptables::build_restart_raw_drops(cfg);
+        for cmd in &raw_drops {
+            ipt.run_gated(&("v4", cmd.clone()));
+        }
+        (ipt.log)(format!(
+            "[*] raw-layer gap blackout armed: {} subnet DROP(s) + the DHCP RETURNs at the raw hook (unshadowable by the filter plane) — removed by the bring-up's raw-chain flush",
+            cfg.tether_subnets.len()
+        ));
     }
 
     // 3d. THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
