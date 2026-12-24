@@ -2580,7 +2580,18 @@ pub fn run_query_split(
                 let mut cache = shared.answer_cache.lock().unwrap();
                 match cache.get(&cache_key) {
                     Some(hit) if hit.expires > std::time::Instant::now() => {
-                        Some((hit.response.clone(), hit.pair_gate))
+                        // THE ID DISCIPLINE: the cached bytes carry the
+                        // FILLING query's transaction ID — every served
+                        // reply must echo the ASKING query's ID instead.
+                        // Serving stale IDs is a poisoning surface (the
+                        // redteam's pipelined/edge/zero-ID probes caught
+                        // exactly this: every repeat query answered with
+                        // the first query's ID).
+                        let mut response = hit.response.clone();
+                        if response.len() >= 2 {
+                            response[0..2].copy_from_slice(&id.to_be_bytes());
+                        }
+                        Some((response, hit.pair_gate))
                     }
                     Some(_) => {
                         cache.remove(&cache_key);

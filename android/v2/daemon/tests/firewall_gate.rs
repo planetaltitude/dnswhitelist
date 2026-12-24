@@ -1300,6 +1300,16 @@ fn make_shared_for_cache(
     })
 }
 
+
+/// cache_wire_query with an EXPLICIT transaction ID — the ID-echo
+/// discipline tests need the edge values (0, 1, 0xFFFF), not the
+/// builder's fixed 0x1234.
+fn cache_wire_query_id(qname: &str, id: u16) -> Vec<u8> {
+    let mut out = cache_wire_query(qname);
+    out[0..2].copy_from_slice(&id.to_be_bytes());
+    out
+}
+
 #[test]
 fn answer_cache_serves_repeat_queries_without_upstream_fetch() {
     use std::sync::atomic::Ordering;
@@ -1486,4 +1496,30 @@ fn unresolved_validation_answers_nxdomain_client_can_retry_later() {
         after_first,
         "the cached NXDOMAIN costs zero upstream fetches"
     );
+}
+
+#[test]
+fn answer_cache_echoes_the_asking_querys_id() {
+    use std::sync::atomic::Ordering;
+    let (upstream, count) = spawn_fake_upstream(60);
+    let shared = make_shared_for_cache(&["google.com"], false, 30);
+    let mut sink = CacheNoopSink;
+
+    // the edge values the redteam's ID probes use, on the SAME domain:
+    // every reply must echo the ASKING query's ID — the cache must
+    // never serve the filling query's stale ID (a poisoning surface)
+    for id in [0x0001u16, 0xFFFF, 0x0000, 0x1234] {
+        let query = cache_wire_query_id("google.com", id);
+        let r = dns_whitelist_daemon::daemon_loop::run_query_split(
+            &shared, &query, "127.0.0.1", upstream, &mut sink,
+        )
+        .unwrap();
+        let got = u16::from_be_bytes([r[0], r[1]]);
+        assert_eq!(
+            got, id,
+            "the reply must echo the asking query's ID {id:#06x}, got {got:#06x}"
+        );
+    }
+    // one upstream fetch total: the four queries were cache hits
+    assert_eq!(count.load(Ordering::SeqCst), 1, "all four queries hit the cache");
 }
