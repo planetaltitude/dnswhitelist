@@ -219,8 +219,50 @@ fn answer_records_of_type(
 
 /// Return A-record IPs from a DNS response, honoring CNAME chains.
 /// Parity with the original inline walk (never panics).
-pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
-    match answer_records_of_type(data, TYPE_A, 4) {
+/// The minimum TTL across an answer's records of `want_type` — the
+/// A-answer cache lives exactly within the ANSWER'S OWN TTL (the
+/// caller caps it). None = no such records, or an unparseable shape.
+pub fn min_answer_ttl_of_type(data: &[u8], want_type: u16) -> Option<u32> {
+    if data.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([data[2], data[3]]);
+    if flags & FLAG_RESPONSE == 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let ancount = u16::from_be_bytes([data[6], data[7]]) as usize;
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        offset = skip_question(data, offset)?;
+    }
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        let (_, after_name) = read_name(data, offset)?;
+        if after_name + 10 > data.len() {
+            return None;
+        }
+        let rr_type = u16::from_be_bytes([data[after_name], data[after_name + 1]]);
+        let ttl = u32::from_be_bytes([
+            data[after_name + 4],
+            data[after_name + 5],
+            data[after_name + 6],
+            data[after_name + 7],
+        ]);
+        let rdlength = u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
+        let rdata_off = after_name + 10;
+        if rdata_off + rdlength > data.len() {
+            return None;
+        }
+        if rr_type == want_type {
+            min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+        }
+        offset = rdata_off + rdlength;
+    }
+    min_ttl
+}
+
+pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {    match answer_records_of_type(data, TYPE_A, 4) {
         None => vec![],
         Some(records) => records
             .into_iter()

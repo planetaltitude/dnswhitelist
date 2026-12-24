@@ -215,6 +215,24 @@ pub struct Shared {
     /// own tether plane remains fail-closed regardless; the flag only
     /// drives the warning.
     pub afwall_chains_missing: std::sync::atomic::AtomicBool,
+    /// THE A-ANSWER CACHE: (qname, qtype) → the validated response +
+    /// its pair-gate verdict, living EXACTLY within the answer's own
+    /// TTL (capped at 60s — see the fill site). Repeat queries skip
+    /// BOTH the upstream round-trip and the chain walk; the whitelist
+    /// gate runs before the cache, so a de-whitelisted domain never
+    /// sees its stale entry, and a Bogus verdict keeps refusing for
+    /// the window (the cached verdict IS the security decision).
+    pub answer_cache:
+        std::sync::Mutex<std::collections::HashMap<(String, u16), AnswerCacheEntry>>,
+}
+
+/// One cached upstream answer: the bytes as fetched (DO-forced,
+/// pre-AAAA-stripping — the per-transport stripping applies per serve)
+/// and the DNSSEC pair-gate verdict computed at fill time.
+pub struct AnswerCacheEntry {
+    pub response: Vec<u8>,
+    pub pair_gate: bool,
+    pub expires: std::time::Instant,
 }
 
 /// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
@@ -1746,6 +1764,7 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         stat_queries: std::sync::atomic::AtomicU64::new(0),
         stat_validations: std::sync::atomic::AtomicU64::new(0),
         afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
+        answer_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         v6_plane: Mutex::new(crate::config::V6Plane { ifaces: vec![] }),
         v6_plane_active: std::sync::atomic::AtomicBool::new(false),
         v6_udp: Mutex::new(None),
@@ -2544,6 +2563,35 @@ pub fn run_query_split(
             crate::dns_wire::build_blocked_response(id, &qname, qtype)
         }
         crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {
+            // THE A-ANSWER CACHE: within the ANSWER'S OWN TTL (capped at
+            // 60s) the validated response serves instantly — both the
+            // upstream round-trip and the chain walk disappear for
+            // repeat queries. The verdict is cached WITH the bytes: a
+            // Bogus answer keeps its refusal for the window (the
+            // cached verdict IS the security decision). The whitelist
+            // gate already ran (begin_query), so a de-whitelisted
+            // domain never sees its stale entry. The raw response is
+            // what's cached: the AAAA stripping below is per-serve (it
+            // depends on the CLIENT's transport, not the answer).
+            let v6_transport = client_ip.contains(':');
+            let v6_serving = v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
+            let cache_key = (qname.clone(), qtype);
+            let cached = {
+                let mut cache = shared.answer_cache.lock().unwrap();
+                match cache.get(&cache_key) {
+                    Some(hit) if hit.expires > std::time::Instant::now() => {
+                        Some((hit.response.clone(), hit.pair_gate))
+                    }
+                    Some(_) => {
+                        cache.remove(&cache_key);
+                        None
+                    }
+                    None => None,
+                }
+            };
+            let (up, pair_gate) = match cached {
+                Some((response, gate)) => (response, gate),
+                None => {
             // DNSSEC DO-bit relay (advisory — see upstream::ensure_edns_do):
             // when dnssec_validation is on, EVERY forwarded A query
             // carries the DO flag (an OPT is appended for non-EDNS
@@ -2566,23 +2614,8 @@ pub fn run_query_split(
                     ));
                 }
             }
-            match crate::upstream::query_upstream(upstream, &query) {
-                Some(up) => {
-                    // THE V6 AAAA POLICY: AAAA answers are served only to
-                    // v6-transport queries (the client's v6 source is the
-                    // pair's client leg) while the capability ladder
-                    // enabled the plane — everyone else gets the
-                    // IPv4-only firewall (AAAA stripped; the fail-closed
-                    // default). The A extraction reads the same body
-                    // either way (A records live in both shapes).
-                    let v6_transport = client_ip.contains(':');
-                    let v6_serving = v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
-                    let stripped =
-                        crate::dns_wire::aaaa_policy_response(&up, v6_transport, v6_serving);
-                    // the reply's pair-arm handles: one per NEW pair this
-                    // answer learned (multi-IP answers collect several;
-                    // duplicates/self-pairs/invalid contribute nothing)
-                    let mut arms: Vec<std::sync::mpsc::Receiver<()>> = Vec::new();
+                match crate::upstream::query_upstream(upstream, &query) {
+                    Some(up) => {
                     // THE DNSSEC GATE: the upstream's answer is validated
                     // BEFORE any pair learns from it — the served answer
                     // is unchanged (the client still gets it); the
@@ -2630,6 +2663,70 @@ pub fn run_query_split(
                     } else {
                         true
                     };
+                    // THE CACHE FILL: A answers live within the
+                    // ANSWER'S OWN TTL (capped at 60s — fresh enough
+                    // that a de-whitelisting purge window stays short);
+                    // a TTL-0 answer is never cached (zero means
+                    // "don't you dare").
+                    if qtype == crate::dns_wire::TYPE_A {
+                        if let Some(secs) =
+                            crate::dns_wire::min_answer_ttl_of_type(&up, crate::dns_wire::TYPE_A)
+                        {
+                            if secs > 0 {
+                                let mut cache = shared.answer_cache.lock().unwrap();
+                                cache.insert(
+                                    cache_key.clone(),
+                                    AnswerCacheEntry {
+                                        response: up.clone(),
+                                        pair_gate,
+                                        expires: std::time::Instant::now()
+                                            + std::time::Duration::from_secs(secs.min(60) as u64),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                        (up, pair_gate)
+                    }
+                    None => {
+                    // Upstream failure is otherwise SILENT (client gets
+                    // SERVFAIL, indistinguishable from "no connectivity")
+                    // — the Stage 5 outage (stale UPSTREAM_DNS in
+                    // vpnhotspot) cost an hour of debugging with zero log
+                    // evidence. Rate-limit: one line per minute so a
+                    // dead upstream doesn't spam every query.
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let last = UPSTREAM_FAIL_LOGGED.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= 60
+                        && UPSTREAM_FAIL_LOGGED
+                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        (shared.log)(format!(
+                            "[!] upstream {} unreachable; queries will fail (SERVFAIL) until it recovers",
+                            upstream
+                        ));
+                    }
+                        return crate::dns_wire::build_servfail(id, qname.as_str(), qtype);
+                    }
+                }
+                }
+            };
+                    // THE V6 AAAA POLICY: AAAA answers are served only to
+                    // v6-transport queries (the client's v6 source is the
+                    // pair's client leg) while the capability ladder
+                    // enabled the plane — everyone else gets the
+                    // IPv4-only firewall (AAAA stripped; the fail-closed
+                    // default). The A extraction reads the same body
+                    // either way (A records live in both shapes). The
+                    // CACHE path strips per-serve too: the policy depends
+                    // on the CLIENT's transport, not the answer.
+                    let stripped =
+                        crate::dns_wire::aaaa_policy_response(&up, v6_transport, v6_serving);
+                    let mut arms: Vec<std::sync::mpsc::Receiver<()>> = Vec::new();
                     if pair_gate
                         && qtype == crate::dns_wire::TYPE_A
                         && client_ip != "127.0.0.1"
@@ -2677,7 +2774,7 @@ pub fn run_query_split(
                             }
                         }
                     }
-                    // THE GATE: the reply holds (bounded) until every NEW
+                    // THE GATE: the reply holds                    // THE GATE: the reply holds (bounded) until every NEW
                     // pair this answer learned has its kernel rule armed —
                     // the client's post-reply connect then always lands on
                     // an allow rule instead of racing the fail-closed tail
@@ -2699,32 +2796,6 @@ pub fn run_query_split(
                         );
                     }
                     Some(stripped)
-                }
-                None => {
-                    // Upstream failure is otherwise SILENT (client gets
-                    // SERVFAIL, indistinguishable from "no connectivity")
-                    // — the Stage 5 outage (stale UPSTREAM_DNS in
-                    // vpnhotspot) cost an hour of debugging with zero log
-                    // evidence. Rate-limit: one line per minute so a
-                    // dead upstream doesn't spam every query.
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let last = UPSTREAM_FAIL_LOGGED.load(Ordering::SeqCst);
-                    if now.saturating_sub(last) >= 60
-                        && UPSTREAM_FAIL_LOGGED
-                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        (shared.log)(format!(
-                            "[!] upstream {} unreachable; queries will fail (SERVFAIL) until it recovers",
-                            upstream
-                        ));
-                    }
-                    crate::dns_wire::build_servfail(id, qname.as_str(), qtype)
-                }
-            }
         }
     }
 }

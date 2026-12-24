@@ -20,6 +20,8 @@
 //!    flag (it was dead code before: stored but never read).
 
 #[cfg(unix)]
+use std::collections::HashSet;
+
 mod fake {
     use dns_whitelist_daemon::config::Config;
     use std::path::{Path, PathBuf};
@@ -448,6 +450,7 @@ mod tests {
                 stat_queries: std::sync::atomic::AtomicU64::new(0),
                 stat_validations: std::sync::atomic::AtomicU64::new(0),
                 afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
+                answer_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
                 udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 iface_map: Vec::new(),
             })
@@ -1159,3 +1162,228 @@ mod war {
 // absence must be LOUD). The Supervisor now tracks the -S probe
 // failures as the state; the daemon's watchdog logs it on change.
 // ═════════════════════════════════════════════════════════════════════
+
+// ── THE A-ANSWER CACHE (the repeat-query fast path) ─────────────────
+// Self-contained: its own query builder, sink, and Shared constructor,
+// because this file's other helpers are private to their own modules.
+
+fn cache_wire_query(qname: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x0100u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    for label in qname.split('.') {
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(0);
+    out.extend_from_slice(&dns_whitelist_daemon::dns_wire::TYPE_A.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out
+}
+
+struct CacheNoopSink;
+impl dns_whitelist_daemon::pipeline::PairSink for CacheNoopSink {
+    fn insert_pair(&mut self, _client: &str, _ip: &str) -> dns_whitelist_daemon::pipeline::Arm {
+        dns_whitelist_daemon::pipeline::Arm::none()
+    }
+}
+
+/// A fake upstream: answers EVERY query with one A record (93.184.216.34)
+/// carrying `ttl`, echoing the question verbatim. The returned counter
+/// counts received QUERIES — the cache's invariant is that a repeat
+/// query costs ZERO of them.
+fn spawn_fake_upstream(
+    ttl: u32,
+) -> (std::net::SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let c2 = count.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        loop {
+            let (n, src) = match sock.recv_from(&mut buf) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            c2.fetch_add(1, Ordering::SeqCst);
+            let q = &buf[..n];
+            if n < 13 {
+                continue;
+            }
+            let mut resp = Vec::with_capacity(n + 20);
+            resp.extend_from_slice(&q[0..2]); // the id
+            resp.extend_from_slice(&0x8480u16.to_be_bytes()); // QR|AA|RD|RA
+            resp.extend_from_slice(&1u16.to_be_bytes()); // qd
+            resp.extend_from_slice(&1u16.to_be_bytes()); // an
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ns
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ar
+            // echo the QUESTION only: the forwarded query carries an
+            // appended EDNS OPT (the DO relay) — echoing it verbatim
+            // would put it in the answer section and break every parser
+            let mut qe = 12usize;
+            while qe < n && q[qe] != 0 && q[qe] & 0xC0 != 0xC0 {
+                qe += 1 + q[qe] as usize;
+            }
+            qe += if qe < n && q[qe] & 0xC0 == 0xC0 { 2 } else { 1 };
+            qe += 4; // qtype + qclass
+            resp.extend_from_slice(&q[12..qe.min(n)]); // the question echoed
+            // one A record: the owner = a pointer at the question's name
+            resp.extend_from_slice(&[0xC0, 0x0C]);
+            resp.extend_from_slice(&dns_whitelist_daemon::dns_wire::TYPE_A.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+            resp.extend_from_slice(&ttl.to_be_bytes());
+            resp.extend_from_slice(&4u16.to_be_bytes());
+            resp.extend_from_slice(&[93, 184, 216, 34]);
+            let _ = sock.send_to(&resp, src);
+        }
+    });
+    (addr, count)
+}
+
+fn make_shared_for_cache(
+    whitelist: &[&str],
+    dnssec_validation: bool,
+) -> std::sync::Arc<dns_whitelist_daemon::daemon_loop::Shared> {
+    use dns_whitelist_daemon::listeners::StopFlag as StopFlagAlias;
+    use dns_whitelist_daemon::pipeline::Pipeline;
+    use dns_whitelist_daemon::rate_limiter::RateLimiter;
+    use std::sync::atomic::AtomicBool;
+    let (log, _lines) = fake::log_sink();
+    let mut cfg = fake::make_cfg();
+    cfg.dnssec_validation = dnssec_validation;
+    let mut wl = HashSet::new();
+    for d in whitelist {
+        wl.insert(d.to_string());
+    }
+    std::sync::Arc::new(dns_whitelist_daemon::daemon_loop::Shared {
+        cfg,
+        stop: StopFlagAlias::new(),
+        log,
+        pipeline: std::sync::Mutex::new(Pipeline::new(wl, 100)),
+        rate_limiter_udp: std::sync::Arc::new(RateLimiter::new(25, 10)),
+        rate_limiter_tcp: std::sync::Arc::new(RateLimiter::new(25, 10)),
+        firewall_ready: std::sync::Arc::new(AtomicBool::new(true)),
+        ipsets: std::sync::Arc::new(std::sync::Mutex::new(
+            dns_whitelist_daemon::iptables::Ipsets::empty(),
+        )),
+        teardown_policy: std::sync::Mutex::new("fail_closed".to_string()),
+        pair_queue: std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::new(),
+        )),
+        pair_queue_cv: std::sync::Arc::new(std::sync::Condvar::new()),
+        v6_plane: std::sync::Mutex::new(dns_whitelist_daemon::config::V6Plane {
+            ifaces: vec![],
+        }),
+        v6_plane_active: std::sync::atomic::AtomicBool::new(false),
+        v6_udp: std::sync::Mutex::new(None),
+        udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        dnssec: dns_whitelist_daemon::dnssec::DnssecValidator::new(),
+        stat_queries: std::sync::atomic::AtomicU64::new(0),
+        stat_validations: std::sync::atomic::AtomicU64::new(0),
+        afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
+        answer_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+        udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        iface_map: Vec::new(),
+    })
+}
+
+#[test]
+fn answer_cache_serves_repeat_queries_without_upstream_fetch() {
+    use std::sync::atomic::Ordering;
+    let (upstream, count) = spawn_fake_upstream(60);
+    let shared = make_shared_for_cache(&["google.com", "github.com"], false);
+    let mut sink = CacheNoopSink;
+    let query = cache_wire_query("google.com");
+
+    let r1 = dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "127.0.0.1", upstream, &mut sink);
+    assert!(r1.is_some(), "the first query answers");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "exactly one upstream fetch");
+
+    let r2 = dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "127.0.0.1", upstream, &mut sink);
+    assert!(r2.is_some(), "the repeat query answers");
+    assert_eq!(r1.unwrap(), r2.unwrap(), "the cache hit serves the SAME bytes");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        1,
+        "the repeat query must cost ZERO upstream fetches"
+    );
+
+    // a different domain: a different cache key → a real fetch
+    let query2 = cache_wire_query("github.com");
+    let r3 = dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query2, "127.0.0.1", upstream, &mut sink);
+    assert!(r3.is_some());
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "a different domain is its own cache entry"
+    );
+}
+
+#[test]
+fn answer_cache_expires_within_the_answer_ttl() {
+    use std::sync::atomic::Ordering;
+    let (upstream, count) = spawn_fake_upstream(1); // a 1s TTL
+    let shared = make_shared_for_cache(&["google.com", "github.com"], false);
+    let mut sink = CacheNoopSink;
+    let query = cache_wire_query("google.com");
+
+    dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "127.0.0.1", upstream, &mut sink);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // 1.1s: past the answer's own TTL — the cache must NOT outlive it
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "127.0.0.1", upstream, &mut sink);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "past the answer's TTL the cache must re-fetch"
+    );
+}
+
+#[test]
+fn answer_cache_ttl_zero_is_never_cached() {
+    use std::sync::atomic::Ordering;
+    let (upstream, count) = spawn_fake_upstream(0); // TTL 0 = "don't cache"
+    let shared = make_shared_for_cache(&["google.com", "github.com"], false);
+    let mut sink = CacheNoopSink;
+    let query = cache_wire_query("google.com");
+
+    dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "127.0.0.1", upstream, &mut sink);
+    dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "127.0.0.1", upstream, &mut sink);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        2,
+        "a TTL-0 answer must be fetched every time"
+    );
+}
+
+#[test]
+fn answer_cache_holds_under_validation_too() {
+    use std::sync::atomic::Ordering;
+    let (upstream, count) = spawn_fake_upstream(60);
+    // validation ON: the invariant must hold with the validator in the
+    // path — the second identical query costs zero fetches of ANY kind
+    // (the A fetch included, the chain probes included)
+    let shared = make_shared_for_cache(&["google.com"], true);
+    let mut sink = CacheNoopSink;
+    let query = cache_wire_query("google.com");
+
+    dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "192.168.43.50", upstream, &mut sink);
+    let after_first = count.load(Ordering::SeqCst);
+    assert!(after_first >= 1, "the first query fetched from upstream");
+
+    dns_whitelist_daemon::daemon_loop::run_query_split(&shared, &query, "192.168.43.50", upstream, &mut sink);
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        after_first,
+        "the cached hit must skip the upstream AND the chain probes"
+    );
+}

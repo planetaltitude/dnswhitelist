@@ -1626,6 +1626,7 @@ mod integration {
             stat_queries: std::sync::atomic::AtomicU64::new(0),
             stat_validations: std::sync::atomic::AtomicU64::new(0),
             afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
+                answer_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             iface_map: Vec::new(),
         })
     }
