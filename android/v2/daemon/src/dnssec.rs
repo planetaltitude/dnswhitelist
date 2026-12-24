@@ -677,8 +677,54 @@ pub enum Verdict {
 
 /// One upstream round trip, injected so tests can run the whole
 /// validator against a fake socket server (the real daemon passes
-/// `crate::upstream::query_upstream` — its verify/retry semantics).
-pub type FetchFn<'a> = dyn Fn(&[u8]) -> Option<Vec<u8>> + 'a;
+/// THE CHAIN FETCH: the validator's upstream access. The serial
+/// default works everywhere (the tests' canned tables); the daemon
+/// overrides fetch_batch to exchange BOTH of a zone's chain queries
+/// (DS + DNSKEY — independent questions, one round-trip) in a single
+/// upstream exchange: the walk's serial dependency is parent→child,
+/// never within a level.
+pub trait ChainFetch {
+    fn fetch(&mut self, q: &[u8]) -> Option<Vec<u8>>;
+    fn fetch_batch(&mut self, qs: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        qs.iter().map(|q| self.fetch(q)).collect()
+    }
+}
+
+/// The adapter: any FnMut closure becomes a ChainFetch — the tests'
+/// canned-table closures stay plain closures; the call sites wrap
+/// them with FetchFn(&mut closure) at the boundary.
+pub struct FetchFn<F: FnMut(&[u8]) -> Option<Vec<u8>>>(pub F);
+impl<F: FnMut(&[u8]) -> Option<Vec<u8>>> ChainFetch for FetchFn<F> {
+    fn fetch(&mut self, q: &[u8]) -> Option<Vec<u8>> {
+        (self.0)(q)
+    }
+}
+
+/// The budget wrapper: every chain fetch (single or batched) consumes
+/// from MAX_CHAIN_FETCHES; exhausted = None = Unresolved (the soft
+/// leg). A batch consumes one slot PER QUERY — the same budget the
+/// serial walk would have spent.
+struct Budgeted<'a> {
+    inner: &'a mut dyn ChainFetch,
+    budget: u32,
+}
+impl ChainFetch for Budgeted<'_> {
+    fn fetch(&mut self, q: &[u8]) -> Option<Vec<u8>> {
+        if self.budget == 0 {
+            return None;
+        }
+        self.budget -= 1;
+        self.inner.fetch(q)
+    }
+    fn fetch_batch(&mut self, qs: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        let n = qs.len() as u32;
+        if n > self.budget {
+            return vec![None; qs.len()];
+        }
+        self.budget -= n;
+        self.inner.fetch_batch(qs)
+    }
+}
 
 pub struct DnssecValidator {
     zones: Mutex<HashMap<String, CachedZone>>,
@@ -809,22 +855,18 @@ impl DnssecValidator {
         response: &[u8],
         qname: &str,
         now: u32,
-        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+        fetch: &mut dyn ChainFetch,
     ) -> Verdict {
         // THE BUDGET: wrap the caller's fetch with the chain-walk cap —
         // every fetch (the recursion included, the closure is shared)
         // decrements it; exhausted = None = Unresolved (the soft leg).
         // The whole validation is bounded regardless of chain depth or
         // hostile loops.
-        let mut budget = Self::MAX_CHAIN_FETCHES;
-        let outer_fetch = fetch;
-        let fetch = &mut move |q: &[u8]| {
-            if budget == 0 {
-                return None;
-            }
-            budget -= 1;
-            outer_fetch(q)
+        let mut budgeted = Budgeted {
+            inner: fetch,
+            budget: Self::MAX_CHAIN_FETCHES,
         };
+        let fetch: &mut dyn ChainFetch = &mut budgeted;
         let msg = parse_message(response);
         if msg.rcode != 0 {
             return Verdict::Insecure; // NXDOMAIN/SERVFAIL carry no pairs anyway
@@ -1173,9 +1215,9 @@ impl DnssecValidator {
     fn find_owner_zone(
         &self,
         qname: &str,
-        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+        fetch: &mut dyn ChainFetch,
     ) -> Option<String> {
-        let resp = fetch(&build_query(qname, TYPE_NS))?;
+        let resp = fetch.fetch(&build_query(qname, TYPE_NS))?;
         let msg = parse_message(&resp);
         let name = qname.to_lowercase();
         if msg
@@ -1261,7 +1303,7 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         &self,
         zone: &str,
         now: u32,
-        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+        fetch: &mut dyn ChainFetch,
     ) -> ZoneTrust {
         if let Some(cached) = self.cached(zone) {
             return match cached {
@@ -1330,12 +1372,12 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
         &self,
         zone: &str,
         now: u32,
-        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+        fetch: &mut dyn ChainFetch,
     ) -> (ZoneTrust, Option<u32>) {
         if zone.is_empty() || zone == "." {
             // THE ROOT: anchor DS → DNSKEY(".") verified by digest, then
             // the root DNSKEY RRset's self-signature.
-            let resp = match fetch(&build_query(".", TYPE_DNSKEY)) {
+            let resp = match fetch.fetch(&build_query(".", TYPE_DNSKEY)) {
                 Some(r) => r,
                 None => {
                     return (
@@ -1463,8 +1505,16 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
                 return (ZoneTrust::Unresolved(format!("parent {parent}: {reason}")), None)
             }
         };
-        let ds_resp = match fetch(&build_query(zone, TYPE_DS)) {
-            Some(r) => r,
+        // THE BATCHED LEVEL: the DS and the DNSKEY are independent
+        // questions about the SAME zone — one upstream exchange asks
+        // both (the DNSKEY is fetched speculatively; a DS-denied zone
+        // wastes its slot, the same slot the serial walk would have
+        // spent only on the happy path's delay instead).
+        let ds_query = build_query(zone, TYPE_DS);
+        let key_query = build_query(zone, TYPE_DNSKEY);
+        let batch = fetch.fetch_batch(&[&ds_query, &key_query]);
+        let ds_resp = match &batch[0] {
+            Some(r) => r.clone(),
             None => return (ZoneTrust::Unresolved("DS fetch failed".to_string()), None),
         };
         let ds_msg = parse_message(&ds_resp);
@@ -1513,8 +1563,9 @@ the soft posture (the unsigned answers learn, LOUDLY logged)"
             .filter_map(|r| parse_ds(&r.rdata))
             .collect();
         // this zone's DNSKEY RRset + self-signature by a DS-matching KSK
-        let key_resp = match fetch(&build_query(zone, TYPE_DNSKEY)) {
-            Some(r) => r,
+        // (fetched in the SAME exchange as the DS above)
+        let key_resp = match &batch[1] {
+            Some(r) => r.clone(),
             None => return (ZoneTrust::Unresolved("DNSKEY fetch failed".to_string()), None),
         };
         let key_msg = parse_message(&key_resp);
@@ -2085,7 +2136,7 @@ impl DnssecValidator {
         closest_encloser: &str,
         next_closer: &str,
         now: u32,
-        fetch: &mut dyn FnMut(&[u8]) -> Option<Vec<u8>>,
+        fetch: &mut dyn ChainFetch,
     ) -> Result<(), String> {
         // the NSEC shape: authority carries an NSEC owned by the closest
         // encloser (or covering the next closer), signed by the zone

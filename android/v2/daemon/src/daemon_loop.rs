@@ -2630,8 +2630,7 @@ pub fn run_query_split(
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs() as u32)
                             .unwrap_or(0);
-                        let mut fetch =
-                            |q: &[u8]| crate::upstream::query_chain(upstream, q);
+                        let mut fetch = crate::upstream::ChainUpstream { upstream };
                         shared
                             .stat_validations
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

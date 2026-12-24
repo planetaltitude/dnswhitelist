@@ -208,3 +208,90 @@ fn skip_name(data: &[u8], start: usize) -> Option<usize> {
         }
     }
 }
+
+/// ONE upstream exchange for MULTIPLE chain queries: all are sent
+/// back-to-back on ONE socket (the replies all arrive there), each
+/// re-ID'd — build_query's fixed id would make the replies
+/// indistinguishable — and matched by ID with query_upstream's echo
+/// verification. TC responses fall back to the per-query TCP path.
+/// The unanswered (timeout) stay None: the walk degrades to the soft
+/// leg, never stalls.
+pub fn query_chain_batch(upstream: SocketAddr, queries: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(_) => return vec![None; queries.len()],
+    };
+    sock.set_read_timeout(Some(UPSTREAM_TIMEOUT)).ok();
+    if sock.connect(upstream).is_err() {
+        return vec![None; queries.len()];
+    }
+    // re-ID + send all
+    let mut ids: Vec<u16> = Vec::with_capacity(queries.len());
+    for (i, q) in queries.iter().enumerate() {
+        let mut qq = q.to_vec();
+        let id = 0x7300u16 + i as u16;
+        if qq.len() < 12 {
+            ids.push(0);
+            continue;
+        }
+        qq[0..2].copy_from_slice(&id.to_be_bytes());
+        ids.push(id);
+        if sock.send(&qq).is_err() {
+            ids[i] = 0; // the send failed: this slot stays None
+        }
+    }
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; queries.len()];
+    let mut pending: Vec<(usize, u16)> = ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| **id != 0)
+        .map(|(i, id)| (i, *id))
+        .collect();
+    for _ in 0..(UPSTREAM_RETRIES as usize * queries.len().max(1)) {
+        if pending.is_empty() {
+            break;
+        }
+        let mut buf = vec![0u8; RECV_BUF];
+        match sock.recv(&mut buf) {
+            Ok(n) => {
+                if n < 12 {
+                    continue;
+                }
+                let data = &buf[..n];
+                let rid = u16::from_be_bytes([data[0], data[1]]);
+                if let Some(pos) = pending.iter().position(|&(_, id)| id == rid) {
+                    let idx = pending[pos].0;
+                    if response_matches_query(data, rid, queries[idx]) {
+                        if data[2] & 0x02 != 0 {
+                            // TC: the UDP path cannot serve this RRset — TCP
+                            let mut qq = queries[idx].to_vec();
+                            qq[0..2].copy_from_slice(&rid.to_be_bytes());
+                            out[idx] = query_upstream_tcp(upstream, &qq);
+                        } else {
+                            out[idx] = Some(data.to_vec());
+                        }
+                        pending.remove(pos);
+                    }
+                    // mismatched reply: keep waiting
+                }
+            }
+            Err(_) => break, // the timeout: whatever didn't arrive stays None
+        }
+    }
+    out
+}
+
+/// The daemon's ChainFetch: the REAL upstream. fetch = one verified
+/// exchange; fetch_batch = the 2-in-1 exchange above (the DS and the
+/// DNSKEY for a zone travel together — one round-trip instead of two).
+pub struct ChainUpstream {
+    pub upstream: SocketAddr,
+}
+impl crate::dnssec::ChainFetch for ChainUpstream {
+    fn fetch(&mut self, q: &[u8]) -> Option<Vec<u8>> {
+        query_chain(self.upstream, q)
+    }
+    fn fetch_batch(&mut self, qs: &[&[u8]]) -> Vec<Option<Vec<u8>>> {
+        query_chain_batch(self.upstream, qs)
+    }
+}

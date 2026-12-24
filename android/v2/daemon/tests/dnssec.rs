@@ -372,7 +372,7 @@ fn valid_signature_verifies_end_to_end() {
     let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "a fully valid two-level chain must validate"
     );
@@ -391,7 +391,7 @@ fn tampered_answer_record_is_bogus() {
         .expect("the answer IP is in the stream");
     tampered[pos] ^= 0x01;
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&tampered, "www.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&tampered, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(_) => {}
         other => panic!("a flipped IP byte must be Bogus, got {:?}", other),
     }
@@ -405,12 +405,12 @@ fn stripped_rrsig_on_a_known_signed_zone_is_bogus() {
     let good = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&good, "www.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&good, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure
     );
     // 2. the strip attack: same zone, NO signatures
     let bare = a_answer_bare("other.example.test", [1, 2, 3, 4]);
-    match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => {
             assert!(
                 why.contains("without signatures"),
@@ -431,7 +431,7 @@ fn unsigned_zone_learns_insecure() {
     // the fixture lacks unsigned.test entirely: DS fetch = None → the
     // zone's chain is Unknown → the validator's soft leg → Insecure is
     // WRONG here; the Unknown verdict is the honest one. Pin THAT.
-    match fx.validator.validate(&resp, "host.unsigned.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "host.unsigned.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Insecure => {}
         Verdict::Unknown(_) => {}
         other => panic!("an unknown/insecure zone must not be Bogus, got {:?}", other),
@@ -450,7 +450,7 @@ fn owner_zone_undeterminable_is_soft_leg_not_refusal() {
         None::<Vec<u8>>
     };
     let bare = a_answer_bare("host.unsigned.test", [5, 6, 7, 8]);
-    match validator.validate(&bare, "host.unsigned.test", now_secs(), &mut fetch) {
+    match validator.validate(&bare, "host.unsigned.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Unknown(_) => {}
         other => panic!("an undeterminable owner zone must be the soft leg, got {:?}", other),
     }
@@ -469,17 +469,17 @@ fn flaky_upstream_degrades_after_flip_limit_and_learns() {
     let good = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&good, "www.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&good, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure
     );
     let bare = a_answer_bare("other.example.test", [1, 2, 3, 4]);
     for i in 1..FLAKY_FLIP_LIMIT {
-        match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut fetch) {
+        match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
             Verdict::Bogus(_) => {}
             other => panic!("flip {i}: pre-degrade must be Bogus, got {:?}", other),
         }
     }
-    match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&bare, "other.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Insecure => {} // the degrade: the flaky zone learns
         other => panic!("at the flip limit the zone must degrade to learn, got {:?}", other),
     }
@@ -499,7 +499,7 @@ fn expired_signature_is_bogus() {
     rrsig[exp_pos..exp_pos + 4].copy_from_slice(&expired.to_be_bytes());
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("validity window"),
             "wrong refusal: {why}"
@@ -517,7 +517,7 @@ fn label_count_mismatch_is_bogus() {
     rrsig[3] = 2; // labels field
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("labels") || why.contains("invalid"),
             "wrong refusal: {why}"
@@ -534,7 +534,7 @@ fn chain_probe_marks_a_proven_signed_zone() {
     // Secure → the bare answer is a strip attack → Bogus.
     let mut fetch = |q: &[u8]| fx.fetch(q);
     let bare = a_answer_bare("fresh.example.test", [9, 9, 9, 9]);
-    match fx.validator.validate(&bare, "fresh.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&bare, "fresh.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("signed"),
             "wrong refusal: {why}"
@@ -555,7 +555,7 @@ fn validator_cache_makes_repeat_validation_fetch_free() {
             fx.fetch(q)
         };
         assert_eq!(
-            fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
+            fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
             Verdict::Secure
         );
     }
@@ -566,7 +566,7 @@ fn validator_cache_makes_repeat_validation_fetch_free() {
         fx.fetch(q)
     };
     assert_eq!(
-        fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch2),
+        fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch2)),
         Verdict::Secure
     );
     assert_eq!(fetches, first, "the cached chain must not re-fetch");
@@ -650,7 +650,7 @@ fn wrong_anchor_refuses_and_names_the_served_keys() {
     let ip = [93, 184, 216, 34];
     let resp = a_answer("www.example.test", ip, &example_a_rrsig(&fx, ip));
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match v.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
+    match v.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => {
             assert!(
                 why.contains("root anchor mismatch") && why.contains("tags/algs"),
@@ -680,7 +680,7 @@ fn missing_ds_chain_learns_soft_not_refused() {
     rrsig[signer_at..signer_at + new.len()].copy_from_slice(&new);
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Unknown(why) => assert!(
             why.contains("soft leg"),
             "the soft leg must be explicit: {why}"
@@ -747,7 +747,7 @@ fn bad_ds_signature_is_data_evidence_and_refuses() {
     a_rrsig.extend_from_slice(&[0u8; 64]);
     let resp = a_answer("x.bad.test", [7, 7, 7, 7], &a_rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "x.bad.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "x.bad.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("bad.test"),
             "the refusal should trace to the bogus zone: {why}"
@@ -1020,7 +1020,7 @@ fn multi_ip_answer_verifies_and_tampering_one_ip_is_bogus() {
     let resp = a_answer_multi("cdn.example.test", &ips, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&resp, "cdn.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&resp, "cdn.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "a 3-IP CDN answer must verify"
     );
@@ -1032,7 +1032,7 @@ fn multi_ip_answer_verifies_and_tampering_one_ip_is_bogus() {
         .position(|w| w == ips[1])
         .expect("the middle IP is in the stream");
     tampered[pos] ^= 0x01;
-    match fx.validator.validate(&tampered, "cdn.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&tampered, "cdn.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(_) => {}
         other => panic!("one flipped byte out of three must be Bogus, got {:?}", other),
     }
@@ -1075,7 +1075,7 @@ fn rrset_order_independence_the_wire_may_reorder() {
     out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_RRSIG, 300, &rrsig));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&out, "cdn.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&out, "cdn.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "wire order must not matter (the canonical sort normalizes)"
     );
@@ -1112,7 +1112,7 @@ fn duplicate_records_are_deduped_like_the_signer_did() {
     out.extend_from_slice(&wire_rr("cdn.example.test", TYPE_RRSIG, 300, &rrsig));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&out, "cdn.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&out, "cdn.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "a duplicated record must dedup to the signed RRset"
     );
@@ -1130,7 +1130,7 @@ fn inception_in_the_future_is_bogus() {
     rrsig[12..16].copy_from_slice(&inc.to_be_bytes());
     let resp = a_answer("www.example.test", ip, &rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("validity window"),
             "wrong refusal: {why}"
@@ -1195,7 +1195,7 @@ fn cname_chain_signed_links_adjudicate_and_unsigned_links_are_refused() {
     out.extend_from_slice(&wire_rr(target, TYPE_RRSIG, 300, &a_rrsig));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&out, "www.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&out, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "a signed CNAME chain adjudicates on the target's A RRset"
     );
@@ -1206,7 +1206,7 @@ fn cname_chain_signed_links_adjudicate_and_unsigned_links_are_refused() {
     unsigned_out.extend_from_slice(&wire_rr("www.example.test", 5 /*CNAME*/, 300, &cname_rdata));
     unsigned_out.extend_from_slice(&wire_rr(target, TYPE_A, 300, &ip));
     unsigned_out.extend_from_slice(&wire_rr(target, TYPE_RRSIG, 300, &a_rrsig));
-    match fx.validator.validate(&unsigned_out, "www.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&unsigned_out, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("CNAME link"),
             "the refusal should name the unsigned link: {why}"
@@ -1254,7 +1254,7 @@ fn second_rrsig_rescues_a_broken_first() {
     out.extend_from_slice(&wire_rr("www.example.test", TYPE_RRSIG, 300, &sig2));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&out, "www.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&out, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "the rollover fallback must reach the second signature"
     );
@@ -1268,7 +1268,7 @@ fn force_expiry_re_resolves_instead_of_serving_stale_keys() {
     let mut fetches = 0u32;
     {
         let mut fetch = |q: &[u8]| { fetches += 1; fx.fetch(q) };
-        assert_eq!(fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
+        assert_eq!(fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
             Verdict::Secure);
     }
     let warm = fetches;
@@ -1276,7 +1276,7 @@ fn force_expiry_re_resolves_instead_of_serving_stale_keys() {
     fx.validator.force_expire();
     {
         let mut fetch = |q: &[u8]| { fetches += 1; fx.fetch(q) };
-        assert_eq!(fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch),
+        assert_eq!(fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch)),
             Verdict::Secure);
     }
     assert!(fetches > warm, "after force-expiry the chain must RE-RESOLVE");
@@ -1337,7 +1337,7 @@ fn secure_zone_cache_ttl_tracks_the_dnskey_answer_ttl() {
     fx.answers.insert("example.test|48".to_string(), rebuilt);
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert!(matches!(
-        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        fx.validator.zone_trust("example.test", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Secure(_)
     ));
     let got = fx.validator.cached_zone_ttl_secs("example.test").unwrap();
@@ -1354,7 +1354,7 @@ fn secure_zone_cache_ttl_caps_at_one_day() {
     fx.answers.insert("example.test|48".to_string(), rebuilt);
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert!(matches!(
-        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        fx.validator.zone_trust("example.test", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Secure(_)
     ));
     let got = fx.validator.cached_zone_ttl_secs("example.test").unwrap();
@@ -1373,7 +1373,7 @@ fn insecure_zone_cache_ttl_tracks_the_denial_soa_minimum() {
         .insert("unsigned.test|43".to_string(), ds_nodata_with_soa_minimum("unsigned.test", 600));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.zone_trust("unsigned.test", now_secs(), &mut fetch),
+        fx.validator.zone_trust("unsigned.test", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Insecure
     );
     let got = fx.validator.cached_zone_ttl_secs("unsigned.test").unwrap();
@@ -1392,7 +1392,7 @@ fn insecure_zone_cache_ttl_floors_at_five_minutes() {
         .insert("unsigned.test|43".to_string(), ds_nodata_with_soa_minimum("unsigned.test", 5));
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.zone_trust("unsigned.test", now_secs(), &mut fetch),
+        fx.validator.zone_trust("unsigned.test", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Insecure
     );
     let got = fx.validator.cached_zone_ttl_secs("unsigned.test").unwrap();
@@ -1443,7 +1443,7 @@ mod real_world {
                 let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
                 chain.get(&(name.to_string(), parsed.qtype)).cloned()
             };
-            let vt = validator.zone_trust(zone, CAPTURE_EPOCH, &mut f2);
+            let vt = validator.zone_trust(zone, CAPTURE_EPOCH, &mut FetchFn(&mut f2));
             eprintln!("DBG zone_trust({}) = {:?}", zone, vt);
         }
         let (answer_name, answer_qtype, _) = captured_chain()
@@ -1452,7 +1452,7 @@ mod real_world {
             .unwrap()
             .clone();
         let answer = chain.get(&(answer_name.to_string(), answer_qtype)).unwrap().clone();
-        let verdict = validator.validate(&answer, "mullvad.net", CAPTURE_EPOCH, &mut fetch);
+        let verdict = validator.validate(&answer, "mullvad.net", CAPTURE_EPOCH, &mut FetchFn(&mut fetch));
         assert_eq!(
             verdict,
             Verdict::Secure,
@@ -1482,7 +1482,7 @@ mod real_world {
             chain.get(&(name.to_string(), parsed.qtype)).cloned()
         };
         let answer = chain.get(&("github.com".to_string(), TYPE_A)).unwrap().clone();
-        let verdict = validator.validate(&answer, "github.com", CAPTURE_EPOCH, &mut fetch);
+        let verdict = validator.validate(&answer, "github.com", CAPTURE_EPOCH, &mut FetchFn(&mut fetch));
         assert_eq!(
             verdict,
             Verdict::Insecure,
@@ -1505,7 +1505,7 @@ mod real_world {
             chain.get(&(name.to_string(), parsed.qtype)).cloned()
         };
         let answer = chain.get(&("crates.io".to_string(), TYPE_A)).unwrap().clone();
-        let verdict = validator.validate(&answer, "crates.io", CAPTURE_EPOCH, &mut fetch);
+        let verdict = validator.validate(&answer, "crates.io", CAPTURE_EPOCH, &mut FetchFn(&mut fetch));
         assert_eq!(
             verdict,
             Verdict::Insecure,
@@ -1529,7 +1529,7 @@ mod real_world {
             chain.get(&(name.to_string(), parsed.qtype)).cloned()
         };
         let bare = a_answer_bare("mullvad.net", [45, 83, 223, 209]);
-        let verdict = validator.validate(&bare, "mullvad.net", CAPTURE_EPOCH, &mut fetch);
+        let verdict = validator.validate(&bare, "mullvad.net", CAPTURE_EPOCH, &mut FetchFn(&mut fetch));
         assert!(
             matches!(verdict, Verdict::Bogus(_)),
             "a stripped mullvad.net apex answer must be Bogus, got {:?}",
@@ -1558,7 +1558,7 @@ mod real_world {
             chain.get(&(name.to_string(), parsed.qtype)).cloned()
         };
         let bare = a_answer_bare("api.mullvad.net", [45, 83, 223, 210]);
-        let verdict = validator.validate(&bare, "api.mullvad.net", CAPTURE_EPOCH, &mut fetch);
+        let verdict = validator.validate(&bare, "api.mullvad.net", CAPTURE_EPOCH, &mut FetchFn(&mut fetch));
         assert!(
             matches!(verdict, Verdict::Bogus(_)),
             "a stripped subdomain of a signed zone must be Bogus even cold, got {:?}",
@@ -1922,7 +1922,7 @@ fn root_rollover_selfsig_by_the_second_anchor_key() {
             .then(|| resp.clone())
     };
     assert_eq!(
-        validator.zone_trust(".", now_secs(), &mut fetch),
+        validator.zone_trust(".", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Secure(keys.into_iter().map(|(_, r)| parse_dnskey(&r).unwrap()).collect()),
         "the self-sig by the SECOND anchor key must validate (the rollover shape)"
     );
@@ -1949,7 +1949,7 @@ fn root_selfsig_by_an_unanchored_key_is_refused() {
         (name == "." && parsed.qtype == TYPE_DNSKEY)
             .then(|| resp.clone())
     };
-    match validator.zone_trust(".", now_secs(), &mut fetch) {
+    match validator.zone_trust(".", now_secs(), &mut FetchFn(&mut fetch)) {
         ZoneTrust::Bogus(why) => assert!(
             why.contains("self-signature invalid"),
             "wrong refusal: {why}"
@@ -2116,7 +2116,7 @@ fn authenticated_nsec_no_ds_learns_insecure() {
     );
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        fx.validator.zone_trust("example.test", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Insecure,
         "an AUTHENTICATED no-DS proof → insecure (learn, with proof)"
     );
@@ -2134,7 +2134,7 @@ fn forged_nsec_denial_is_refused() {
             &p256_dnskey_rdata_for(0xCD, 256)),
     );
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.zone_trust("example.test", now_secs(), &mut fetch) {
+    match fx.validator.zone_trust("example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         ZoneTrust::Bogus(why) => assert!(
             why.contains("DS denial") && why.contains("NSEC"),
             "the refusal should name the forged proof: {why}"
@@ -2200,7 +2200,7 @@ fn nsec3_optout_denial_learns_insecure() {
     fx.answers.insert("example.test|43".to_string(), out);
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.zone_trust("example.test", now_secs(), &mut fetch),
+        fx.validator.zone_trust("example.test", now_secs(), &mut FetchFn(&mut fetch)),
         ZoneTrust::Insecure,
         "an authenticated OPT-OUT no-DS proof → insecure (RFC 5155 §6)"
     );
@@ -2286,7 +2286,7 @@ fn wildcard_expansion_with_proof_verifies() {
     let resp = wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, true, true);
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "a wildcard expansion WITH its non-existence proof must verify"
     );
@@ -2302,7 +2302,7 @@ fn wildcard_without_the_proof_is_refused() {
     });
     let resp = wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, false, false);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("wildcard"),
             "the refusal should name the wildcard: {why}"
@@ -2321,7 +2321,7 @@ fn wildcard_with_an_unsigned_proof_is_refused() {
     });
     let resp = wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, true, false);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("unsigned, invalid, or expired"),
             "the refusal should name the unsigned proof: {why}"
@@ -2530,7 +2530,7 @@ fn nsec3_wildcard_with_proof_verifies() {
     let resp = nsec3_wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, true);
     let mut fetch = |q: &[u8]| fx.fetch(q);
     assert_eq!(
-        fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch),
+        fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut FetchFn(&mut fetch)),
         Verdict::Secure,
         "an NSEC3-signed wildcard expansion WITH its two-record proof must verify"
     );
@@ -2543,7 +2543,7 @@ fn nsec3_wildcard_without_proof_is_refused() {
     let zsk_rdata = dnskey_rdata(256, &pub64(&sk));
     let resp = nsec3_wildcard_answer("foo.example.test", [10, 9, 8, 7], &sk, &zsk_rdata, false);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut fetch) {
+    match fx.validator.validate(&resp, "foo.example.test", now_secs(), &mut FetchFn(&mut fetch)) {
         Verdict::Bogus(why) => assert!(
             why.contains("wildcard"),
             "the refusal should name the wildcard: {why}"
@@ -2664,7 +2664,7 @@ fn chain_walk_beyond_the_budget_is_unresolved_not_stalled() {
         let name = if parsed.qname.is_empty() { "." } else { parsed.qname.as_str() };
         answers.get(&format!("{}|{}", name, parsed.qtype)).cloned()
     };
-    let verdict = validator.zone_trust("l8.test", now_secs(), &mut fetch);
+    let verdict = validator.zone_trust("l8.test", now_secs(), &mut FetchFn(&mut fetch));
     assert!(
         matches!(verdict, ZoneTrust::Unresolved(_)),
         "a chain deeper than the budget must go Unresolved (the soft leg), got {:?}",
@@ -2702,7 +2702,7 @@ fn skew_edge_exactly_at_the_boundary_is_accepted() {
     a_rrsig.extend_from_slice(&sig);
     let resp = a_answer("www.example.test", ip, &a_rrsig);
     let mut fetch = |q: &[u8]| fx.fetch(q);
-    let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch);
+    let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch));
     assert!(
         !matches!(verdict, Verdict::Bogus(_)),
         "the exact skew edge must be in-window, got {:?}",
@@ -2738,7 +2738,7 @@ fn inception_beyond_the_skew_is_bogus() {
         a_rrsig.extend_from_slice(&sig);
         let resp = a_answer("www.example.test", ip, &a_rrsig);
         let mut fetch = |q: &[u8]| fx.fetch(q);
-        let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut fetch);
+        let verdict = fx.validator.validate(&resp, "www.example.test", now_secs(), &mut FetchFn(&mut fetch));
         assert_eq!(
             matches!(verdict, Verdict::Bogus(_)),
             !expect_ok,
