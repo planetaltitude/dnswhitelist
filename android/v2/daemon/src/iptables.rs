@@ -1337,6 +1337,9 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
             a.extend(op);
             filter_ops.push(restore_op_line(&a).unwrap());
         }
+        // the base-policy fail-closed (the v4 comment): the v6 plane's
+        // gaps deny too
+        filter_ops.push(":FORWARD DROP".to_string());
         // the whitelist chain: declared (flush) then built
         filter_ops.push(format!(":{} - [0:0]", chain));
         for (at_top, body) in v6_whitelist_chain_bodies(cfg, plane_ref, gen) {
@@ -1394,6 +1397,16 @@ pub fn build_setup_stream_gen(
     let mut nat_ops: Vec<String> = Vec::new();
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
+    // THE BASE-POLICY FAIL-CLOSED: the kernel's FORWARD policy becomes
+    // DROP for the daemon's lifetime. Every protection the daemon owns
+    // lives INSIDE its chains (the pairs, the fail-closed tail) — an
+    // external actor wiping the FORWARD jump (vpnhotspot's iface-flap
+    // chain rebuild, observed live 2026-12-23: the jump missing ~4s
+    // until the watchdog repaired) leaves the packets falling to THIS
+    // policy, not to ACCEPT. Fail-closed by construction, not by
+    // repair latency. The teardown restores the system default
+    // (teardown_firewall_lane).
+    filter_ops.push(":FORWARD DROP".to_string());
     let chain = &cfg.whitelist_chain;
     let (in_chain, nat_chain, raw_chain) = chain_names();
     let port = cfg.proxy_listen_port.to_string();
@@ -2555,6 +2568,11 @@ pub fn build_iptables_commands_with_ipsets(
 /// Shared-chain teardown. Parity: build_teardown_commands.
 pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
+    // THE BASE-POLICY RESTORE (the CLI's final-stop path): the bring-up
+    // set FORWARD DROP — a manual teardown restores the system default
+    // (parity with teardown_firewall_lane's FinalStop).
+    cmds.push(("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+    cmds.push(("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
     for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
         for proto in ["udp", "tcp"] {
             let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());

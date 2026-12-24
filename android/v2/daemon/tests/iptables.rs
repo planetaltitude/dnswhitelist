@@ -2027,3 +2027,26 @@ fn test_v6_plane_demotes_the_forward_rejects_per_iface() {
     assert!(v6_whitelist_chain_bodies(&cfg, &empty, 7).is_empty());
     assert!(build_v6_plane_reassert_commands(&cfg, &empty, 7).is_empty());
 }
+
+#[test]
+fn setup_stream_sets_forward_base_policy_to_drop() {
+    // THE BASE-POLICY FAIL-CLOSED: an external actor wiping the FORWARD
+    // jump (vpnhotspot's iface-flap chain rebuild, observed live) leaves
+    // the packets falling to the KERNEL POLICY — it must be DROP, not
+    // the system default ACCEPT. Both families' bring-up streams carry
+    // the policy declaration, atomically with the rules.
+    let cfg = make_cfg();
+    let v4 = build_setup_stream(&cfg);
+    assert!(
+        v4.contains("\n:FORWARD DROP\n"),
+        "the v4 bring-up stream must declare :FORWARD DROP"
+    );
+    // the teardown (the CLI's final-stop path) restores the default
+    let teardown = build_teardown_commands(&cfg);
+    assert!(
+        teardown
+            .iter()
+            .any(|(fam, c)| *fam == "v4" && c.join(" ") == "-P FORWARD ACCEPT"),
+        "the teardown must restore the FORWARD policy to ACCEPT"
+    );
+}

@@ -312,6 +312,12 @@ pub enum RestartLane {
 }
 
 pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
+    // THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
+    // fail-closed base). A FINAL stop (user disable / unpaired — the
+    // tether is gone) restores the system default: a permanent DROP
+    // after disable would be a fail-closed leak of its own. A RESTART
+    // lane KEEPS the DROP (the respawn gap stays fail-closed — the
+    // window drops already assume it).
     // Policy comes from the caller: the LATEST VERIFIED config (the
     // hot-reload swaps Shared.teardown_policy; the re-read of the file at
     // teardown was the old unsigned mechanism). The verified config can
@@ -552,6 +558,22 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
             ipt.run_gated(&("v4", cmd));
         }
         (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
+    }
+
+    // 3d. THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
+    //     fail-closed base — an external actor wiping the FORWARD jump
+    //     leaves the packets falling to the policy, not to ACCEPT). A
+    //     FINAL stop restores the system default: a permanent DROP after
+    //     disable would be a fail-closed leak of its own, and the
+    //     fail_open teardown deletes the jumps expecting the tether to
+    //     keep flowing. A RESTART lane KEEPS the DROP: the respawn gap
+    //     stays fail-closed, matching the window drops above. (The
+    //     fail_closed posture's closure comes from the RETAINED chains,
+    //     not the base policy.)
+    if lane == RestartLane::FinalStop {
+        ipt.run_gated(&("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+        ipt.run_gated(&("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+        (ipt.log)("[*] FORWARD base policy restored to ACCEPT (final stop)".to_string());
     }
 
     // 4. Verify.
