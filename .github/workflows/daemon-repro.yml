@@ -58,9 +58,13 @@ jobs:
             exit 0
           fi
           echo "preinstalled NDKs: $(ls "$ANDROID_HOME/ndk/" 2>/dev/null || echo none)"
-          wget --timeout=120 "https://dl.google.com/android/repository/android-ndk-${ver}-linux.zip" \
+          # dl.google.com serves the NDK under its R-NAME: the
+          # version-numbered URL 404s (observed in CI, confirmed by
+          # HEAD from the desktop). r27c == 27.2.12479018; the
+          # Pkg.Revision check below proves it before use.
+          wget --timeout=120 "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip" \
             || { echo "the NDK download failed — dl.google.com unreachable or the URL is stale"; exit 1; }
-          unzip -q "android-ndk-${ver}-linux.zip"
+          unzip -q "android-ndk-r27c-linux.zip"
           dir=$(find . -maxdepth 1 -type d -name "android-ndk-*" | head -1)
           [ -n "$dir" ] || { echo "the NDK zip extracted no android-ndk-* directory"; exit 1; }
           grep -q "Pkg.Revision = $ver" "$dir/source.properties" \
