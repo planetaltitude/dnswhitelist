@@ -1478,6 +1478,16 @@ pub fn build_setup_stream_gen(
         }
     }
     if !raw_ops.is_empty() {
+        // THE IN-STREAM -F IS THE ATOMIC SWAP: the -F inside the SAME
+        // restore commit that installs the fresh rules — the restart
+        // gap's raw blackout (the teardown-armed subnet DROPs) never has
+        // an exposed removal moment: the blackout and the fresh rules
+        // swap in one kernel operation. (The init's separate raw -F was
+        // REMOVED for exactly this — it killed the blackout BEFORE the
+        // fresh rules existed: a millisecond-scale passthrough window on
+        // every restart. Pattern parity: the CONNMARK_OK_CHAIN's in-stream
+        // -F above.)
+        raw_ops.push(format!("-F {}", raw_chain));
         // raw PREROUTING → WHITELIST_RAW (position 1, pre-conntrack)
         raw_ops.push(jump_line(cfg, "PREROUTING", &raw_chain));
     }

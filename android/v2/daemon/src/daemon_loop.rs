@@ -699,12 +699,15 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
             vec!["-t".into(), table.into(), "-N".into(), c.into()]
         };
         ipt.run_gated(&("v4", args));
-        let flush: Vec<String> = if table == "filter" {
-            vec!["-F".into(), c.into()]
-        } else {
-            vec!["-t".into(), table.into(), "-F".into(), c.into()]
-        };
-        ipt.run_gated(&("v4", flush));
+        // THE RAW CHAIN'S -F IS GONE DELIBERATELY: the bring-up stream
+        // declares :WHITELIST_RAW, which flushes-and-recreates the chain
+        // ATOMICALLY with the fresh rules — an early -F here killed the
+        // restart gap's raw blackout milliseconds before the fresh rules
+        // existed: a passthrough window on every restart (the exact
+        // exposure the raw blackout exists to prevent). The filter's
+        // in_chain -F stays: its INPUT-plane millisecond gap is covered
+        // by the base-policy DROP on the FORWARD plane and the INPUT
+        // baseline's own tail.
     }
     let planes_armed = crate::tapmirror::tap_armed();
     // bump the CONNMARK generation for this bring-up: every allow rule
