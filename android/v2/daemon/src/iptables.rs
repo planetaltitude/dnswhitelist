@@ -2533,6 +2533,59 @@ pub fn build_iptables_commands_with_ipsets(
     cmds.push(("v4", jump_check));
     cmds.push(("v4", jump_insert));
 
+    // THE DNS ALIVENESS GATE (the mangle socket-match): the REDIRECT
+    // delivers :53 to :5353 — when the daemon's LISTENER is down (a
+    // crash, the bring-up's bind window), the redirected packets hit a
+    // dead socket: ICMP-refused noise, and the REDIRECT keeps promising
+    // a daemon that isn't there. The gate: the socket match (the packet
+    // corresponds to a LIVE listening socket) → RETURN (proceed to the
+    // REDIRECT/the filter); the absence → DROP — the crash state's DNS
+    // becomes clean silence, and the gate is IN-KERNEL aliveness: no
+    // process, no probe, no timing. The DROP is inserted FIRST (-I 1),
+    // the socket rule SECOND (it lands above). xt_socket-tolerant: the
+    // kernels without the module fail these inserts (run_gated logs
+    // them) and the behavior degrades to today's ICMP-refused posture.
+    // The mangle table is the daemon's exclusive (vpnhotspot writes
+    // filter/nat only) — same persistence argument as the raw blackout.
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            let mut gate_drop = vec![
+                "-t".to_string(),
+                "mangle".to_string(),
+                "-I".to_string(),
+                "PREROUTING".to_string(),
+                "1".to_string(),
+                "-i".to_string(),
+                iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+            ];
+            gate_drop.extend(comment_args(cfg));
+            gate_drop.extend(["-j".to_string(), "DROP".to_string()]);
+            cmds.push(("v4", gate_drop));
+            let mut gate_return = vec![
+                "-t".to_string(),
+                "mangle".to_string(),
+                "-I".to_string(),
+                "PREROUTING".to_string(),
+                "1".to_string(),
+                "-i".to_string(),
+                iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+                "-m".to_string(),
+                "socket".to_string(),
+            ];
+            gate_return.extend(comment_args(cfg));
+            gate_return.extend(["-j".to_string(), "RETURN".to_string()]);
+            cmds.push(("v4", gate_return));
+        }
+    }
+
     // Raw-table non-gateway DNS drops: emitted FIRST (pre-conntrack)
     cmds.extend(build_resolver_destination_rules(cfg));
     // Tether-INPUT baseline, then the :5353 delivery ACCEPTs
@@ -2629,6 +2682,47 @@ pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     // (parity with teardown_firewall_lane's FinalStop).
     cmds.push(("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
     cmds.push(("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+    // THE DNS ALIVENESS GATE'S REMOVAL (the OFF state opens the DNS):
+    // the user disable restores the tether's unfiltered DNS — the gate
+    // rules die with it. The two shapes (the socket-match RETURN, the
+    // plain DROP) per iface/proto; an absent rule's -D logs a benign
+    // error (the same tolerance the other deletions use).
+    for iface in &cfg.tether_interfaces {
+        for proto in ["udp", "tcp"] {
+            let mut drop_rm = vec![
+                "-t".to_string(),
+                "mangle".to_string(),
+                "-D".to_string(),
+                "PREROUTING".to_string(),
+                "-i".to_string(),
+                iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+            ];
+            drop_rm.extend(comment_args(cfg));
+            drop_rm.extend(["-j".to_string(), "DROP".to_string()]);
+            cmds.push(("v4", drop_rm));
+            let mut ret_rm = vec![
+                "-t".to_string(),
+                "mangle".to_string(),
+                "-D".to_string(),
+                "PREROUTING".to_string(),
+                "-i".to_string(),
+                iface.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+                "--dport".to_string(),
+                "53".to_string(),
+                "-m".to_string(),
+                "socket".to_string(),
+            ];
+            ret_rm.extend(comment_args(cfg));
+            ret_rm.extend(["-j".to_string(), "RETURN".to_string()]);
+            cmds.push(("v4", ret_rm));
+        }
+    }
     for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
         for proto in ["udp", "tcp"] {
             let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());

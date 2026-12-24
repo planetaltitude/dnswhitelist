@@ -2086,3 +2086,59 @@ fn restart_raw_drops_shape_and_ordering() {
         );
     }
 }
+
+#[test]
+fn dns_aliveness_gate_shapes_and_removals() {
+    // THE DNS ALIVENESS GATE: the socket-match RETURN sits ABOVE the
+    // DROP (the -I 1 insertion order: the DROP first, the gate second),
+    // per iface and per proto, in the mangle table (the daemon's
+    // exclusive). The crash removes the daemon's LISTENER, not these
+    // rules — the gate then drops the :53 traffic in-kernel (clean
+    // silence; no leak, no ICMP noise) until the respawn's socket
+    // returns. The OFF teardown removes both shapes (the OFF state
+    // opens the tether's DNS).
+    let cfg = make_cfg();
+    let cmds = build_iptables_commands(&cfg);
+    let joined: Vec<String> = cmds.iter().map(|(_, c)| c.join(" ")).collect();
+    for iface in ["wlan1", "eth0"] {
+        for proto in ["udp", "tcp"] {
+            let drop_frag = format!("-t mangle -I PREROUTING 1 -i {iface} -p {proto} --dport 53");
+            let gate_frag = format!(
+                "-t mangle -I PREROUTING 1 -i {iface} -p {proto} --dport 53 -m socket"
+            );
+            let drop_rule = joined
+                .iter()
+                .find(|c| c.starts_with(&drop_frag) && c.ends_with("-j DROP"));
+            let gate_rule = joined
+                .iter()
+                .find(|c| c.starts_with(&gate_frag) && c.ends_with("-j RETURN"));
+            assert!(drop_rule.is_some(), "the aliveness DROP must exist for {iface}/{proto}");
+            assert!(
+                gate_rule.is_some(),
+                "the socket-match RETURN must exist for {iface}/{proto}"
+            );
+            // the gate rule's position: ABOVE the drop (inserted later at -I 1)
+            let di = joined.iter().position(|c| Some(c) == drop_rule).unwrap();
+            let gi = joined.iter().position(|c| Some(c) == gate_rule).unwrap();
+            assert!(
+                di < gi,
+                "the gate rule must be pushed after the DROP command (-I 1: the later insert lands above)"
+            );
+        }
+    }
+    // the OFF teardown removes both shapes
+    let teardown = build_teardown_commands(&cfg);
+    let tjoined: Vec<String> = teardown.iter().map(|(_, c)| c.join(" ")).collect();
+    assert!(
+        tjoined.iter().any(|c| {
+            c.contains("-t mangle -D PREROUTING") && c.contains("-m socket") && c.contains("-j RETURN")
+        }),
+        "the OFF teardown must remove the socket-match rule"
+    );
+    assert!(
+        tjoined.iter().any(|c| {
+            c.contains("-t mangle -D PREROUTING") && c.contains("-j DROP")
+        }),
+        "the OFF teardown must remove the aliveness DROP"
+    );
+}

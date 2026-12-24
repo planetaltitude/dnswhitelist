@@ -591,6 +591,19 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     if lane == RestartLane::FinalStop {
         ipt.run_gated(&("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
         ipt.run_gated(&("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+        // THE DNS ALIVENESS GATE'S REMOVAL: the OFF state opens the
+        // tether's DNS (the user disable = the unfiltered posture) —
+        // the mangle gate rules die with it. The shapes mirror
+        // build_iptables_commands's inserts.
+        for iface in &cfg.tether_interfaces {
+            for proto in ["udp", "tcp"] {
+                ipt.run_gated(&("v4", vec![
+                    "-t".into(), "mangle".into(), "-D".into(), "PREROUTING".into(),
+                    "-i".into(), iface.clone(), "-p".into(), proto.to_string(),
+                    "--dport".into(), "53".to_string(),
+                ]));
+            }
+        }
         (ipt.log)("[*] FORWARD base policy restored to ACCEPT (final stop)".to_string());
     }
 
