@@ -479,7 +479,7 @@ cmd_build() {
      && systemd-run --user --quiet --scope true 2>/dev/null; then
     run_gradle() {
       systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
-        bash -c 'exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain' _ "$PROJ"
+        bash -c 'exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain --stacktrace' _ "$PROJ"
     }
   fi
   run_gradle
