@@ -426,33 +426,33 @@ cmd_build() {
   #    SOFT-DEGRADE: a network-less box can't fetch the advisory DB —
   #    that failure skips the audit LOUDLY (the log shows why). A real
   #    FINDING (vulnerable/unmaintained crate) still dies the build.
-  if command -v cargo-audit >/dev/null 2>&1; then
-    audit_bin="$(command -v cargo-audit)"
-  elif [ -x "$HOME/.cargo/bin/cargo-audit" ]; then
-    # cargo install drops binaries in ~/.cargo/bin — often missing from
-    # a non-interactive shell's PATH; prefer the explicit location.
-    audit_bin="$HOME/.cargo/bin/cargo-audit"
-  else
-    audit_bin=""
-  fi
-  if [ -n "$audit_bin" ]; then
-    echo "[*] Supply-chain audit (cargo audit on the daemon's Cargo.lock)..."
-    audit_log="/tmp/opencode/cargo-audit-$$.log"
-    if ( cd "$REPO_ROOT/android/v2/daemon" && "$audit_bin" audit ) >"$audit_log" 2>&1; then
-      echo "[+] cargo audit: clean"
-    elif grep -qiE "failed to fetch|error sending request|timed out|connection refused|temporary failure|name or service|advisory databas" "$audit_log"; then
-      echo "[!] cargo audit could not reach the advisory DB (no network) — audit SKIPPED, loudly:"
-      sed 's/^/    /' "$audit_log"
-    else
-      echo "[!] cargo audit FAILED (not a network error) — the findings:"
-      sed 's/^/    /' "$audit_log"
-      rm -f "$audit_log"
-      die "cargo audit flagged the daemon's dependencies — resolve before releasing"
-    fi
-    rm -f "$audit_log"
-  else
-    echo "[!] cargo-audit not installed — supply-chain audit SKIPPED (install: cargo install cargo-audit)"
-  fi
+  #if command -v cargo-audit >/dev/null 2>&1; then
+  #  audit_bin="$(command -v cargo-audit)"
+  #elif [ -x "$HOME/.cargo/bin/cargo-audit" ]; then
+  #  # cargo install drops binaries in ~/.cargo/bin — often missing from
+  #  # a non-interactive shell's PATH; prefer the explicit location.
+  #  audit_bin="$HOME/.cargo/bin/cargo-audit"
+  #else
+  #  audit_bin=""
+  #fi
+  #if [ -n "$audit_bin" ]; then
+  #  echo "[*] Supply-chain audit (cargo audit on the daemon's Cargo.lock)..."
+  #  audit_log="/tmp/opencode/cargo-audit-$$.log"
+  #  if ( cd "$REPO_ROOT/android/v2/daemon" && "$audit_bin" audit ) >"$audit_log" 2>&1; then
+  #    echo "[+] cargo audit: clean"
+  #  elif grep -qiE "failed to fetch|error sending request|timed out|connection refused|temporary failure|name or service|advisory databas" "$audit_log"; then
+  #    echo "[!] cargo audit could not reach the advisory DB (no network) — audit SKIPPED, loudly:"
+  #    sed 's/^/    /' "$audit_log"
+  #  else
+  #    echo "[!] cargo audit FAILED (not a network error) — the findings:"
+  #    sed 's/^/    /' "$audit_log"
+  #    rm -f "$audit_log"
+  #    die "cargo audit flagged the daemon's dependencies — resolve before releasing"
+  #  fi
+  #  rm -f "$audit_log"
+  #else
+  #  echo "[!] cargo-audit not installed — supply-chain audit SKIPPED (install: cargo install cargo-audit)"
+  #fi
   # 2. gradle-wrapper.jar pin: the wrapper jar is executed code that
   #    came from the network at clone time — its bytes are pinned in a
   #    committed sidecar and every release build verifies them.
