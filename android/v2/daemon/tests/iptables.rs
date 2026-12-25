@@ -2167,3 +2167,27 @@ fn mangle_confinement_stream_and_pair_mirrors() {
         );
     }
 }
+
+#[test]
+fn pair_stream_batches_filter_and_mangle_blocks() {
+    // THE BATCHED PAIR ARM: one restore stream per pair — the filter
+    // block (the pair rules) + the mangle block (the confinement
+    // mirror, the -t stripped since the block declares the table). The
+    // v6 pair carries the filter block only (the mangle confinement is
+    // v4). This is what lets an 8-pair burst arm inside the reply's
+    // 250ms arm-wait.
+    let cfg = make_cfg();
+    let stream = build_pair_stream(&cfg, "192.168.43.50", "93.184.216.34", false)
+        .expect("a pair stream must exist");
+    assert!(stream.contains("*filter\n"), "the filter block");
+    assert!(stream.contains("*mangle\n"), "the mangle block");
+    assert!(stream.contains("-A WHITELIST_MVET -s 192.168.43.50 -d 93.184.216.34"));
+    assert!(stream.contains("-j ACCEPT"), "the mirror ACCEPTs");
+    assert!(!stream.contains("-t mangle"), "the block declares the table — no -t inside");
+    assert!(stream.ends_with("COMMIT\n"), "the blocks commit");
+    // the v6 shape: the filter block only
+    let v6 = build_pair_stream(&cfg, "fd00::2", "2606:4700::1", true)
+        .expect("a v6 pair stream must exist");
+    assert!(v6.contains("*filter\n"));
+    assert!(!v6.contains("*mangle\n"), "the v6 pair carries no mangle block");
+}

@@ -925,6 +925,48 @@ pub fn build_pair_delete_commands(
         .collect()
 }
 
+/// THE BATCHED PAIR ARM: one restore stream covering a pair's whole
+/// command set — the filter block (the pair rules) + the mangle block
+/// (the confinement mirror). One iptables-restore --noflush commit
+/// instead of one process spawn per rule: the 8-pair bursts (a CDN
+/// answer's IP set) arm in ~10ms/pair instead of ~30-50ms/pair, so
+/// the reply's arm-wait (250ms) holds and the client's first connect
+/// never races the fail-closed tail. The v6 pair carries the filter
+/// block only (the mangle confinement is v4; the v6 plane's REJECT
+/// posture governs v6). None = no commands (nothing to batch).
+pub fn build_pair_stream(
+    cfg: &Config,
+    client_ip: &str,
+    resolved_ip: &str,
+    v6: bool,
+) -> Option<String> {
+    let mut filter_ops: Vec<String> = Vec::new();
+    let mut mangle_ops: Vec<String> = Vec::new();
+    for cmd in build_pair_commands(cfg, client_ip, resolved_ip) {
+        if cmd.first().map(|t| t == "-t").unwrap_or(false) {
+            if cmd.len() > 3 && cmd[1] == "mangle" {
+                if !v6 {
+                    // strip the "-t mangle" pair: the block declares the table
+                    mangle_ops.push(cmd[2..].join(" "));
+                }
+            }
+        } else {
+            filter_ops.push(cmd.join(" "));
+        }
+    }
+    if filter_ops.is_empty() && mangle_ops.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if !filter_ops.is_empty() {
+        out.push_str(&restore_block("filter", &filter_ops));
+    }
+    if !mangle_ops.is_empty() {
+        out.push_str(&restore_block("mangle", &mangle_ops));
+    }
+    Some(out)
+}
+
 /// Per-proto static IP-whitelist state (the signed ipset handoff files,
 /// tcp/whitelist_cidrs + udp/whitelist_cidrs). Canonical network strings
 /// ("192.0.2.10/32"). Empty = no static grants; every consumer (setup

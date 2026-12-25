@@ -2981,9 +2981,28 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
                 } else {
                     "v4"
                 };
-                for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
-                {
-                    ipt.run_gated(&(fam, cmd));
+                // THE BATCHED ARM: one restore commit per pair (the
+                // filter block + the mangle mirror) — the 8-pair bursts
+                // arm inside the reply's 250ms arm-wait instead of
+                // overrunning it (the live 'pair-arm wait timed out for
+                // 8 pair(s) — reply sent unguarded' race at the retry).
+                let v6 = fam == "v6";
+                let batched = crate::iptables::build_pair_stream(
+                    &shared.cfg,
+                    client_ip,
+                    resolved_ip,
+                    v6,
+                )
+                .map(|stream| ipt.run_restore(&stream, v6))
+                .unwrap_or(false);
+                if !batched {
+                    // the per-call fallback (the restore unavailable/the
+                    // binary missing) — the rule-by-rule path as before
+                    for cmd in
+                        crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
+                    {
+                        ipt.run_gated(&(fam, cmd));
+                    }
                 }
                 // the arm fires on completion — success OR failure: the
                 // reply's bounded wait ends either way (a failed insert
