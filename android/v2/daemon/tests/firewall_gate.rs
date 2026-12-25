@@ -504,6 +504,35 @@ mod tests {
             dns_whitelist_daemon::pipeline::Arm::none()
         }
     }
+
+#[test]
+fn keep_alive_restart_teardown_still_arms_the_gap_blackout() {
+    // THE LIVE BUG (16:46:15→16:46:24, ~8s of passthrough): the
+    // teardown_policy = keep_alive made the shape-diff restart's
+    // teardown return early — before the window drops and the raw
+    // blackout armed. The gap must fail closed REGARDLESS of the
+    // policy: the arming is independent of the keep_alive return.
+    use dns_whitelist_daemon::daemon_loop::{teardown_firewall_lane, RestartLane};
+    let env = FakeEnv::new();
+    bring_up(&env);
+    let mut cfg = make_cfg();
+    cfg.teardown_policy = "keep_alive".to_string();
+    let (log, _lines) = log_sink();
+    let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+    teardown_firewall_lane(&ipt, &cfg, RestartLane::Restart);
+    let st = env.state();
+    // the raw-layer blackout armed: the subnet DROPs at the raw hook
+    assert!(
+        st.contains("WHITELIST_RAW") && st.contains("-s 192.168.43.0/24") && st.contains("DROP"),
+        "the raw blackout must arm on a keep_alive restart teardown; state:\n{st}"
+    );
+    // and the FORWARD window drops too
+    assert!(
+        st.contains("FORWARD") && st.contains("192.168.43.0/24"),
+        "the window drops must arm on a keep_alive restart teardown"
+    );
+}
+
 }
 
 // === Flush-repair integration (direct detection) ===

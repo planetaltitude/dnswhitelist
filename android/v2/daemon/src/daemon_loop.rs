@@ -311,6 +311,29 @@ pub enum RestartLane {
     FinalStop,
 }
 
+/// THE RESTART-GAP ARMING: the window drops (the FORWARD inline DROPs,
+/// position 1 above vpnhotspot's ACCEPTs) + the raw-layer blackout (the
+/// tether subnets DROPped at the raw hook — an earlier netfilter
+/// priority than filter, so vpnhotspot's ACCEPTs cannot shadow it).
+/// Called for the Restart lane REGARDLESS of the teardown policy — the
+/// keep_alive policy means "the rules stay", not "the gap is open".
+fn arm_restart_gap(ipt: &Iptables, cfg: &Config) {
+    for cmd in crate::iptables::build_restart_window_drops(cfg) {
+        ipt.run_gated(&("v4", cmd));
+    }
+    (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
+    // THE RAW-LAYER GAP BLACKOUT (the unshadowable layer — see
+    // build_restart_raw_drops's doc for the full argument).
+    let raw_drops = crate::iptables::build_restart_raw_drops(cfg);
+    for cmd in &raw_drops {
+        ipt.run_gated(&("v4", cmd.clone()));
+    }
+    (ipt.log)(format!(
+        "[*] raw-layer gap blackout armed: {} subnet DROP(s) + the DHCP RETURNs at the raw hook (unshadowable by the filter plane) — removed by the bring-up's raw-chain flush",
+        cfg.tether_subnets.len()
+    ));
+}
+
 pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     // THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
     // fail-closed base). A FINAL stop (user disable / unpaired — the
@@ -331,6 +354,15 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
 
     // keep_alive: leave EVERYTHING in place — the daemon keeps serving.
     if policy == "keep_alive" {
+        // THE GAP: a keep_alive teardown still precedes the daemon's
+        // EXIT on a shape-diff restart — the rules stay (the intent),
+        // but the gap must FAIL CLOSED: the arming is independent of
+        // the policy. (The live bug: the 16:46:15→16:46:24 gap let ~8s
+        // of passthrough through vpnhotspot's fresh ACCEPTs because
+        // this return skipped the window drops + the raw blackout.)
+        if lane == RestartLane::Restart && !cfg.tether_subnets.is_empty() {
+            arm_restart_gap(ipt, cfg);
+        }
         (ipt.log)("[*] keep_alive: daemon keeps running".to_string());
         return;
     }
@@ -574,28 +606,7 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     //     INSIDE the tether subnet — accumulating 59 copies through the
     //     comment-order normalization bug before the tether died.)
     if lane == RestartLane::Restart && !cfg.tether_subnets.is_empty() {
-        for cmd in crate::iptables::build_restart_window_drops(cfg) {
-            ipt.run_gated(&("v4", cmd));
-        }
-        (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
-        // THE RAW-LAYER GAP BLACKOUT: the tether subnets DROPped at the
-        // RAW hook — an EARLIER netfilter priority than filter, so
-        // vpnhotspot's filter-plane ACCEPTs cannot shadow it, and
-        // vpnhotspot never writes the raw table. The window drops above
-        // lose the position race to vpnhotspot's re-inserts; these
-        // don't race at all. The gap becomes a total tether blackout:
-        // the fail-closed philosophy for the window — during it we
-        // forward nothing, because nothing can be adjudicated. The
-        // bring-up's raw-chain flush removes them (the init's
-        // flush→stream sequence is one process's back-to-back ops).
-        let raw_drops = crate::iptables::build_restart_raw_drops(cfg);
-        for cmd in &raw_drops {
-            ipt.run_gated(&("v4", cmd.clone()));
-        }
-        (ipt.log)(format!(
-            "[*] raw-layer gap blackout armed: {} subnet DROP(s) + the DHCP RETURNs at the raw hook (unshadowable by the filter plane) — removed by the bring-up's raw-chain flush",
-            cfg.tether_subnets.len()
-        ));
+        arm_restart_gap(ipt, cfg);
     }
 
     // 3d. THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
