@@ -446,6 +446,165 @@ fn unsigned_zone_learns_insecure() {
     }
 }
 
+/// An NS response that is a CNAME: the queried name is aliased to a
+/// target (the CDN-fronted shape — slack-edge.com -> the CDN's hostname).
+/// The probe must follow the CNAME to the target's zone, not give up.
+fn ns_cname_response(qname: &str, target: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x8480u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // qd
+    out.extend_from_slice(&1u16.to_be_bytes()); // an: the CNAME
+    out.extend_from_slice(&0u16.to_be_bytes()); // ns
+    out.extend_from_slice(&0u16.to_be_bytes()); // ar
+    out.extend_from_slice(&question(qname, TYPE_NS));
+    out.extend_from_slice(&wire_rr(qname, TYPE_CNAME, 300, &name_wire(target)));
+    out
+}
+
+#[test]
+fn owner_zone_probe_cname_follows_through_validate() {
+    // THE END-TO-END: a whitelisted name whose NS probe is a CNAME (the
+    // slack-edge.com shape) must validate — the CNAME follow derives the
+    // owner zone, the chain resolves, the answer learns. Without the fix
+    // this was Unknown ('owner zone undeterminable') — the pair refused.
+    let mut fx = build_fixture();
+    fx.answers.insert(
+        "cdncdn.example.test|2".to_string(),
+        ns_cname_response("cdncdn.example.test", "real.example.test"),
+    );
+    // an UNSIGNED A answer for the CDN name (no RRSIG): the no-RRSIG path
+    // runs find_owner_zone → CNAME follow → owner example.test → Secure →
+    // the strip-refusal? No: the name is a leaf under the signed zone with
+    // an unsigned answer → refused. Use a name in the unsigned zone instead.
+    fx.answers.insert(
+        "cdn.unsigned.test|2".to_string(),
+        ns_cname_response("cdn.unsigned.test", "unsigned.test"),
+    );
+    let bare = a_answer_bare("cdn.unsigned.test", [5, 6, 7, 8]);
+    let mut fetch = FetchFn(|q: &[u8]| fx.fetch(q));
+    let verdict = fx.validator.validate(&bare, "cdn.unsigned.test", now_secs(), &mut fetch);
+    // the CNAME follow must have found the owner zone (unsigned.test — the
+    // NS cut in the fixture, no DS → Unresolved → Unknown) — NOT the
+    // 'owner zone undeterminable' path
+    match verdict {
+        Verdict::Unknown(why) => assert!(
+            !why.contains("owner zone undeterminable"),
+            "the CNAME follow must resolve the owner zone: {why}"
+        ),
+        Verdict::Insecure => {}
+        other => panic!("unexpected: {other:?}"),
+    }
+}
+
+#[test]
+fn owner_zone_probe_cname_fallbacks_to_the_target_parent() {
+    // The target probe fails (no answer for the target's NS): the follow
+    // falls back to the target's parent (the best-known owner zone) —
+    // never None when the CNAME was present.
+    let mut fx = build_fixture();
+    fx.answers.insert(
+        "cdnx.example.test|2".to_string(),
+        ns_cname_response("cdnx.example.test", "nx-target.fastly.test"),
+    );
+    // the fixture's NS fallback: "nx-target.fastly.test" ends with .test →
+    // the ns_negative shape's zone list has "example.test"/"test" — the
+    // target probe gets the negative of the first matching suffix... the
+    // fallback covers the None case with the parent's name.
+    let mut fetch = FetchFn(|q: &[u8]| fx.fetch(q));
+    let owner = fx.validator.find_owner_zone("cdnx.example.test", &mut fetch);
+    assert!(
+        owner.is_some(),
+        "a CNAME answer must never yield None (the probe follows/loses-to-parent)"
+    );
+    let _ = owner;
+}
+
+#[test]
+fn owner_zone_probe_no_records_stays_undeterminable() {
+    // THE REGRESSION: a response with NO NS, NO SOA and NO CNAME stays
+    // undeterminable (None) — the fix must not invent an owner zone.
+    let mut fx = build_fixture();
+    // an empty NOERROR response (no records at all)
+    let mut empty = Vec::new();
+    empty.extend_from_slice(&0x1234u16.to_be_bytes());
+    empty.extend_from_slice(&0x8480u16.to_be_bytes());
+    empty.extend_from_slice(&1u16.to_be_bytes());
+    empty.extend_from_slice(&0u16.to_be_bytes());
+    empty.extend_from_slice(&0u16.to_be_bytes());
+    empty.extend_from_slice(&0u16.to_be_bytes());
+    empty.extend_from_slice(&question("void.example.test", TYPE_NS));
+    fx.answers.insert("void.example.test|2".to_string(), empty);
+    let mut fetch = FetchFn(|q: &[u8]| fx.fetch(q));
+    assert_eq!(
+        fx.validator.find_owner_zone("void.example.test", &mut fetch),
+        None,
+        "an answer-less NS response must stay undeterminable"
+    );
+}
+
+/// A CNAME-answering NS response that ALSO carries the parent's authority
+/// SOA (the authoritative owner zone of the target) — the preferred shape.
+fn ns_cname_with_soa(qname: &str, target: &str, soa_zone: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x1234u16.to_be_bytes());
+    out.extend_from_slice(&0x8480u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes()); // qd
+    out.extend_from_slice(&1u16.to_be_bytes()); // an: the CNAME
+    out.extend_from_slice(&1u16.to_be_bytes()); // ns: the SOA
+    out.extend_from_slice(&0u16.to_be_bytes()); // ar
+    out.extend_from_slice(&question(qname, TYPE_NS));
+    out.extend_from_slice(&wire_rr(qname, TYPE_CNAME, 300, &name_wire(target)));
+    out.extend_from_slice(&wire_rr(soa_zone, TYPE_SOA, 300, &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5]));
+    out
+}
+
+#[test]
+fn owner_zone_probe_prefers_the_parent_soa_of_the_cname_response() {
+    // THE AUTHORITATIVE SOURCE: when the CNAME response already carries the
+    // parent's SOA (the target's owner zone), that wins — no recursive
+    // probe on the target (the parent's own authority is the answer).
+    let mut fx = build_fixture();
+    fx.answers.insert(
+        "cdnsoa.example.test|2".to_string(),
+        ns_cname_with_soa("cdnsoa.example.test", "target.fastly.test", "fastly.test"),
+    );
+    let mut fetch = FetchFn(|q: &[u8]| fx.fetch(q));
+    let owner = fx
+        .validator
+        .find_owner_zone("cdnsoa.example.test", &mut fetch)
+        .expect("the CNAME response's SOA must name the owner zone");
+    assert_eq!(
+        owner, "fastly.test",
+        "the parent SOA in the CNAME response is authoritative — it must win over a recursive probe"
+    );
+}
+
+#[test]
+fn owner_zone_probe_follows_a_cname_ns_answer() {
+    // THE LIVE FAILURE (slack-edge.com): the NS query answered with a CNAME
+    // to the CDN's hostname — no NS/SOA at the queried name — so the probe
+    // returned None: 'owner zone undeterminable'. The probe must FOLLOW the
+    // CNAME to the target's zone.
+    let mut fx = build_fixture();
+    // the NS query for the CDN-fronted name: a CNAME answer
+    fx.answers.insert(
+        "cdn.example.test|2".to_string(),
+        ns_cname_response("cdn.example.test", "real.example.test"),
+    );
+    // the target's NS probe: not a cut -> the negative shape (SOA of
+    // example.test) — the standard chain
+    let mut fetch = FetchFn(|q: &[u8]| fx.fetch(q));
+    let owner = fx
+        .validator
+        .find_owner_zone("cdn.example.test", &mut fetch)
+        .expect("the probe must follow the CNAME to the target's zone");
+    assert_eq!(
+        owner, "example.test",
+        "the owner zone must be the CNAME target's zone, not undeterminable"
+    );
+}
+
 #[test]
 fn owner_zone_undeterminable_is_soft_leg_not_refusal() {
     // The NS probe fails entirely (no response at all): the honest

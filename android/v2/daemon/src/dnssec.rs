@@ -1290,7 +1290,7 @@ impl DnssecValidator {
     /// its own nameservers); otherwise the authority section names the
     /// enclosing zone: an SOA's owner (the standard negative shape) or
     /// a referral's NS owner. None = undeterminable (the soft leg).
-    fn find_owner_zone(
+    pub fn find_owner_zone(
         &self,
         qname: &str,
         fetch: &mut dyn ChainFetch,
@@ -1305,6 +1305,46 @@ impl DnssecValidator {
             .any(|r| r.rr_type == TYPE_NS && r.owner == name)
         {
             return Some(name);
+        }
+        // A CNAME answer: the NS query was aliased (slack-edge.com → the
+        // CDN's hostname). The owner zone is the CNAME TARGET's zone (the
+        // target's NS/SOA in the same response, or the parent of the
+        // target). Without this, a CDN-fronted name answered its NS query
+        // with a CNAME and the probe found no NS/SOA at the queried name —
+        // "owner zone undeterminable" (observed live: slack-edge.com).
+        if let Some(cn) = msg
+            .answer
+            .iter()
+            .find(|r| r.rr_type == TYPE_CNAME && r.owner == name)
+        {
+            if let Some((target, _)) = read_name(&cn.rdata, 0) {
+                let t = target.trim_end_matches('.').to_lowercase();
+                if !t.is_empty() {
+                    // THE PARENT'S AUTHORITY: prefer the SAME response's
+                    // authority section — the SOA/NS the parent ALREADY
+                    // sent for the CNAME target (the authoritative owner
+                    // zone of the target, no fresh probe needed). Only if
+                    // the response carries none, recurse the probe on the
+                    // target; last resort the target's parent. (The
+                    // response's records are the upstream's answer to our
+                    // own NS query — same trust as any answer we'd fetch
+                    // ourselves; no new impersonation surface.)
+                    if let Some(soa) = msg.authority.iter().find(|r| r.rr_type == TYPE_SOA) {
+                        return Some(soa.owner.clone());
+                    }
+                    if let Some(ns) = msg
+                        .authority
+                        .iter()
+                        .find(|r| r.rr_type == TYPE_NS && !r.owner.is_empty())
+                    {
+                        return Some(ns.owner.clone());
+                    }
+                    return match self.find_owner_zone(&t, fetch) {
+                        Some(z) => Some(z),
+                        None => t.split_once('.').map(|(_, r)| r.to_string()),
+                    };
+                }
+            }
         }
         if let Some(soa) = msg.authority.iter().find(|r| r.rr_type == TYPE_SOA) {
             return Some(soa.owner.clone());
