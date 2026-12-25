@@ -2477,9 +2477,6 @@ static RATE_LIMITED_WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// reply's new pairs; exhaustion = send anyway (bounded degradation).
 /// 250ms ≈ a 50-op queue drain at observed per-op costs — far above the
 /// normal one-op case (~5ms), far below any DNS timeout.
-pub const PAIR_ARM_WAIT_MS: u64 = 250;
-
-static PAIR_ARM_TIMEOUT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Wait for the reply's pair arms to fire, against ONE shared deadline.
 /// Pure control flow (unit-tested): a fired arm (Ok), a dropped sender
@@ -2488,18 +2485,25 @@ static PAIR_ARM_TIMEOUT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// still-pending arm at deadline exhaustion (Timeout → counted) are the
 /// three outcomes. Returns the timed-out count for the rate-limited
 /// warning.
-pub fn wait_for_pair_arms(arms: Vec<std::sync::mpsc::Receiver<()>>, budget_ms: u64) -> usize {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
-    let mut timed_out = 0usize;
+/// THE GATE: the reply holds until every NEW pair this answer learned
+/// has its kernel rule armed — the client's post-reply connect then
+/// always lands on an allow rule instead of racing the fail-closed
+/// tail. THE HOLD IS INDEFINITE BY DESIGN (the user's call): the
+/// client cannot resolve without this reply anyway, so holding until
+/// the pair is inserted costs nothing the client can observe — while
+/// the old 250ms boundary sent the reply early and left the first
+/// connect racing the tail (the live 'pair-arm wait timed out for 8
+/// pair(s) — reply sent unguarded' at the CDN bursts). The arm fires
+/// on completion — success OR failure — and a dropped sender (the
+/// queue-cap eviction) disconnects the receiver, so the wait always
+/// ends at the worker's word, never at a guessed deadline.
+pub fn wait_for_pair_arms(arms: Vec<std::sync::mpsc::Receiver<()>>) {
     for rx in arms {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match std::sync::mpsc::Receiver::recv_timeout(&rx, remaining) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => timed_out += 1,
-        }
+        // Ok: the pair armed. Err: the sender dropped (the queue-cap
+        // eviction) — the pair is not armed; the reply proceeds (the
+        // client's connect REJECTs visibly, the diagnosable direction).
+        let _ = rx.recv();
     }
-    timed_out
 }
 
 /// One pair-learn step, shared by the v4 and v6 loops (the same
@@ -2885,27 +2889,15 @@ pub fn run_query_split(
                             }
                         }
                     }
-                    // THE GATE: the reply holds                    // THE GATE: the reply holds (bounded) until every NEW
-                    // pair this answer learned has its kernel rule armed —
-                    // the client's post-reply connect then always lands on
-                    // an allow rule instead of racing the fail-closed tail
-                    // (the reload-after-whitelisting symptom). Bounded:
-                    // PAIR_ARM_WAIT_MS across the WHOLE set (a shared
-                    // deadline, not per-pair — a 20-IP CDN answer holds
-                    // once, not twenty times); on exhaustion the reply
-                    // sends anyway (today's behavior — bounded
-                    // degradation, never an unbounded hold).
-                    let timed_out = wait_for_pair_arms(arms, PAIR_ARM_WAIT_MS);
-                    if timed_out > 0 {
-                        log_rate_limited(
-                            &PAIR_ARM_TIMEOUT_LOGGED,
-                            &shared.log,
-                            format!(
-                                "[!] pair-arm wait timed out for {} pair(s) — reply sent unguarded (the client's first connect may race the tail)",
-                                timed_out
-                            ),
-                        );
-                    }
+                    // THE GATE: the reply holds until every NEW pair
+                    // this answer learned has its kernel rule armed —
+                    // the client's post-reply connect then always lands
+                    // on an allow rule instead of racing the fail-closed
+                    // tail. INDEFINITE BY DESIGN: the client cannot
+                    // resolve without this reply anyway; the worker's
+                    // arm (success or failure) or the eviction's
+                    // disconnect always ends the wait.
+                    wait_for_pair_arms(arms);
                     Some(stripped)
         }
     }
@@ -2923,7 +2915,8 @@ pub enum PairOp {
     /// fresh pair learned: the 6 marked inserts. `arm` is the reply
     /// path's completion handle — the worker signals it after the
     /// batch lands (success or failure), and the reply waits on it
-    /// (bounded, PAIR_ARM_WAIT_MS) so the client's post-reply connect
+    /// (indefinite: the arm fires on completion — the reply is the
+    /// client's cue that the pair is armed) so the post-reply connect
     /// cannot outrun the allow rule (the new-pair race the async queue
     /// used to expose: the pair armed ~100ms after the reply).
     Insert {
