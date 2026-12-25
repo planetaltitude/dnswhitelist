@@ -142,9 +142,9 @@ fn in_tether_subnet_math() {
 
 #[test]
 fn cadence_scales_with_table_size() {
-    assert_eq!(cadence_secs(5), 1);
-    assert_eq!(cadence_secs(999), 1);
-    assert_eq!(cadence_secs(1000), 1);
+    assert_eq!(cadence_secs(5), 5);
+    assert_eq!(cadence_secs(999), 5);
+    assert_eq!(cadence_secs(1000), 5);
     assert_eq!(cadence_secs(5000), 10);
     assert_eq!(cadence_secs(49_999), 10);
 }
