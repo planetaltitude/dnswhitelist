@@ -1591,6 +1591,31 @@ pub fn build_setup_stream_gen(
         comment_args(cfg).join(" "),
         MANGLE_VET_CHAIN
     ));
+    // THE STATIC-IP GRANTS (the signed whitelist_cidrs networks): they are
+    // vetted destinations too — the filter's ipset rules (below, in the
+    // filter table) adjudicate the ports; the confinement must let them
+    // reach it. Without this a static grant (e.g. 151.101.3.42 via
+    // whitelist_cidrs) has no MVET mirror — it is not a DNS-learned pair —
+    // and dies at the tail before the filter's own grant rule runs
+    // (observed live 2026-12-25: the static grant loaded, the packet
+    // still raw-blocked).
+    for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
+        let mut sorted: Vec<&String> = nets.iter().collect();
+        sorted.sort(); // deterministic stream (HashSet order is random)
+        for net in sorted {
+            let mut r = vec![
+                "-A".to_string(),
+                MANGLE_CONFINE_CHAIN.to_string(),
+                "-s".to_string(),
+                net.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+            ];
+            r.extend(comment_args(cfg));
+            r.extend(["-j".to_string(), "ACCEPT".to_string()]);
+            mangle_ops.push(r.join(" "));
+        }
+    }
     // THE TAIL: everything un-RETURNed dies before the filter table
     mangle_ops.push(format!(
         "-A {} {} -j DROP",

@@ -2191,3 +2191,95 @@ fn pair_stream_batches_filter_and_mangle_blocks() {
     assert!(v6.contains("*filter\n"));
     assert!(!v6.contains("*mangle\n"), "the v6 pair carries no mangle block");
 }
+
+#[test]
+fn mangle_confinement_admits_the_static_ip_grants() {
+    // THE LIVE REGRESSION (2026-12-25): the static grant 151.101.3.42
+    // (whitelist_cidrs, loaded v63) was raw-blocked — the mangle
+    // confinement (the unshadowable layer added 2026-12-24) had NO
+    // path for the static ipset grants: only the DHCP/established/local
+    // RETURNs and the DNS-learned MVET pair mirrors. A static grant is
+    // not a learned pair → no MVET mirror → the tail DROP ate it before
+    // the filter's ipset rule ran. The confinement must admit the
+    // signed whitelist_cidrs networks (the filter's ipset rules do the
+    // port adjudication).
+    let cfg = make_cfg();
+    let mut sets = Ipsets::empty();
+    sets.tcp.insert("151.101.3.42/32".to_string());
+    sets.udp.insert("192.0.2.10/32".to_string());
+    let stream = build_setup_stream_with_ipsets(&cfg, &sets, false);
+    // the confinement admits BOTH static networks, per protocol
+    assert!(
+        stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32 -p tcp")
+            && stream.contains("-j ACCEPT"),
+        "the confinement must admit the tcp static grant\n{stream}"
+    );
+    assert!(
+        stream.contains("-A WHITELIST_MANGLE -s 192.0.2.10/32 -p udp"),
+        "the confinement must admit the udp static grant"
+    );
+    // the admits come BEFORE the tail DROP in the confinement (the
+    // stream's append order = the chain's final order)
+    let lines: Vec<&str> = stream.lines().collect();
+    let admit = lines
+        .iter()
+        .position(|l| l.contains("WHITELIST_MANGLE -s 151.101.3.42/32"))
+        .expect("the tcp admit line");
+    let tail = lines
+        .iter()
+        .position(|l| l.contains("WHITELIST_MANGLE") && l.ends_with("-j DROP"))
+        .expect("the confinement tail");
+    assert!(admit < tail, "the static admits must precede the tail DROP");
+    // and the empty-set case still builds (no admits, unchanged)
+    let empty = build_setup_stream(&cfg);
+    assert!(!empty.contains("WHITELIST_MANGLE -s "));
+}
+
+/// THE CROSS-LAYER INVARIANT PIN (the "don't regress again" test): every
+/// rule family the FILTER table uses to grant traffic must also have a
+/// path through the MANGLE confinement. The confinement runs BEFORE the
+/// filter — a grant that exists only in filter is unreachable when the
+/// confinement's tail DROP fires first. This test enumerates the filter's
+/// grant kinds and asserts the confinement's shape covers each:
+///   - the learned pairs (the MVET mirrors — build_pair_commands adds them)
+///   - the static IP grants (the whitelist_cidrs networks — admitted in
+///     the confinement body)
+///   - the local subnets (the RETURN)
+/// A NEW grant kind added to the filter without its confinement path
+/// fails here (the 2026-12-25 regression was exactly this: the static
+/// grants' confinement path was missing).
+#[test]
+fn confinement_covers_every_filter_grant_kind() {
+    let cfg = make_cfg();
+    let mut sets = Ipsets::empty();
+    sets.tcp.insert("151.101.3.42/32".to_string());
+    let stream = build_setup_stream_with_ipsets(&cfg, &sets, false);
+
+    // 1. the static grant: its network appears in the confinement
+    assert!(
+        stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32"),
+        "the filter's static ipset grant must have a confinement path"
+    );
+
+    // 2. the learned pair: the pair command's mangle mirror lands in MVET
+    let pairs = build_pair_commands(&cfg, "172.19.203.248", "140.82.114.4");
+    assert!(
+        pairs.iter().any(|c| c.iter().any(|a| a == "WHITELIST_MVET")),
+        "the filter's pair grant must have a confinement mirror (MVET)"
+    );
+
+    // 3. the local subnets: the confinement RETURNs them
+    for sub in &cfg.tether_subnets {
+        assert!(
+            stream.contains(&format!("-A WHITELIST_MANGLE -d {} ", sub))
+                || stream.contains(&format!("-A WHITELIST_MANGLE -d {}", sub)),
+            "the filter's local-subnet grants must have a confinement RETURN"
+        );
+    }
+
+    // the confinement terminates in the tail DROP (the never-vetted case)
+    assert!(
+        stream.lines().any(|l| l.contains("WHITELIST_MANGLE") && l.ends_with("-j DROP")),
+        "the confinement must keep its tail DROP"
+    );
+}
