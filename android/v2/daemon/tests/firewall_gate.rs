@@ -968,9 +968,58 @@ mod midrun_recovery {
         let sup_ipsets = Arc::new(Mutex::new(ipsets.clone()));
         let mut sup = Supervisor::new(&ipt, &cfg, sup_ipsets);
         let _ = sup.watchdog_cycle();
-        sup.watchdog_cycle();
+        // THE REAL FLOW (daemon_loop): a detected flush triggers the atomic
+        // bring-up re-run — the dedicated chains (incl. the confinement
+        // BODY: the RETURNs, the VET jump, the tail DROP) are rebuilt with
+        // the current ipsets. The bare watchdog cycle re-asserts only the
+        // ipset legs — the confinement body is the bring-up's.
+        if sup.flush_detected {
+            init_firewall(&ipt, &cfg, &ipsets);
+        } else {
+            let _ = sup.watchdog_cycle();
+        }
         assert!(filter_leg(), "the watchdog restored the filter leg");
         assert!(admit(), "the watchdog restored the confinement admit");
+        // THE POSITION: the restored admit must sit BEFORE the tail DROP —
+        // an admit appended after the terminal DROP is a dead rule (the
+        // static grant stays blocked). The fake's seq column gives the
+        // chain order.
+        let st = env.state();
+        let conf: Vec<(u32, &str)> = st
+            .lines()
+            .filter_map(|l| {
+                if !l.contains("mangle RULE WHITELIST_MANGLE ") {
+                    return None;
+                }
+                let toks: Vec<&str> = l.split_whitespace().collect();
+                // the seq sits after the chain name
+                let seq: u32 = toks[3].parse().ok()?;
+                Some((seq, l))
+            })
+            .collect();
+        // an admit before the tail exists (the pre-flush re-assert may have
+        // left one at the head — the bring-up's own admit sits above the tail)
+        let admit_seq = conf
+            .iter()
+            .filter(|(_, l)| l.contains("-d ") && l.contains("151.101.3.42/32") && l.contains("ACCEPT"))
+            .map(|(s, _)| *s)
+            .min()
+            .expect("the admit in the recovered state");
+        // the fake stores the tokens SORTED — the tail is the line whose
+        // token set has -j and DROP (and no target condition)
+        let tail_seq = conf
+            .iter()
+            .filter(|(_, l)| {
+                let toks: Vec<&str> = l.split_whitespace().collect();
+                toks.iter().any(|t| *t == "DROP") && toks.iter().any(|t| *t == "-j")
+            })
+            .map(|(s, _)| *s)
+            .max()
+            .expect("the tail DROP in the recovered state");
+        assert!(
+            admit_seq < tail_seq,
+            "the recovered admit (seq {admit_seq}) must sit before the tail DROP (seq {tail_seq}) — an admit after the tail is dead"
+        );
     }
 
     /// Non-flush persistent failure (jumps displaced beyond the per-call

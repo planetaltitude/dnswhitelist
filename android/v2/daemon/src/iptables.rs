@@ -1044,6 +1044,18 @@ pub fn build_ipset_commands(cfg: &Config, network: &str, proto: &str) -> Vec<Vec
 /// position 1 and its re-assert would fight anything inserted above it.
 /// The -C gating means only rules actually missing from the kernel get
 /// inserted (AFWall-flush self-heal for the static-grant plane).
+/// THE CONFINEMENT'S TAIL POSITION: the WHITELIST_MANGLE chain's rule
+/// count at the time the stream built it — DHCP, established, one local
+/// RETURN per tether subnet, the VET jump, then the admits, then the
+/// tail DROP. The tail is the LAST rule; "-I <chain> <count>" seats the
+/// re-asserted admit immediately ABOVE the tail (the count-th position
+/// is the tail's own). The admits' count is per-ipsets (variable), but
+/// they all sit above the tail — inserting at the tail's position
+/// (the chain end) always lands in the admit block's tail.
+fn confine_chain_len(cfg: &Config) -> usize {
+    3 + cfg.tether_subnets.len() + 1 // DHCP + established + locals + VET jump (the tail is the count-th)
+}
+
 pub fn build_ipset_reassert_commands(cfg: &Config, ipsets: &Ipsets) -> Vec<FamilyArgv> {
     let chain = &cfg.whitelist_chain;
     let mut cmds: Vec<FamilyArgv> = Vec::new();
@@ -1075,9 +1087,29 @@ pub fn build_ipset_reassert_commands(cfg: &Config, ipsets: &Ipsets) -> Vec<Famil
             mc.extend(comment_args(cfg));
             mc.extend(["-j".to_string(), "ACCEPT".to_string()]);
             cmds.push(("v4", mc));
+            // THE INSERT MUST LAND BEFORE THE TAIL DROP: the stream
+            // puts the admits before the tail; a re-assert appended
+            // with -A would sit AFTER the terminal DROP — a dead rule
+            // (the static grant stays blocked because the packet hits
+            // the DROP first). The tail is the chain's LAST rule (the
+            // stream appends it last and nothing reorders the chain),
+            // so inserting at the tail's position — "-I <chain> <pos>"
+            // with pos = the current rule count — pushes the tail down
+            // and seats the admit immediately above it.
+            let mut mc_c = vec![
+                "-t".to_string(), "mangle".to_string(),
+                "-C".to_string(), MANGLE_CONFINE_CHAIN.to_string(),
+                "-d".to_string(), net.clone(),
+                "-p".to_string(), proto.to_string(),
+            ];
+            mc_c.extend(comment_args(cfg));
+            mc_c.extend(["-j".to_string(), "ACCEPT".to_string()]);
+            cmds.push(("v4", mc_c));
+            let count = confine_chain_len(cfg);
             let mut mi = vec![
                 "-t".to_string(), "mangle".to_string(),
-                "-A".to_string(), MANGLE_CONFINE_CHAIN.to_string(),
+                "-I".to_string(), MANGLE_CONFINE_CHAIN.to_string(),
+                count.to_string(),
                 "-d".to_string(), net.clone(),
                 "-p".to_string(), proto.to_string(),
             ];

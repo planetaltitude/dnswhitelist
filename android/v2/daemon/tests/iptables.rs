@@ -2232,8 +2232,13 @@ fn confinement_admits_the_static_grants_destination_and_reasserts_them() {
         "the flush re-assert must check the confinement admit"
     );
     assert!(
-        reassert.iter().any(|(_, c)| c.join(" ").contains("mangle -A WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp")),
-        "the flush re-assert must restore the confinement admit"
+        reassert.iter().any(|(_, c)| c.join(" ").contains("mangle -I WHITELIST_MANGLE ")
+            && c.join(" ").contains("-d 151.101.3.42/32 -p tcp")),
+        "the flush re-assert must restore the confinement admit by INSERT (before the tail)"
+    );
+    assert!(
+        !reassert.iter().any(|(_, c)| c.join(" ").contains("mangle -A WHITELIST_MANGLE -d 151.101.3.42/32")),
+        "the admit must NOT be appended after the terminal DROP (a dead rule)"
     );
     // the empty set: no admits, the stream unchanged
     let empty = build_setup_stream(&cfg);
