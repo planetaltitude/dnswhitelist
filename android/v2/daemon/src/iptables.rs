@@ -1603,10 +1603,18 @@ pub fn build_setup_stream_gen(
         let mut sorted: Vec<&String> = nets.iter().collect();
         sorted.sort(); // deterministic stream (HashSet order is random)
         for net in sorted {
+            // THE DESTINATION MATCH: the packet that needs the grant is
+            // the CLIENT → the whitelisted IP (source = the client,
+            // destination = the granted IP). The -s admit never matched
+            // it (the source is the tether client, not the granted
+            // network) — the live 2026-12-25 re-test still blocked
+            // 151.101.3.42:443 after the -s admit. The RETURN leg needs
+            // no admit: ESTABLISHED,RELATED (above) picks it up once the
+            // connection is marked.
             let mut r = vec![
                 "-A".to_string(),
                 MANGLE_CONFINE_CHAIN.to_string(),
-                "-s".to_string(),
+                "-d".to_string(),
                 net.clone(),
                 "-p".to_string(),
                 proto.to_string(),

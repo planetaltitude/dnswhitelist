@@ -2210,12 +2210,12 @@ fn mangle_confinement_admits_the_static_ip_grants() {
     let stream = build_setup_stream_with_ipsets(&cfg, &sets, false);
     // the confinement admits BOTH static networks, per protocol
     assert!(
-        stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32 -p tcp")
+        stream.contains("-A WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp")
             && stream.contains("-j ACCEPT"),
         "the confinement must admit the tcp static grant\n{stream}"
     );
     assert!(
-        stream.contains("-A WHITELIST_MANGLE -s 192.0.2.10/32 -p udp"),
+        stream.contains("-A WHITELIST_MANGLE -d 192.0.2.10/32 -p udp"),
         "the confinement must admit the udp static grant"
     );
     // the admits come BEFORE the tail DROP in the confinement (the
@@ -2223,7 +2223,7 @@ fn mangle_confinement_admits_the_static_ip_grants() {
     let lines: Vec<&str> = stream.lines().collect();
     let admit = lines
         .iter()
-        .position(|l| l.contains("WHITELIST_MANGLE -s 151.101.3.42/32"))
+        .position(|l| l.contains("WHITELIST_MANGLE -d 151.101.3.42/32"))
         .expect("the tcp admit line");
     let tail = lines
         .iter()
@@ -2257,7 +2257,7 @@ fn confinement_covers_every_filter_grant_kind() {
 
     // 1. the static grant: its network appears in the confinement
     assert!(
-        stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32"),
+        stream.contains("-A WHITELIST_MANGLE -d 151.101.3.42/32"),
         "the filter's static ipset grant must have a confinement path"
     );
 
