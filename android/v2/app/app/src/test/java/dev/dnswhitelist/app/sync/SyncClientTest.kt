@@ -70,7 +70,7 @@ class SyncClientTest {
     }
 
     @Test
-    fun rejectedPush_throws() {
+    fun pushArtifact_pullsMergesThenPushes_whenRemoteAhead() {
         val remote = bareRemote()
         val repoDir = tmp.newFolder("sync-repo")
         val client = SyncClient(repoDir)
@@ -83,12 +83,63 @@ class SyncClientTest {
             g.commit().setMessage("rival").call()
             g.push().call()
         }
-        // Our next push is non-fast-forward → must THROW
-        try {
-            client.pushArtifact("logs", "l.txt", "x".toByteArray(), remote.toURI().toString())
-            throw AssertionError("a rejected push must throw, not report success")
-        } catch (e: java.io.IOException) {
-            assertTrue(e.message!!.contains("push"))
+        // our push: pull-merge-push — now SUCCEEDS; the remote carries BOTH
+        client.pushArtifact("logs", "l.txt", "x".toByteArray(), remote.toURI().toString())
+        openRemote(remote).use { repo ->
+            val ref = repo.exactRef("refs/heads/main") ?: throw AssertionError("branch missing")
+            val walk = org.eclipse.jgit.revwalk.RevWalk(repo)
+            val commit = walk.parseCommit(ref.objectId)
+            val rivalTree = org.eclipse.jgit.treewalk.TreeWalk.forPath(repo, "rival.txt", commit.tree)
+            assertTrue("the rival's file must survive the merge", rivalTree != null)
+            val oursTree = org.eclipse.jgit.treewalk.TreeWalk.forPath(repo, "logs/l.txt", commit.tree)
+            assertTrue("our artifact must be pushed", oursTree != null)
+        }
+    }
+
+    @Test
+    fun pushArtifact_remoteEmpty_initializesAndPushes() {
+        // a fresh bare remote: no main branch — the push creates it (init)
+        val remote = bareRemote()
+        val repoDir = tmp.newFolder("sync-repo")
+        val client = SyncClient(repoDir)
+        client.pushArtifact("logs", "l.txt", "x".toByteArray(), remote.toURI().toString())
+        openRemote(remote).use { repo ->
+            val ref = repo.exactRef("refs/heads/main")
+                ?: throw AssertionError("the push must initialize the remote branch")
+            val walk = org.eclipse.jgit.revwalk.RevWalk(repo)
+            val commit = walk.parseCommit(ref.objectId)
+            val tree = org.eclipse.jgit.treewalk.TreeWalk.forPath(repo, "logs/l.txt", commit.tree)
+            assertTrue("the artifact must be in the initialized remote", tree != null)
+        }
+    }
+
+    @Test
+    fun pushArtifact_conflict_oursWins() {
+        val remote = bareRemote()
+        val repoDir = tmp.newFolder("sync-repo")
+        val client = SyncClient(repoDir)
+        client.scaffoldAndPush(remote.toURI().toString())
+        // a rival writes the SAME filename with different content
+        val rival = tmp.newFolder("rival")
+        Git.cloneRepository().setURI(remote.toURI().toString()).setDirectory(rival).call().use { g ->
+            File(rival, "logs").mkdirs()
+            File(rival, "logs/l.txt").writeText("theirs")
+            g.add().addFilepattern(".").call()
+            g.commit().setMessage("rival").call()
+            g.push().call()
+        }
+        // our push: ours wins on conflict — the remote carries OUR content
+        client.pushArtifact("logs", "l.txt", "ours".toByteArray(), remote.toURI().toString())
+        openRemote(remote).use { repo ->
+            val ref = repo.exactRef("refs/heads/main") ?: throw AssertionError("branch missing")
+            val walk = org.eclipse.jgit.revwalk.RevWalk(repo)
+            val commit = walk.parseCommit(ref.objectId)
+            val walk2 = org.eclipse.jgit.treewalk.TreeWalk.forPath(repo, "logs/l.txt", commit.tree)
+                ?: throw AssertionError("the artifact must be present")
+            val blobId = walk2.getObjectId(0)
+            val loader = repo.newObjectReader()
+            val bytes = loader.open(blobId).bytes
+            assertEquals("ours", String(bytes))
         }
     }
 }
