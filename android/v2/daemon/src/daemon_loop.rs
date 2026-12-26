@@ -963,6 +963,39 @@ static LAST_LOADED_WHITELIST: std::sync::atomic::AtomicU64 = std::sync::atomic::
 static LAST_LOADED_IPSET_TCP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_LOADED_IPSET_UDP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// THE BOOT IPSET LOAD: the two signed whitelist_cidrs files, polled
+/// BEFORE the first bring-up (the static grants must be in the first
+/// stream: the filter's ipset rules + the confinement's static admit).
+/// The same poll/persist/swap as load_signed_state_once's ipset loop,
+/// without the restart decision (a fresh process cannot restart).
+pub fn load_ipsets_boot(
+    poller: &Poller,
+    ipsets: &Arc<Mutex<crate::iptables::Ipsets>>,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    for (proto_base, is_tcp) in [("tcp/whitelist_cidrs", true), ("udp/whitelist_cidrs", false)] {
+        let mut st = None;
+        let (_outcome, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
+        if let Some((version, nets)) = loaded {
+            poller.persist_version(proto_base, version);
+            let set: std::collections::HashSet<String> = nets.into_iter().collect();
+            let count = set.len();
+            {
+                let mut ip = ipsets.lock().unwrap();
+                if is_tcp {
+                    ip.tcp = set;
+                } else {
+                    ip.udp = set;
+                }
+            }
+            (log)(format!(
+                "[+] {} v{} loaded ({} networks) — in the first bring-up's stream",
+                proto_base, version, count
+            ));
+        }
+    }
+}
+
 /// Restart decision: first load (prev 0) and same-version reloads never
 /// restart; a version change does. Pure + unit-testable.
 pub fn should_restart(prev: u64, new: u64) -> bool {
@@ -1742,7 +1775,19 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
             "taps bound — tee rule armed"
         }
     ));
-    init_firewall(&ipt, &cfg, &crate::iptables::Ipsets::empty());
+    // static IP-whitelist grants: the Arc is created BEFORE the bring-up
+    // (the Supervisor reads it every cycle) and moves into Shared below.
+    // THE SIGNED IPSETS LOAD BEFORE THE BRING-UP (the two signed
+    // whitelist_cidrs files): the static grants must be in the FIRST
+    // stream — the filter's ipset rules AND the mangle confinement's
+    // static admit (the stream-only admit has no per-cycle re-assert).
+    // (The load after the bring-up would leave the stream built with
+    // the empty sets: the grant never materializes.) The post-gate
+    // load_signed_state still runs (same versions → no restart).
+    let ipsets: Arc<Mutex<crate::iptables::Ipsets>> =
+        Arc::new(Mutex::new(crate::iptables::Ipsets::empty()));
+    load_ipsets_boot(&bootstrap_poller, &ipsets, &log);
+    init_firewall(&ipt, &cfg, &ipsets.lock().unwrap().clone());
 
     // fail-closed gate: block until the firewall is confirmed, RUNNING THE
     // WATCHDOG while we wait (AFWall-startup race): AFWall+ flushes all
@@ -1755,13 +1800,6 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // settling, so the daemon picks up the firewall when it starts. The
     // tether plane stays fail-closed the whole time either way: our
     // WHITELIST chain tail is REJECT by construction.
-    // static IP-whitelist grants: the Arc is created BEFORE the bring-up
-    // (the Supervisor reads it every cycle) and moves into Shared below.
-    // Empty at first bring-up — the signed load runs after the firewall
-    // gate, so grants materialize via the watchdog cycle ~1-10s into the
-    // run (fail-closed direction: unavailability = blocked, never open).
-    let ipsets: Arc<Mutex<crate::iptables::Ipsets>> =
-        Arc::new(Mutex::new(crate::iptables::Ipsets::empty()));
     let mut supervisor = Supervisor::new(&ipt, &cfg, ipsets.clone());
     if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log, &ipsets) {
         // stop-flag exit during the gate = respawn pending (supervisor

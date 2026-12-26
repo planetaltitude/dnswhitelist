@@ -428,3 +428,38 @@ fn loader_integration_ipset_version_change_restarts() {
         "same-version ipset reload must not restart"
     );
 }
+
+/// THE DETERMINISTIC BRING-UP ORDER PIN: the signed whitelist_cidrs
+/// files load BEFORE the first bring-up — the first stream (built with
+/// the loaded ipsets) carries the static grant in BOTH legs: the
+/// filter's ipset rule AND the mangle confinement's static admit.
+/// (The post-gate load ordering left the stream empty-setted: the grant
+/// never materialized — the steady-state failure.)
+#[test]
+fn boot_ipset_load_precedes_the_first_bring_up_stream() {
+    use dns_whitelist_daemon::daemon_loop::load_ipsets_boot;
+    use dns_whitelist_daemon::iptables::{build_setup_stream_with_ipsets, Ipsets};
+    let h = make_harness();
+    // the pubkey (the TOFU pin) + the ip file dirs come from publish()
+    h.publish(5, "bing.com\n");
+    h.publish_ipset("tcp/whitelist_cidrs", 7, "151.101.3.42\n");
+    let logfn: Arc<dyn Fn(String) + Send + Sync> = {
+        let log = h.log_lines.clone();
+        Arc::new(move |line: String| log.lock().unwrap().push(line))
+    };
+    load_ipsets_boot(&h.poller, &h.ipsets, &logfn);
+    let loaded = h.ipsets.lock().unwrap().clone();
+    assert!(loaded.tcp.contains("151.101.3.42/32"), "the boot load populated the tcp set");
+    // the FIRST bring-up's stream is built with the loaded set
+    let mut cfg = dns_whitelist_daemon::config::embedded("/nonexistent/h", "/nonexistent/s");
+    cfg.whitelist_chain = "WHITELIST".into();
+    cfg.main_chain = "FORWARD".into();
+    cfg.tether_interfaces = vec!["eth0".into()];
+    cfg.tether_subnets = vec!["192.168.43.0/24".into()];
+    cfg.comment_mark = true;
+    let stream = build_setup_stream_with_ipsets(&cfg, &loaded, false);
+    assert!(stream.contains("WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp"),
+        "the first stream must carry the confinement's static admit");
+    assert!(stream.contains("-A WHITELIST -s 151.101.3.42/32 -p tcp"),
+        "the first stream must carry the filter's ipset grant");
+}
