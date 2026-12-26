@@ -2191,3 +2191,43 @@ fn pair_stream_batches_filter_and_mangle_blocks() {
     assert!(v6.contains("*filter\n"));
     assert!(!v6.contains("*mangle\n"), "the v6 pair carries no mangle block");
 }
+
+#[test]
+fn confinement_admits_the_static_grants_by_destination() {
+    // THE MINIMAL GRANT: the static ipset grants (whitelist_cidrs) live
+    // only in the filter's WHITELIST chain — the mangle confinement's
+    // tail DROP shadows them. The stream's confinement admits them by
+    // DESTINATION (-d net -p proto -j ACCEPT), before the tail DROP;
+    // the RETURN leg rides the ESTABLISHED,RELATED RETURN; the filter's
+    // port-scoped ipset rules still adjudicate after the mangle ACCEPT.
+    let cfg = make_cfg();
+    let mut sets = Ipsets::empty();
+    sets.tcp.insert("151.101.3.42/32".to_string());
+    let stream = build_setup_stream_with_ipsets(&cfg, &sets, false);
+    assert!(stream.contains("-A WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp"),
+        "the confinement must admit the static grant by destination");
+    assert!(!stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32"),
+        "the admit is the destination match (the -s form never matches)");
+    let lines: Vec<&str> = stream.lines().collect();
+    let admit = lines.iter().position(|l| l.contains("WHITELIST_MANGLE -d 151.101.3.42/32"))
+        .expect("the admit line");
+    let tail = lines.iter().position(|l| l.contains("WHITELIST_MANGLE") && l.ends_with("-j DROP"))
+        .expect("the confinement tail");
+    assert!(admit < tail, "the admit must precede the tail DROP");
+    // the empty set: no admits
+    let empty = build_setup_stream(&cfg);
+    assert!(!empty.lines().any(|l| l.starts_with("-A WHITELIST_MANGLE -d ") && l.contains("-p ")));
+    // the lifecycle: a new set rebuilds with the new admit, not the old
+    let mut new = Ipsets::empty();
+    new.tcp.insert("203.0.113.7/32".to_string());
+    let s_new = build_setup_stream_with_ipsets(&cfg, &new, false);
+    assert!(s_new.contains("WHITELIST_MANGLE -d 203.0.113.7/32"));
+    assert!(!s_new.contains("WHITELIST_MANGLE -d 151.101.3.42/32"));
+    // the confinement's other grants stay covered: the pair mirrors + the locals
+    let pairs = build_pair_commands(&cfg, "172.19.203.248", "140.82.114.4");
+    assert!(pairs.iter().any(|c| c.iter().any(|a| a == "WHITELIST_MVET")));
+    for sub in &cfg.tether_subnets {
+        assert!(stream.contains(&format!("-A WHITELIST_MANGLE -d {} ", sub))
+            || stream.contains(&format!("-A WHITELIST_MANGLE -d {}", sub)));
+    }
+}
