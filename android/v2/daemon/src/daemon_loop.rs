@@ -992,6 +992,21 @@ pub fn load_ipsets_boot(
                 "[+] {} v{} loaded ({} networks) — in the first bring-up's stream",
                 proto_base, version, count
             ));
+        } else if let LoadOutcome::Rejected(reason) = _outcome {
+            // parity with the post-gate load: a REJECTED ipset (bad
+            // signature, grammar) must be loud — the static grant is
+            // silently absent otherwise (the Dec-2026 grant-bug lesson)
+            let key = format!(
+                "{}|{}",
+                reason,
+                poller
+                    .mtime_of_base(proto_base)
+                    .map(|t| format!("{:?}", t))
+                    .unwrap_or_default()
+            );
+            if log_reject_once(&key) {
+                (log)(format!("[-] {} rejected: {}", proto_base, reason));
+            }
         }
     }
 }

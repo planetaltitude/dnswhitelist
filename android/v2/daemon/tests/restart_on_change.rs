@@ -463,3 +463,29 @@ fn boot_ipset_load_precedes_the_first_bring_up_stream() {
     assert!(stream.contains("-A WHITELIST -s 151.101.3.42/32 -p tcp"),
         "the first stream must carry the filter's ipset grant");
 }
+
+/// THE BOOT LOAD'S REJECTION IS LOUD: a bad-signatured ipset file at
+/// boot must leave the set empty AND log the rejection (the Dec-2026
+/// grant-bug lesson — a silent rejection hid the empty-grant state).
+#[test]
+fn boot_ipset_load_logs_a_rejected_file() {
+    use dns_whitelist_daemon::daemon_loop::load_ipsets_boot;
+    let h = make_harness();
+    h.publish(5, "bing.com\n");
+    // a tcp ipset file with a BROKEN signature (tampered after signing)
+    h.publish_ipset("tcp/whitelist_cidrs", 7, "151.101.3.42\n");
+    let sig = h.handoff.join("tcp/whitelist_cidrs.sig");
+    std::fs::write(&sig, "garbage-not-a-signature\n").unwrap();
+    let logfn: Arc<dyn Fn(String) + Send + Sync> = {
+        let log = h.log_lines.clone();
+        Arc::new(move |line: String| log.lock().unwrap().push(line))
+    };
+    load_ipsets_boot(&h.poller, &h.ipsets, &logfn);
+    assert!(!h.ipsets.lock().unwrap().tcp.contains("151.101.3.42/32"),
+        "a bad-signatured ipset must NOT load");
+    let joined = h.log_lines.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("tcp/whitelist_cidrs rejected"),
+        "the boot load must log the rejection: {joined}"
+    );
+}
