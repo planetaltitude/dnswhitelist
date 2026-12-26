@@ -428,3 +428,42 @@ fn loader_integration_ipset_version_change_restarts() {
         "same-version ipset reload must not restart"
     );
 }
+
+/// THE LIFECYCLE PIN: an ipset version change → the clean restart → the
+/// rebuilt stream carries the NEW set's confinement admit and NOT the old
+/// one (the stream's mangle chain -F replaces the body — no stale admit
+/// can survive a grant removal). The static grant's removal is as
+/// important as its addition: a removed whitelist_cidrs entry must not
+/// keep a hole open in the unshadowable confinement.
+#[test]
+fn ipset_version_change_rebuilds_the_confinement_admits() {
+    use dns_whitelist_daemon::iptables::{build_setup_stream_with_ipsets, Ipsets};
+    // the OLD state: the grant 151.101.3.42 (the admit present)
+    let mut old = Ipsets::empty();
+    old.tcp.insert("151.101.3.42/32".to_string());
+    let mut cfg = dns_whitelist_daemon::config::embedded("/nonexistent/h", "/nonexistent/s");
+    cfg.whitelist_chain = "WHITELIST".into();
+    cfg.main_chain = "FORWARD".into();
+    cfg.tether_interfaces = vec!["eth0".into()];
+    cfg.tether_subnets = vec!["192.168.43.0/24".into()];
+    cfg.comment_mark = true;
+    let s_old = build_setup_stream_with_ipsets(&cfg, &old, false);
+    assert!(s_old.contains("WHITELIST_MANGLE -d 151.101.3.42/32"), "old admit present");
+
+    // the NEW state: the grant removed (the set is now empty / different)
+    let mut new = Ipsets::empty();
+    new.tcp.insert("203.0.113.7/32".to_string());
+    let s_new = build_setup_stream_with_ipsets(&cfg, &new, false);
+    assert!(
+        s_new.contains("WHITELIST_MANGLE -d 203.0.113.7/32"),
+        "the new grant's admit is in the rebuilt stream"
+    );
+    assert!(
+        !s_new.contains("WHITELIST_MANGLE -d 151.101.3.42/32"),
+        "the old grant's admit must NOT survive the rebuild (the stream's mangle chain -F)"
+    );
+    // the removal case: the set emptied entirely
+    let s_empty = build_setup_stream_with_ipsets(&cfg, &Ipsets::empty(), false);
+    assert!(!s_empty.contains("WHITELIST_MANGLE -d 203.0.113.7/32"));
+    assert!(!s_empty.contains("WHITELIST_MANGLE -d 151.101.3.42/32"));
+}

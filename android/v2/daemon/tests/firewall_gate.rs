@@ -863,6 +863,116 @@ mod midrun_recovery {
         assert!(grant_present(), "watchdog cycle re-asserted the grants");
     }
 
+    /// THE BRING-UP NO-LEAK PIN: after the bring-up, the mangle
+    /// confinement's rule set is CLOSED — every grant kind it has is
+    /// one of the known RETURNs/ACCETPs (DHCP, established, the local
+    /// subnets, the VET jump, the static admits); everything else falls
+    /// to the tail DROP. A grant that the confinement's tail DROP would
+    /// eat (the 2026-12-25 static-grant regression) fails here; a NEW
+    /// ACCEPT/RETURN added without its reason shows up in the listing.
+    #[test]
+    fn bringup_confinement_has_no_leak_path() {
+        let env = FakeEnv::new();
+        let cfg = make_cfg();
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        init_firewall(&ipt, &cfg, &Ipsets::empty());
+        let st = env.state();
+        // the confinement's rule lines (the mangle table, the chain)
+        let conf: Vec<&str> = st
+            .lines()
+            .filter(|l| l.contains("mangle RULE WHITELIST_MANGLE "))
+            .collect();
+        assert!(conf.len() >= 3, "the confinement body must be present: {conf:?}");
+        // the last rule is the tail DROP (append order = the kernel's order)
+        assert!(
+            conf.last().map(|l| l.ends_with("-j DROP")).unwrap_or(false),
+            "the confinement's last rule must be the tail DROP: {conf:?}"
+        );
+        // every non-tail rule is one of the KNOWN grant shapes: DHCP,
+        // established, the local subnets, the VET jump (and with empty
+        // ipsets: no static admit)
+        for r in &conf[..conf.len() - 1] {
+            // the fake stores the tokens SORTED — match the token set
+            let toks: Vec<&str> = r.split_whitespace().collect();
+            let has = |t: &str| toks.iter().any(|x| *x == t);
+            let known = (has("67") && has("--dport"))
+                || has("ESTABLISHED,RELATED")
+                || (has("-d") && (has("192.168.43.0/24") || has("192.168.42.0/24")))
+                || has("WHITELIST_MVET");
+            assert!(
+                known,
+                "an unexpected ACCEPT/RETURN in the confinement (a leak path?): {r}"
+            );
+        }
+        // no static admit with empty ipsets
+        assert!(
+            !conf.iter().any(|l| l.contains("-d ") && l.contains("-p tcp") && !l.contains("192.168.")),
+            "no static admit may exist with empty ipsets: {conf:?}"
+        );
+        // the tail is the ONLY DROP-free terminator: any packet not matched
+        // above dies — the strongest statement of no-leak
+        assert!(conf.iter().filter(|l| l.ends_with("-j DROP")).count() == 1);
+    }
+
+    /// THE STATIC-GRANT TWO-LEG PIN + FLUSH RECOVERY: the static grant
+    /// exists in BOTH layers — the filter's ipset rule (the port
+    /// adjudication) and the mangle confinement's admit (the destination
+    /// match). A flush that wipes one must be healed for both by the
+    /// watchdog's re-assert. (The 2026-12-25 regression: the admit was
+    /// missing — the filter leg alone was shadowed by the confinement.)
+    #[test]
+    fn static_grant_has_both_legs_and_flush_recovers_both() {
+        let env = FakeEnv::new();
+        let mut cfg = make_cfg();
+        cfg.comment_mark = true;
+        let mut ipsets = Ipsets::empty();
+        ipsets.tcp.insert("151.101.3.42/32".to_string());
+        let (log, _lines) = log_sink();
+        let ipt = Iptables::with_binary_dir(log.clone(), &env.root);
+        init_firewall(&ipt, &cfg, &ipsets);
+
+        let filter_leg = || {
+            ipt.run_gated(&(
+                "v4",
+                vec![
+                    "-C".into(), "WHITELIST".into(),
+                    "-s".into(), "151.101.3.42/32".into(),
+                    "-p".into(), "tcp".into(),
+                    "-m".into(), "multiport".into(),
+                    "--dports".into(), "22,80,123,443,1025:65535".into(),
+                    "-j".into(), "WHITELIST_OK".into(),
+                ],
+            ))
+        };
+        // the admit: listed from the fake state (the fake's token order is
+        // sorted — the exact -C argv would need the identical order)
+        let admit = || {
+            env.state().lines().any(|l| {
+                l.contains("mangle RULE WHITELIST_MANGLE ")
+                    && l.contains("-d ")
+                    && l.contains("151.101.3.42/32")
+                    && l.contains("ACCEPT")
+            })
+        };
+        assert!(filter_leg(), "the filter ipset grant is installed at bring-up");
+        eprintln!("DBG state after bring-up:
+{}", env.state());
+        assert!(admit(), "the confinement admit is installed at bring-up");
+
+        // AFWall full flush wipes everything
+        env.flush_all();
+        assert!(!filter_leg() && !admit(), "the flush wiped both legs");
+
+        // the watchdog -C cycle re-asserts BOTH legs (the filter leg AND the admit)
+        let sup_ipsets = Arc::new(Mutex::new(ipsets.clone()));
+        let mut sup = Supervisor::new(&ipt, &cfg, sup_ipsets);
+        let _ = sup.watchdog_cycle();
+        sup.watchdog_cycle();
+        assert!(filter_leg(), "the watchdog restored the filter leg");
+        assert!(admit(), "the watchdog restored the confinement admit");
+    }
+
     /// Non-flush persistent failure (jumps displaced beyond the per-call
     /// fix): every 3rd failed cycle escalates to a bring-up re-run.
     #[test]
