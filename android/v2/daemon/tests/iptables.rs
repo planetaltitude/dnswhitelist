@@ -2191,3 +2191,59 @@ fn pair_stream_batches_filter_and_mangle_blocks() {
     assert!(v6.contains("*filter\n"));
     assert!(!v6.contains("*mangle\n"), "the v6 pair carries no mangle block");
 }
+
+#[test]
+fn confinement_admits_the_static_grants_destination_and_reasserts_them() {
+    // THE MINIMAL GRANT on top of d0e7dd2: the static ipset grants
+    // (whitelist_cidrs) live only in the filter's WHITELIST chain — the
+    // mangle confinement's tail DROP shadows them. The confinement must
+    // admit them: the DESTINATION match (the packet is client → the
+    // granted IP; the -s form never matches), per proto, before the
+    // tail DROP. And the flush re-assert must restore the admit
+    // alongside the filter leg (a flush can wipe one without the other).
+    let cfg = make_cfg();
+    let mut sets = Ipsets::empty();
+    sets.tcp.insert("151.101.3.42/32".to_string());
+    sets.udp.insert("192.0.2.10/32".to_string());
+    let stream = build_setup_stream_with_ipsets(&cfg, &sets, false);
+    // the admit: destination-scoped, per protocol
+    assert!(
+        stream.contains("-A WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp"),
+        "the confinement must admit the tcp static grant (destination match)\n{stream}"
+    );
+    assert!(
+        stream.contains("-A WHITELIST_MANGLE -d 192.0.2.10/32 -p udp"),
+        "the confinement must admit the udp static grant"
+    );
+    assert!(!stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32"),
+        "the admit is the DESTINATION match — the -s form never matches the client's packet");
+    // the admit must precede the tail DROP (the stream's append order)
+    let lines: Vec<&str> = stream.lines().collect();
+    let admit = lines.iter().position(|l| l.contains("WHITELIST_MANGLE -d 151.101.3.42/32"))
+        .expect("the tcp admit line");
+    let tail = lines.iter().position(|l| l.contains("WHITELIST_MANGLE") && l.ends_with("-j DROP"))
+        .expect("the confinement tail");
+    assert!(admit < tail, "the admit must precede the tail DROP");
+
+    // the flush re-assert: the admit's -C + the mangle insert beside the filter leg
+    let reassert = build_ipset_reassert_commands(&cfg, &sets);
+    assert!(
+        reassert.iter().any(|(_, c)| c.join(" ").contains("mangle -C WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp")),
+        "the flush re-assert must check the confinement admit"
+    );
+    assert!(
+        reassert.iter().any(|(_, c)| c.join(" ").contains("mangle -A WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp")),
+        "the flush re-assert must restore the confinement admit"
+    );
+    // the empty set: no admits, the stream unchanged
+    let empty = build_setup_stream(&cfg);
+    assert!(!empty.lines().any(|l| l.starts_with("-A WHITELIST_MANGLE -d ") && l.contains("-p ")));
+    // the confinement's own grants stay covered: the pair mirrors (MVET)
+    let pairs = build_pair_commands(&cfg, "172.19.203.248", "140.82.114.4");
+    assert!(pairs.iter().any(|c| c.iter().any(|a| a == "WHITELIST_MVET")));
+    // and the local subnets are RETURNed
+    for sub in &cfg.tether_subnets {
+        assert!(stream.contains(&format!("-A WHITELIST_MANGLE -d {} ", sub))
+            || stream.contains(&format!("-A WHITELIST_MANGLE -d {}", sub)));
+    }
+}

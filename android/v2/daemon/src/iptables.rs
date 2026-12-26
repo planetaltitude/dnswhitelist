@@ -1059,6 +1059,31 @@ pub fn build_ipset_reassert_commands(cfg: &Config, ipsets: &Ipsets) -> Vec<Famil
                 i.extend(spec);
                 cmds.push(("v4", i));
             }
+            // THE CONFINEMENT ADMIT'S RE-ASSERT: the static grant has TWO
+            // legs — the filter's ipset rule (above) and the mangle
+            // confinement's admit (-d net -p proto → ACCEPT). A flush can
+            // wipe one without the other; the watchdog re-assert must
+            // restore BOTH, or the grant is blocked again (the admit is
+            // the unshadowable layer — without it the confinement's tail
+            // DROP eats the packet before the re-asserted filter rule).
+            let mut mc = vec![
+                "-t".to_string(), "mangle".to_string(),
+                "-C".to_string(), MANGLE_CONFINE_CHAIN.to_string(),
+                "-d".to_string(), net.clone(),
+                "-p".to_string(), proto.to_string(),
+            ];
+            mc.extend(comment_args(cfg));
+            mc.extend(["-j".to_string(), "ACCEPT".to_string()]);
+            cmds.push(("v4", mc));
+            let mut mi = vec![
+                "-t".to_string(), "mangle".to_string(),
+                "-A".to_string(), MANGLE_CONFINE_CHAIN.to_string(),
+                "-d".to_string(), net.clone(),
+                "-p".to_string(), proto.to_string(),
+            ];
+            mi.extend(comment_args(cfg));
+            mi.extend(["-j".to_string(), "ACCEPT".to_string()]);
+            cmds.push(("v4", mi));
         }
     }
     cmds
@@ -1591,6 +1616,34 @@ pub fn build_setup_stream_gen(
         comment_args(cfg).join(" "),
         MANGLE_VET_CHAIN
     ));
+    // THE STATIC-IP GRANTS (the signed whitelist_cidrs networks): the
+    // confinement's tail DROP must not eat them — the filter's own
+    // ipset rules (below, in the filter table) adjudicate the ports,
+    // the confinement only has to let the destination through. THE
+    // DESTINATION MATCH: the grant's packet is the CLIENT → the
+    // granted IP (the source is the tether client — the -s form would
+    // never match). The RETURN leg needs no admit: ESTABLISHED,RELATED
+    // above picks it up once the connection is marked. The confinement
+    // is daemon-owned (created by this stream, deleted at teardown) —
+    // the grant exists only while the daemon runs; an ipset version
+    // change clean-restarts and this stream rebuilds with the new set.
+    for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
+        let mut sorted: Vec<&String> = nets.iter().collect();
+        sorted.sort(); // deterministic stream (HashSet order is random)
+        for net in sorted {
+            let mut r = vec![
+                "-A".to_string(),
+                MANGLE_CONFINE_CHAIN.to_string(),
+                "-d".to_string(),
+                net.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+            ];
+            r.extend(comment_args(cfg));
+            r.extend(["-j".to_string(), "ACCEPT".to_string()]);
+            mangle_ops.push(r.join(" "));
+        }
+    }
     // THE TAIL: everything un-RETURNed dies before the filter table
     mangle_ops.push(format!(
         "-A {} {} -j DROP",
