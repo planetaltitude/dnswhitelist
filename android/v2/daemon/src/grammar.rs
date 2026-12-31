@@ -136,6 +136,81 @@ pub fn valid_ipv4(value: &str) -> bool {
     })
 }
 
+/// THE BOGON GATE for DNS-LEARNED pair destinations ONLY: a DNS answer
+/// must never earn a FORWARD hole into private space. A poisoned or
+/// hostile upstream (the whitelist's trust anchor — see
+/// upstream::query_upstream) — or even a whitelisted zone that
+/// legitimately publishes private addresses — would otherwise route
+/// tether clients at the phone's upstream LAN, the phone's own
+/// services, or co-located private infrastructure. Static IP-grant
+/// entries stay deliberately UNFILTERED: the user typed them, which is
+/// consent DNS can never imply. Fail-closed: an address that fails to
+/// parse here is treated as a bogon. v4-mapped (::ffff:) and NAT64
+/// (64:ff9b::) forms are judged by their EMBEDDED v4 — that is the
+/// plane the pair's rules would land on.
+pub fn bogon_destination_reason(ip: &str) -> Option<&'static str> {
+    if ip.contains(':') {
+        let Ok(a) = ip.parse::<std::net::Ipv6Addr>() else {
+            return Some("unparseable address");
+        };
+        bogon_v6_reason(&a.octets())
+    } else {
+        let Ok(a) = ip.parse::<std::net::Ipv4Addr>() else {
+            return Some("unparseable address");
+        };
+        bogon_v4_reason(a.octets())
+    }
+}
+
+fn bogon_v4_reason(o: [u8; 4]) -> Option<&'static str> {
+    match o {
+        [0, ..] => Some("this-network 0.0.0.0/8"),
+        [10, ..] => Some("RFC1918 private 10/8"),
+        [127, ..] => Some("loopback 127/8"),
+        [100, n, ..] if (64..=127).contains(&n) => Some("shared/CGNAT 100.64/10"),
+        [169, 254, ..] => Some("link-local 169.254/16"),
+        [172, n, ..] if (16..=31).contains(&n) => Some("RFC1918 private 172.16/12"),
+        [192, 168, ..] => Some("RFC1918 private 192.168/16"),
+        [224..=239, ..] => Some("multicast 224/4"),
+        [240..=255, ..] => Some("reserved 240/4"),
+        _ => None,
+    }
+}
+
+fn bogon_v6_reason(o: &[u8; 16]) -> Option<&'static str> {
+    if *o == [0u8; 16] {
+        return Some("unspecified ::");
+    }
+    if o[..15] == [0u8; 15] && o[15] == 1 {
+        return Some("loopback ::1");
+    }
+    if o[..10] == [0u8; 10] && o[10] == 0xff && o[11] == 0xff {
+        // ::ffff:a.b.c.d — judge the embedded v4
+        return bogon_v4_reason([o[12], o[13], o[14], o[15]]);
+    }
+    if o[0] == 0
+        && o[1] == 0x64
+        && o[2] == 0xff
+        && o[3] == 0x9b
+        && o[4..12] == [0u8; 8]
+    {
+        // 64:ff9b::/96 NAT64 — judge the embedded v4
+        return bogon_v4_reason([o[12], o[13], o[14], o[15]]);
+    }
+    if o[0] == 0xff {
+        return Some("multicast ff00::/8");
+    }
+    if o[0] == 0xfe {
+        // fe00::/8 covers link-local (fe80::/10), deprecated site-local
+        // (fec0::/10) and the unassigned remainder — all dead/unroutable
+        return Some("link/site-local fe00::/8");
+    }
+    if (o[0] & 0xfe) == 0xfc {
+        return Some("ULA fc00::/7");
+    }
+    None
+}
+
 /// Single IP or CIDR; normalizes to the exact string iptables expects.
 /// Parity: valid_ipv4_or_cidr — `str(ip_network(v, strict=False))`.
 /// Returns the canonical network string ("a.b.c.d/32" for hosts).

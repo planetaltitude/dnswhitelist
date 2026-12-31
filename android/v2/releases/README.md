@@ -30,17 +30,18 @@ that was the legacy "pull and sign on another machine" flow
   primary artifact, and the second `build` run stages it):
 
   ```sh
-  scripts/release.sh build 1.2.6        # unsigned release + debug,
-                                        # daemon freshness check, stage
+  scripts/release.sh build 1.2.11       # unsigned release + debug,
+                                        # daemon repro/audit gates, stage
   cd android/v2 && ./sign.sh && cd -    # YubiKey PKCS11: touch + card
                                         # PIN → app-release-signed.apk
-  scripts/release.sh build 1.2.6        # RESTAGE: now stages the signed
+  scripts/release.sh build 1.2.11       # RESTAGE: now stages the signed
                                         # APK (and drops stale .asc)
-  scripts/release.sh sign 1.2.6         # GPG .asc sidecars + verify
-  scripts/release.sh publish 1.2.6 0.1.3  # safety-net version check; tag
-                                          # reused; push, GH release
-  scripts/release.sh repo 1.2.6 0.1.3   # stage → ~/3p/releases/update.sh (PIN + 2 touches)
-  scripts/release.sh repo-push 1.2.6 0.1.3 # ~/3p/releases/deploy.sh → gh-pages (SSH touch)
+  scripts/release.sh sign 1.2.11        # GPG .asc sidecars + verify
+  scripts/release.sh verify-apk 1.2.11  # APK sig + dex + repro gates
+  scripts/release.sh publish 1.2.11 0.1.3  # safety-net version check; tag
+                                           # reused; push, GH release
+  scripts/release.sh repo 1.2.11 0.1.3   # stage → ~/3p/releases/update.sh (PIN + 2 touches)
+  scripts/release.sh repo-push 1.2.11 0.1.3 # ~/3p/releases/deploy.sh → gh-pages (SSH touch)
   ```
 
   Preflight: `scripts/test-release.sh` (~20 s, no card/network) checks

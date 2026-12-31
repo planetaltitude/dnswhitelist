@@ -146,8 +146,7 @@ pub struct Shared {
     /// DNS-reply critical path — allow_pair's state mutation stays
     /// synchronous (dedup/LRU decisions under the pipeline lock, so
     /// two racing queries can never double-insert), but the sink's
-    /// kernel writes enqueue here and ONE worker drains in order.
-    /// Bounded at PAIR_QUEUE_CAP: overflow drops the OLDEST pending
+    /// kernel writes enqueue here and ONE worker drains in order.    /// Bounded at PAIR_QUEUE_CAP: overflow drops the OLDEST pending
     /// insert (fail-closed direction — a dropped insert leaves the
     /// pair blocked at the tail until the next DNS re-ask, never
     /// un-allowed). Deletes are NEVER dropped (an un-applied delete
@@ -201,6 +200,39 @@ pub struct Shared {
     /// Suppressed drop count since the last TCP-cap drop warning
     /// (one log line per 60s max).
     pub tcp_client_drops: Arc<std::sync::atomic::AtomicUsize>,
+    /// The DNSSEC validator (dnssec.rs): per-zone chain cache + the
+    /// verdict gate the pair-learn path reads. Zoneless shared state —
+    /// the cache survives across queries (that is its point); a config
+    /// toggle only flips the per-query gate, the cache stays warm.
+    pub dnssec: crate::dnssec::DnssecValidator,
+    /// THE STATS COUNTERS (stats.rs's sampler reads them): every query
+    /// that reaches run_query_split, and every DNSSEC validation.
+    pub stat_queries: std::sync::atomic::AtomicU64,
+    pub stat_validations: std::sync::atomic::AtomicU64,
+    /// THE AFWALL STATE (set by the setup path when the afwall-*
+    /// chain probes fail — AFWall+ not running): the phone's own-app
+    /// and INPUT plane is unprotected while this is set. The daemon's
+    /// own tether plane remains fail-closed regardless; the flag only
+    /// drives the warning.
+    pub afwall_chains_missing: std::sync::atomic::AtomicBool,
+    /// THE A-ANSWER CACHE: (qname, qtype) → the validated response +
+    /// its pair-gate verdict, living EXACTLY within the answer's own
+    /// TTL (capped at 60s — see the fill site). Repeat queries skip
+    /// BOTH the upstream round-trip and the chain walk; the whitelist
+    /// gate runs before the cache, so a de-whitelisted domain never
+    /// sees its stale entry, and a Bogus verdict keeps refusing for
+    /// the window (the cached verdict IS the security decision).
+    pub answer_cache:
+        std::sync::Mutex<std::collections::HashMap<(String, u16), AnswerCacheEntry>>,
+}
+
+/// One cached upstream answer: the bytes as fetched (DO-forced,
+/// pre-AAAA-stripping — the per-transport stripping applies per serve)
+/// and the DNSSEC pair-gate verdict computed at fill time.
+pub struct AnswerCacheEntry {
+    pub response: Vec<u8>,
+    pub pair_gate: bool,
+    pub expires: std::time::Instant,
 }
 
 /// The global concurrent-worker cap. 64 ≈ 250 clients × burst headroom;
@@ -279,7 +311,36 @@ pub enum RestartLane {
     FinalStop,
 }
 
+/// THE RESTART-GAP ARMING: the window drops (the FORWARD inline DROPs,
+/// position 1 above vpnhotspot's ACCEPTs) + the raw-layer blackout (the
+/// tether subnets DROPped at the raw hook — an earlier netfilter
+/// priority than filter, so vpnhotspot's ACCEPTs cannot shadow it).
+/// Called for the Restart lane REGARDLESS of the teardown policy — the
+/// keep_alive policy means "the rules stay", not "the gap is open".
+fn arm_restart_gap(ipt: &Iptables, cfg: &Config) {
+    for cmd in crate::iptables::build_restart_window_drops(cfg) {
+        ipt.run_gated(&("v4", cmd));
+    }
+    (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
+    // THE RAW-LAYER GAP BLACKOUT (the unshadowable layer — see
+    // build_restart_raw_drops's doc for the full argument).
+    let raw_drops = crate::iptables::build_restart_raw_drops(cfg);
+    for cmd in &raw_drops {
+        ipt.run_gated(&("v4", cmd.clone()));
+    }
+    (ipt.log)(format!(
+        "[*] raw-layer gap blackout armed: {} subnet DROP(s) + the DHCP RETURNs at the raw hook (unshadowable by the filter plane) — removed by the bring-up's raw-chain flush",
+        cfg.tether_subnets.len()
+    ));
+}
+
 pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
+    // THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
+    // fail-closed base). A FINAL stop (user disable / unpaired — the
+    // tether is gone) restores the system default: a permanent DROP
+    // after disable would be a fail-closed leak of its own. A RESTART
+    // lane KEEPS the DROP (the respawn gap stays fail-closed — the
+    // window drops already assume it).
     // Policy comes from the caller: the LATEST VERIFIED config (the
     // hot-reload swaps Shared.teardown_policy; the re-read of the file at
     // teardown was the old unsigned mechanism). The verified config can
@@ -293,6 +354,15 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
 
     // keep_alive: leave EVERYTHING in place — the daemon keeps serving.
     if policy == "keep_alive" {
+        // THE GAP: a keep_alive teardown still precedes the daemon's
+        // EXIT on a shape-diff restart — the rules stay (the intent),
+        // but the gap must FAIL CLOSED: the arming is independent of
+        // the policy. (The live bug: the 16:46:15→16:46:24 gap let ~8s
+        // of passthrough through vpnhotspot's fresh ACCEPTs because
+        // this return skipped the window drops + the raw blackout.)
+        if lane == RestartLane::Restart && !cfg.tether_subnets.is_empty() {
+            arm_restart_gap(ipt, cfg);
+        }
         (ipt.log)("[*] keep_alive: daemon keeps running".to_string());
         return;
     }
@@ -399,6 +469,26 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     ipt.run_gated(&(
         "v4",
         vec!["-t".into(), "raw".into(), "-X".into(), raw_chain.into()],
+    ));
+    // THE MANGLE CONFINEMENT'S CHAINS: deleted with the rest (the OFF
+    // state opens the tether — the confinement has no owner left).
+    ipt.run_gated(&(
+        "v4",
+        vec![
+            "-t".into(),
+            "mangle".into(),
+            "-X".into(),
+            crate::iptables::MANGLE_CONFINE_CHAIN.into(),
+        ],
+    ));
+    ipt.run_gated(&(
+        "v4",
+        vec![
+            "-t".into(),
+            "mangle".into(),
+            "-X".into(),
+            crate::iptables::MANGLE_VET_CHAIN.into(),
+        ],
     ));
 
     // 3b. fail_open only: sweep rules we own that live INLINE in shared
@@ -516,10 +606,23 @@ pub fn teardown_firewall_lane(ipt: &Iptables, cfg: &Config, lane: RestartLane) {
     //     INSIDE the tether subnet — accumulating 59 copies through the
     //     comment-order normalization bug before the tether died.)
     if lane == RestartLane::Restart && !cfg.tether_subnets.is_empty() {
-        for cmd in crate::iptables::build_restart_window_drops(cfg) {
-            ipt.run_gated(&("v4", cmd));
-        }
-        (ipt.log)("[*] restart window armed: FORWARD drops live until the next bring-up (established flows re-judge via the connmark generation)".to_string());
+        arm_restart_gap(ipt, cfg);
+    }
+
+    // 3d. THE BASE-POLICY LIFECYCLE: the bring-up set FORWARD DROP (the
+    //     fail-closed base — an external actor wiping the FORWARD jump
+    //     leaves the packets falling to the policy, not to ACCEPT). A
+    //     FINAL stop restores the system default: a permanent DROP after
+    //     disable would be a fail-closed leak of its own, and the
+    //     fail_open teardown deletes the jumps expecting the tether to
+    //     keep flowing. A RESTART lane KEEPS the DROP: the respawn gap
+    //     stays fail-closed, matching the window drops above. (The
+    //     fail_closed posture's closure comes from the RETAINED chains,
+    //     not the base policy.)
+    if lane == RestartLane::FinalStop {
+        ipt.run_gated(&("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+        ipt.run_gated(&("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+        (ipt.log)("[*] FORWARD base policy restored to ACCEPT (final stop)".to_string());
     }
 
     // 4. Verify.
@@ -620,6 +723,15 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
         ipt.run_gated(&("v4", vec!["-N".into(), c.into()]));
         ipt.run_gated(&("v6", vec!["-N".into(), c.into()]));
     }
+    // THE MANGLE CONFINEMENT'S CHAINS (the v4 only — the v6 plane's
+    // REJECT posture governs v6): the -N preconditions for the restore
+    // stream's :declarations (the -F rides in-stream).
+    for c in [
+        crate::iptables::MANGLE_CONFINE_CHAIN,
+        crate::iptables::MANGLE_VET_CHAIN,
+    ] {
+        ipt.run_gated(&("v4", vec!["-N".into(), c.into()]));
+    }
     for (table, c) in [("filter", in_chain), ("nat", nat_chain), ("raw", raw_chain)] {
         let args: Vec<String> = if table == "filter" {
             vec!["-N".into(), c.into()]
@@ -627,12 +739,15 @@ pub fn init_firewall(ipt: &Iptables, cfg: &Config, ipsets: &crate::iptables::Ips
             vec!["-t".into(), table.into(), "-N".into(), c.into()]
         };
         ipt.run_gated(&("v4", args));
-        let flush: Vec<String> = if table == "filter" {
-            vec!["-F".into(), c.into()]
-        } else {
-            vec!["-t".into(), table.into(), "-F".into(), c.into()]
-        };
-        ipt.run_gated(&("v4", flush));
+        // THE RAW CHAIN'S -F IS GONE DELIBERATELY: the bring-up stream
+        // declares :WHITELIST_RAW, which flushes-and-recreates the chain
+        // ATOMICALLY with the fresh rules — an early -F here killed the
+        // restart gap's raw blackout milliseconds before the fresh rules
+        // existed: a passthrough window on every restart (the exact
+        // exposure the raw blackout exists to prevent). The filter's
+        // in_chain -F stays: its INPUT-plane millisecond gap is covered
+        // by the base-policy DROP on the FORWARD plane and the INPUT
+        // baseline's own tail.
     }
     let planes_armed = crate::tapmirror::tap_armed();
     // bump the CONNMARK generation for this bring-up: every allow rule
@@ -847,6 +962,54 @@ static LAST_LOADED_WHITELIST: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// design; the atomic bring-up rebuilds everything from current state).
 static LAST_LOADED_IPSET_TCP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_LOADED_IPSET_UDP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// THE BOOT IPSET LOAD: the two signed whitelist_cidrs files, polled
+/// BEFORE the first bring-up (the static grants must be in the first
+/// stream: the filter's ipset rules + the confinement's static admit).
+/// The same poll/persist/swap as load_signed_state_once's ipset loop,
+/// without the restart decision (a fresh process cannot restart).
+pub fn load_ipsets_boot(
+    poller: &Poller,
+    ipsets: &Arc<Mutex<crate::iptables::Ipsets>>,
+    log: &Arc<dyn Fn(String) + Send + Sync>,
+) {
+    for (proto_base, is_tcp) in [("tcp/whitelist_cidrs", true), ("udp/whitelist_cidrs", false)] {
+        let mut st = None;
+        let (_outcome, loaded) = poller.poll(proto_base, &mut st, &ip_grammar);
+        if let Some((version, nets)) = loaded {
+            poller.persist_version(proto_base, version);
+            let set: std::collections::HashSet<String> = nets.into_iter().collect();
+            let count = set.len();
+            {
+                let mut ip = ipsets.lock().unwrap();
+                if is_tcp {
+                    ip.tcp = set;
+                } else {
+                    ip.udp = set;
+                }
+            }
+            (log)(format!(
+                "[+] {} v{} loaded ({} networks) — in the first bring-up's stream",
+                proto_base, version, count
+            ));
+        } else if let LoadOutcome::Rejected(reason) = _outcome {
+            // parity with the post-gate load: a REJECTED ipset (bad
+            // signature, grammar) must be loud — the static grant is
+            // silently absent otherwise (the Dec-2026 grant-bug lesson)
+            let key = format!(
+                "{}|{}",
+                reason,
+                poller
+                    .mtime_of_base(proto_base)
+                    .map(|t| format!("{:?}", t))
+                    .unwrap_or_default()
+            );
+            if log_reject_once(&key) {
+                (log)(format!("[-] {} rejected: {}", proto_base, reason));
+            }
+        }
+    }
+}
 
 /// Restart decision: first load (prev 0) and same-version reloads never
 /// restart; a version change does. Pure + unit-testable.
@@ -1627,7 +1790,19 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
             "taps bound — tee rule armed"
         }
     ));
-    init_firewall(&ipt, &cfg, &crate::iptables::Ipsets::empty());
+    // static IP-whitelist grants: the Arc is created BEFORE the bring-up
+    // (the Supervisor reads it every cycle) and moves into Shared below.
+    // THE SIGNED IPSETS LOAD BEFORE THE BRING-UP (the two signed
+    // whitelist_cidrs files): the static grants must be in the FIRST
+    // stream — the filter's ipset rules AND the mangle confinement's
+    // static admit (the stream-only admit has no per-cycle re-assert).
+    // (The load after the bring-up would leave the stream built with
+    // the empty sets: the grant never materializes.) The post-gate
+    // load_signed_state still runs (same versions → no restart).
+    let ipsets: Arc<Mutex<crate::iptables::Ipsets>> =
+        Arc::new(Mutex::new(crate::iptables::Ipsets::empty()));
+    load_ipsets_boot(&bootstrap_poller, &ipsets, &log);
+    init_firewall(&ipt, &cfg, &ipsets.lock().unwrap().clone());
 
     // fail-closed gate: block until the firewall is confirmed, RUNNING THE
     // WATCHDOG while we wait (AFWall-startup race): AFWall+ flushes all
@@ -1640,13 +1815,6 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
     // settling, so the daemon picks up the firewall when it starts. The
     // tether plane stays fail-closed the whole time either way: our
     // WHITELIST chain tail is REJECT by construction.
-    // static IP-whitelist grants: the Arc is created BEFORE the bring-up
-    // (the Supervisor reads it every cycle) and moves into Shared below.
-    // Empty at first bring-up — the signed load runs after the firewall
-    // gate, so grants materialize via the watchdog cycle ~1-10s into the
-    // run (fail-closed direction: unavailability = blocked, never open).
-    let ipsets: Arc<Mutex<crate::iptables::Ipsets>> =
-        Arc::new(Mutex::new(crate::iptables::Ipsets::empty()));
     let mut supervisor = Supervisor::new(&ipt, &cfg, ipsets.clone());
     if !wait_for_firewall_ready(&mut supervisor, &ipt, &cfg, &stop, &log, &ipsets) {
         // stop-flag exit during the gate = respawn pending (supervisor
@@ -1728,6 +1896,11 @@ pub fn run(handoff_dir: &str, state_dir: &str, log: Arc<dyn Fn(String) + Send + 
         teardown_policy: Mutex::new(cfg.teardown_policy.clone()),
         pair_queue: Arc::new(Mutex::new(std::collections::VecDeque::new())),
         pair_queue_cv: Arc::new(std::sync::Condvar::new()),
+        dnssec: crate::dnssec::DnssecValidator::new(),
+        stat_queries: std::sync::atomic::AtomicU64::new(0),
+        stat_validations: std::sync::atomic::AtomicU64::new(0),
+        afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
+        answer_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         v6_plane: Mutex::new(crate::config::V6Plane { ifaces: vec![] }),
         v6_plane_active: std::sync::atomic::AtomicBool::new(false),
         v6_udp: Mutex::new(None),
@@ -1960,6 +2133,10 @@ pub fn spawn_all(
                         }
                     }
                     let ready = supervisor.watchdog_cycle();
+                    // THE AFWALL STATE: the cycle's -S probes tell whether
+                    // AFWall's chains exist — the state-change warning
+                    // fires (the user's fail-open report made it loud)
+                    note_afwall_state(&shared, supervisor.afwall_chains_missing);
                     if supervisor.flush_detected {
                         // A full flush empties the DEDICATED chains too
                         // (WHITELIST_IN etc.): the per-call re-assert only
@@ -2043,6 +2220,13 @@ pub fn spawn_all(
             run_parent_watchdog(shared.stop.clone(), shared.log.clone());
         }));
     }
+    // the stats sampler (exits immediately on stop — safe to join)
+    {
+        let shared = shared.clone();
+        handles.push(std::thread::spawn(move || {
+            crate::stats::spawn_stats_sampler(&shared);
+        }));
+    }
     handles
 }
 
@@ -2064,6 +2248,27 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
     serve_udp_loop(cfg, shared, server, "");
 }
 
+/// THE AFWALL-MISSING WARNING: logged once per STATE CHANGE (set when
+/// the afwall-* chain probes fail, cleared when they exist again). The
+/// phone's own-app and INPUT plane is AFWall's job — the daemon does
+/// not cover it, and its absence must be LOUD in the log (the user's
+/// fail-open report: with AFWall not enabled, the phone's own plane is
+/// wide open while the daemon's tether plane stays fail-closed).
+pub fn note_afwall_state(shared: &Arc<Shared>, missing: bool) {
+    let prev = shared.afwall_chains_missing.swap(missing, Ordering::Relaxed);
+    if prev != missing {
+        if missing {
+            (shared.log)(
+                "[!] AFWALL CHAINS MISSING — the phone's own-app/INPUT plane is UNPROTECTED (AFWall+ is not running; its chains do not exist). The tether plane remains fail-closed (this daemon's rules). Enable AFWall+ to restore the phone's own-app filtering.".to_string(),
+            );
+        } else {
+            (shared.log)(
+                "[*] AFWall chains present again — the phone's own-app/INPUT plane protection restored (AFWall+ running)".to_string(),
+            );
+        }
+    }
+}
+
 /// The query loop, family-parameterized: the SAME structure serves the
 /// v4 listener (0.0.0.0:5353) and the v6 listener ([::]:5353, V6ONLY)
 /// — the worker caps, the rate limiter, the reply anchoring, and the
@@ -2072,6 +2277,10 @@ fn serve_udp_forever(cfg: &Config, shared: &Arc<Shared>) {
 /// the listener's own family (a v6 client gets a v6 reply socket —
 /// SO_BINDTODEVICE works on both).
 fn serve_udp_loop(cfg: &Config, shared: &Arc<Shared>, server: UdpServer, label: &str) {
+    shared.log(format!(
+        "[*] dnssec validation: {} (the DO bit forced on forwarded A queries)",
+        if cfg.dnssec_validation { "ON" } else { "OFF" }
+    ));
     shared.log(format!(
         "[*] UDP resolver listening on :{}{}",
         cfg.proxy_listen_port,
@@ -2332,9 +2541,6 @@ static RATE_LIMITED_WARN_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// reply's new pairs; exhaustion = send anyway (bounded degradation).
 /// 250ms ≈ a 50-op queue drain at observed per-op costs — far above the
 /// normal one-op case (~5ms), far below any DNS timeout.
-pub const PAIR_ARM_WAIT_MS: u64 = 250;
-
-static PAIR_ARM_TIMEOUT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Wait for the reply's pair arms to fire, against ONE shared deadline.
 /// Pure control flow (unit-tested): a fired arm (Ok), a dropped sender
@@ -2343,18 +2549,25 @@ static PAIR_ARM_TIMEOUT_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic
 /// still-pending arm at deadline exhaustion (Timeout → counted) are the
 /// three outcomes. Returns the timed-out count for the rate-limited
 /// warning.
-pub fn wait_for_pair_arms(arms: Vec<std::sync::mpsc::Receiver<()>>, budget_ms: u64) -> usize {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget_ms);
-    let mut timed_out = 0usize;
+/// THE GATE: the reply holds until every NEW pair this answer learned
+/// has its kernel rule armed — the client's post-reply connect then
+/// always lands on an allow rule instead of racing the fail-closed
+/// tail. THE HOLD IS INDEFINITE BY DESIGN (the user's call): the
+/// client cannot resolve without this reply anyway, so holding until
+/// the pair is inserted costs nothing the client can observe — while
+/// the old 250ms boundary sent the reply early and left the first
+/// connect racing the tail (the live 'pair-arm wait timed out for 8
+/// pair(s) — reply sent unguarded' at the CDN bursts). The arm fires
+/// on completion — success OR failure — and a dropped sender (the
+/// queue-cap eviction) disconnects the receiver, so the wait always
+/// ends at the worker's word, never at a guessed deadline.
+pub fn wait_for_pair_arms(arms: Vec<std::sync::mpsc::Receiver<()>>) {
     for rx in arms {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        match std::sync::mpsc::Receiver::recv_timeout(&rx, remaining) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => timed_out += 1,
-        }
+        // Ok: the pair armed. Err: the sender dropped (the queue-cap
+        // eviction) — the pair is not armed; the reply proceeds (the
+        // client's connect REJECTs visibly, the diagnosable direction).
+        let _ = rx.recv();
     }
-    timed_out
 }
 
 /// One pair-learn step, shared by the v4 and v6 loops (the same
@@ -2467,6 +2680,9 @@ pub fn run_query_split(
     upstream: std::net::SocketAddr,
     sink: &mut dyn crate::pipeline::PairSink,
 ) -> Option<Vec<u8>> {
+    shared
+        .stat_queries
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let decision = {
         let mut pipeline = shared.pipeline.lock().unwrap();
         // per-query fail-closed gate: the watchdog stores firewall readiness
@@ -2487,24 +2703,211 @@ pub fn run_query_split(
             crate::dns_wire::build_blocked_response(id, &qname, qtype)
         }
         crate::pipeline::QueryDecision::Forward { id, qname, qtype } => {
-            match crate::upstream::query_upstream(upstream, query) {
-                Some(up) => {
+            // THE A-ANSWER CACHE: within the ANSWER'S OWN TTL (capped at
+            // 60s) the validated response serves instantly — both the
+            // upstream round-trip and the chain walk disappear for
+            // repeat queries. The verdict is cached WITH the bytes: a
+            // Bogus answer keeps its refusal for the window (the
+            // cached verdict IS the security decision). The whitelist
+            // gate already ran (begin_query), so a de-whitelisted
+            // domain never sees its stale entry. The raw response is
+            // what's cached: the AAAA stripping below is per-serve (it
+            // depends on the CLIENT's transport, not the answer).
+            let v6_transport = client_ip.contains(':');
+            let v6_serving = v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
+            let cache_key = (qname.clone(), qtype);
+            let cached = {
+                let mut cache = shared.answer_cache.lock().unwrap();
+                match cache.get(&cache_key) {
+                    Some(hit) if hit.expires > std::time::Instant::now() => {
+                        // THE ID DISCIPLINE: the cached bytes carry the
+                        // FILLING query's transaction ID — every served
+                        // reply must echo the ASKING query's ID instead.
+                        // Serving stale IDs is a poisoning surface (the
+                        // redteam's pipelined/edge/zero-ID probes caught
+                        // exactly this: every repeat query answered with
+                        // the first query's ID).
+                        let mut response = hit.response.clone();
+                        if response.len() >= 2 {
+                            response[0..2].copy_from_slice(&id.to_be_bytes());
+                        }
+                        Some((response, hit.pair_gate))
+                    }
+                    Some(_) => {
+                        cache.remove(&cache_key);
+                        None
+                    }
+                    None => None,
+                }
+            };
+            let (up, pair_gate) = match cached {
+                Some((response, gate)) => (response, gate),
+                None => {
+            // DNSSEC DO-bit relay (advisory — see upstream::ensure_edns_do):
+            // when dnssec_validation is on, EVERY forwarded A query
+            // carries the DO flag (an OPT is appended for non-EDNS
+            // clients) so the upstream returns the signature material
+            // the pair-path validator needs; responses without it are
+            // served exactly as before (no requirement).
+            let query = crate::upstream::ensure_edns_do(query, shared.cfg.dnssec_validation);
+            // THE FORCE AUDIT: when validation is on, a forwarded A query
+            // MUST carry an EDNS OPT (client-provided with the DO bit set,
+            // or the appended one). Absent = the relay failed for this
+            // shape — log it (the upstream then answers UNSIGNED and the
+            // known-signed refusals fire; the 2026-12-22 19:10 github.com
+            // case). The client's query len is what the listener logged.
+            if shared.cfg.dnssec_validation && qtype == crate::dns_wire::TYPE_A && query.len() >= 12 {
+                let arcount = u16::from_be_bytes([query[10], query[11]]);
+                if arcount == 0 {
+                    (shared.log)(format!(
+                        "[!] dnssec force: the forwarded A query carries NO EDNS OPT (forwarded len {}) — the upstream will answer unsigned",
+                        query.len()
+                    ));
+                }
+            }
+                match crate::upstream::query_upstream(upstream, &query) {
+                    Some(up) => {
+                    // THE DNSSEC GATE: the upstream's answer is validated
+                    // BEFORE any pair learns from it — the served answer
+                    // is unchanged (the client still gets it); the
+                    // FIREWALL is what DNSSEC modulates. Bogus = positive
+                    // tampering evidence = no pairs from this answer.
+                    let pair_gate = if shared.cfg.dnssec_validation
+                        && qtype == crate::dns_wire::TYPE_A
+                        && client_ip != "127.0.0.1"
+                        && client_ip != "::1"
+                    {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as u32)
+                            .unwrap_or(0);
+                        let mut fetch = crate::upstream::ChainUpstream { upstream };
+                        shared
+                            .stat_validations
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let vstart = std::time::Instant::now();
+                        match shared.dnssec.validate(&up, &qname, now, &mut fetch) {
+                            _verdict @ (crate::dnssec::Verdict::Secure
+                            | crate::dnssec::Verdict::Insecure) => {
+                                let ms = vstart.elapsed().as_millis();
+                                if ms > 50 {
+                                    (shared.log)(format!(
+                                        "[*] stats: dnssec validate {ms}ms for {qname} (first-seen zone walk)"
+                                    ));
+                                }
+                                true
+                            }
+                            crate::dnssec::Verdict::Unknown(why) => {
+                                // THE POLICY: an answer we don't know about is
+                                // not FORWARDED and does not open the plane.
+                                // The walk already retried the upstream for
+                                // the full resolution deadline; still
+                                // unresolved → the client gets NXDOMAIN — a
+                                // definitive negative it can retry LATER
+                                // (each retry re-walks fresh; nothing
+                                // unresolved is ever stored). The NXDOMAIN is
+                                // cached at the answer-cache cap so a retry
+                                // stampede doesn't hold a worker for a full
+                                // deadline apiece.
+                                (shared.log)(format!(
+                                    "[!] DNSSEC chain unresolved for {qname}: {why} — NXDOMAIN after the resolution deadline (the client can retry later)"
+                                ));
+                                let reply = crate::dns_wire::build_nxdomain(
+                                    id,
+                                    qname.as_str(),
+                                    qtype,
+                                )
+                                .unwrap_or_default();
+                                if qtype == crate::dns_wire::TYPE_A {
+                                    let mut cache = shared.answer_cache.lock().unwrap();
+                                    cache.insert(
+                                        cache_key.clone(),
+                                        AnswerCacheEntry {
+                                            response: reply.clone(),
+                                            pair_gate: false,
+                                            expires: std::time::Instant::now()
+                                                + std::time::Duration::from_secs(60),
+                                        },
+                                    );
+                                }
+                                return Some(reply);
+                            }
+                            crate::dnssec::Verdict::Bogus(why) => {
+                                (shared.log)(format!(
+                                    "[!] DNSSEC: {qname}: {why} — pair REFUSED (fail-closed)"
+                                ));
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    // THE CACHE FILL: A answers live within the
+                    // ANSWER'S OWN TTL (capped at 60s — fresh enough
+                    // that a de-whitelisting purge window stays short);
+                    // a TTL-0 answer is never cached (zero means
+                    // "don't you dare").
+                    if qtype == crate::dns_wire::TYPE_A {
+                        if let Some(secs) =
+                            crate::dns_wire::min_answer_ttl_of_type(&up, crate::dns_wire::TYPE_A)
+                        {
+                            if secs > 0 {
+                                let mut cache = shared.answer_cache.lock().unwrap();
+                                cache.insert(
+                                    cache_key.clone(),
+                                    AnswerCacheEntry {
+                                        response: up.clone(),
+                                        pair_gate,
+                                        expires: std::time::Instant::now()
+                                            + std::time::Duration::from_secs(secs.min(60) as u64),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                        (up, pair_gate)
+                    }
+                    None => {
+                    // Upstream failure is otherwise SILENT (client gets
+                    // SERVFAIL, indistinguishable from "no connectivity")
+                    // — the Stage 5 outage (stale UPSTREAM_DNS in
+                    // vpnhotspot) cost an hour of debugging with zero log
+                    // evidence. Rate-limit: one line per minute so a
+                    // dead upstream doesn't spam every query.
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let last = UPSTREAM_FAIL_LOGGED.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= 60
+                        && UPSTREAM_FAIL_LOGGED
+                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        (shared.log)(format!(
+                            "[!] upstream {} unreachable; queries will fail (SERVFAIL) until it recovers",
+                            upstream
+                        ));
+                    }
+                        return crate::dns_wire::build_servfail(id, qname.as_str(), qtype);
+                    }
+                }
+                }
+            };
                     // THE V6 AAAA POLICY: AAAA answers are served only to
                     // v6-transport queries (the client's v6 source is the
                     // pair's client leg) while the capability ladder
                     // enabled the plane — everyone else gets the
                     // IPv4-only firewall (AAAA stripped; the fail-closed
                     // default). The A extraction reads the same body
-                    // either way (A records live in both shapes).
-                    let v6_transport = client_ip.contains(':');
-                    let v6_serving = v6_transport && shared.v6_plane_active.load(Ordering::Relaxed);
+                    // either way (A records live in both shapes). The
+                    // CACHE path strips per-serve too: the policy depends
+                    // on the CLIENT's transport, not the answer.
                     let stripped =
                         crate::dns_wire::aaaa_policy_response(&up, v6_transport, v6_serving);
-                    // the reply's pair-arm handles: one per NEW pair this
-                    // answer learned (multi-IP answers collect several;
-                    // duplicates/self-pairs/invalid contribute nothing)
                     let mut arms: Vec<std::sync::mpsc::Receiver<()>> = Vec::new();
-                    if qtype == crate::dns_wire::TYPE_A
+                    if pair_gate
+                        && qtype == crate::dns_wire::TYPE_A
                         && client_ip != "127.0.0.1"
                         && client_ip != "::1"
                     {
@@ -2550,54 +2953,16 @@ pub fn run_query_split(
                             }
                         }
                     }
-                    // THE GATE: the reply holds (bounded) until every NEW
-                    // pair this answer learned has its kernel rule armed —
-                    // the client's post-reply connect then always lands on
-                    // an allow rule instead of racing the fail-closed tail
-                    // (the reload-after-whitelisting symptom). Bounded:
-                    // PAIR_ARM_WAIT_MS across the WHOLE set (a shared
-                    // deadline, not per-pair — a 20-IP CDN answer holds
-                    // once, not twenty times); on exhaustion the reply
-                    // sends anyway (today's behavior — bounded
-                    // degradation, never an unbounded hold).
-                    let timed_out = wait_for_pair_arms(arms, PAIR_ARM_WAIT_MS);
-                    if timed_out > 0 {
-                        log_rate_limited(
-                            &PAIR_ARM_TIMEOUT_LOGGED,
-                            &shared.log,
-                            format!(
-                                "[!] pair-arm wait timed out for {} pair(s) — reply sent unguarded (the client's first connect may race the tail)",
-                                timed_out
-                            ),
-                        );
-                    }
+                    // THE GATE: the reply holds until every NEW pair
+                    // this answer learned has its kernel rule armed —
+                    // the client's post-reply connect then always lands
+                    // on an allow rule instead of racing the fail-closed
+                    // tail. INDEFINITE BY DESIGN: the client cannot
+                    // resolve without this reply anyway; the worker's
+                    // arm (success or failure) or the eviction's
+                    // disconnect always ends the wait.
+                    wait_for_pair_arms(arms);
                     Some(stripped)
-                }
-                None => {
-                    // Upstream failure is otherwise SILENT (client gets
-                    // SERVFAIL, indistinguishable from "no connectivity")
-                    // — the Stage 5 outage (stale UPSTREAM_DNS in
-                    // vpnhotspot) cost an hour of debugging with zero log
-                    // evidence. Rate-limit: one line per minute so a
-                    // dead upstream doesn't spam every query.
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let last = UPSTREAM_FAIL_LOGGED.load(Ordering::SeqCst);
-                    if now.saturating_sub(last) >= 60
-                        && UPSTREAM_FAIL_LOGGED
-                            .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                    {
-                        (shared.log)(format!(
-                            "[!] upstream {} unreachable; queries will fail (SERVFAIL) until it recovers",
-                            upstream
-                        ));
-                    }
-                    crate::dns_wire::build_servfail(id, qname.as_str(), qtype)
-                }
-            }
         }
     }
 }
@@ -2614,7 +2979,8 @@ pub enum PairOp {
     /// fresh pair learned: the 6 marked inserts. `arm` is the reply
     /// path's completion handle — the worker signals it after the
     /// batch lands (success or failure), and the reply waits on it
-    /// (bounded, PAIR_ARM_WAIT_MS) so the client's post-reply connect
+    /// (indefinite: the arm fires on completion — the reply is the
+    /// client's cue that the pair is armed) so the post-reply connect
     /// cannot outrun the allow rule (the new-pair race the async queue
     /// used to expose: the pair armed ~100ms after the reply).
     Insert {
@@ -2672,9 +3038,28 @@ pub fn pair_apply_worker(shared: Arc<Shared>) {
                 } else {
                     "v4"
                 };
-                for cmd in crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
-                {
-                    ipt.run_gated(&(fam, cmd));
+                // THE BATCHED ARM: one restore commit per pair (the
+                // filter block + the mangle mirror) — the 8-pair bursts
+                // arm inside the reply's 250ms arm-wait instead of
+                // overrunning it (the live 'pair-arm wait timed out for
+                // 8 pair(s) — reply sent unguarded' race at the retry).
+                let v6 = fam == "v6";
+                let batched = crate::iptables::build_pair_stream(
+                    &shared.cfg,
+                    client_ip,
+                    resolved_ip,
+                    v6,
+                )
+                .map(|stream| ipt.run_restore(&stream, v6))
+                .unwrap_or(false);
+                if !batched {
+                    // the per-call fallback (the restore unavailable/the
+                    // binary missing) — the rule-by-rule path as before
+                    for cmd in
+                        crate::iptables::build_pair_commands(&shared.cfg, client_ip, resolved_ip)
+                    {
+                        ipt.run_gated(&(fam, cmd));
+                    }
                 }
                 // the arm fires on completion — success OR failure: the
                 // reply's bounded wait ends either way (a failed insert

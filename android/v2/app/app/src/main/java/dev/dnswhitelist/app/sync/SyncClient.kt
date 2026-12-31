@@ -58,6 +58,7 @@ class SyncClient(private val repoDir: File) {
      */
     fun scaffoldAndPush(remoteUrl: String) {
         ensureRepo().use { git ->
+            mergeRemoteFirst(git, remoteUrl)
             push(git, remoteUrl, "scaffold")
         }
     }
@@ -70,6 +71,15 @@ class SyncClient(private val repoDir: File) {
     fun pushArtifact(subdir: String, filename: String, content: ByteArray, remoteUrl: String): String {
         require(subdir == "rulesets" || subdir == "logs") { "unknown sync dir: $subdir" }
         ensureRepo().use { git ->
+            // PULL FIRST: the remote may already carry content from an
+            // earlier device/screenlock identity (or a repo initialized on
+            // GitHub) — our commit on a stale local branch would be
+            // non-fast-forward and REJECTED. Fetch the remote's main and
+            // merge it before committing (ours wins on conflict: the
+            // report we are pushing is the fresher record). An empty
+            // remote (no main yet) has nothing to pull — the push below
+            // creates the branch (the init case).
+            mergeRemoteFirst(git, remoteUrl)
             val dir = File(repoDir, subdir).apply { mkdirs() }
             val out = File(dir, filename)
             out.writeBytes(content)
@@ -78,6 +88,73 @@ class SyncClient(private val repoDir: File) {
             git.commit().setMessage(message).setAuthor(ident()).setCommitter(ident()).call()
             push(git, remoteUrl, message)
             return message
+        }
+    }
+
+    /** Fetch the remote's refs/heads/main and merge it into HEAD when it
+     *  exists and is not already an ancestor. Ours wins on conflict
+     *  (checkout OUR side for every conflicting path, then commit the
+     *  merge — the remote's other content is preserved). Throws on a
+     *  transport failure; an EMPTY remote (no main branch) is a no-op
+     *  (the following push initializes it). */
+    private fun mergeRemoteFirst(git: Git, remoteUrl: String) {
+        if (remoteUrl.startsWith("git@") || remoteUrl.startsWith("ssh://")) {
+            SshSyncTransport.register()
+        }
+        try {
+            try {
+                git.fetch()
+                    .setRemote(remoteUrl)
+                    .setRefSpecs(org.eclipse.jgit.transport.RefSpec("+refs/heads/main:refs/remotes/origin/main"))
+                    .call()
+            } catch (e: org.eclipse.jgit.api.errors.TransportException) {
+                // an EMPTY remote (no main branch yet): JGit's fetch of a
+                // missing ref throws "Remote does not have refs/heads/main
+                // available for fetch" — nothing to merge; the following
+                // push initializes the branch (the init case).
+                if (e.message?.contains("does not have") == true) return
+                throw e
+            }
+            // no main on the remote → nothing to merge
+            val remoteRef = git.repository.exactRef("refs/remotes/origin/main") ?: return
+            val remoteId = remoteRef.objectId
+            val headId = git.repository.resolve("HEAD")
+            if (headId == remoteId) return
+            // already an ancestor → fast-forward will work without a merge
+            val rw = org.eclipse.jgit.revwalk.RevWalk(git.repository)
+            rw.use { w ->
+                val remoteCommit = w.parseCommit(remoteId)
+                val headCommit = headId?.let { w.parseCommit(it) }
+                if (headCommit != null && w.isMergedInto(remoteCommit, headCommit)) return
+            }
+            // merge: the default merge would conflict on same-named files —
+            // OURS wins: checkout OUR version of the colliding paths after
+            // the merge attempt, then commit the result.
+            git.merge()
+                .include(remoteId)
+                .setStrategy(org.eclipse.jgit.merge.MergeStrategy.RECURSIVE)
+                .setCommit(false)
+                .call()
+                .let { result ->
+                    if (!result.mergeStatus.isSuccessful) {
+                        // resolve every conflict OURS: re-checkout our version
+                        val status = git.status().call()
+                        for (path in status.conflicting) {
+                            git.checkout().setStartPoint("HEAD").addPath(path).call()
+                            git.add().addFilepattern(path).call()
+                        }
+                    }
+                }
+            git.commit()
+                .setMessage("merge remote")
+                .setAuthor(ident())
+                .setCommitter(ident())
+                .call()
+        } catch (e: org.eclipse.jgit.api.errors.GitAPIException) {
+            throw java.io.IOException(
+                "pull failed: ${e.message}" +
+                    (SshSyncTransport.lastSessionDiagnostics.takeIf { it.isNotBlank() }
+                        ?.let { " — $it" } ?: ""))
         }
     }
 

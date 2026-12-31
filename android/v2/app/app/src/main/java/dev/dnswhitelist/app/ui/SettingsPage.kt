@@ -657,6 +657,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     if (!outcome.startsWith("USB permission requested")) {
                         scanning = false
                         if (!outcome.startsWith("USB permission")) syncVersion++
+                    // first recipient = the encryption default flips to
+                    // auto-ON — the checkbox must reflect it immediately
+                    encryptLog = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context)
                     }
                     dev.dnswhitelist.app.store.SyncStore.encryptionStatus = outcome
                 }
@@ -745,6 +748,8 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                                     dev.dnswhitelist.app.crypto.OpenPgpCardCrypto.armoredKey(k))
                             }
                             syncVersion++
+                            // first recipient = auto-ON default — refresh
+                            encryptLog = dev.dnswhitelist.app.store.SyncStore.encryptLogEnabled(context)
                             "imported $added recipient key(s)"
                         }.getOrElse { e -> "import key failed: ${e.message}" }
                         dev.dnswhitelist.app.store.SyncStore.encryptionStatus = outcome
@@ -764,7 +769,9 @@ fun SettingsPage(activeServer: String, onServerSwitched: () -> Unit) {
                     } else {
                         "Exports (logs, rulesets) encrypt to the enrolled " +
                             "recipients — any one security key opens them. " +
-                            "Signing always applies (the screenlock prompt)."
+                            "Signing always applies (the screenlock prompt). " +
+                            "Defaults ON once a recipient exists; unticking " +
+                            "keeps it off (explicit choice wins)."
                     },
                     style = MaterialTheme.typography.bodySmall,
                 )

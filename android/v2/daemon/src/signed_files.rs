@@ -17,7 +17,7 @@
 use crate::grammar;
 use p256::ecdsa::{Signature, VerifyingKey};
 #[cfg(feature = "rsa4096")]
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -97,9 +97,9 @@ pub enum PinnedKey {
     #[cfg(feature = "mldsa")]
     MlDsa87(ml_dsa::VerifyingKey<ml_dsa::MlDsa87>),
     #[cfg(feature = "rsa4096")]
-    Rsa2048Pss(RsaPublicKey),
+    Rsa2048Pss(PublicKey),
     #[cfg(feature = "rsa4096")]
-    Rsa4096Pss(RsaPublicKey),
+    Rsa4096Pss(PublicKey),
     EcdsaP256(VerifyingKey),
 }
 
@@ -107,7 +107,7 @@ impl PinnedKey {
     /// Construct the RSA variant matching the algo (2048/4096 share the
     /// same key type; the variant only preserves the tag for algo()).
     #[cfg(feature = "rsa4096")]
-    fn new_rsa(algo: SigAlgo, key: RsaPublicKey) -> Self {
+    fn new_rsa(algo: SigAlgo, key: PublicKey) -> Self {
         match algo {
             SigAlgo::Rsa2048Pss => PinnedKey::Rsa2048Pss(key),
             SigAlgo::Rsa4096Pss => PinnedKey::Rsa4096Pss(key),
@@ -141,12 +141,17 @@ impl PinnedKey {
             PinnedKey::Rsa2048Pss(vk) | PinnedKey::Rsa4096Pss(vk) => {
                 // Key-size-agnostic: the verifier (PSS/SHA-384 over the
                 // SPKI-parsed key) works for 2048 and 4096 alike.
+                // rsa 0.10 dropped the auto-hashing Verifier — the
+                // digest is computed here and verified via PrehashVerifier
+                // (the PSS salt rides the signature, so prehash-verify
+                // is exactly equivalent).
                 use rsa::pss::VerifyingKey;
-                use rsa::signature::Verifier;
+                use rsa::sha2::{Digest, Sha384};
+                use rsa::signature::hazmat::PrehashVerifier;
                 let sig = rsa::pss::Signature::try_from(sig_bytes)
                     .map_err(|e| format!("PSS sig: {}", e))?;
-                let vk = VerifyingKey::<rsa::sha2::Sha384>::new(vk.clone());
-                vk.verify(message, &sig)
+                let vk = VerifyingKey::<Sha384>::new(vk.clone());
+                vk.verify_prehash(&Sha384::digest(message), &sig)
                     .map_err(|e| format!("RSA-PSS: {}", e))
             }
             #[cfg(feature = "mldsa")]
@@ -492,7 +497,7 @@ pub fn parse_pubkey_file(raw: &[u8]) -> Option<(PinnedKey, Vec<u8>)> {
             SigAlgo::Rsa2048Pss | SigAlgo::Rsa4096Pss => Some((
                 PinnedKey::new_rsa(
                     algo,
-                    <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&key)
+                    <PublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&key)
                         .ok()?,
                 ),
                 key,

@@ -258,6 +258,12 @@ pub struct Supervisor<'a> {
     /// picked up without re-constructing the Supervisor.
     pub ipsets: Arc<std::sync::Mutex<crate::iptables::Ipsets>>,
     pub baseline_repaired: bool,
+    /// THE AFWALL STATE (set in watchdog_cycle): any afwall-* -S probe
+    /// FAILURE means AFWall+ is not running — its chains do not exist.
+    /// The daemon's own tether plane stays fail-closed regardless; the
+    /// flag only drives the loud warning (the phone's own-app/INPUT
+    /// plane is AFWall's job and its absence must be visible).
+    pub afwall_chains_missing: bool,
     /// one-time warning flag: xt_comment unavailable → conntrack
     /// fast-path re-assert disabled (see reassert_conntrack_fastpath)
     fastpath_warned: bool,
@@ -287,6 +293,7 @@ impl<'a> Supervisor<'a> {
             fastpath_warned: false,
             flush_detected: false,
             whitelist_count_seen: None,
+            afwall_chains_missing: false,
         }
     }
 
@@ -312,6 +319,7 @@ impl<'a> Supervisor<'a> {
         // pending afwall RETURN -S snapshots (the "-S <chain>" sentinel
         // followed by the -I insert — see build_iptables_commands)
         let mut afwall_snapshot: Option<String> = None;
+        self.afwall_chains_missing = false;
         for (family, cmd) in crate::iptables::build_iptables_commands_with_ipsets(
             self.cfg,
             &ipsets,
@@ -322,7 +330,13 @@ impl<'a> Supervisor<'a> {
                 continue;
             }
             if op == "-S" && cmd.len() == 2 && cmd[1].starts_with("afwall-") {
-                afwall_snapshot = Some(self.ipt.run_capture(&(family, cmd.clone())));
+                let snap = self.ipt.run_capture(&(family, cmd.clone()));
+                // THE AFWALL STATE: a FAILED -S (the chain does not
+                // exist) = AFWall+ not running
+                if snap.trim().is_empty() {
+                    self.afwall_chains_missing = true;
+                }
+                afwall_snapshot = Some(snap);
                 continue;
             }
             if op == "-I"

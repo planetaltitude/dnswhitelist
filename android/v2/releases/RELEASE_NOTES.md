@@ -7,7 +7,181 @@ releases' notes live in this file's git history and on the GitHub
 releases. The boilerplate `### Artifacts` section is written for the
 upcoming release — bump the version strings when cutting a release.
 
-## v1.2.10 (pending)
+## v1.2.11
+
+The v1.2.10 → v1.2.11 delta. versionCode 786 (monotonic; v1.2.10
+shipped 629).
+
+### The bogon gate on DNS-learned pairs (the headline)
+- A DNS answer can NEVER open private space: pair destinations that
+  are RFC1918, loopback, link-local, CGNAT (`100.64/10`), `0.0.0.0/8`,
+  multicast, or reserved are refused — v6 too (`::1`, ULA `fc00::/7`,
+  `fe00::/8`, `ff00::/8`, `::`; NAT64 `64:ff9b::/96` and v4-mapped
+  `::ffff:` are judged by their EMBEDDED v4). Before this, a poisoned
+  upstream — the whitelist's single trust anchor — could route tether
+  clients at the phone's LAN, the phone itself, or co-located private
+  services. Static IP-grant entries stay deliberately unfiltered
+  (user-typed config is consent DNS can never imply). Refusals log
+  loudly (`Refusing pair with invalid IP: bogon destination …`).
+
+### DNSSEC validation on the pair-learn path (default ON)
+- Answers are cryptographically verified against a DS→DNSKEY chain
+  terminating at the embedded IANA root anchors (KSK-2017, tag 20326,
+  AND KSK-2024; the root's self-sig is verified against ANY anchor key,
+  not just the first). Algorithms: RSA/SHA-256, RSA/SHA-512,
+  ECDSA-P256, ECDSA-P384, Ed25519. Invalid signatures ⇒ the pair is
+  REFUSED; a known-signed zone answering WITHOUT its signatures (the
+  strip attack) ⇒ refused; chain-unreachable is a soft leg (an outage
+  must not silence the tether); a flaky upstream that keeps flipping
+  degrades the zone to the soft posture.
+- **Authenticated denial (NSEC/NSEC3, RFC 4035 §5.3.1.3 + RFC 5155)**:
+  the downgrade residual is closed — an unsigned answer in a
+  known-signed zone is only accepted when the non-existence /
+  unsigned-delegation proof checks out (NSEC3 wildcard two-record
+  proofs included). **CNAME chains are validated** end-to-end (the
+  unsigned alias was the forgeable link), with the zone-boundary walk
+  (RFC 4035 §5.3) and CNAME rdata decompressed at parse time (CDN
+  chains), wildcard expansion proofs (RFC 4035 §5.3.2), the
+  owner-zone rule for unsigned answers (an ancestor being signed no
+  longer condemns its unsigned child zone), and the owner-zone NS
+  probe following CNAME answers.
+- **Chain-fetch plumbing**: a zone's DS and DNSKEY come back in ONE
+  upstream exchange (batched), the upstream is retried until the chain
+  resolves (30 s deadline, then NXDOMAIN), the zone cache derives its
+  TTLs from the ANSWERS' own TTLs, with clock-skew tolerance and a
+  chain-walk fetch budget bound.
+- The FIREWALL is what DNSSEC modulates — the client still receives
+  the upstream's answer; only the pair-learn gate reacts.
+- The DO bit is now forced onto every forwarded A query (an EDNS0 OPT
+  is appended for non-EDNS clients); oversized replies ride the
+  TC→TCP retry path (the REDIRECT covers TCP) — the TC→TCP transport
+  fallback is in the shipped binary.
+- Performance: steady-state is a cache hit — zero upstream queries,
+  zero crypto; the A-answer cache echoes the ASKING query's ID (the
+  stale-ID poisoning surface closed) and repeat queries answer without
+  the upstream; a first-seen zone pays 2-4 extra queries + one
+  signature verify, once per zone TTL. The conntrack poll cadence
+  moves 1 s → 5 s (the measured CPU burn cut fivefold), and the pair
+  arm is batched (one restore commit per pair, the 8-pair bursts fit
+  the arm-wait; the reply is the "pair armed" cue and the gate holds
+  indefinitely).
+- `DNSSEC_VALIDATION` config knob (default ON; explicit JSON false =
+  off; hot-swaps, no daemon restart).
+- Blocked domains answer the **0.0.0.0 sinkhole** for A (the quiet
+  resolver; NODATA for the rest of the qtypes) — the Linux parity
+  twin's RR TTL matches (60).
+
+### The whitelist-confirm guard (the confused deputy)
+- The qname in the Logs page is attacker-influenced text (a
+  compromised tether client can flood the log with lookalikes). The
+  whitelist action now goes straight to the **Gatekeeper ceremony**
+  with the full domain as the subtitle (the intermediate confirm
+  dialog with the edit-distance lookalike warning was removed in
+  rc development — the user owns their close-match decisions).
+- The **qname-safety check** (the crafted-query guard) stays: a qname
+  that is not a valid domain name is refused by name ("not a valid
+  domain name: …") and never reaches the signed file (one unsafe line
+  rejects the WHOLE file). The signature is written only after
+  authentication, and the validation runs inside the success path.
+
+### Firewall hardening (fail-closed by construction)
+- **Raw + mangle layer confinement**: pair grants are mirrored at the
+  unshadowable layers (mangle confinement; the live failure "all ip
+  traffic blocked, dns fine" fixed by the pair mirrors ACCEPT), the
+  raw-layer blackout closes the iface-flap passthrough at an
+  unshadowable hook, and the blackout swaps atomically with the fresh
+  rules (zero post-flush exposure). The DNS aliveness gate (mangle
+  socket-match) drops `:53` when no listener exists.
+- **FORWARD base policy fails closed** (the iface-flap hole closed
+  structurally); the AFWall-absent path is fixed (the fail-closed base
+  is decoupled from the AFWall-dependent inserts, with a loud
+  missing-chains warning); the static-grant confinement admit is
+  stream-only (minimal fix); the restart-gap arming is independent of
+  the teardown policy (the keep_alive 8 s passthrough); the signed
+  ipsets load BEFORE the first bring-up (one deterministic bring-up
+  with the grants; a boot ipset-load rejection logs loudly).
+- **Self-instrumentation**: a 5-minute stats line (cpu / rss /
+  queries / validations / table occupancy).
+
+### Auto-encrypt on first recipient
+- "Encrypt log file" defaults ON the moment a recipient is enrolled
+  (plaintext exports of the whitelist + logs in Downloads are readable
+  by any storage app). An explicit checkbox choice still wins — the
+  default applies only while the preference is absent; the checkbox
+  reflects the new default immediately after the first enrollment.
+
+### Supply-chain guardrails
+- **cargo audit on every release build** — the daemon runs as root, so
+  a vulnerable/poisoned crate is root RCE via a routine update; findings
+  kill the build (off during the DNSSEC/CNAME work, back on now), a
+  missing tool or offline network is a LOUD soft-degrade, and the tool
+  is also found in `~/.cargo/bin`.
+- **gradle-wrapper.jar is hash-pinned** — the wrapper jar is executed
+  code fetched from the network at clone time; every build verifies
+  its committed SHA-256.
+- **The daemon repro gate** — the committed `libdnsdaemon.so` is
+  continuously verified to BE the build of its source: GitHub Actions
+  rebuilds the daemon (pinned rustc + pinned NDK + deterministic
+  flags) and fails unless byte-identical to the committed binary;
+  `scripts/daemon-repro-check.sh` is the local twin (desktop). The
+  release flow records its git identity and `verify-apk` rebuilds at
+  THE SAME commit, with the app-code staleness guard (the
+  versionCode-679 restage) and the dexopt/dex semantic gates; the
+  redteam (daemon-less) staleness hole is closed too.
+- **The release-keys runbook** (`v2/docs/RELEASE_CANDIDATES.md`): the
+  F-Droid repo index-key rotation procedure, the YubiKey
+  APK-signing-key loss recovery, and the downgrade defense.
+
+### Crypto upgrades
+- p256 0.14 (brings crypto-bigint 0.7.12 — clears RUSTSEC-2026-0387)
+  and rsa 0.10 (clears RUSTSEC-2023-0071) — both flagged by the new
+  cargo-audit gate, both resolved for real (no suppressions); the
+  dependency tree shrank 73 → 68 crates and the build is
+  warning-free.
+
+### Red-team suite sources (shipped companion stays v0.1.3)
+- Three new probes are in the sources for the next red-team release:
+  `dns.bogon_private_answer` — black-box confirmation of the bogon
+  gate (SKIPs until a private-address A record exists in the test
+  zone, on a subnet the client is not on); `fw.learned_ip_tunnel_ports`
+  — informational, documents the `1025:65535` pair-range residual
+  (SSH/OpenVPN/WireGuard ride any learned IP; narrowing needs
+  per-purpose grants); `ev.input_top_ports` — expanded parallel
+  gateway INPUT sweep (adb 5555, proxies, SMB, DBs, RDP, tunnel ports).
+- `android/redteam/phone-side.sh` — the surface the client cannot see:
+  daemon kill -9 persistence/restart semantics, guard-chain flush →
+  watchdog repair timing, direct `:5353` off-REDIRECT delivery, and
+  the bogon-gate log confirmation.
+- The hostile-shape probes now measure the SECURITY property
+  (no resolvable data) rather than silence; the Linux twin's hostile
+  probes got the same fix. The shipped companion APK is unchanged —
+  `dnswhitelist-redteam-v0.1.3` (hardware-signed, the latest repo
+  version).
+
+### Artifacts
+- `dnswhitelist-v1.2.11-release.apk` — hardware-key-signed (YubiKey
+  PKCS11) — the device-install artifact
+- `dnswhitelist-v1.2.11-debug.apk` — debug build, dev/test installs
+- `dnswhitelist-redteam-v0.1.3-release.apk` — the red-team companion,
+  hardware-key-signed (unchanged this release; versionCode 5);
+  `dnswhitelist-redteam-v0.1.3-debug.apk` — debug build
+- `*.asc` — detached armored GPG signatures; verify:
+  `gpg --verify <file>.asc <file>`
+- `SHA256SUMS.txt` — sha256 of every artifact (both apps merged)
+
+**Verify before installing** (all three layers — see
+[`docs/GETTING_STARTED.md`](../docs/GETTING_STARTED.md) § "Verify your
+download" for the on-phone flow): the checksum (`SHA256SUMS.txt`), the
+GPG signature (`*.asc`, release key fingerprint
+`8B13 0785 37DF F101 65DC C3D2 5B90 1EC2 4131 10C6`), and the APK's
+own signature — `apksigner verify --print-certs` must show
+`Signer #1 certificate SHA-256 digest` =
+`d2733ce2223bd17179b6e4c5e64a4f897489b30da781cc9e9ad6c97c59840be0`
+(the hardware signer's certificate; the pipeline pins the same value
+in `scripts/release.sh verify`). A torn download of a replaced asset
+verifies BAD — re-download fresh instead of resuming.
+
+## v1.2.10
 
 The v1.2.9 → v1.2.10 delta. versionCode = the rev-list count at the
 tag (monotonic; v1.2.9 shipped 612).

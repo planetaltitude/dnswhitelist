@@ -609,9 +609,10 @@ fn cs_txt_beacon_learns_no_transport_pair() {
 #[test]
 fn cs_beacon_qtype_matrix_blocked() {
     // every qtype a CS DNS beacon cycle uses, against a NON-whitelisted
-    // domain: A → the classic sinkhole (one A 0.0.0.0); everything else
-    // → NODATA (NOERROR, empty answer) — the beacon's data channel
-    // reads empty and dies. No panic, no record, no exception.
+    // domain: NXDOMAIN for EVERY qtype (the shape history: A → the
+    // 0.0.0.0 sinkhole made ping lie; NODATA caused downstream retry
+    // amplification) — the beacon gets a definitive terminal negative
+    // and dies. No panic, no record, no exception.
     let mut p = make_pipeline(&["google.com"], 100);
     let mut sink = RecordingSink { pairs: vec![] };
     for qtype in [TYPE_A, 16u16, 10u16, TYPE_AAAA, TYPE_CNAME] {
@@ -625,12 +626,13 @@ fn cs_beacon_qtype_matrix_blocked() {
             QueryOutcome::Blocked(r) => {
                 let expected = build_blocked_response(0x1234, "c2.evil.example", qtype).unwrap();
                 assert_eq!(r, expected, "qtype {qtype}");
-                // non-A: NOERROR with an EMPTY answer section (NODATA —
-                // the beacon reads "no records", not an error)
-                if qtype != TYPE_A {
-                    assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 0, "qtype {qtype}");
-                    assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0, "qtype {qtype}");
-                }
+                // the v4 shape: NOERROR for every qtype; A carries the
+                // 0.0.0.0 sinkhole record (an=1), the rest are NODATA
+                // (an=0) — the beacon gets a terminal answer it cannot
+                // use and stops retrying
+                assert_eq!(u16::from_be_bytes([r[2], r[3]]) & 0xF, 0, "qtype {qtype}");
+                let expected_an: u16 = if qtype == TYPE_A { 1 } else { 0 };
+                assert_eq!(u16::from_be_bytes([r[6], r[7]]), expected_an, "qtype {qtype}");
             }
             _ => panic!("qtype {qtype} must be blocked for a non-whitelisted domain"),
         }
@@ -1063,4 +1065,107 @@ fn v6_retention_sweep_matches_the_v4_rules() {
     p.whitelist = ["example.net".to_string()].into_iter().collect();
     let (kept, removed) = p.retention_sweep(now + PAIR_RETENTION_SECS + 2);
     assert_eq!((kept, removed.len()), (0, 1));
+}
+
+// ---------------- THE BOGON GATE (DNS-learned destinations) ----------------
+// A poisoned upstream or a whitelisted zone publishing private space must
+// never earn a FORWARD hole into private networks. Static IP-grant entries
+// (user-typed) bypass this deliberately — these tests pin the learned path.
+
+#[test]
+fn allow_pair_refuses_private_v4_destinations() {
+    for ip in [
+        "192.168.1.1",   // the phone's own LAN is the classic prize
+        "10.1.2.3",
+        "172.16.9.9",
+        "172.31.255.254",
+        "100.64.0.9",    // CGNAT — also the Tailscale plane
+        "169.254.169.254", // cloud metadata shape
+        "127.0.0.2",     // loopback
+        "0.0.0.1",
+        "224.0.0.5",
+        "255.255.255.254",
+    ] {
+        let mut p = make_pipeline(&["example.test"], 8);
+        let mut sink = RecordingSink { pairs: Vec::new() };
+        match p.allow_pair(&mut sink, "192.168.43.9", ip, "example.test") {
+            PairInsert::InvalidIp(msg) => {
+                assert!(
+                    msg.contains("bogon destination"),
+                    "{}: wrong refusal text {:?}",
+                    ip,
+                    msg
+                );
+            }
+            other => panic!("{} must NOT learn a pair, got {:?}", ip, other),
+        }
+        assert!(
+            sink.pairs.is_empty(),
+            "{} reached the kernel sink!",
+            ip
+        );
+        assert!(p.dns_seen.is_empty(), "{} entered dns_seen!", ip);
+    }
+}
+
+#[test]
+fn allow_pair_refuses_private_v6_destinations() {
+    for (client, ip) in [
+        ("2001:db8::9", "::1"),
+        ("2001:db8::9", "fe80::1"),
+        ("2001:db8::9", "fc00::9"),
+        ("2001:db8::9", "fd12:3456:789a::1"),
+        ("2001:db8::9", "ff02::1"),
+        ("2001:db8::9", "::ffff:10.0.0.1"),  // v4-mapped private
+        ("2001:db8::9", "64:ff9b::c0a8:101"), // NAT64 → 192.168.1.1
+    ] {
+        let mut p = make_pipeline(&["example.test"], 8);
+        let mut sink = RecordingSink { pairs: Vec::new() };
+        match p.allow_pair(&mut sink, client, ip, "example.test") {
+            PairInsert::InvalidIp(msg) => {
+                assert!(
+                    msg.contains("bogon destination"),
+                    "{}: wrong refusal text {:?}",
+                    ip,
+                    msg
+                );
+            }
+            other => panic!("{} must NOT learn a pair, got {:?}", ip, other),
+        }
+        assert!(p.dns_seen.is_empty(), "{} entered dns_seen!", ip);
+    }
+}
+
+#[test]
+fn allow_pair_still_accepts_public_destinations_and_real_clients() {
+    let mut p = make_pipeline(&["example.test"], 8);
+    let mut sink = RecordingSink { pairs: Vec::new() };
+    for (client, ip) in [
+        ("192.168.43.9", "1.2.3.4"),        // the classic pair
+        ("192.168.43.9", "8.8.8.8"),
+        ("192.168.43.9", "198.51.100.7"),   // TEST-NET: unroutable, NOT a bogon
+        ("2001:db8::9", "2606:4700::1111"), // v6 pair stays open
+        ("2001:db8::9", "::ffff:8.8.8.8"),  // v4-mapped public
+        ("2001:db8::9", "64:ff9b::808:808"), // NAT64 → 8.8.8.8
+    ] {
+        match p.allow_pair(&mut sink, client, ip, "example.test") {
+            PairInsert::Inserted { .. } => {}
+            other => panic!("({},{}) must still insert, got {:?}", client, ip, other),
+        }
+    }
+    assert_eq!(p.dns_seen.len(), 6);
+}
+
+#[test]
+fn self_pair_check_still_precedes_the_bogon_gate() {
+    // client == resolved (tether subnet shape): SelfPair, not a bogon
+    // refusal — the outcome is the same (no pair), the classification
+    // is pinned so the ordering can't silently flip.
+    let mut p = make_pipeline(&["example.test"], 8);
+    let mut sink = RecordingSink { pairs: Vec::new() };
+    assert!(matches!(
+        p.allow_pair(&mut sink, "192.168.43.9", "192.168.43.9", "example.test"),
+        PairInsert::SelfPair
+    ));
+    assert!(p.dns_seen.is_empty());
 }

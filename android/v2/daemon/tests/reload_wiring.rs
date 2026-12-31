@@ -7,6 +7,7 @@
 //! rewrites identical bytes) must also never trigger a restart — the
 //! no-restart-loop invariant, pinned here for the config base.
 
+use p256::elliptic_curve::sec1::ToSec1Point;
 use dns_whitelist_daemon::config;
 use dns_whitelist_daemon::daemon_loop::{load_signed_config, Shared};
 use dns_whitelist_daemon::listeners::StopFlag;
@@ -21,7 +22,6 @@ use std::sync::{Arc, Mutex};
 mod key {
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
-    use p256::elliptic_curve::rand_core::OsRng;
 
     pub struct TestSigner {
         key: SigningKey,
@@ -30,7 +30,7 @@ mod key {
     impl TestSigner {
         pub fn new() -> Self {
             TestSigner {
-                key: SigningKey::random(&mut OsRng),
+                key: SigningKey::from_slice(&[0x42; 32]).unwrap(),
             }
         }
         pub fn sign(&self, version: u64, content: &[u8]) -> String {
@@ -54,7 +54,7 @@ mod key {
         pub fn pubkey_raw(&self) -> Vec<u8> {
             self.key
                 .verifying_key()
-                .to_encoded_point(false)
+                .to_sec1_point(false)
                 .as_bytes()
                 .to_vec()
         }
@@ -132,6 +132,11 @@ fn make_shared() -> (Arc<Shared>, Arc<Mutex<Vec<String>>>) {
         udp_workers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_clients: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         tcp_client_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        dnssec: dns_whitelist_daemon::dnssec::DnssecValidator::new(),
+                stat_queries: std::sync::atomic::AtomicU64::new(0),
+                stat_validations: std::sync::atomic::AtomicU64::new(0),
+            afwall_chains_missing: std::sync::atomic::AtomicBool::new(false),
+                answer_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         udp_worker_drops: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         iface_map: Vec::new(),
     });

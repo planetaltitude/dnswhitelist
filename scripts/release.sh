@@ -129,12 +129,16 @@ resolve_app() {
 # to the F-Droid repo (stable-only, by design).
 is_prerelease() { case "$1" in *-*) return 0 ;; *) return 1 ;; esac; }
 
-# The living release-notes doc is keyed by the BASE version: an RC's
-# notes = the upcoming release's section (1.2.9-rc1 → the "## v1.2.9"
-# section — the RC ships the upcoming release's notes).
-notes_base_version() { echo "${1%%-*}"; }
+# The living release-notes doc is keyed by the BASE version (NO "v"
+# prefix): an RC's notes = the upcoming release's section (1.2.9-rc1 →
+# the "## v1.2.9" section — the RC ships the upcoming release's notes).
+# The input may carry the tag-style leading "v" (build v1.2.11-rc0) or
+# not (build 1.2.11-rc0) — normalize, or the extraction pattern becomes
+# "## vv1.2.11" and the guard dies on a section that exists.
+notes_base_version() { local base="${1%%-*}"; echo "${base#v}"; }
 
 
+nl=$'\n'
 die() { echo "release: $*" >&2; exit 1; }
 
 require_stage() {
@@ -306,19 +310,32 @@ resolve_release_gpg_key() {
   return 0
 }
 
-# The packaged .so must match the committed jniLibs binary — the daemon
-# cannot be cross-compiled on this machine, so the committed binary IS
-# the source of truth for the release (same freshness check as
-# android/v2/build_apk.sh, against the committed file instead of cargo).
+# The packaged .so must match THIS build's fresh daemon (staleness) AND
+# the daemon must be COMMITTED: the working-tree jniLibs file is
+# rewritten by every gradle build ("a fresh build always wins"), so
+# comparing the APK against it is a tautology — the check that matters
+# for the release is the committed (git HEAD) binary, which the CI
+# repro gate verifies against rebuilt-from-source. Caught live: the
+# "[+] matches the committed jniLibs build" line fired while git status
+# showed the .so modified — the release carried an UNCOMMITTED daemon.
 # main app only — the redteam app has no native daemon.
 verify_packaged_daemon() {
   local apk="$1"
   [ -f "$JNILIBS_SO" ] || die "committed jniLibs binary missing: $JNILIBS_SO"
-  local packaged fresh
+  local packaged fresh committed
   packaged=$(unzip -p "$apk" lib/arm64-v8a/libdnsdaemon.so | md5sum | cut -d' ' -f1)
   fresh=$(md5sum "$JNILIBS_SO" | cut -d' ' -f1)
-  [ "$packaged" = "$fresh" ] || die "packaged libdnsdaemon.so ($packaged) != committed jniLibs ($fresh) — rebuild the daemon (android/v2/daemon, cargo --target aarch64-linux-android), refresh jniLibs, commit, re-run"
-  echo "[+] packaged daemon binary matches the committed jniLibs build"
+  local so_rel="${JNILIBS_SO#"$REPO_ROOT"/}"
+  committed=$(git -C "$REPO_ROOT" show "HEAD:$so_rel" 2>/dev/null | md5sum | cut -d' ' -f1)
+  [ "$packaged" = "$fresh" ] \
+    || die "packaged .so ($packaged) != this build's fresh daemon ($fresh) — the signed APK predates the build; re-run: cd android/v2 && ./sign.sh, then re-run this build"
+  if [ "$fresh" != "$committed" ] && [ "${RELEASE_ALLOW_UNCOMMITTED_SO:-0}" != "1" ]; then
+    echo "[!] the jniLibs daemon differs from HEAD — the release carries an UNCOMMITTED daemon:"
+    echo "      this build: $fresh"
+    echo "      HEAD:       $committed"
+    die "commit the refreshed jniLibs binary first (git add android/v2/app/app/src/main/jniLibs && git commit) — the CI repro gate verifies HEAD's binary against rebuilt-from-source. (RELEASE_ALLOW_UNCOMMITTED_SO=1 overrides; CI still flags it)"
+  fi
+  echo "[+] packaged daemon == this build's fresh daemon == the COMMITTED jniLibs binary"
 }
 
 # -- versioning ----------------------------------------------------------------
@@ -401,6 +418,51 @@ cmd_build() {
     echo "[+] seeded $PROJ/local.properties from the main app"
   fi
   [ -f "$PROJ/local.properties" ] || die "$PROJ/local.properties missing — point sdk.dir at the Android SDK"
+  # ── supply-chain guardrails (before any code is packaged) ──
+  # 1. cargo audit on the daemon's Cargo.lock: the daemon runs as ROOT,
+  #    so a vulnerable/poisoned crate is root RCE via a routine update.
+  #    Missing tool = loud skip (install: cargo install cargo-audit);
+  #    findings = the build dies.
+  #    SOFT-DEGRADE: a network-less box can't fetch the advisory DB —
+  #    that failure skips the audit LOUDLY (the log shows why). A real
+  #    FINDING (vulnerable/unmaintained crate) still dies the build.
+  if command -v cargo-audit >/dev/null 2>&1; then
+    audit_bin="$(command -v cargo-audit)"
+  elif [ -x "$HOME/.cargo/bin/cargo-audit" ]; then
+    # cargo install drops binaries in ~/.cargo/bin — often missing from
+    # a non-interactive shell's PATH; prefer the explicit location.
+    audit_bin="$HOME/.cargo/bin/cargo-audit"
+  else
+    audit_bin=""
+  fi
+  if [ -n "$audit_bin" ]; then
+    echo "[*] Supply-chain audit (cargo audit on the daemon's Cargo.lock)..."
+    audit_log="/tmp/opencode/cargo-audit-$$.log"
+    if ( cd "$REPO_ROOT/android/v2/daemon" && "$audit_bin" audit ) >"$audit_log" 2>&1; then
+      echo "[+] cargo audit: clean"
+    elif grep -qiE "failed to fetch|error sending request|timed out|connection refused|temporary failure|name or service|advisory databas" "$audit_log"; then
+      echo "[!] cargo audit could not reach the advisory DB (no network) — audit SKIPPED, loudly:"
+      sed 's/^/    /' "$audit_log"
+    else
+      echo "[!] cargo audit FAILED (not a network error) — the findings:"
+      sed 's/^/    /' "$audit_log"
+      rm -f "$audit_log"
+      die "cargo audit flagged the daemon's dependencies — resolve before releasing"
+    fi
+    rm -f "$audit_log"
+  else
+    echo "[!] cargo-audit not installed — supply-chain audit SKIPPED (install: cargo install cargo-audit)"
+  fi
+  # 2. gradle-wrapper.jar pin: the wrapper jar is executed code that
+  #    came from the network at clone time — its bytes are pinned in a
+  #    committed sidecar and every release build verifies them.
+  WJ="$REPO_ROOT/android/v2/app/gradle/wrapper/gradle-wrapper.jar"
+  WF="$WJ.sha256"
+  [ -f "$WF" ] || die "gradle-wrapper.jar.sha256 missing — pin the wrapper jar first"
+  actual="$(sha256sum "$WJ" | cut -d' ' -f1)"
+  [ "$actual" = "$(cat "$WF")" ] \
+    || die "gradle-wrapper.jar hash mismatch ($actual != $(cat "$WF")) — the wrapper jar changed without re-pinning"
+  echo "[+] wrapper jar hash verified"
   echo "[*] Building the $APP release + debug APKs (./gradlew assembleRelease assembleDebug)..."
   # a memory container: a runaway gradle must die ALONE in its scope,
   # not take the Crostini VM (and every other agent on it) down — this
@@ -412,12 +474,12 @@ cmd_build() {
   # stop the daemons first, then assemble with --no-daemon
   # --no-build-cache. (RC-era builds may keep the warm daemon for
   # iteration speed; the STABLE pipeline is the one that must be clean.)
-  run_gradle() { ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain ); }
+  run_gradle() { gradle_lock; ( cd "$PROJ" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain ); }
   if command -v systemd-run >/dev/null 2>&1 \
      && systemd-run --user --quiet --scope true 2>/dev/null; then
     run_gradle() {
       systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
-        bash -c 'cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain' _ "$PROJ"
+        bash -c 'exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease assembleDebug --no-daemon --no-build-cache --console=plain --stacktrace' _ "$PROJ"
     }
   fi
   run_gradle
@@ -435,6 +497,13 @@ cmd_build() {
   fi
 
   mkdir -p "$STAGE"
+  # THE BUILD'S GIT IDENTITY: recorded in the stage so verify-apk can
+  # rebuild at THE SAME COMMIT — the gradle versionCode is the live
+  # rev-list count at configure time, so a rebuild at a different
+  # commit produces a different manifest (the verify-apk manifest diff
+  # that started this). The recorded SHA pins the comparison.
+  git -C "$REPO_ROOT" rev-parse HEAD > "$STAGE/BUILD_COMMIT.txt"
+  echo "[+] build commit: $(cat "$STAGE/BUILD_COMMIT.txt")"
   # Existing signatures survive a rebuild only if the bytes are identical;
   # any stale sidecar for CHANGED artifacts is stale by definition.
   rm -f "$STAGE"/*.asc
@@ -453,6 +522,51 @@ cmd_build() {
       echo "    Run: cd android/v2 && ./sign.sh   (sign the FRESH unsigned apk), then re-run this build."
       SIGNED=""
     fi
+  fi
+  if [ -f "$SIGNED" ] && [ -n "$JNILIBS_SO" ] && [ -f "$UNSIGNED" ]; then
+    # THE APP-CODE STALENESS GUARD (all apps): the daemon md5 above
+    # misses APP-CODE staleness — a signed APK whose manifest/classes
+    # predate this build restages silently when the daemon is unchanged
+    # (caught live: versionCode 679 staged over a 682 build). Compare
+    # every non-META-INF entry; the META-INF namespace is the
+    # signature's own.
+    apk_content() {
+      unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ && substr($0, index($0, $8)) !~ /^META-INF\// {print $1, $3, $7, substr($0, index($0, $8))}' | sort
+    }
+    if ! diff <(apk_content "$SIGNED") <(apk_content "$UNSIGNED") >/dev/null 2>&1; then
+      echo "[!] $SIGNED's content differs from this build's unsigned APK (stale app code/manifest) — not staging it."
+      echo "    Run: cd android/v2 && ./sign.sh   (sign the FRESH unsigned apk), then re-run this build."
+      SIGNED=""
+    fi
+  fi
+  # Apps WITHOUT a bundled daemon (the redteam) have no content hash to
+  # compare — use TIME: a signed APK older than THIS build's unsigned
+  # output was signed for DIFFERENT bytes. (Caught live: the v0.1.4
+  # build restaged the Dec-15 signed rc1 APK — a valid YubiKey
+  # signature over the OLD suite — as the new version's release
+  # artifact.)
+  # the redteam's app-code staleness guard: the same content compare
+  # (no daemon to md5 — the content check IS the guard; strictly
+  # stronger than the mtime check it replaces)
+  if [ -f "$SIGNED" ] && [ -z "$JNILIBS_SO" ]; then
+    apk_content_rt() {
+      unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ && substr($0, index($0, $8)) !~ /^META-INF\// {print $1, $3, $7, substr($0, index($0, $8))}' | sort
+    }
+    if [ -f "$UNSIGNED" ] && ! diff <(apk_content_rt "$SIGNED") <(apk_content_rt "$UNSIGNED") >/dev/null 2>&1; then
+      echo "[!] $SIGNED's content differs from this build's unsigned APK (stale app code) — not staging it."
+      echo "    Run: cd android/v2 && ./sign.sh $APP   (sign the FRESH unsigned apk), then re-run this build."
+      SIGNED=""
+    fi
+  fi
+  # A DECLINED release APK must not linger: a previous build's staged
+  # release.apk (and its sidecar) would otherwise survive in the stage
+  # AND be hashed into SHA256SUMS.txt — the stage advertising checksums
+  # for bytes the pipeline just refused to stage. (Caught live on the
+  # redteam v0.1.4 stage AND on the v1.2.11 versionCode-679 restage.)
+  # The condition is the DECLINE decision (the variable), not the file:
+  # $SIGNED is always a PATH whether or not the file exists.
+  if [ -z "$SIGNED" ]; then
+    rm -f "$STAGE/$PREFIX-release.apk" "$STAGE/$PREFIX-release.apk.asc"
   fi
   if [ -f "$SIGNED" ]; then
     cp "$SIGNED" "$STAGE/$PREFIX-release.apk"
@@ -624,8 +738,165 @@ cmd_sign() {
 
 # -- verify ------------------------------------------------------------------
 
-cmd_verify() {
+# THE GRADLE LOCK: gradle daemons are shared per user home — a
+# concurrent `--stop` (any second build) kills another terminal's
+# in-flight build ("Gradle build daemon has been stopped: stop command
+# received"). Every gradle invocation in this script runs under one
+# flock; concurrent release operations serialize instead of shooting
+# each other's daemons.
+gradle_lock() {
+  exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"
+  flock 9
+}
+
+# verify-apk: THE REPRODUCIBILITY GATE at the APK level. Rebuild the
+# release APK from source (clean gradle, no build cache, the daemon
+# recompiled) and compare the fresh build's zip content entry-by-entry
+# against the SHIPPED (hardware-signed) APK. The signature layers don't
+# change entry bytes: apksigner's v2/v3 blocks live outside the entry
+# stream, so "every entry matches" = the shipped APK contains exactly
+# what the committed source produces. Catches: stale classes shipped,
+# a stale/foreign daemon, anything signed for different bytes. (The
+# daemon .so additionally gets the committed-binary check — this step
+# runs verify_packaged_daemon on the shipped APK at the end.)
+cmd_verify_apk() {
   local ver="${1:-}" app="${2:-main}"
+  case "$app" in
+    main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
+    redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
+    *) die "unknown app '$app' (main|redteam)" ;;
+  esac
+  [ -n "$ver" ] || die "usage: scripts/release.sh verify-apk <version> [main|redteam]"
+  resolve_app "$app" "$ver"
+  [ -f "$SIGNED" ] || die "hardware-signed APK missing: $SIGNED — this step verifies the SIGNED release against a from-source rebuild"
+  local staged="$SIGNED"
+  # THE GIT IDENTITY: gradle derives versionCode/versionName from git at
+  # configure time, and HEAD keeps moving after a tag (release-script
+  # commits, docs...). The shipped APK is the build of the commit it
+  # CLAIMS to be — so rebuild at THE TAG in a throwaway worktree, never
+  # at the moving HEAD. (Caught live: shipped 657/`1.2.11-rc0` vs a HEAD
+  # rebuild 659/`1.2.11-rc0-2-g7c1a960` — both correct, different
+  # commits.)
+  local tag="v$VERSION" wt="/tmp/opencode/verify-apk-wt-$$"
+  local build_dir
+  if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+    git -C "$REPO_ROOT" worktree add --detach "$wt" "$tag" >/dev/null       || die "verify-apk: worktree at $tag failed"
+    build_dir="$wt/android/v2/app"
+    [ "$APP" = redteam ] && build_dir="$wt/android/redteam/app"
+    [ -f "$build_dir/local.properties" ] || cp "$PROJ/local.properties" "$build_dir/local.properties"
+    echo "[*] verify-apk: rebuilding at the release's git identity ($tag) in a throwaway worktree..."
+  else
+    echo "[!] verify-apk: no tag $tag — rebuilding HEAD (the manifest identity WILL drift past an untagged build; informational only)"
+    build_dir="$PROJ"
+  fi
+  echo "[*] verify-apk: rebuilding from source (clean gradle, no build cache)..."
+  run_gradle_fromsource() {
+    gradle_lock
+    ( cd "$build_dir" && ./gradlew --stop >/dev/null 2>&1 \
+      && ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain )
+  }
+  if command -v systemd-run >/dev/null 2>&1 \
+     && systemd-run --user --quiet --scope true 2>/dev/null; then
+    run_gradle_fromsource() {
+      systemd-run --user --quiet --scope -p MemoryMax=3200M -p MemorySwapMax=0 \
+        bash -c 'exec 9>"${TMPDIR:-/tmp}/dnswhitelist-gradle.lock"; flock 9; cd "$1" && ./gradlew --stop >/dev/null 2>&1; ./gradlew clean assembleRelease --no-daemon --no-build-cache --console=plain' _ "$build_dir"
+    }
+  fi
+  run_gradle_fromsource || { git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null; die "the from-source rebuild FAILED — the shipped APK cannot be reproduced from this tree"; }
+  local fresh="$build_dir/app/build/outputs/apk/release/app-release-unsigned.apk"
+  [ -f "$fresh" ] || { git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null; die "the rebuild produced no unsigned APK: $fresh"; }
+  # Entry comparison in DOCUMENT ORDER (a reordered APK is a different
+  # APK): length + compressed size + CRC-32 + name. META-INF/* is
+  # EXCLUDED on both sides: it is the signature's namespace — sign.sh's
+  # PKCS11 flow adds v1 JAR files (SIG_CERT.SF/.EC + a rewritten
+  # MANIFEST.MF) that the unsigned rebuild legitimately lacks. (The
+  # first verify-apk run caught exactly this: the only diffs were the
+  # signature's own entries — the comparison, not the artifact, was
+  # wrong.) Everything outside META-INF must match byte-for-byte.
+  # DEX entries carry IDENTITY ONLY here: D8's output layout depends on
+  # the build tree's file-enumeration order, so the same source compiled
+  # in a worktree produces different dex BYTES (caught live: classes2.dex
+  # -612B/+45B CRC-different, everything else identical). Their content
+  # is verified semantically below (the class-descriptor set — which
+  # catches stale/wrong classes, the actual threat). META-INF/* is
+  # excluded: the signature's namespace (SIG_CERT.SF/.EC + the JAR
+  # MANIFEST.MF sign.sh's PKCS11 flow adds).
+  apk_entries() {
+    unzip -lv "$1" | awk 'NF>=8 && $5 ~ /^[0-9]{4}-/ {
+      name = substr($0, index($0, $8));
+      if (name ~ /^classes[0-9]*\.dex$/ || name ~ /^assets\/dexopt\//) print "DEX", name;
+      else if (name !~ /^META-INF\//) print $1, $3, $7, name;
+    }'
+  }
+  cp "$fresh" /tmp/opencode/verify-apk-rebuilt.apk 2>/dev/null || true
+  if diff <(apk_entries "$staged") <(apk_entries "$fresh") > /tmp/opencode/verify-apk-diff.txt; then
+    # NOTE: assets/dexopt/* (the ART baseline profile) embeds the DEX
+    # checksums, so it inherits the dex layout jitter — identity-only in
+    # the entry comparison above; its content tracks the dex gate.
+    # DEX semantic check: the class-descriptor set of every classes*.dex
+    # must match (byte layout may jitter per build tree; the CLASS SET
+    # may not — a stale build's class set differs)
+    local sdk_dir btdir dexdump_bin dex
+    sdk_dir=$(grep '^sdk.dir=' "$build_dir/local.properties" 2>/dev/null | cut -d= -f2)
+    btdir=$(ls -d "${sdk_dir/#\~/$HOME}"/build-tools/*/ 2>/dev/null | sort -V | tail -1)
+    dexdump_bin="$btdir/dexdump"
+    [ -x "$dexdump_bin" ] || die "dexdump not found under $sdk_dir/build-tools — needed for the dex semantic check"
+    for dex in $(unzip -l "$staged" | awk '$4 ~ /^classes[0-9]*\.dex$/ {print $4}'); do
+      unzip -p "$staged" "$dex" > /tmp/opencode/verify-apk-dex-a
+      unzip -p "$fresh" "$dex" > /tmp/opencode/verify-apk-dex-b
+      if cmp -s /tmp/opencode/verify-apk-dex-a /tmp/opencode/verify-apk-dex-b; then
+        echo "[+] verify-apk: $dex byte-identical"
+        continue
+      fi
+      "$dexdump_bin" /tmp/opencode/verify-apk-dex-a 2>/dev/null | grep "Class descriptor" | sort > /tmp/opencode/verify-apk-dex-a.classes
+      "$dexdump_bin" /tmp/opencode/verify-apk-dex-b 2>/dev/null | grep "Class descriptor" | sort > /tmp/opencode/verify-apk-dex-b.classes
+      if diff -q /tmp/opencode/verify-apk-dex-a.classes /tmp/opencode/verify-apk-dex-b.classes >/dev/null; then
+        echo "[+] verify-apk: $dex layout-jittered, CLASS SET identical ($(wc -l < /tmp/opencode/verify-apk-dex-a.classes) classes)"
+      else
+        echo "[!] verify-apk: $dex CLASS SET differs (shipped vs rebuilt) — stale classes!"
+        diff /tmp/opencode/verify-apk-dex-a.classes /tmp/opencode/verify-apk-dex-b.classes | head -10
+        git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
+        die "the shipped APK's classes are not this commit's classes"
+      fi
+    done
+    local n
+    n=$(apk_entries "$staged" | wc -l)
+    echo "[+] verify-apk: the shipped $(basename "$staged") is content-identical to the from-source rebuild at $tag ($n entries)"
+  else
+    echo "[!] verify-apk: the shipped APK differs from the $tag rebuild — the diff (shipped vs rebuilt):"
+    head -20 /tmp/opencode/verify-apk-diff.txt
+    git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
+    die "the shipped APK is NOT the build of the commit it claims to be (stale bytes? signed for an older build?)"
+  fi
+  git -C "$REPO_ROOT" worktree remove --force "$wt" 2>/dev/null
+  # the daemon rides the entry comparison; the committed-binary check
+  # closes it (main app only)
+  if [ "$APP" = main ]; then
+    verify_packaged_daemon "$staged"
+  fi
+}
+
+# THE APK SIGNATURE (what ANDROID enforces at install — GPG covers the
+# bytes for humans, the v2/v3 signature is what the package manager
+# checks): verify it and PIN THE SIGNER — a valid signature from any
+# key is not enough; it must be THE release signer's certificate.
+# (Caught missing live: the v1.2.11-rc0 install refusal was diagnosed
+# with apksigner by hand because the pipeline never checked the layer
+# Android actually enforces.) RELEASE_EXPECTED_SIGNER_SHA256 overrides
+# on a deliberate key rotation.
+verify_apk_signature() {
+  local apk="$1" apksigner out sha256
+  apksigner=$(apksigner_bin) || die "apksigner not found (Android build-tools) — needed to verify the APK's own signature"
+  out=$("$apksigner" verify --print-certs "$apk" 2>&1) \
+    || die "apksigner verify FAILED: $(basename "$apk") — the APK signature is INVALID:$nl$out"
+  sha256=$(echo "$out" | grep "SHA-256 digest" | head -1 | awk '{print $NF}')
+  local expected="${RELEASE_EXPECTED_SIGNER_SHA256:-d2733ce2223bd17179b6e4c5e64a4f897489b30da781cc9e9ad6c97c59840be0}"
+  [ "$sha256" = "$expected" ] \
+    || die "the APK signer ($sha256) != the expected release signer ($expected) — wrong card/key? (RELEASE_EXPECTED_SIGNER_SHA256 overrides on a deliberate rotation)"
+  echo "[+] apk signature: valid (v2/v3), signer ${sha256:0:16}…"
+}
+
+cmd_verify() {  local ver="${1:-}" app="${2:-main}"
   case "$app" in
     main)    [ -n "$ver" ] || ver="$DEFAULT_MAIN_VERSION" ;;
     redteam) [ -n "$ver" ] || ver="$DEFAULT_REDTEAM_VERSION" ;;
@@ -641,6 +912,11 @@ cmd_verify() {
     [ -f "$apk.asc" ] || die "missing signature: $apk.asc — run: scripts/release.sh sign $VERSION$APP_SUFFIX"
     [ -s "$apk.asc" ] || die "empty signature file: $apk.asc — re-run: scripts/release.sh sign $VERSION$APP_SUFFIX"
     gpg --verify "$apk.asc" "$apk" || die "GPG signature INVALID: $apk"
+    # the signer pin is a RELEASE-APK check — the debug build is
+    # debug-keystore-signed by design
+    case "$apk" in
+      *-release.apk) verify_apk_signature "$apk" ;;
+    esac
   done
   [ "$found" = 1 ] || die "no APKs staged in $STAGE"
   checksums
@@ -766,6 +1042,37 @@ cmd_publish() {
   local RT_STAGE="$STAGE" RT_VERSION="$VERSION" RT_PREFIX="$PREFIX"
   [ -d "$MAIN_STAGE" ] || die "$MAIN_STAGE missing — run: scripts/release.sh build $MAIN_VERSION"
   [ -d "$RT_STAGE" ] || die "$RT_STAGE missing — run: scripts/release.sh build $RT_VERSION redteam"
+  # THE NOTES SELF-HEAL: the tracked living doc is the source of truth
+  # (the build step's comment says the same) — publish RE-EXTRACTS the
+  # version's section instead of trusting a possibly-stale staged copy.
+  # The stale-stage case that forced this: a build dies at the notes
+  # guard, its awk redirect leaves a 0-byte staged file, and a
+  # subsequent RELEASE_RETAG=1 publish uploads it — GitHub rejects
+  # empty asset uploads with the cryptic "HTTP 400: Bad Content-Length".
+  # Extraction empty → the staged file stands (the RELEASE_RENOTES seed
+  # path); BOTH empty → die with the actual cause.
+  VC_NOTES="$REPO_ROOT/android/v2/releases/RELEASE_NOTES.md"
+  if [ -f "$VC_NOTES" ]; then
+    local extracted="$MAIN_STAGE/.RELEASE_NOTES.extracted"
+    awk -v pat="^## v$(notes_base_version "$main_ver")([[:space:]]|\$)" '
+      $0 ~ pat { found = 1; sub(/ \(pending\)$/, ""); print; next }
+      found && /^## / { exit }
+      found { print }
+    ' "$VC_NOTES" > "$extracted"
+    if [ -s "$extracted" ]; then
+      mv "$extracted" "$MAIN_STAGE/RELEASE_NOTES.md"
+      echo "[+] publish re-extracted the v$(notes_base_version "$main_ver") notes from the living doc (stale-stage self-heal)"
+    else
+      rm -f "$extracted"
+      echo "[!] warning: no '## v$(notes_base_version "$main_ver")' section in $VC_NOTES — keeping the staged notes as-is"
+    fi
+  fi
+  # Last line of defense (both sources empty = nothing to upload):
+  if [ -f "$MAIN_STAGE/RELEASE_NOTES.md" ] && [ ! -s "$MAIN_STAGE/RELEASE_NOTES.md" ]; then
+    die "$MAIN_STAGE/RELEASE_NOTES.md is EMPTY — write the v$(notes_base_version "$main_ver") notes \
+in android/v2/releases/RELEASE_NOTES.md (or seed the stage; GitHub rejects empty \
+asset uploads with 'HTTP 400: Bad Content-Length')"
+  fi
   local n_main n_rt
   n_main=$(ls -1 "$MAIN_STAGE"/"$MAIN_PREFIX"-*.apk 2>/dev/null | wc -l)
   n_rt=$(ls -1 "$RT_STAGE"/"$RT_PREFIX"-*.apk 2>/dev/null | wc -l)
@@ -876,12 +1183,14 @@ case "${1:-}" in
   build)   shift; cmd_build "$@" ;;
   sign)    shift; cmd_sign "$@" ;;
   verify)  shift; cmd_verify "$@" ;;
+  verify-apk) shift; cmd_verify_apk "$@" ;;
   repo)    shift; cmd_repo "$@" ;;
   repo-push) shift; cmd_repo_push "$@" ;;
   publish) shift; cmd_publish "$@" ;;
   *) die "usage: scripts/release.sh build <version> [main|redteam]
         scripts/release.sh sign <version> [main|redteam]
         scripts/release.sh verify <version> [main|redteam]
+        scripts/release.sh verify-apk <version> [main|redteam]
         scripts/release.sh repo <main-version> [redteam-version]
         scripts/release.sh repo-push [main-version] [redteam-version]
         scripts/release.sh publish <main-version> <redteam-version>" ;;

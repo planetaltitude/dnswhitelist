@@ -873,8 +873,37 @@ pub fn build_pair_commands(cfg: &Config, client_ip: &str, resolved_ip: &str) -> 
         cmd.extend(["-j".to_string(), CONNMARK_OK_CHAIN.to_string()]);
         cmds.push(cmd);
     }
+    // THE MANGLE MIRROR: the pair grant exists at the unshadowable
+    // layer too — the same -s/-d pair legs. A shadow window (vpnhotspot's
+    // ACCEPTs above the filter rules) cannot let one client ride
+    // another's grant: the cross-client packet misses BOTH mirrors and
+    // dies at the confinement's tail DROP (the mirrors themselves ACCEPT
+    // — they PASS the confinement; the per-client scoping lives in the
+    // filter). ONE rule per pair (outside
+    // the spec loop — the mirror is per-pair, not per-spec).
+    let mut mirror = vec![
+        "-t".to_string(),
+        "mangle".to_string(),
+        "-A".to_string(),
+        MANGLE_VET_CHAIN.to_string(),
+        "-s".to_string(),
+        client_ip.to_string(),
+        "-d".to_string(),
+        resolved_ip.to_string(),
+    ];
+    mirror.extend(comment_args(cfg));
+    // THE TARGET IS ACCEPT, NOT RETURN: RETURN hands the packet back to
+    // the caller's next rule — the confinement's tail DROP (the live
+    // failure: "all ip traffic seems blocked, dns is fine" — every
+    // pair-granted packet matched its mirror, returned, and died at the
+    // tail). The mangle ACCEPT means "pass the confinement; the filter
+    // still adjudicates" — the pairs' per-client scoping lives there,
+    // unchanged.
+    mirror.extend(["-j".to_string(), "ACCEPT".to_string()]);
+    cmds.push(mirror);
     cmds
 }
+
 
 /// Per-proto pair DELETES for an LRU-evicted pair: the exact -D of
 /// each build_pair_commands insert. Deletion is -C-gated at the
@@ -894,6 +923,48 @@ pub fn build_pair_delete_commands(
             cmd
         })
         .collect()
+}
+
+/// THE BATCHED PAIR ARM: one restore stream covering a pair's whole
+/// command set — the filter block (the pair rules) + the mangle block
+/// (the confinement mirror). One iptables-restore --noflush commit
+/// instead of one process spawn per rule: the 8-pair bursts (a CDN
+/// answer's IP set) arm in ~10ms/pair instead of ~30-50ms/pair, so
+/// the reply's arm-wait (250ms) holds and the client's first connect
+/// never races the fail-closed tail. The v6 pair carries the filter
+/// block only (the mangle confinement is v4; the v6 plane's REJECT
+/// posture governs v6). None = no commands (nothing to batch).
+pub fn build_pair_stream(
+    cfg: &Config,
+    client_ip: &str,
+    resolved_ip: &str,
+    v6: bool,
+) -> Option<String> {
+    let mut filter_ops: Vec<String> = Vec::new();
+    let mut mangle_ops: Vec<String> = Vec::new();
+    for cmd in build_pair_commands(cfg, client_ip, resolved_ip) {
+        if cmd.first().map(|t| t == "-t").unwrap_or(false) {
+            if cmd.len() > 3 && cmd[1] == "mangle" {
+                if !v6 {
+                    // strip the "-t mangle" pair: the block declares the table
+                    mangle_ops.push(cmd[2..].join(" "));
+                }
+            }
+        } else {
+            filter_ops.push(cmd.join(" "));
+        }
+    }
+    if filter_ops.is_empty() && mangle_ops.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    if !filter_ops.is_empty() {
+        out.push_str(&restore_block("filter", &filter_ops));
+    }
+    if !mangle_ops.is_empty() {
+        out.push_str(&restore_block("mangle", &mangle_ops));
+    }
+    Some(out)
 }
 
 /// Per-proto static IP-whitelist state (the signed ipset handoff files,
@@ -1337,6 +1408,9 @@ pub fn build_setup_stream_v6(cfg: &Config) -> String {
             a.extend(op);
             filter_ops.push(restore_op_line(&a).unwrap());
         }
+        // the base-policy fail-closed (the v4 comment): the v6 plane's
+        // gaps deny too
+        filter_ops.push(":FORWARD DROP".to_string());
         // the whitelist chain: declared (flush) then built
         filter_ops.push(format!(":{} - [0:0]", chain));
         for (at_top, body) in v6_whitelist_chain_bodies(cfg, plane_ref, gen) {
@@ -1394,6 +1468,16 @@ pub fn build_setup_stream_gen(
     let mut nat_ops: Vec<String> = Vec::new();
     let mut filter_ops: Vec<String> = Vec::new();
     let mut raw_ops: Vec<String> = Vec::new();
+    // THE BASE-POLICY FAIL-CLOSED: the kernel's FORWARD policy becomes
+    // DROP for the daemon's lifetime. Every protection the daemon owns
+    // lives INSIDE its chains (the pairs, the fail-closed tail) — an
+    // external actor wiping the FORWARD jump (vpnhotspot's iface-flap
+    // chain rebuild, observed live 2026-12-23: the jump missing ~4s
+    // until the watchdog repaired) leaves the packets falling to THIS
+    // policy, not to ACCEPT. Fail-closed by construction, not by
+    // repair latency. The teardown restores the system default
+    // (teardown_firewall_lane).
+    filter_ops.push(":FORWARD DROP".to_string());
     let chain = &cfg.whitelist_chain;
     let (in_chain, nat_chain, raw_chain) = chain_names();
     let port = cfg.proxy_listen_port.to_string();
@@ -1464,7 +1548,113 @@ pub fn build_setup_stream_gen(
             raw_ops.push(a.join(" "));
         }
     }
+    // THE MANGLE CONFINEMENT: the chain pair (CONFINE + the VET
+    // sub-chain), declared (flush) and built in the SAME atomic stream
+    // as everything else. THE BODY's order: the DHCP RETURN, the
+    // established RETURN, the local-subnet RETURNs, → the VET chain
+    // (the pair-grant mirrors live there, appended by the pair
+    // lifecycle), → the tail DROP. A tether packet that matches none of
+    // the RETURNs dies HERE — before the filter table, before
+    // vpnhotspot's ACCEPTs, unshadowable.
+    let mut mangle_ops: Vec<String> = Vec::new();
+    mangle_ops.push(format!(":{} - [0:0]", MANGLE_CONFINE_CHAIN));
+    mangle_ops.push(format!(":{} - [0:0]", MANGLE_VET_CHAIN));
+    // the clients' DHCP requests survive the confinement
+    mangle_ops.push(format!(
+        "-A {} -p udp --dport 67 {} -j RETURN",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" ")
+    ));
+    // the pre-vetted flows continue (the pair-granted connections'
+    // established packets ride the connmark the filter's grants wrote)
+    mangle_ops.push(format!(
+        "-A {} -m conntrack --ctstate ESTABLISHED,RELATED {} -j RETURN",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" ")
+    ));
+    // the local traffic (the gateway/the DNS delivery/the
+    // client-to-client) stays in the AP-isolate's domain
+    for sub in &cfg.tether_subnets {
+        mangle_ops.push(format!(
+            "-A {} -d {} {} -j RETURN",
+            MANGLE_CONFINE_CHAIN,
+            sub,
+            comment_args(cfg).join(" ")
+        ));
+    }
+    // the pair-grant mirrors: appended by the pair lifecycle (-A into
+    // the VET chain — no position dance; the fall-through returns here
+    // and dies at the tail)
+    mangle_ops.push(format!(
+        "-A {} {} -j {}",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" "),
+        MANGLE_VET_CHAIN
+    ));
+    // THE STATIC-IP GRANTS (the signed whitelist_cidrs networks): the
+    // confinement's tail DROP must not eat them — the filter's own
+    // ipset rules (below, in the filter table) adjudicate the ports,
+    // the confinement only has to let the destination through. THE
+    // DESTINATION MATCH: the grant's packet is the CLIENT → the
+    // granted IP (the source is the tether client — the -s form would
+    // never match). The RETURN leg needs no admit: ESTABLISHED,RELATED
+    // above picks it up once the connection is marked. The confinement
+    // is daemon-owned (created by this stream, deleted at teardown) —
+    // the grant exists only while the daemon runs; an ipset version
+    // change clean-restarts and this stream rebuilds with the new set.
+    for (proto, nets) in [("tcp", &ipsets.tcp), ("udp", &ipsets.udp)] {
+        let mut sorted: Vec<&String> = nets.iter().collect();
+        sorted.sort(); // deterministic stream (HashSet order is random)
+        for net in sorted {
+            let mut r = vec![
+                "-A".to_string(),
+                MANGLE_CONFINE_CHAIN.to_string(),
+                "-d".to_string(),
+                net.clone(),
+                "-p".to_string(),
+                proto.to_string(),
+            ];
+            r.extend(comment_args(cfg));
+            r.extend(["-j".to_string(), "ACCEPT".to_string()]);
+            mangle_ops.push(r.join(" "));
+        }
+    }
+    // THE TAIL: everything un-RETURNed dies before the filter table
+    mangle_ops.push(format!(
+        "-A {} {} -j DROP",
+        MANGLE_CONFINE_CHAIN,
+        comment_args(cfg).join(" ")
+    ));
+    // the jumps: per tether iface, at position 1 (the earliest in the
+    // mangle PREROUTING — the confinement judges before anything else
+    // in the mangle plane)
+    for iface in &cfg.tether_interfaces {
+        let mut jump = vec![
+            "-I".to_string(),
+            "PREROUTING".to_string(),
+            "1".to_string(),
+            "-i".to_string(),
+            iface.clone(),
+        ];
+        jump.extend(comment_args(cfg));
+        jump.extend([
+            "-j".to_string(),
+            MANGLE_CONFINE_CHAIN.to_string(),
+        ]);
+        mangle_ops.push(jump.join(" "));
+    }
+
     if !raw_ops.is_empty() {
+        // THE IN-STREAM -F IS THE ATOMIC SWAP: the -F inside the SAME
+        // restore commit that installs the fresh rules — the restart
+        // gap's raw blackout (the teardown-armed subnet DROPs) never has
+        // an exposed removal moment: the blackout and the fresh rules
+        // swap in one kernel operation. (The init's separate raw -F was
+        // REMOVED for exactly this — it killed the blackout BEFORE the
+        // fresh rules existed: a millisecond-scale passthrough window on
+        // every restart. Pattern parity: the CONNMARK_OK_CHAIN's in-stream
+        // -F above.)
+        raw_ops.push(format!("-F {}", raw_chain));
         // raw PREROUTING → WHITELIST_RAW (position 1, pre-conntrack)
         raw_ops.push(jump_line(cfg, "PREROUTING", &raw_chain));
     }
@@ -1535,9 +1725,15 @@ pub fn build_setup_stream_gen(
     }
     // INPUT jump (top of INPUT, above AFWall/foreign rules)
     filter_ops.push(jump_line(cfg, "INPUT", in_chain));
-    for afwall_chain in &cfg.afwall_return_chains {
-        filter_ops.push(afwall_return_line(cfg, afwall_chain));
-    }
+    // THE AFWALL-BYPASS INSERTS ARE *NOT* IN THE ATOMIC STREAM: they
+    // insert INTO AFWall's own chains — when AFWall+ is not running the
+    // chains do not exist, the inserts fail, and (caught live
+    // 2026-12-22 10:30) the WHOLE ATOMIC STREAM ABORTED at that line —
+    // the daemon's own fail-closed rules (the tail REJECT etc.) never
+    // placed and the FORWARD plane fell open for the fallback window.
+    // The fail-closed base must not share a transaction with
+    // AFWall-dependent inserts: they ride afwall_bypass_commands()
+    // (per-call, each failure isolated, the rest unaffected).
     // CONNTRACK FAST-PATH FIRST (before any pair/subnet/tail rule): the
     // WHITELIST chain is pair-accumulation-ordered (every learned pair
     // inserts above), so a tail-position ESTABLISHED,RELATED ACCEPT sank
@@ -1608,6 +1804,7 @@ pub fn build_setup_stream_gen(
 
     let mut out = String::new();
     out.push_str(&restore_block("raw", &raw_ops));
+    out.push_str(&restore_block("mangle", &mangle_ops));
     out.push_str(&restore_block("nat", &nat_ops));
     out.push_str(&restore_block("filter", &filter_ops));
     out
@@ -2176,6 +2373,19 @@ fn dot_rules(subnet: &str) -> Vec<Vec<String>> {
 /// The connmark mask (bits 26-29) and the gen-bearing chain name.
 pub const CONNMARK_GEN_MASK: &str = "0x3C000000";
 pub const CONNMARK_OK_CHAIN: &str = "WHITELIST_OK";
+/// THE MANGLE CONFINEMENT (the unshadowable layer): the mangle
+/// table's PREROUTING hook runs at priority -150 — BEFORE the filter
+/// table's hooks — so a DROP here kills the packet before ANY
+/// filter-table rule, and vpnhotspot's filter-plane ACCEPTs (re-inserted
+/// above our rules at every iface cycle) cannot shadow it. vpnhotspot
+/// writes filter/nat only: this layer's only writer is the daemon.
+/// THE CONFINE chain: the static posture (the DHCP/the established/
+/// the local RETURNs, then the tail DROP). THE VET chain: the PAIR
+/// GRANTS mirrored at this layer (-s client -d ip) — the pair's BOTH
+/// legs, so a shadow window cannot let one client ride another's
+/// grant: the cross-client packet falls to the tail DROP HERE.
+pub const MANGLE_CONFINE_CHAIN: &str = "WHITELIST_MANGLE";
+pub const MANGLE_VET_CHAIN: &str = "WHITELIST_MVET";
 
 /// Process-global CURRENT generation (set once per bring-up by
 /// init_firewall before the stream builders run; read by tail_rules and
@@ -2371,6 +2581,52 @@ pub fn build_restart_window_drops(cfg: &Config) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// THE RAW-LAYER GAP BLACKOUT (the Restart-lane teardown's last op):
+/// the tether subnets DROPped at the RAW hook for the daemon-restart
+/// gap. THE PERSISTENCE ARGUMENT: the raw table's PREROUTING hook runs
+/// at an EARLIER netfilter priority than filter — a packet dropped
+/// here dies before any filter-table rule, so vpnhotspot's filter-plane
+/// ACCEPTs (its unconditional tether ACCEPTs, re-inserted at every
+/// iface cycle) CANNOT shadow it. And vpnhotspot never writes the raw
+/// table: this layer's only writer is the daemon. The window drops in
+/// the filter lose the position race to vpnhotspot's re-inserts; these
+/// don't race at all.
+///
+/// The gap becomes a TOTAL tether blackout (new + established): the
+/// fail-closed philosophy for the window — during it we forward
+/// nothing, because nothing can be adjudicated. The DHCP RETURNs ride
+/// above the drops: the clients' renewals and the phone's DHCP replies
+/// survive the gap (the raw PREROUTING sees INCOMING traffic; the
+/// phone's own replies ride OUTPUT and were never at risk — but the
+/// clients' DHCP DISCOVER/REQUEST is incoming and must not die).
+///
+/// LIFECYCLE: inserted at the teardown's last op; the bring-up's raw
+/// chain -F (init_firewall's precondition loop) removes them — the
+/// flush→stream sequence is one process's back-to-back ops, so the
+/// exposure after the flush is milliseconds. The keep_alive lane never
+/// reaches this (its teardown returns early). -I 1 ordering: the DROPs
+/// are inserted FIRST (they sink), the DHCP RETURNs LAST (they rise to
+/// the top).
+pub fn build_restart_raw_drops(cfg: &Config) -> Vec<Vec<String>> {
+    let (_, _, raw_chain) = chain_names();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for sub in &cfg.tether_subnets {
+        let mut r = vec!["-t".to_string(), "raw".to_string(), "-I".to_string(), raw_chain.to_string(), "1".to_string()];
+        r.extend(["-s".to_string(), sub.clone()]);
+        r.extend(comment_args(cfg));
+        r.extend(["-j".to_string(), "DROP".to_string()]);
+        out.push(r);
+    }
+    for (sp, dp) in [(67u16, 68u16), (68u16, 67u16), (546u16, 547u16), (547u16, 546u16)] {
+        let mut r = vec!["-t".to_string(), "raw".to_string(), "-I".to_string(), raw_chain.to_string(), "1".to_string()];
+        r.extend(["-p".to_string(), "udp".to_string(), "--sport".to_string(), sp.to_string(), "--dport".to_string(), dp.to_string()]);
+        r.extend(comment_args(cfg));
+        r.extend(["-j".to_string(), "RETURN".to_string()]);
+        out.push(r);
+    }
+    out
+}
+
 /// The restart-window DROP's removal (init_firewall's last op — the
 /// fresh rules are live before this runs, so re-SYNs after it are
 /// judged by the new whitelist). CHECK-then-remove: a `-C` pair precedes
@@ -2549,6 +2805,46 @@ pub fn build_iptables_commands_with_ipsets(
 /// Shared-chain teardown. Parity: build_teardown_commands.
 pub fn build_teardown_commands(cfg: &Config) -> Vec<FamilyArgv> {
     let mut cmds = Vec::new();
+    // THE BASE-POLICY RESTORE (the CLI's final-stop path): the bring-up
+    // set FORWARD DROP — a manual teardown restores the system default
+    // (parity with teardown_firewall_lane's FinalStop).
+    cmds.push(("v4", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+    cmds.push(("v6", vec!["-P".into(), "FORWARD".into(), "ACCEPT".into()]));
+    // THE MANGLE CONFINEMENT'S TEARDOWN: the jumps deleted, the chains
+    // flushed+deleted (the OFF state opens the tether).
+    for iface in &cfg.tether_interfaces {
+        let mut jump_rm = vec![
+            "-t".to_string(),
+            "mangle".to_string(),
+            "-D".to_string(),
+            "PREROUTING".to_string(),
+            "-i".to_string(),
+            iface.clone(),
+        ];
+        jump_rm.extend(comment_args(cfg));
+        jump_rm.extend(["-j".to_string(), MANGLE_CONFINE_CHAIN.to_string()]);
+        cmds.push(("v4", jump_rm));
+    }
+    for chain in [MANGLE_CONFINE_CHAIN, MANGLE_VET_CHAIN] {
+        cmds.push((
+            "v4",
+            vec![
+                "-t".to_string(),
+                "mangle".to_string(),
+                "-F".to_string(),
+                chain.to_string(),
+            ],
+        ));
+        cmds.push((
+            "v4",
+            vec![
+                "-t".to_string(),
+                "mangle".to_string(),
+                "-X".to_string(),
+                chain.to_string(),
+            ],
+        ));
+    }
     for (idx, iface) in cfg.tether_interfaces.iter().enumerate() {
         for proto in ["udp", "tcp"] {
             let spec = redirect_spec(iface, proto, &cfg.proxy_listen_port.to_string());

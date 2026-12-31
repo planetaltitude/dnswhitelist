@@ -140,17 +140,6 @@ fn header(query_id: u16, flags: u16, qd: u16, an: u16, ns: u16, ar: u16) -> Vec<
     out
 }
 
-fn rr(name: &str, rr_type: u16, ttl: u32, rdata: &[u8]) -> Option<Vec<u8>> {
-    let encoded = encode_name(name)?;
-    let mut out = encoded;
-    out.extend_from_slice(&rr_type.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes()); // class IN
-    out.extend_from_slice(&ttl.to_be_bytes());
-    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-    out.extend_from_slice(rdata);
-    Some(out)
-}
-
 /// The shared answer-record walk behind the A and AAAA extractors:
 /// header/question validation, then the ANSWER section walked
 /// record-by-record (CNAME chains collected, the qname owner
@@ -230,8 +219,50 @@ fn answer_records_of_type(
 
 /// Return A-record IPs from a DNS response, honoring CNAME chains.
 /// Parity with the original inline walk (never panics).
-pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {
-    match answer_records_of_type(data, TYPE_A, 4) {
+/// The minimum TTL across an answer's records of `want_type` — the
+/// A-answer cache lives exactly within the ANSWER'S OWN TTL (the
+/// caller caps it). None = no such records, or an unparseable shape.
+pub fn min_answer_ttl_of_type(data: &[u8], want_type: u16) -> Option<u32> {
+    if data.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([data[2], data[3]]);
+    if flags & FLAG_RESPONSE == 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let ancount = u16::from_be_bytes([data[6], data[7]]) as usize;
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        offset = skip_question(data, offset)?;
+    }
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        let (_, after_name) = read_name(data, offset)?;
+        if after_name + 10 > data.len() {
+            return None;
+        }
+        let rr_type = u16::from_be_bytes([data[after_name], data[after_name + 1]]);
+        let ttl = u32::from_be_bytes([
+            data[after_name + 4],
+            data[after_name + 5],
+            data[after_name + 6],
+            data[after_name + 7],
+        ]);
+        let rdlength = u16::from_be_bytes([data[after_name + 8], data[after_name + 9]]) as usize;
+        let rdata_off = after_name + 10;
+        if rdata_off + rdlength > data.len() {
+            return None;
+        }
+        if rr_type == want_type {
+            min_ttl = Some(min_ttl.map_or(ttl, |m| m.min(ttl)));
+        }
+        offset = rdata_off + rdlength;
+    }
+    min_ttl
+}
+
+pub fn extract_valid_ips_from_wire(data: &[u8]) -> Vec<String> {    match answer_records_of_type(data, TYPE_A, 4) {
         None => vec![],
         Some(records) => records
             .into_iter()
@@ -263,39 +294,54 @@ pub fn extract_valid_ipv6s_from_wire(data: &[u8]) -> Vec<String> {
     }
 }
 
-/// Build a reply for a BLOCKED domain. The block shape follows the
-/// queried type (redteam sinkhole-vs-nodata contract):
-///   - qtype == A  → the classic sinkhole: one A 0.0.0.0 answer
-///     (blocked-domain convention, python parity).
-///   - qtype != A  → NODATA: NOERROR with an EMPTY answer section —
-///     answering a TXT/AAAA/MX question with an A record is
-///     wire-inconsistent (answer type != question type) and breaks
-///     strict clients; a filtering resolver signals the block as
-///     NODATA there. Same bare shape strip_aaaa_answers emits.
+/// Build a reply for a BLOCKED domain: the 0.0.0.0 sinkhole for A,
+/// NOERROR-empty (NODATA) for every other qtype — AAAA/HTTPS fall
+/// back to A and land in the sinkhole either way.
+///
+/// HISTORY (four live iterations, 2026-12-22/23):
+///   - v1: the classic 0.0.0.0 sinkhole for A — but iputils ping
+///     NORMALIZES 0.0.0.0 to loopback, so `ping google.com` on a
+///     tether client PINGS THE CLIENT'S OWN LOOPBACK and succeeds:
+///     the block looks like connectivity.
+///   - v2: NODATA (NOERROR, empty answer) for everything — an empty
+///     NOERROR is not terminal for resolvers: search-domain walks
+///     continue, other-server retries fire, and the log fills with
+///     retry spam (observed live).
+///   - v3: NXDOMAIN for everything — definitive, but FAST is the
+///     problem: apps treat NXDOMAIN as "gone" and hammer retries
+///     immediately (the log filled with spam again — the shape asked
+///     for it).
+///   - v4 (current): the 0.0.0.0 sinkhole for A, NODATA for the rest.
+///     A NOERROR answer is terminal for the stub (no search-domain
+///     walk, no other-server retry), the connection to 0.0.0.0 fails
+///     locally and silently, and the client backs off on its own —
+///     slower, quieter client behavior, far less log spam. The ping
+///     lie is accepted DELIBERATELY (v1's objection stands, and was
+///     weighed: quiet resolver > honest ping).
 pub fn build_blocked_response(query_id: u16, qname: &str, qtype: u16) -> Option<Vec<u8>> {
     let encoded = encode_name(qname)?;
-    if qtype != TYPE_A {
-        return Some(header(
-            query_id,
-            FLAG_RESPONSE | FLAG_RD | FLAG_RA,
-            1,
-            0,
-            0,
-            0,
-        ))
-        .map(|mut out| {
-            out.extend_from_slice(&encoded);
-            out.extend_from_slice(&qtype.to_be_bytes());
-            out.extend_from_slice(&1u16.to_be_bytes());
-            out
-        });
-    }
-    let answer = rr(qname, TYPE_A, 0, &[0, 0, 0, 0])?;
-    let mut out = header(query_id, FLAG_RESPONSE | FLAG_RD | FLAG_RA, 1, 1, 0, 0);
+    let sinkhole = qtype == TYPE_A;
+    let mut out = header(
+        query_id,
+        FLAG_RESPONSE | FLAG_RD | FLAG_RA,
+        1,
+        u16::from(sinkhole),
+        0,
+        0,
+    );
     out.extend_from_slice(&encoded);
     out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&1u16.to_be_bytes());
-    out.extend_from_slice(&answer);
+    if sinkhole {
+        // one A record: 0.0.0.0, short TTL so a later whitelisting
+        // recovers on the client without a cache purge
+        out.extend_from_slice(&encoded); // owner: the queried name
+        out.extend_from_slice(&TYPE_A.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // IN
+        out.extend_from_slice(&60u32.to_be_bytes()); // TTL
+        out.extend_from_slice(&4u16.to_be_bytes()); // rdlength
+        out.extend_from_slice(&[0, 0, 0, 0]); // 0.0.0.0
+    }
     Some(out)
 }
 

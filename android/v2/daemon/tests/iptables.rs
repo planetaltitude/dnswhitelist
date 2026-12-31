@@ -28,6 +28,7 @@ fn make_cfg() -> Config {
         ap_isolate: true,
         start_at_boot: true,
         block_off_tunnel_dns: true,
+        dnssec_validation: true,
     }
 }
 
@@ -162,7 +163,8 @@ fn test_pair_commands() {
     assert!(joined
         .iter()
         .any(|c| c == "-I WHITELIST 2 -s 1.2.3.4 -d 192.168.43.50 -p icmp -j WHITELIST_OK"));
-    assert_eq!(cmds.len(), 6);
+    // 6 iptables pair rules + the mangle mirror (the unshadowable layer)
+    assert_eq!(cmds.len(), 7);
 }
 
 #[test]
@@ -523,11 +525,12 @@ fn test_restore_op_line_strips_table_and_position() {
 fn test_setup_stream_tables_and_contents() {
     let cfg = make_cfg();
     let stream = build_setup_stream(&cfg);
-    // three table blocks, each ending with COMMIT
+    // four table blocks, each ending with COMMIT (raw, mangle, nat, filter)
     assert!(stream.starts_with("*raw\n"));
+    assert!(stream.contains("*mangle\n"));
     assert!(stream.contains("*nat\n"));
     assert!(stream.contains("*filter\n"));
-    assert_eq!(stream.matches("COMMIT").count(), 3);
+    assert_eq!(stream.matches("COMMIT").count(), 4);
     // nat block: REDIRECTs target WHITELIST_NAT (the dedicated chain)
     assert!(
         stream.contains("-A WHITELIST_NAT -i eth0 -p udp --dport 53 -j REDIRECT --to-ports 5353")
@@ -1115,7 +1118,9 @@ fn no_forwarder_or_dnat_hole_anywhere() {
 fn test_pair_inserts_below_conntrack_fastpath() {
     let cfg = make_cfg();
     let cmds = dns_whitelist_daemon::iptables::build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
-    for cmd in &cmds {
+    // the -I inserts (the filter rules) sit at position 2 — the mangle
+    // mirror (-A into the VET chain, the last cmd) carries no position
+    for cmd in cmds.iter().filter(|c| c.first().unwrap() == "-I") {
         // position 2: directly below the ESTABLISHED,RELATED fast-path
         // rule that owns position 1 (bring-up emits it first)
         assert_eq!(cmd[2], "2", "pair insert position: {:?}", cmd);
@@ -1227,8 +1232,9 @@ fn test_pair_inserts_marked() {
     let mut cfg = make_cfg();
     cfg.comment_mark = true;
     let cmds = build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
-    assert_eq!(cmds.len(), 6);
-    for cmd in &cmds {
+    // 6 iptables pair rules + the mangle mirror
+    assert_eq!(cmds.len(), 7);
+    for cmd in cmds.iter().filter(|c| !c.contains(&MANGLE_VET_CHAIN.to_string())) {
         let joined = cmd.join(" ");
         assert!(
             joined.contains("-m comment --comment dnswhitelist"),
@@ -1254,7 +1260,9 @@ fn test_whitelisted_chain_rule_matches_marked_pair_shapes() {
     let mut cfg = make_cfg();
     cfg.comment_mark = true;
     let cmds = build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
-    for cmd in &cmds {
+    // the mangle mirror (the -t mangle head) is not a WHITELIST rule —
+    // the -S walk covers the filter inserts only
+    for cmd in cmds.iter().filter(|c| c.first().unwrap() == "-I") {
         // what -S prints: "-A WHITELIST <spec...>" (position dropped,
         // host tokens get a /32 suffix — appends AFTER each token with
         // a space back, matching observed kernel normalization)
@@ -1407,7 +1415,9 @@ fn test_setup_stream_gen_carries_whitelist_ok_and_gated_fastpath() {
 fn test_pair_commands_target_gen_chain() {
     let cfg = make_cfg();
     let cmds = build_pair_commands(&cfg, "10.0.0.9", "1.2.3.4");
-    for cmd in &cmds {
+    // the FILTER pair rules target the gen chain; the mangle mirror
+    // (the last cmd) targets RETURN in the VET chain — asserted apart
+    for cmd in cmds.iter().filter(|c| !c.contains(&MANGLE_VET_CHAIN.to_string())) {
         assert_eq!(
             cmd.last().unwrap(),
             CONNMARK_OK_CHAIN,
@@ -1415,6 +1425,10 @@ fn test_pair_commands_target_gen_chain() {
             cmd
         );
     }
+    let mirror = cmds.last().unwrap();
+    assert_eq!(mirror.first().unwrap(), "-t");
+    assert!(mirror.contains(&MANGLE_VET_CHAIN.to_string()));
+    assert_eq!(mirror.last().unwrap(), "ACCEPT");
     // deletes mirror the inserts exactly (same target)
     let dels = build_pair_delete_commands(&cfg, "10.0.0.9", "1.2.3.4");
     assert_eq!(cmds.len(), dels.len());
@@ -2025,4 +2039,195 @@ fn test_v6_plane_demotes_the_forward_rejects_per_iface() {
         .any(|c| c.contains("-I FORWARD 1 -i wlan1") && c.contains("-j REJECT")));
     assert!(v6_whitelist_chain_bodies(&cfg, &empty, 7).is_empty());
     assert!(build_v6_plane_reassert_commands(&cfg, &empty, 7).is_empty());
+}
+
+#[test]
+fn setup_stream_sets_forward_base_policy_to_drop() {
+    // THE BASE-POLICY FAIL-CLOSED: an external actor wiping the FORWARD
+    // jump (vpnhotspot's iface-flap chain rebuild, observed live) leaves
+    // the packets falling to the KERNEL POLICY — it must be DROP, not
+    // the system default ACCEPT. Both families' bring-up streams carry
+    // the policy declaration, atomically with the rules.
+    let cfg = make_cfg();
+    let v4 = build_setup_stream(&cfg);
+    assert!(
+        v4.contains("\n:FORWARD DROP\n"),
+        "the v4 bring-up stream must declare :FORWARD DROP"
+    );
+    // the teardown (the CLI's final-stop path) restores the default
+    let teardown = build_teardown_commands(&cfg);
+    assert!(
+        teardown
+            .iter()
+            .any(|(fam, c)| *fam == "v4" && c.join(" ") == "-P FORWARD ACCEPT"),
+        "the teardown must restore the FORWARD policy to ACCEPT"
+    );
+}
+
+#[test]
+fn restart_raw_drops_shape_and_ordering() {
+    // THE RAW-LAYER GAP BLACKOUT: the tether subnets DROPped at the raw
+    // hook (an EARLIER netfilter priority than filter — vpnhotspot's
+    // filter-plane ACCEPTs cannot shadow it, and vpnhotspot never
+    // writes the raw table). The DHCP RETURNs must ride ABOVE the
+    // drops (the clients' renewals survive the gap); with -I 1 the
+    // insertion order is inverted — the DROPs first, the RETURNs last.
+    let cfg = make_cfg();
+    let cmds = build_restart_raw_drops(&cfg);
+    // one DROP per subnet + the four DHCP RETURNs (v4 pairs + the v6 pair)
+    assert_eq!(
+        cmds.len(),
+        cfg.tether_subnets.len() + 4,
+        "one DROP per subnet + the four DHCP RETURNs"
+    );
+    for c in &cmds {
+        assert_eq!(c[0], "-t", "every op targets its table");
+        assert_eq!(c[1], "raw", "the raw table only");
+        assert_eq!(c[2], "-I");
+    }
+    // the LAST inserted rules (the highest positions) are the DHCP RETURNs
+    let last = &cmds[cmds.len() - 1];
+    assert!(
+        last.contains(&"--sport".to_string()) && last.contains(&"RETURN".to_string()),
+        "the DHCP RETURNs must be inserted last (they end up above the DROPs)"
+    );
+    // every DROP is subnet-scoped
+    for c in &cmds[..cfg.tether_subnets.len()] {
+        assert!(
+            c.contains(&"-s".to_string()) && c.contains(&"DROP".to_string()),
+            "the gap drops are subnet-scoped DROPs"
+        );
+    }
+}
+
+#[test]
+fn mangle_confinement_stream_and_pair_mirrors() {
+    // THE MANGLE CONFINEMENT (the unshadowable layer): the bring-up
+    // stream declares and builds the CONFINE+VET chain pair — the DHCP
+    // RETURN, the established RETURN, the local-subnet RETURNs, the
+    // VET jump, the tail DROP, and the per-iface PREROUTING jumps.
+    // The pair commands carry the mangle mirrors (-s client -d ip into
+    // the VET chain — the pair's BOTH legs), and the delete derives the
+    // exact -D. A shadow window cannot let a client ride another's
+    // grant: the cross-client packet misses the mirror and dies at the
+    // tail, before any filter rule.
+    let cfg = make_cfg();
+    let stream = build_setup_stream(&cfg);
+    for frag in [
+        ":WHITELIST_MANGLE - [0:0]",
+        ":WHITELIST_MVET - [0:0]",
+        "--dport 67",
+        "--ctstate ESTABLISHED,RELATED",
+        "-j WHITELIST_MVET",
+        "-j DROP",
+    ] {
+        assert!(stream.contains(frag), "the mangle stream must carry: {frag}");
+    }
+    for iface in ["wlan1", "eth0"] {
+        assert!(
+            stream.contains(&format!("-I PREROUTING 1 -i {iface}")),
+            "the mangle confinement must be jumped per tether iface"
+        );
+    }
+    // the pair mirror: the insert
+    let inserts = build_pair_commands(&cfg, "192.168.43.50", "93.184.216.34");
+    let mirror = inserts
+        .iter()
+        .find(|c| c.iter().any(|s| s == "WHITELIST_MVET"))
+        .expect("the pair commands must carry the mangle mirror");
+    assert!(mirror.contains(&"-s".to_string()) && mirror.contains(&"192.168.43.50".to_string()));
+    assert!(mirror.contains(&"-d".to_string()) && mirror.contains(&"93.184.216.34".to_string()));
+    assert!(mirror.contains(&"-j".to_string()) && mirror.contains(&"ACCEPT".to_string()),
+        "the mirror must ACCEPT (pass the confinement) — a RETURN dies at the caller's tail DROP");
+    // the delete derives the exact -D
+    let deletes = build_pair_delete_commands(&cfg, "192.168.43.50", "93.184.216.34");
+    let dmirror = deletes
+        .iter()
+        .find(|c| c.iter().any(|s| s == "WHITELIST_MVET"))
+        .expect("the pair deletes must derive the mangle -D");
+    assert_eq!(dmirror[0], "-D");
+    assert!(dmirror.contains(&"192.168.43.50".to_string()));
+    // the OFF teardown: the jumps deleted, the chains flushed+deleted
+    let teardown = build_teardown_commands(&cfg);
+    let tjoined: Vec<String> = teardown.iter().map(|(_, c)| c.join(" ")).collect();
+    for iface in ["wlan1", "eth0"] {
+        assert!(
+            tjoined.iter().any(|c| {
+                c.contains("-t mangle -D PREROUTING")
+                    && c.contains(&format!("-i {iface}"))
+                    && c.contains("-j WHITELIST_MANGLE")
+            }),
+            "the OFF teardown must remove the mangle jump for {iface}"
+        );
+    }
+    for chain in ["WHITELIST_MANGLE", "WHITELIST_MVET"] {
+        assert!(
+            tjoined.iter().any(|c| c.contains(&format!("-t mangle -X {chain}"))),
+            "the OFF teardown must delete {chain}"
+        );
+    }
+}
+
+#[test]
+fn pair_stream_batches_filter_and_mangle_blocks() {
+    // THE BATCHED PAIR ARM: one restore stream per pair — the filter
+    // block (the pair rules) + the mangle block (the confinement
+    // mirror, the -t stripped since the block declares the table). The
+    // v6 pair carries the filter block only (the mangle confinement is
+    // v4). This is what lets an 8-pair burst arm inside the reply's
+    // 250ms arm-wait.
+    let cfg = make_cfg();
+    let stream = build_pair_stream(&cfg, "192.168.43.50", "93.184.216.34", false)
+        .expect("a pair stream must exist");
+    assert!(stream.contains("*filter\n"), "the filter block");
+    assert!(stream.contains("*mangle\n"), "the mangle block");
+    assert!(stream.contains("-A WHITELIST_MVET -s 192.168.43.50 -d 93.184.216.34"));
+    assert!(stream.contains("-j ACCEPT"), "the mirror ACCEPTs");
+    assert!(!stream.contains("-t mangle"), "the block declares the table — no -t inside");
+    assert!(stream.ends_with("COMMIT\n"), "the blocks commit");
+    // the v6 shape: the filter block only
+    let v6 = build_pair_stream(&cfg, "fd00::2", "2606:4700::1", true)
+        .expect("a v6 pair stream must exist");
+    assert!(v6.contains("*filter\n"));
+    assert!(!v6.contains("*mangle\n"), "the v6 pair carries no mangle block");
+}
+
+#[test]
+fn confinement_admits_the_static_grants_by_destination() {
+    // THE MINIMAL GRANT: the static ipset grants (whitelist_cidrs) live
+    // only in the filter's WHITELIST chain — the mangle confinement's
+    // tail DROP shadows them. The stream's confinement admits them by
+    // DESTINATION (-d net -p proto -j ACCEPT), before the tail DROP;
+    // the RETURN leg rides the ESTABLISHED,RELATED RETURN; the filter's
+    // port-scoped ipset rules still adjudicate after the mangle ACCEPT.
+    let cfg = make_cfg();
+    let mut sets = Ipsets::empty();
+    sets.tcp.insert("151.101.3.42/32".to_string());
+    let stream = build_setup_stream_with_ipsets(&cfg, &sets, false);
+    assert!(stream.contains("-A WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp"),
+        "the confinement must admit the static grant by destination");
+    assert!(!stream.contains("-A WHITELIST_MANGLE -s 151.101.3.42/32"),
+        "the admit is the destination match (the -s form never matches)");
+    let lines: Vec<&str> = stream.lines().collect();
+    let admit = lines.iter().position(|l| l.contains("WHITELIST_MANGLE -d 151.101.3.42/32"))
+        .expect("the admit line");
+    let tail = lines.iter().position(|l| l.contains("WHITELIST_MANGLE") && l.ends_with("-j DROP"))
+        .expect("the confinement tail");
+    assert!(admit < tail, "the admit must precede the tail DROP");
+    // the empty set: no admits
+    let empty = build_setup_stream(&cfg);
+    assert!(!empty.lines().any(|l| l.starts_with("-A WHITELIST_MANGLE -d ") && l.contains("-p ")));
+    // the lifecycle: a new set rebuilds with the new admit, not the old
+    let mut new = Ipsets::empty();
+    new.tcp.insert("203.0.113.7/32".to_string());
+    let s_new = build_setup_stream_with_ipsets(&cfg, &new, false);
+    assert!(s_new.contains("WHITELIST_MANGLE -d 203.0.113.7/32"));
+    assert!(!s_new.contains("WHITELIST_MANGLE -d 151.101.3.42/32"));
+    // the confinement's other grants stay covered: the pair mirrors + the locals
+    let pairs = build_pair_commands(&cfg, "172.19.203.248", "140.82.114.4");
+    assert!(pairs.iter().any(|c| c.iter().any(|a| a == "WHITELIST_MVET")));
+    for sub in &cfg.tether_subnets {
+        assert!(stream.contains(&format!("-A WHITELIST_MANGLE -d {} ", sub))
+            || stream.contains(&format!("-A WHITELIST_MANGLE -d {}", sub)));
+    }
 }

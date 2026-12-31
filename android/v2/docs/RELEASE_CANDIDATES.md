@@ -125,6 +125,49 @@ merge the feature branch to `main`, then run the **stable** pipeline
 1.2.9 [rt-ver]` → `repo-push`) — the repo steps accept the stable
 version.
 
+## Supply chain and the release keys
+
+Three compromise lines get explicit answers:
+
+**1. The F-Droid repo index key** is the root of update trust (pinned
+in the client at repo-add; the QR encodes the URL). Compromise or
+suspicion → rotate:
+1. Generate a new repo signing key
+   (`~/3p/releases/config.yml` — the F-Droid serverconfig's
+   `keyid`), keep the OLD key's secret available for one final index.
+2. Sign the new index, publish BOTH keys: the update XML carries
+   `<signatures>` — the old key signs a final index that ADDS the new
+   key (the standard rotation), so installed clients accept the new
+   key without a re-scan.
+3. Announce the fingerprint in the release notes; users verify it
+   against the published fingerprint out-of-band.
+4. Revoke the old key; remove it from the index on the release after.
+
+**2. The APK signing key** lives on the YubiKey (PIN + touch per
+signature — a stolen dev machine cannot sign). Compromise of the CARD
+→ generate a new key on a fresh card, sign the release, and publish a
+new APK under the SAME package name: Android signature continuity
+means users must uninstall/reinstall (manual, announced) — that is the
+recovery for a lost signing key and cannot be avoided.
+
+**3. The build pipeline itself** (this is the machine that assembles
+the APKs):
+- `gradle-wrapper.jar` is pinned (`gradle/wrapper/gradle-wrapper.jar.sha256`,
+  verified by every `release.sh build`).
+- The daemon's crates are audited (`cargo audit` in every
+  `release.sh build`; install cargo-audit — a missing tool is a loud
+  skip, not silence).
+- The committed daemon binary (`jniLibs/arm64-v8a/libdnsdaemon.so`) is
+  reproducible-from-source: rustc pinned (`rust-toolchain.toml`) +
+  path-remapped link flags (`daemon/build-daemon.sh`). Verify before a
+  release: `scripts/daemon-repro-check.sh` (desktop, same NDK as
+  CI — see `.github/workflows/daemon-repro.yml`, which enforces
+  committed-binary == rebuilt-from-source on every daemon change).
+- Downgrade defense: never re-sign old versions; the F-Droid index
+  only ever GROWS (versionCode monotonic), and an old version re-added
+  to a release is a publish-step error (`cmd_publish` warns on
+  mismatched assets — treat the warning as a stop).
+
 ## The harness
 
 `scripts/test-release.sh` exercises the pipeline's mechanics in a

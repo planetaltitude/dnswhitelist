@@ -212,3 +212,4 @@ fun LogsPage(state: WhitelistState) {
         Text("${filtered.size} lines", style = MaterialTheme.typography.labelSmall)
     }
 }
+

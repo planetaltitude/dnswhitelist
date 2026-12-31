@@ -4,6 +4,7 @@
 //! daemon stops itself for a clean supervisor respawn. First load and
 //! same-version reloads never restart.
 
+use p256::elliptic_curve::sec1::ToSec1Point;
 use dns_whitelist_daemon::daemon_loop::{load_signed_state_once, should_restart};
 use dns_whitelist_daemon::pipeline::Pipeline;
 use dns_whitelist_daemon::signed_files::Poller;
@@ -15,7 +16,6 @@ use std::sync::{Arc, Mutex};
 mod key {
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature, SigningKey};
-    use p256::elliptic_curve::rand_core::OsRng;
 
     pub struct TestSigner {
         key: SigningKey,
@@ -24,7 +24,7 @@ mod key {
     impl TestSigner {
         pub fn new() -> Self {
             TestSigner {
-                key: SigningKey::random(&mut OsRng),
+                key: SigningKey::from_slice(&[0x42; 32]).unwrap(),
             }
         }
         /// Sign version_le64 || content → base64 DER text (handoff wire).
@@ -37,7 +37,7 @@ mod key {
         }
         /// SEC1-uncompressed pubkey bytes (the daemon pins this).
         pub fn pubkey_sec1(&self) -> String {
-            let point = self.key.verifying_key().to_encoded_point(false);
+            let point = self.key.verifying_key().to_sec1_point(false);
             dns_whitelist_daemon::signed_files::b64_encode(point.as_bytes())
         }
     }
@@ -426,5 +426,66 @@ fn loader_integration_ipset_version_change_restarts() {
         1,
         h.restart_count(),
         "same-version ipset reload must not restart"
+    );
+}
+
+/// THE DETERMINISTIC BRING-UP ORDER PIN: the signed whitelist_cidrs
+/// files load BEFORE the first bring-up — the first stream (built with
+/// the loaded ipsets) carries the static grant in BOTH legs: the
+/// filter's ipset rule AND the mangle confinement's static admit.
+/// (The post-gate load ordering left the stream empty-setted: the grant
+/// never materialized — the steady-state failure.)
+#[test]
+fn boot_ipset_load_precedes_the_first_bring_up_stream() {
+    use dns_whitelist_daemon::daemon_loop::load_ipsets_boot;
+    use dns_whitelist_daemon::iptables::{build_setup_stream_with_ipsets, Ipsets};
+    let h = make_harness();
+    // the pubkey (the TOFU pin) + the ip file dirs come from publish()
+    h.publish(5, "bing.com\n");
+    h.publish_ipset("tcp/whitelist_cidrs", 7, "151.101.3.42\n");
+    let logfn: Arc<dyn Fn(String) + Send + Sync> = {
+        let log = h.log_lines.clone();
+        Arc::new(move |line: String| log.lock().unwrap().push(line))
+    };
+    load_ipsets_boot(&h.poller, &h.ipsets, &logfn);
+    let loaded = h.ipsets.lock().unwrap().clone();
+    assert!(loaded.tcp.contains("151.101.3.42/32"), "the boot load populated the tcp set");
+    // the FIRST bring-up's stream is built with the loaded set
+    let mut cfg = dns_whitelist_daemon::config::embedded("/nonexistent/h", "/nonexistent/s");
+    cfg.whitelist_chain = "WHITELIST".into();
+    cfg.main_chain = "FORWARD".into();
+    cfg.tether_interfaces = vec!["eth0".into()];
+    cfg.tether_subnets = vec!["192.168.43.0/24".into()];
+    cfg.comment_mark = true;
+    let stream = build_setup_stream_with_ipsets(&cfg, &loaded, false);
+    assert!(stream.contains("WHITELIST_MANGLE -d 151.101.3.42/32 -p tcp"),
+        "the first stream must carry the confinement's static admit");
+    assert!(stream.contains("-A WHITELIST -s 151.101.3.42/32 -p tcp"),
+        "the first stream must carry the filter's ipset grant");
+}
+
+/// THE BOOT LOAD'S REJECTION IS LOUD: a bad-signatured ipset file at
+/// boot must leave the set empty AND log the rejection (the Dec-2026
+/// grant-bug lesson — a silent rejection hid the empty-grant state).
+#[test]
+fn boot_ipset_load_logs_a_rejected_file() {
+    use dns_whitelist_daemon::daemon_loop::load_ipsets_boot;
+    let h = make_harness();
+    h.publish(5, "bing.com\n");
+    // a tcp ipset file with a BROKEN signature (tampered after signing)
+    h.publish_ipset("tcp/whitelist_cidrs", 7, "151.101.3.42\n");
+    let sig = h.handoff.join("tcp/whitelist_cidrs.sig");
+    std::fs::write(&sig, "garbage-not-a-signature\n").unwrap();
+    let logfn: Arc<dyn Fn(String) + Send + Sync> = {
+        let log = h.log_lines.clone();
+        Arc::new(move |line: String| log.lock().unwrap().push(line))
+    };
+    load_ipsets_boot(&h.poller, &h.ipsets, &logfn);
+    assert!(!h.ipsets.lock().unwrap().tcp.contains("151.101.3.42/32"),
+        "a bad-signatured ipset must NOT load");
+    let joined = h.log_lines.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("tcp/whitelist_cidrs rejected"),
+        "the boot load must log the rejection: {joined}"
     );
 }

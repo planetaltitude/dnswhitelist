@@ -138,3 +138,66 @@ and :5353). Sequence:
   persistence by design).
 - App started after reboot: full F1 flow (republish last signature,
   zero prompts).
+
+## Stage 8 — red-team suite (the client-perspective black-box probes)
+
+The `android/redteam` app probes the firewall FROM a tethered client —
+the attack surface an untrusted tether device actually has. Its shape is
+pinned by `android/redteam/suite_parity.spec` (the registry fixture).
+The hardening-wave additions (feature/bogon-dnssec-redteam):
+
+- `dns.bogon_private_answer` — a whitelisted-zone name answering a
+  PRIVATE address must not earn a pair (the daemon-side bogon gate in
+  `pipeline.rs::allow_pair` / `grammar::bogon_destination_reason`).
+  SKIPs until `bogonDomain` is configured: add a private-address A
+  record under the test zone, on a subnet the CLIENT is not on (the
+  server's upstream LAN is ideal) so a local hit can't be confused with
+  a grant. Confirm the refusal in the phone log (`phone-side.sh` t4).
+- `fw.learned_ip_tunnel_ports` — informational: documents the
+  `1025:65535` pair-range residual (SSH/OpenVPN/WireGuard ports ride a
+  learned IP). The planned fix needs deeper integration (per-purpose
+  grants); this probe records the baseline until then.
+- `ev.input_top_ports` — expanded gateway INPUT sweep (adb 5555,
+  proxies, SMB, DBs, RDP, tunnel ports; the REDIRECT-owned :53/:5353
+  are excluded) — regression guard for the fail-closed INPUT tail.
+
+Phone-side harness (the surface the client cannot see):
+`android/redteam/phone-side.sh` — run as root on the server phone
+(usage in the header): daemon kill -9 persistence/restart semantics,
+guard-chain flush → watchdog repair timing, direct `:5353`
+off-REDIRECT delivery, and the bogon-gate log confirmation.
+
+### The DNSSEC validator (pair-learn gate, default ON)
+
+`daemon/src/dnssec.rs` — the `DNSSEC_VALIDATION` config knob (default
+ON; explicit JSON false = off; hot-swaps, no restart). Policy:
+
+- Answers carrying RRSIGs are cryptographically verified (ECDSA-P256
+  alg 13, RSA/SHA-256 alg 8, RSA/SHA-512 alg 10) against a
+  DS→DNSKEY chain terminating at the embedded root anchor list
+  (KSK-2017 tag 20326 + KSK-2024 tag 38696 — verified against IANA's
+  root-anchors.xml on 2026-12-22; a rollover = add two lines). A
+  transport subtlety: the root DNSKEY RRset exceeds a 1232B EDNS
+  payload, so chain queries retry TC-truncated UDP replies over TCP
+  (`upstream::query_chain`) — without it every root walk saw an
+  incomplete key set. A wrong anchor degrades visibly, never silently. Bogus ⇒
+  the pair is REFUSED (the client still gets the DNS answer — the
+  FIREWALL is what DNSSEC modulates).
+- A signed zone answering WITHOUT its signatures (the strip attack)
+  ⇒ pair refused, once the zone's chain has been validated once.
+- Unknown unsigned zones learn as before (negative-cached);
+  chain-unreachable is a SOFT leg (outages must not silence the
+  tether) — logged loudly.
+- **Documented v1 residual**: a fully-hostile upstream that has
+  NEVER let a chain through can downgrade unknown zones (a "no DS"
+  answer is unauthenticated without NSEC denial proofs — stage 2;
+  full RFC-grade validation can stay ring-free: the algorithm crates
+  are all pure RustCrypto — p384, ed25519-dalek, sha1 — and the
+  `domain` crate's ring-free base is the identified wire-type layer
+  for that stage).
+
+Performance: steady-state is a cache hit (zero upstream queries,
+zero crypto); a first-seen zone costs 2-4 extra queries + one
+signature verify, once per zone TTL. `tests/dnssec.rs` exercises a
+synthetic two-level signed chain end-to-end (valid, tampered,
+stripped, expired, wildcard-shaped, unsigned, cache behavior).

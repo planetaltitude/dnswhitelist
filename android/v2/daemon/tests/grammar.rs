@@ -245,3 +245,90 @@ fn valid_ipv6_or_cidr_rejects_garbage() {
     assert!(valid_ipv6_or_cidr("").is_none());
     assert!(valid_ipv6_or_cidr("2001:db8::1/-1").is_none());
 }
+
+// ---------------- THE BOGON GATE classifier ----------------
+
+#[test]
+fn bogon_v4_destinations_are_refused() {
+    for ip in [
+        "0.0.0.0",
+        "0.1.2.3",
+        "10.0.0.5",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.1.1",
+        "169.254.1.1",
+        "100.64.0.1",     // CGNAT edge
+        "100.127.255.254", // CGNAT far edge
+        "127.0.0.1",
+        "224.0.0.1",
+        "239.255.255.255",
+        "240.0.0.1",
+        "255.255.255.255",
+    ] {
+        assert!(bogon_destination_reason(ip).is_some(), "{} must be a bogon", ip);
+    }
+    // public faces of each range's edges + documentation space (harmless)
+    for ip in [
+        "172.15.255.255",
+        "172.32.0.0",
+        "100.63.255.255",
+        "100.128.0.0",
+        "192.169.0.1",
+        "169.255.0.1",
+        "1.1.1.1",
+        "8.8.8.8",
+        "198.51.100.7",
+        "203.0.113.9",
+    ] {
+        assert!(
+            bogon_destination_reason(ip).is_none(),
+            "{} must NOT be a bogon",
+            ip
+        );
+    }
+}
+
+#[test]
+fn bogon_v6_destinations_are_refused() {
+    for ip in [
+        "::",
+        "::1",
+        "fe80::1",
+        "fe70::1", // unassigned fe00::/8 remainder
+        "fec0::1", // deprecated site-local (RFC 3879) — dead space
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "ff02::1",
+        "ff05::2:2",
+        "::ffff:10.0.0.1",    // v4-mapped private — judged by the EMBEDDED v4
+        "::ffff:192.168.0.1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::c0a8:101",  // NAT64 → 192.168.1.1
+        "64:ff9b::a00:1",     // NAT64 → 10.0.0.1
+    ] {
+        assert!(bogon_destination_reason(ip).is_some(), "{} must be a bogon", ip);
+    }
+    for ip in [
+        "2606:4700::1111",
+        "2001:db8::1",
+        "::ffff:8.8.8.8",     // v4-mapped public
+        "64:ff9b::808:808",   // NAT64 → 8.8.8.8
+    ] {
+        assert!(
+            bogon_destination_reason(ip).is_none(),
+            "{} must NOT be a bogon",
+            ip
+        );
+    }
+}
+
+#[test]
+fn bogon_gate_fails_closed_on_unparseable_input() {
+    // these should never reach the classifier (valid_ipv4/valid_ipv6 run
+    // first in allow_pair) — if they ever do, the classifier must refuse
+    assert_eq!(bogon_destination_reason("999.1.1.1"), Some("unparseable address"));
+    assert_eq!(bogon_destination_reason("192.168.1.256"), Some("unparseable address"));
+    assert_eq!(bogon_destination_reason("gg::hh"), Some("unparseable address"));
+    assert_eq!(bogon_destination_reason(""), Some("unparseable address"));
+}

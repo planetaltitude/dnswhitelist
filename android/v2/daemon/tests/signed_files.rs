@@ -2,6 +2,7 @@
 //! p256::ecdsa), exercising TOFU pinning, verification, rollback
 //! rejection, grammar gating, and persistence.
 
+use p256::elliptic_curve::sec1::ToSec1Point;
 use dns_whitelist_daemon::signed_files::*;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
@@ -40,7 +41,7 @@ impl TestSigner {
         // SEC1 uncompressed point (what the app writes)
         self.0
             .verifying_key()
-            .to_encoded_point(false)
+            .to_sec1_point(false)
             .as_bytes()
             .to_vec()
     }
@@ -491,7 +492,7 @@ fn test_pubkey_file_legacy_fallback_still_pins() {
     let sk = SigningKey::from(&secret);
     let point = sk
         .verifying_key()
-        .to_encoded_point(false)
+        .to_sec1_point(false)
         .as_bytes()
         .to_vec();
     let (key, fp_source) = parse_pubkey_file(&point).unwrap();

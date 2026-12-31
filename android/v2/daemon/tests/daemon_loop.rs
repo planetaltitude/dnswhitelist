@@ -203,7 +203,7 @@ fn tcp_cap_admits_below_and_drops_at_config_cap() {
 
 // === the pair-arm gate (the reply path's bounded hold) ===
 
-use dns_whitelist_daemon::daemon_loop::{wait_for_pair_arms, PAIR_ARM_WAIT_MS};
+use dns_whitelist_daemon::daemon_loop::wait_for_pair_arms;
 
 #[test]
 fn pair_arms_signaled_before_the_wait_settle_immediately() {
@@ -211,7 +211,9 @@ fn pair_arms_signaled_before_the_wait_settle_immediately() {
     // before the reply path even started waiting
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send(()).unwrap();
-    assert_eq!(wait_for_pair_arms(vec![rx], PAIR_ARM_WAIT_MS), 0);
+    let started = std::time::Instant::now();
+    wait_for_pair_arms(vec![rx]);
+    assert!(started.elapsed() < std::time::Duration::from_millis(100));
 }
 
 #[test]
@@ -221,40 +223,36 @@ fn pair_arms_dropped_sender_counts_as_settled() {
     // it does today; the fail-closed direction is unchanged)
     let (tx, rx) = std::sync::mpsc::channel();
     drop(tx);
-    assert_eq!(wait_for_pair_arms(vec![rx], 50), 0);
+    wait_for_pair_arms(vec![rx]);
 }
 
 #[test]
-fn pair_arms_pending_at_the_deadline_time_out() {
-    // never signaled: the wait gives up at the budget (the reply sends
-    // unguarded — bounded degradation, never an unbounded hold)
-    let (_tx, rx) = std::sync::mpsc::channel();
+fn pair_arms_hold_until_the_sender_answers() {
+    // THE INDEFINITE HOLD: a slow arm (the worker busy) is WAITED FOR
+    // — no deadline sends the reply unguarded. The sender fires at
+    // 80ms; the wait must last at least that long (and end  at the
+    // send, not at a guessed budget).
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = tx.send(());
+    });
     let started = std::time::Instant::now();
-    assert_eq!(wait_for_pair_arms(vec![rx], 50), 1);
-    // the budget is honored (≈50ms — not a default-forever recv)
-    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    wait_for_pair_arms(vec![rx]);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(75),
+        "the reply must hold until the arm fires, not cut off early"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the wait ends at the sender's word"
+    );
 }
 
 #[test]
-fn pair_arms_share_one_deadline_across_a_multi_ip_reply() {
-    // the multi-IP case: N arms, ONE budget — the total wait is the
-    // budget, never N × budget (a per-arm wait would multiply it)
-    let mut txs: Vec<std::sync::mpsc::Sender<()>> = Vec::new(); // kept alive: a dropped sender disconnects
-    let rxs: Vec<std::sync::mpsc::Receiver<()>> = (0..3)
-        .map(|_| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            txs.push(tx);
-            rx
-        })
-        .collect();
-    let started = std::time::Instant::now();
-    assert_eq!(wait_for_pair_arms(rxs, 60), 3);
-    assert!(started.elapsed() < std::time::Duration::from_millis(300));
-}
-
-#[test]
-fn pair_arms_firing_within_the_budget_all_settle() {
-    // staggered completions inside one budget: all counted as settled
+fn pair_arms_all_must_fire_before_the_reply() {
+    // the multi-IP case: EVERY arm must fire — a reply after only the
+    // first is the race the gate exists to prevent
     let rxs: Vec<std::sync::mpsc::Receiver<()>> = (0..3)
         .map(|i| {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -265,5 +263,26 @@ fn pair_arms_firing_within_the_budget_all_settle() {
             rx
         })
         .collect();
-    assert_eq!(wait_for_pair_arms(rxs, 200), 0);
+    let started = std::time::Instant::now();
+    wait_for_pair_arms(rxs);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(55),
+        "all three arms (the last at 60ms) must fire before the reply"
+    );
+}
+
+#[test]
+fn pair_arms_firing_within_the_budget_all_settle() {
+    // staggered completions: the wait ends only after the last sender
+    let rxs: Vec<std::sync::mpsc::Receiver<()>> = (0..3)
+        .map(|i| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20 * (i + 1)));
+                let _ = tx.send(());
+            });
+            rx
+        })
+        .collect();
+    wait_for_pair_arms(rxs);
 }

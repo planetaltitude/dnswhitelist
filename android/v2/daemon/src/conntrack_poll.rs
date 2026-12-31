@@ -3,8 +3,8 @@
 //! config client EINVALs unconditionally, packet frames unicast to the
 //! foreign peer — see notes/nflog-raw-block-logging.md).
 //!
-//! Semantics: `/proc/net/nf_conntrack` is read once per cycle (1s
-//! default). REJECTed flows leave UNREPLIED entries for ~30s, so every
+//! Semantics: `/proc/net/nf_conntrack` is read once per cycle (5s
+//! default — the 1s cadence measured ~14-30% of a core on-device). REJECTed flows leave UNREPLIED entries for ~30s, so every
 //! blocked tether-client flow is visible as a short-lived entry. A flow
 //! is a BLOCKED-FLOW CANDIDATE iff:
 //!   - src ∈ tether subnets (client traffic, not the phone's own)
@@ -21,7 +21,7 @@
 //!     term, ~10-50µs/entry on this SoC
 //!   - userspace: O(n) line parse + O(1)/entry hash lookups (pair table,
 //!     ipsets, subnets) + O(new) diff vs the previous cycle
-//!   - 1 s cadence: 5 entries today (~1ms), realistic 100-300 tether
+//!   - 5 s cadence: 5 entries today (~1ms), realistic 100-300 tether
 //!     conns (~1-5ms = 0.1-0.5% of a core), pathological 10k (~50-150ms
 //!     = 5-15% at 1 Hz) → the loop scales its OWN interval by table size
 //!     (see CADENCE): 1 s under 5000 entries, 10 s over 5000,
@@ -45,7 +45,14 @@ use crate::daemon_loop::Shared;
 pub const CONNTRACK_PROC: &str = "/proc/net/nf_conntrack";
 
 /// Poll cadence (seconds) by table size.
-const CADENCE_DEFAULT_SECS: u64 = 1;
+// 5s (was 1s): the stats measured the 1s full-table procfs read+parse
+// at ~14-30% of a core sustained on the phone (constant, independent of
+// query load, doubling as the table grew) — the model's 1s assumption
+// was 10-30x off reality. The poll is the logging plane only (no
+// verdict path): 5s keeps the blocked-flow observation at human
+// granularity at a fifth of the cost. The netlink-events rewrite
+// (zero idle cost) is the queued follow-up.
+const CADENCE_DEFAULT_SECS: u64 = 5;
 const CADENCE_BACKOFF_SECS: u64 = 10;
 const CADENCE_BACKOFF_THRESHOLD: usize = 5000;
 /// Table sizes over which a cycle is skipped entirely (warn once).
@@ -193,7 +200,7 @@ pub fn cadence_secs(table_len: usize) -> u64 {
 /// with the tap name `conntrack` — the SAME raw-block contract shape.
 pub fn run_conntrack_poll(shared: Arc<Shared>, stop: StopFlag) {
     (shared.log)(format!(
-        "[*] conntrack poller: watching {CONNTRACK_PROC} (1s cadence, adaptive)"
+        "[*] conntrack poller: watching {CONNTRACK_PROC} (5s cadence, adaptive)"
     ));
     let mut prev: HashSet<(String, String, String)> = HashSet::new(); // (src,dst,proto)
     let mut warned_oversize = false;
