@@ -4,7 +4,7 @@
 
 `dnswhitelist` implements a simple, but powerful, next-generation firewall (NGFW) that
 only allows connections to IP addresses returned in DNS responses from a whitelist, in contrast to the
-default-open or static blocking policies found in most other routers. Ensures that 
+default-open or static blocking policies found in most other routers and custom DNS servers (Pihole, Adguard etc.). Ensures that 
 that your Nest cam only talks to Nest servers, for example, or that your laptop email client only
 talks to email servers. This provides defense-in-depth against arbitrary endpoint compromises.
 
@@ -48,14 +48,13 @@ change requires biometric/PIN confirmation.
 
 ### Getting started
 
-**You need:** a rooted phone (Magisk), [VPN Hotspot](https://github.com/Mygod/VPNHotspot)
-and a VPN client (Mullvad, Tailscale or similar); [AFWall+](https://github.com/ukanth/afwall)
-is optional (per-app OUTPUT policy). A full step-by-step daily-use
-walkthrough — Ethernet tethering, whitelisting, encrypted exports to a
-YubiKey + git remote — is in
-[`android/v2/docs/GETTING_STARTED.md`](android/v2/docs/GETTING_STARTED.md).
+**You need:**
+A rooted phone (Magisk), [AFWall+](https://github.com/ukanth/afwall) (optional),
+[VPN Hotspot](https://github.com/Mygod/VPNHotspot) and a VPN client
+(Mullvad, Tailscale or similar).
 
-**Install** — F-Droid client: Repositories → ➕ → scan:
+**Install:**
+F-Droid client: Repositories → ➕ → scan:
 
 <p align="center">
   <img src="fdroid/repo-qr.png" alt="Add the dnswhitelist F-Droid repo" width="220">
@@ -70,17 +69,17 @@ first add — verify it matches):
 Fingerprint: d273 3ce2 223b d171 79b6 e4c5 e64a 4f89 7489 b30d
              a781 cc9e 9ad6 c97c 5984 0be0
 ```
-(rotated at v1.2.9 from `d3d5 7795 … 637f b2a3` via APK v3 lineage —
-existing installs upgrade in place; F-Droid clients re-pin the new
-fingerprint)
 
-or direct: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
+or direct from Github releases: [releases/latest](https://github.com/planetaltitude/dnswhitelist/releases/latest).
 
 > **This Github repo is the only authoritative source for DNS Whitelist — copies on
 > other servers may be dangerous.**
 
-Install + first-run walkthrough (whitelist import, AFWall+ coexistence,
-daily use): [`android/README.md`](android/README.md).
+**Get started as a user:**
+[`android/v2/docs/GETTING_STARTED.md`](android/v2/docs/GETTING_STARTED.md).
+
+**Get started as a developer:**
+Detailed architecture and development guides at [`android/README.md`](android/README.md).
 
 ### Red-team verifier (`android/redteam/`)
 
