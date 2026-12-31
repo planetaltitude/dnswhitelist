@@ -104,9 +104,11 @@ The app ships through our own F-Droid repo, built from the **same
 YubiKey-signed APKs as the GitHub releases** — one signature, so
 installs from either channel upgrade seamlessly (no reinstalls):
 
-- Repo URL: `https://planetaltitude.github.io/dnswhitelist/fdroid/repo`
-- Fingerprint (pinned on first add): `d3d57795 6234 588b 6a68 eebe
-  7370 a3e0 9beb d267 666c ff0b 43b3 f763 637f b2a3`
+- Repo URL: `https://planetaltitude.github.io/releases/fdroid/repo`
+  (the shared planetaltitude repo; the client pins the fingerprint on first add)
+- Fingerprint (rotated at v1.2.9 from `d3d5 7795 … 637f b2a3` via the
+  APK v3 lineage): `d273 3ce2 223b d171 79b6 e4c5 e64a 4f89 7489 b30d
+  a781 cc9e 9ad6 c97c 5984 0be0`
 
 In the F-Droid app: **Repositories** (top tab, the package icon) →
 **+** → scan [fdroid/repo-qr.png](fdroid/repo-qr.png) or paste the URL →

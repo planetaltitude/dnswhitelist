@@ -31,7 +31,9 @@ linux/     # the original Linux NGFW stack (sniff → iptables, log pipeline)
 A rooted Android phone runs a root Rust daemon that watches DNS queries on
 the tether network, allows connections only to IPs that a **signed** domain
 whitelist resolved to (plus signed IP entries), and blocks everything else —
-fail-closed. A Kotlin/Compose app manages configuration; every whitelist
+fail-closed. DNS-learned destinations are bogon-gated (a poisoned answer can
+never open private/LAN space) and DNSSEC-validated by default (current
+release: v1.2.11). A Kotlin/Compose app manages configuration; every whitelist
 change requires biometric/PIN confirmation.
 
 - `android/README.md` — the end-to-end device guide (rooted phone, install,
@@ -46,9 +48,9 @@ change requires biometric/PIN confirmation.
 
 ### Getting started
 
-**You need:** a rooted phone (Magisk), [AFWall+](https://github.com/ukanth/afwall),
-[VPN Hotspot](https://github.com/Mygod/VPNHotspot) and a VPN client
-(Mullvad, Tailscale or similar). A full step-by-step daily-use
+**You need:** a rooted phone (Magisk), [VPN Hotspot](https://github.com/Mygod/VPNHotspot)
+and a VPN client (Mullvad, Tailscale or similar); [AFWall+](https://github.com/ukanth/afwall)
+is optional (per-app OUTPUT policy). A full step-by-step daily-use
 walkthrough — Ethernet tethering, whitelisting, encrypted exports to a
 YubiKey + git remote — is in
 [`android/v2/docs/GETTING_STARTED.md`](android/v2/docs/GETTING_STARTED.md).
@@ -84,14 +86,16 @@ daily use): [`android/README.md`](android/README.md).
 
 A standalone, no-root Android app that runs **on a tethered client** (not
 the gateway phone) and actively probes the firewall from the
-least-privileged vantage point: 119 probes across DNS (whitelist-gate
+least-privileged vantage point: 122 probes across DNS (whitelist-gate
 lookalikes, hardcoded resolvers, DoH/DoT/DoQ, qtype/flag variance, watcher
 evasion), forwarding/port policy, IPv6 leakage, ICMP, and a fuzz suite
 (malformed packets, TCP floods — a daemon crash is a FAIL-able DoS), plus
 a fail-closed sweep after the daemon is shut down. Every probe asserts
 expected-vs-observed and reports PASS/FAIL/SKIP with a copyable report.
 Full probe catalog and failure-interpretation table:
-`android/redteam/README.md`. Releases: `dist/redteam-v0.1.1/`.
+`android/redteam/README.md`. Latest released companion: v0.1.3
+(`dist/redteam-v0.1.3/`); three further probes exist in the sources
+for the next release.
 
 ## linux/ — Linux NGFW stack
 
@@ -117,8 +121,9 @@ Adguard DNS server`
 
 ### Red-team suite (`linux/redteam/`)
 
-Python twin of the Android red-team app: the same probe IDs at 1:1 parity
-plus Linux-specific extras (147 total), runnable from any tethered client
+Python twin of the Android red-team app: the shared probe IDs at parity
+(parity has since drifted: Linux 147 total, Android 122) plus
+Linux-specific extras, runnable from any tethered client
 with Python 3.7+, stdlib only, no root needed. Notable additions over the
 app: `--json` machine-readable output (feeds `log_mongodb_ingest.py`),
 root-gated `--allow-raw` probes that test the daemon's own SO_MARK

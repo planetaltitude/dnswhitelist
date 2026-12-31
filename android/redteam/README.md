@@ -10,7 +10,7 @@ for gateway auto-detection from the OS IP config).
 both twins' shape tests parse it; adding a probe = one id line there,
 a new family = one section + the groups/prefixes lines). **Probe parity
 with `linux/redteam/redteam.py`
-has drifted** — the Linux suite is at 146 (the newer probes never got
+has drifted** — the Linux suite is at 147 (the newer probes never got
 ported; see the alignment section below). The probe *semantics* remain
 1:1 (same probe ids, same expected-vs-observed semantics): 19 app-parity
 probes + 22 wave-2 (resolution-bypass and fuzz families) + 30 wave-3
@@ -122,7 +122,7 @@ bug report.
 ## Alignment with the Linux suite (test_redteam.py)
 
 The Android suite's probe list drifted from the Linux twin: the Linux
-suite is at 146 probes, the Android app at 122 — the Linux-side
+suite is at 147 probes, the Android app at 122 — the Linux-side
 additions (the svcb64/any-whitelisted/ns-glue-strip/whitelisted-qtype
 family, the newer fuzz waves, the raw-socket probes, the
 sustained-rate-recovery and pair-persistence pairs, the adb/debug-port/
